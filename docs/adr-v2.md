@@ -3,7 +3,7 @@
 - **文档版本**：v2.0
 - **锁定日期**：2026-12-21
 - **状态**：`✅ DG-1 ~ DG-4 已由用户拍板锁定`（后续由 Phase 2 `SR-01`–`SR-11` 实测数据按需微调细节参数）
-- **关联文档**：[research-plan.md](research-plan.md) ｜ 上游调研：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)
+- **关联文档**：[research-plan.md](research-plan.md) ｜ [ui-design-spec.md](ui-design-spec.md)（交互、排版与设计系统规范）｜ 上游调研：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)
 
 ---
 
@@ -65,7 +65,7 @@ flowchart LR
 
 ---
 
-## 三、 十项正式架构决策明细（`D2-01` ~ `D2-10`）
+## 三、 十一项正式架构决策明细（`D2-01` ~ `D2-11`）
 
 ### `D2-01` 独立仓库与 v1 / v2 零干扰双轨共存
 - **决策结论**：以独立仓库 `cc-agent-rs` 构建全新 Rust Workspace，与现役 v1 彻底隔离并支持双轨长期共存。
@@ -148,6 +148,15 @@ flowchart LR
   - `交付产物层`：`bins/cc-daemon`、`bins/cc-relay`、`apps/client`（Tauri v2 桌面壳 + 静态 PWA 构建目标）
 - **质量与构建门禁**：`sccache` 防多 Worktree 编译膨胀、`cargo-nextest` 并行测试、`cargo clippy -- -D warnings`、`cargo-deny` 安全漏洞阻断（拦截 `RUSTSEC` 风险版本）、GitHub Actions 覆盖 Linux `musl` / Windows 11 ConPTY / macOS / `wasm32` 四目标验证矩阵。
 
+### `D2-11` 统一交互、排版与三层设计系统先行规范（Design-System-First）
+- **决策结论**：将 [ui-design-spec.md](ui-design-spec.md) 确立为与协议契约同等权重的开篇工程门禁，在 `M0` 阶段先完成 `apps/client/src/design-system/`（三层 `tokens.css` 与 `primitives/` 受控原语库）的双端验收，再拼装业务页面。
+- **技术约束与细节**：
+  - **视觉基调与材质**：精密工程暗色优先 + 浅色对等（石板灰阶 + `1px` 发丝分割线 + 桌面端侧栏 OS Vibrancy/Mica 半透明材质，语义色严格克制用于 Harness 身份、审批紧急度与 Diff 增删）；
+  - **排版与双端密度**：`Inter Variable` + 平台原生中文黑体 + `JetBrains Mono`（默认禁用编程连字），动态数字强制 `tabular-nums`、长路径中间省略；桌面紧凑密度（`13.5px` 正文、`28–32px` 控件），iOS PWA 自动切换触控舒适密度（正文 `15px`、输入框强制 `>= 16px` 防 Safari 自动放大、触控热区 `>= 44×44px`）；
+  - **结构化工程流与双端分治交互**：无聊天气泡，思考过程与连续只读工具自动折为单行微胶囊；桌面全键盘驱动（`Cmd+K` / 焦点循环 / `Esc` 栈式退出），移动端拇指区优先（底部导航 + Bottom Sheet 替代居中弹窗 + `visualViewport` 软键盘贴合 + 零 `hover-only` 按钮）；
+  - **防呆与 CI 门禁**：Composer 强制双重组字守卫（`isComposing || keyCode === 229`）根治中文 IME 选词误发；仅动画化 `transform`/`opacity`（严禁 `transition: all`）；CI 强制阻断硬编码色值、裸 `outline-none`、无 `aria-label` 图标按钮及 Playwright 双视口溢出/热区/IME 回归失败。
+- **规避风险**：彻底根治 v1 后期反复返工调整边距、弹窗、移动端触控热区、思考流可读性与中文输入法误发送的体验技术债。
+
 ---
 
 ## 四、 与 Phase 2 预研验证的追踪映射
@@ -159,4 +168,4 @@ flowchart LR
 | `D2-06`（`rusqlite` 单写 Actor + FTS5 `trigram`） | `SR-04` | `cc-db` Schema 与增量同步协议 |
 | `D2-08`（ACP、Codex/Claude、ConPTY+JobObject、混合 Git） | `SR-05`, `SR-06`, `SR-07`, `SR-08` | `cc-adapters` 适配矩阵与 Windows 实机兼容基线 |
 | `D2-07`（`rmcp` 本地 MCP 与编排下沉） | `SR-09` | `cc-engine` Actor 与本地 MCP 工具协议 |
-| `D2-03`, `D2-10`（Tauri v2 满帧压测 + iOS PWA `cc-client-wasm` Worker） | `SR-10`, `SR-11` | `apps/client` `ClientBridge` 契约与双态打包流水线 |
+| `D2-03`, `D2-10`, `D2-11`（Tauri v2 满帧 + iOS PWA `cc-client-wasm` + 设计系统原语门禁） | `SR-10`, `SR-11` | `apps/client` `ClientBridge`、`design-system/` 原语库与双态 CI 门禁 |

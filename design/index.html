@@ -1,0 +1,1607 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CC-AGENT-RS High-Fidelity Design Artboards v1.0</title>
+  <link rel="stylesheet" href="./tokens.css" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="gallery-wrapper">
+    <div class="gallery-banner">
+      <div>
+        <h1>CC-AGENT-RS · 高保真 UI / 排版 / 交互设计稿画板集（v1.0）</h1>
+        <span>严格对齐 docs/ui-design-spec.md（D2-11） · 6 张核心精选画板 · 桌面 Tauri v2（macOS/Win11）+ iOS 主屏幕轻量 E2EE PWA</span>
+      </div>
+      <div class="flex-row" style="gap: 8px;">
+        <span class="harness-pill harness-codex"><span class="dot dot-codex"></span>Codex</span>
+        <span class="harness-pill harness-claude"><span class="dot dot-claude"></span>Claude</span>
+        <span class="harness-pill harness-droid"><span class="dot dot-droid"></span>Droid</span>
+        <span class="harness-pill harness-agy"><span class="dot dot-agy"></span>AGY</span>
+      </div>
+    </div>
+
+    <!-- ====================================================================
+         ARTBOARD 01: DESIGN SYSTEM & TYPOGRAPHY SPECIFICATION (1600 x 1120)
+         ==================================================================== -->
+    <section id="artboard-01" class="artboard artboard-spec" data-theme="dark">
+      <header class="spec-header">
+        <div class="spec-title-group">
+          <span class="brand-mark">CC</span>
+          <div>
+            <div style="font-size: 15px; font-weight: 600; letter-spacing: -0.015em;">CC-AGENT-RS · 设计系统、排版与交互原语规范</div>
+            <div style="font-size: 11.5px; color: var(--fg-muted);">Three-Tier Tokens · 暗色优先 + 浅色对等 · 4px 栅格 · 双端自适应密度（Desktop 13.5px / iOS 16px &amp; 44px 热区）</div>
+          </div>
+        </div>
+        <div class="flex-row" style="gap: 8px;">
+          <span class="status-pill accent">D2-11 Design-System-First</span>
+          <span class="status-pill mono">tokens.css v1.0</span>
+          <span class="status-pill success">WCAG AA / AAA Verified</span>
+        </div>
+      </header>
+
+      <div class="spec-grid">
+        <!-- Q1: Color, Optical Surfaces & Harness Tokens -->
+        <div class="spec-quad">
+          <div class="spec-quad-head">
+            <span class="spec-quad-title">01 · 三层色彩 Token、光学表面层级与 Harness 语义识别</span>
+            <span class="spec-quad-tag">Dark Primary + Light Parity</span>
+          </div>
+
+          <div class="swatch-split">
+            <div class="swatch-panel" data-theme="dark">
+              <div class="flex-between" style="margin-bottom: 2px;">
+                <span style="font-size: 11.5px; font-weight: 600;">Dark 暗色主题（默认）</span>
+                <span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">color-scheme: dark</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #090A0C;"></span><code>--bg-app</code></span>
+                <span class="mono" style="color: var(--fg-muted);">#090A0C</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #0D0F12;"></span><code>--bg-sidebar</code></span>
+                <span class="mono" style="color: var(--fg-muted);">Vibrancy 82%</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #0F1115;"></span><code>--bg-surface</code></span>
+                <span class="mono" style="color: var(--fg-muted);">#0F1115</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #161920;"></span><code>--bg-elevated</code></span>
+                <span class="mono" style="color: var(--fg-muted);">#161920</span>
+              </div>
+              <div style="height: 1px; background: var(--border-hairline); margin: 2px 0;"></div>
+              <div class="swatch-row">
+                <span style="color: #ECEEF2; font-weight: 500;">--fg-primary 主正文</span>
+                <span class="mono tabular-nums" style="color: var(--status-success);">14.8:1 AAA</span>
+              </div>
+              <div class="swatch-row">
+                <span style="color: #9BA1AE;">--fg-secondary 次级说明</span>
+                <span class="mono tabular-nums" style="color: var(--status-success);">6.4:1 AA</span>
+              </div>
+              <div class="swatch-row">
+                <span style="color: #68707E;">--fg-muted 时间戳/辅助</span>
+                <span class="mono" style="color: var(--fg-muted);">#68707E</span>
+              </div>
+            </div>
+
+            <div class="swatch-panel" data-theme="light">
+              <div class="flex-between" style="margin-bottom: 2px;">
+                <span style="font-size: 11.5px; font-weight: 600;">Light 浅色主题（对等）</span>
+                <span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">color-scheme: light</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #F7F8FA;"></span><code>--bg-app</code></span>
+                <span class="mono" style="color: var(--fg-muted);">#F7F8FA</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #F0F2F5;"></span><code>--bg-sidebar</code></span>
+                <span class="mono" style="color: var(--fg-muted);">Mica 88%</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #FFFFFF;"></span><code>--bg-surface</code></span>
+                <span class="mono" style="color: var(--fg-muted);">#FFFFFF</span>
+              </div>
+              <div class="swatch-row">
+                <span class="flex-row" style="gap: 8px;"><span class="swatch-chip" style="background: #FFFFFF; box-shadow: 0 2px 6px rgba(15,23,42,0.12);"></span><code>--bg-elevated</code></span>
+                <span class="mono" style="color: var(--fg-muted);">#FFFFFF+Rim</span>
+              </div>
+              <div style="height: 1px; background: var(--border-hairline); margin: 2px 0;"></div>
+              <div class="swatch-row">
+                <span style="color: #111318; font-weight: 500;">--fg-primary 主正文</span>
+                <span class="mono tabular-nums" style="color: var(--status-success);">17.2:1 AAA</span>
+              </div>
+              <div class="swatch-row">
+                <span style="color: #4B5262;">--fg-secondary 次级说明</span>
+                <span class="mono tabular-nums" style="color: var(--status-success);">7.4:1 AAA</span>
+              </div>
+              <div class="swatch-row">
+                <span style="color: #7A8292;">--fg-muted 时间戳/辅助</span>
+                <span class="mono" style="color: var(--fg-muted);">#7A8292</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="spec-subbox">
+            <div class="flex-between">
+              <span class="spec-sublabel">克制语义色 &amp; 四大 Harness 身份徽标（仅用于 6px 状态点 / 1px 描边 / 10% 微底）</span>
+            </div>
+            <div class="flex-row" style="gap: 8px; flex-wrap: wrap;">
+              <span class="harness-pill harness-codex"><span class="dot dot-codex"></span>Codex · #10B981</span>
+              <span class="harness-pill harness-claude"><span class="dot dot-claude"></span>Claude · #E07A47</span>
+              <span class="harness-pill harness-droid"><span class="dot dot-droid"></span>Droid · #A855F7</span>
+              <span class="harness-pill harness-agy"><span class="dot dot-agy"></span>AGY · #38BDF8</span>
+            </div>
+            <div class="flex-row" style="gap: 8px; flex-wrap: wrap;">
+              <span class="status-pill accent"><span class="dot" style="background: var(--accent-primary);"></span>Accent #5E6AD2</span>
+              <span class="status-pill success"><span class="dot dot-success"></span>Verify 通过 #22A06B</span>
+              <span class="status-pill warning"><span class="dot dot-warning"></span>额度预警 80% #E09112</span>
+              <span class="status-pill danger"><span class="dot dot-danger"></span>高危硬拦截 #E5484D</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Q2: CJK + Latin + Monospace Typography & Dual Density -->
+        <div class="spec-quad">
+          <div class="spec-quad-head">
+            <span class="spec-quad-title">02 · 中英代码混排精密排版、等宽数字与双端自适应密度</span>
+            <span class="spec-quad-tag">SF Pro / PingFang SC + SF Mono</span>
+          </div>
+
+          <div class="typo-table">
+            <div class="typo-row">
+              <span class="mono" style="font-size: 11px; color: var(--fg-muted);">--text-title-lg</span>
+              <span style="font-size: 18px; font-weight: 600; letter-spacing: -0.015em;">多主机协同与额度热切换</span>
+              <span class="mono tabular-nums" style="font-size: 11px; color: var(--fg-muted); text-align: right;">18px / 600 / -0.015em</span>
+            </div>
+            <div class="typo-row">
+              <span class="mono" style="font-size: 11px; color: var(--fg-muted);">--text-title-panel</span>
+              <span style="font-size: 14px; font-weight: 600;">ConPTY 孙进程回收与 Job Object</span>
+              <span class="mono tabular-nums" style="font-size: 11px; color: var(--fg-muted); text-align: right;">14px / 600 / 1.35</span>
+            </div>
+            <div class="typo-row">
+              <span class="mono" style="font-size: 11px; color: var(--fg-muted);">--text-body</span>
+              <span style="font-size: 13.5px;">已绑定 <span class="inline-code">JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</span> 防泄漏。</span>
+              <span class="mono tabular-nums" style="font-size: 11px; color: var(--fg-muted); text-align: right;">PC 13.5px · iOS 15px</span>
+            </div>
+            <div class="typo-row" style="background: var(--accent-primary-tint);">
+              <span class="mono" style="font-size: 11px; color: var(--accent-primary);">--text-composer</span>
+              <span style="font-size: 16px; color: var(--fg-primary);">iOS 输入框强制 &gt;= 16px 防自动缩放</span>
+              <span class="mono tabular-nums" style="font-size: 11px; color: var(--accent-primary); text-align: right;">PC 14px · iOS 16px 硬线</span>
+            </div>
+            <div class="typo-row">
+              <span class="mono" style="font-size: 11px; color: var(--fg-muted);">--text-mono</span>
+              <span class="mono" style="font-size: 12px; color: var(--fg-primary);">if err !== nil =&gt; Ok(seq) // 禁用连字</span>
+              <span class="mono tabular-nums" style="font-size: 11px; color: var(--fg-muted); text-align: right;">12px / ligatures: none</span>
+            </div>
+            <div class="typo-row">
+              <span class="mono" style="font-size: 11px; color: var(--fg-muted);">--text-caption</span>
+              <span style="font-size: 11px; color: var(--fg-muted);">正在恢复本地增量快照… · 12&nbsp;MB · ⌘&nbsp;K</span>
+              <span class="mono tabular-nums" style="font-size: 11px; color: var(--fg-muted); text-align: right;">11px / 标准省略号 …</span>
+            </div>
+          </div>
+
+          <div class="spec-subbox">
+            <div class="flex-between">
+              <span class="spec-sublabel">动态数字 tabular-nums 零抖动 &amp; 长路径 MiddleTruncate 中间截断</span>
+            </div>
+            <div class="flex-between" style="padding: 8px 10px; border-radius: 6px; background: var(--bg-code); border: 1px solid var(--border-hairline);">
+              <span class="mono tabular-nums" style="font-size: 12.5px; color: var(--fg-primary);">额度 84.2% &nbsp;·&nbsp; 耗时 01:24 &nbsp;·&nbsp; 52.4 tok/s</span>
+              <span class="flex-row" style="gap: 8px;">
+                <span class="diff-stat-add tabular-nums">+148</span>
+                <span class="diff-stat-del tabular-nums">-32</span>
+              </span>
+            </div>
+            <div class="flex-between" style="font-size: 12px;">
+              <span style="color: var(--fg-muted);">保留首目录 + 关键文件名：</span>
+              <span class="file-chip" translate="no">crates/cc-adapters/…/worktree.rs</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Q3: Controlled Primitives, Focus Ring & Spacing Scale -->
+        <div class="spec-quad">
+          <div class="spec-quad-head">
+            <span class="spec-quad-title">03 · 受控原语状态、键盘焦点环、双端热区与 4px 空间栅格</span>
+            <span class="spec-quad-tag">apps/client/src/design-system/primitives/</span>
+          </div>
+
+          <div class="spec-subbox">
+            <span class="spec-sublabel">Button / Focus-Visible / Arm-to-Confirm 破坏性操作二次武装</span>
+            <div class="flex-row" style="gap: 8px; flex-wrap: wrap;">
+              <span class="btn btn-primary">批准并执行 <span class="kbd">⌘ ↵</span></span>
+              <span class="btn">本会话信任 <span class="kbd">⌥ ↵</span></span>
+              <span class="btn btn-hover">Hover 态</span>
+              <span class="btn btn-focus">:focus-visible 2px 环</span>
+              <span class="btn btn-danger-outline">删除 Worktree</span>
+              <span class="btn btn-danger-armed">再次点击确认删除 (2s)</span>
+            </div>
+            <div class="flex-between" style="padding-top: 4px; border-top: 1px solid var(--border-subtle);">
+              <div class="flex-row" style="gap: 10px;">
+                <span style="font-size: 11.5px; color: var(--fg-secondary);">Desktop 紧凑控件：</span>
+                <span class="btn" style="height: 28px; border-style: dashed; border-color: var(--accent-primary-border);">28px</span>
+                <span class="btn" style="height: 32px; border-style: dashed; border-color: var(--accent-primary-border);">32px</span>
+              </div>
+              <div class="flex-row" style="gap: 10px;">
+                <span style="font-size: 11.5px; color: var(--fg-secondary);">iOS PWA 最小热区：</span>
+                <span class="btn" style="height: 44px; min-width: 44px; background: var(--accent-primary-tint); border: 1px dashed var(--accent-primary); color: var(--fg-primary);">44×44px</span>
+                <span class="btn btn-primary" style="height: 48px; padding: 0 14px;">48px 审批大按钮</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="spec-subbox">
+            <div class="flex-between">
+              <span class="spec-sublabel">4px 基准空间尺度 &amp; 克制工程圆角（无玩具感大圆角）</span>
+              <div class="flex-row" style="gap: 5px;">
+                <span class="kbd">⌘ K</span>
+                <span class="kbd">F6</span>
+                <span class="kbd">Alt 1</span>
+                <span class="kbd">Esc</span>
+              </div>
+            </div>
+            <div class="flex-between" style="align-items: flex-end;">
+              <div class="scale-bars">
+                <div class="scale-item"><div class="scale-block" style="width: 14px; height: 4px;"></div><span>4</span></div>
+                <div class="scale-item"><div class="scale-block" style="width: 14px; height: 8px;"></div><span>8</span></div>
+                <div class="scale-item"><div class="scale-block" style="width: 14px; height: 12px;"></div><span>12</span></div>
+                <div class="scale-item"><div class="scale-block" style="width: 14px; height: 16px;"></div><span>16</span></div>
+                <div class="scale-item"><div class="scale-block" style="width: 14px; height: 24px;"></div><span>24</span></div>
+                <div class="scale-item"><div class="scale-block" style="width: 14px; height: 32px;"></div><span>32px</span></div>
+              </div>
+              <div class="flex-row" style="gap: 10px;">
+                <div style="width: 54px; height: 32px; border-radius: 4px; border: 1px solid var(--border-strong); background: var(--bg-elevated); display: flex; align-items: center; justify-content: center; font-size: 10.5px;" class="mono">r:4px</div>
+                <div style="width: 54px; height: 32px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-elevated); display: flex; align-items: center; justify-content: center; font-size: 10.5px;" class="mono">r:6px</div>
+                <div style="width: 54px; height: 32px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg-elevated); display: flex; align-items: center; justify-content: center; font-size: 10.5px;" class="mono">r:8px</div>
+                <div style="width: 60px; height: 32px; border-radius: 12px; border: 1px solid var(--accent-primary-border); background: var(--bg-elevated); display: flex; align-items: center; justify-content: center; font-size: 10.5px;" class="mono">r:12px</div>
+              </div>
+            </div>
+            <div class="flex-between" style="padding-top: 8px; border-top: 1px solid var(--border-subtle); font-size: 11px; color: var(--fg-muted);">
+              <span>全局 z-index 海拔：</span>
+              <div class="flex-row mono" style="gap: 6px; font-size: 10.5px;">
+                <span class="kbd">base 0</span>
+                <span class="kbd">sticky 10</span>
+                <span class="kbd">hud 30</span>
+                <span class="kbd">popover 40</span>
+                <span class="kbd">sheet 50</span>
+                <span class="kbd" style="color: var(--accent-primary); border-color: var(--accent-primary-border);">cmdK 60</span>
+                <span class="kbd" style="color: var(--status-danger); border-color: var(--status-danger-border);">alert 70</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Q4: Signature Domain Micro-Components -->
+        <div class="spec-quad">
+          <div class="spec-quad-head">
+            <span class="spec-quad-title">04 · 核心领域微组件（结构化无气泡流 / 交接里程碑 / Goal HUD）</span>
+            <span class="spec-quad-tag">Zero-Bubble Engineering Stream</span>
+          </div>
+
+          <div class="spec-subbox" style="gap: 12px;">
+            <div>
+              <div class="spec-sublabel" style="margin-bottom: 6px;">思考过程微胶囊（流式单行摘要 vs 落定自动折叠）&amp; 只读工具归并</div>
+              <div class="micro-pills-row">
+                <span class="micro-pill streaming"><span class="dot dot-running dot-pulse"></span><strong>思考中…</strong> 验证 JobObject 句柄关闭原子回收 <span class="mono tabular-nums">2.3s</span></span>
+                <span class="micro-pill">思考了 <strong class="tabular-nums">6.4s</strong> · <span class="tabular-nums">42</span> 行 ▸</span>
+                <span class="micro-pill">查阅了 <strong class="tabular-nums">5</strong> 个文件 · 搜索 <strong class="tabular-nums">2</strong> 次 ▸</span>
+              </div>
+            </div>
+
+            <div>
+              <div class="spec-sublabel" style="margin-bottom: 6px;">跨 Harness 交接里程碑分界线（Handoff Milestone Divider）</div>
+              <div class="handoff-divider">
+                <span class="handoff-line"></span>
+                <span class="handoff-pill">
+                  <span class="dot dot-claude"></span><strong style="color: var(--fg-primary);">Claude · Opus 5.5</strong>
+                  <span style="color: var(--status-warning);">额度 84%</span>
+                  <span>── /handoff 已交接 ──▶</span>
+                  <span class="dot dot-agy"></span><strong style="color: var(--fg-primary);">AGY · Opus 5.5 High</strong>
+                </span>
+                <span class="handoff-line"></span>
+              </div>
+            </div>
+
+            <div>
+              <div class="spec-sublabel" style="margin-bottom: 6px;">Goal Mode 2.0 吸顶棘轮状态条（固定 32px 高）</div>
+              <div class="goal-hud" style="border: 1px solid var(--border-hairline); border-radius: var(--radius-sm);">
+                <div class="goal-hud-left">
+                  <span class="dot dot-running dot-pulse"></span>
+                  <strong style="color: var(--fg-primary);">Goal 2.0</strong>
+                  <span class="tabular-nums">AC 5/7 已锁定</span>
+                  <span style="color: var(--border-strong);">|</span>
+                  <span class="tabular-nums">第 3/10 轮</span>
+                  <span style="color: var(--border-strong);">|</span>
+                  <span class="flex-row" style="gap: 6px;">上下文 <span class="ctx-meter"><span class="ctx-meter-fill" style="width: 62%;"></span></span> <span class="mono tabular-nums">62%/75%</span></span>
+                </div>
+                <span class="status-pill success">Verify Gate 通过 ✓</span>
+              </div>
+            </div>
+
+            <div>
+              <div class="spec-sublabel" style="margin-bottom: 6px;">文件编辑锚点行（点击直跳右栏 Diff）</div>
+              <div class="edit-event-row">
+                <span class="flex-row" style="gap: 8px;">
+                  <span style="color: var(--fg-muted);">已编辑</span>
+                  <span class="mono" style="color: var(--fg-primary);" translate="no">crates/cc-adapters/…/pty_win.rs</span>
+                </span>
+                <span class="flex-row" style="gap: 8px;">
+                  <span class="diff-stat-add tabular-nums">+64</span>
+                  <span class="diff-stat-del tabular-nums">-12</span>
+                  <span style="color: var(--accent-primary); font-size: 11.5px;">查看 Diff ↗</span>
+                </span>
+              </div>
+            </div>
+            <div style="padding-top: 8px; border-top: 1px solid var(--border-subtle); display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: var(--fg-secondary);">
+              <span class="flex-row" style="gap: 6px;"><span class="dot dot-success"></span><strong>IME 双重组字守卫</strong>：<span class="mono" style="font-size: 11px;">isComposing || keyCode === 229</span></span>
+              <span class="mono" style="font-size: 11px; color: var(--fg-muted);">仅动画 transform / opacity · 禁用 transition: all</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         ARTBOARD 02: DESKTOP 3-COLUMN WORKBENCH — DARK (1440 x 900)
+         ==================================================================== -->
+    <section id="artboard-02" class="artboard artboard-desktop" data-theme="dark">
+      <!-- 38px Immersive macOS Tauri Titlebar -->
+      <header class="titlebar">
+        <div class="titlebar-left">
+          <div class="traffic-lights">
+            <span class="tl-dot tl-red"></span>
+            <span class="tl-dot tl-yellow"></span>
+            <span class="tl-dot tl-green"></span>
+          </div>
+          <span class="host-chip"><span class="dot dot-success"></span><strong>MacBook-Pro</strong> <span class="rtt">IPC 0.1ms</span></span>
+          <span class="host-chip"><span class="dot dot-success"></span><strong>Win11-Workstation</strong> <span class="rtt">LAN QUIC 1.4ms</span></span>
+        </div>
+
+        <div class="cmdk-trigger">
+          <span class="flex-row" style="gap: 6px;">
+            <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <span>跳转到任务、文件、外部会话或命令…</span>
+          </span>
+          <span class="kbd">⌘ K</span>
+        </div>
+
+        <div class="titlebar-right">
+          <span class="status-pill success" style="height: 24px;">VPS 流量 0 B/s</span>
+          <span class="btn" style="height: 24px; padding: 0 8px;">
+            <span>收件箱</span>
+            <span class="count-badge danger">2</span>
+          </span>
+          <span class="icon-btn active" title="左栏"><svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></span>
+          <span class="icon-btn active" title="右栏"><svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></span>
+        </div>
+      </header>
+
+      <div class="workbench-body">
+        <!-- Left Sidebar (240px Vibrancy) -->
+        <aside class="sidebar">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <div class="nav-item">
+              <span class="flex-row" style="gap: 7px;">
+                <svg class="svg-ic" viewBox="0 0 24 24"><path d="M4 13h5l2 3h2l2-3h5"/><path d="M5 4h14l2 9v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Z"/></svg>
+                <span>待办收件箱</span>
+              </span>
+              <span class="count-badge danger">2</span>
+            </div>
+            <div class="nav-item">
+              <span class="flex-row" style="gap: 7px;">
+                <svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="11" rx="1"/><rect x="17" y="4" width="4" height="14" rx="1"/></svg>
+                <span>全局多机看板</span>
+              </span>
+              <span class="count-badge muted">7</span>
+            </div>
+          </div>
+
+          <div style="height: 1px; background: var(--border-hairline);"></div>
+
+          <!-- Host 1: Win11 -->
+          <div class="host-group">
+            <div class="host-header-row">
+              <span class="flex-row" style="gap: 5px;"><span class="dot dot-success"></span>Win11-Workstation</span>
+              <span class="mono" style="font-size: 10px; color: var(--status-success);">QUIC</span>
+            </div>
+            <div class="thread-row selected">
+              <div class="thread-row-top">
+                <span class="dot dot-agy dot-pulse"></span>
+                <span class="thread-title">ConPTY + JobObject 孙进程回收</span>
+              </div>
+              <div class="thread-meta">
+                <span class="mono" style="font-size: 10.5px;">t-105 · AGY</span>
+                <span class="count-badge warning" style="height: 15px; font-size: 9.5px;">待审批 1</span>
+              </div>
+            </div>
+            <div class="thread-row">
+              <div class="thread-row-top">
+                <span class="dot dot-codex"></span>
+                <span class="thread-title">Windows Service 登录态继承</span>
+              </div>
+              <div class="thread-meta">
+                <span class="mono" style="font-size: 10.5px;">t-102 · Codex</span>
+                <span style="color: var(--status-success);">✓ 已验收</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Host 2: MacBook -->
+          <div class="host-group">
+            <div class="host-header-row">
+              <span class="flex-row" style="gap: 5px;"><span class="dot dot-success"></span>MacBook-Pro</span>
+              <span class="mono" style="font-size: 10px; color: var(--status-success);">IPC</span>
+            </div>
+            <div class="thread-row">
+              <div class="thread-row-top">
+                <span class="dot dot-claude dot-pulse"></span>
+                <span class="thread-title">iroh 四级路由与 WSS 降级</span>
+              </div>
+              <div class="thread-meta">
+                <span class="mono" style="font-size: 10.5px;">t-104 · 5 角色团队</span>
+                <span style="color: var(--accent-primary);">计划待确认</span>
+              </div>
+            </div>
+            <div class="thread-row">
+              <div class="thread-row-top">
+                <span class="dot dot-droid"></span>
+                <span class="thread-title">rusqlite 单写 Actor 压测</span>
+              </div>
+              <div class="thread-meta">
+                <span class="mono" style="font-size: 10.5px;">t-103 · Droid</span>
+                <span class="tabular-nums">0.34ms</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- External Takeover -->
+          <div class="host-group">
+            <div class="nav-section-head">
+              <span>外部活跃会话接管</span>
+              <span class="tabular-nums">3</span>
+            </div>
+            <div class="thread-row" style="padding: 4px 8px;">
+              <div class="thread-row-top">
+                <span class="dot dot-claude"></span>
+                <span class="thread-title" style="font-size: 11.5px; color: var(--fg-secondary);">~/.claude · spike-acp</span>
+                <span class="mono" style="font-size: 10px; color: var(--fg-muted);">锁中</span>
+              </div>
+            </div>
+            <div class="thread-row" style="padding: 4px 8px;">
+              <div class="thread-row-top">
+                <span class="dot dot-codex"></span>
+                <span class="thread-title" style="font-size: 11.5px; color: var(--fg-secondary);">codex · diff-bench</span>
+                <span class="mono" style="font-size: 10px; color: var(--status-success);">可接管</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Quota Footer -->
+          <div class="sidebar-footer">
+            <div class="flex-between" style="font-size: 11px;">
+              <span style="font-weight: 600; color: var(--fg-primary);">opus-5.5 互通额度</span>
+              <span style="color: var(--fg-muted);">实时</span>
+            </div>
+            <div class="quota-mini-row">
+              <span style="width: 44px; color: var(--harness-claude);">Claude</span>
+              <span class="quota-bar-track"><span class="quota-bar-fill" style="width: 84%; background: var(--status-warning);"></span></span>
+              <span class="mono tabular-nums" style="color: var(--status-warning);">84%</span>
+            </div>
+            <div class="quota-mini-row">
+              <span style="width: 44px; color: var(--harness-agy);">AGY</span>
+              <span class="quota-bar-track"><span class="quota-bar-fill" style="width: 22%; background: var(--harness-agy);"></span></span>
+              <span class="mono tabular-nums">22%</span>
+            </div>
+            <div class="quota-mini-row">
+              <span style="width: 44px; color: var(--harness-droid);">Droid</span>
+              <span class="quota-bar-track"><span class="quota-bar-fill" style="width: 18%; background: var(--harness-droid);"></span></span>
+              <span class="mono tabular-nums">18%</span>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Center Structured Timeline Pane -->
+        <main class="center-pane">
+          <!-- 32px Goal Mode 2.0 Ratchet HUD -->
+          <div class="goal-hud">
+            <div class="goal-hud-left">
+              <span class="dot dot-running dot-pulse"></span>
+              <strong style="color: var(--fg-primary);">Goal 2.0</strong>
+              <span class="tabular-nums">AC 5/7 已锁定</span>
+              <span style="color: var(--border-strong);">|</span>
+              <span class="tabular-nums">第 3/10 轮</span>
+              <span style="color: var(--border-strong);">|</span>
+              <span class="flex-row" style="gap: 6px;">上下文 <span class="ctx-meter"><span class="ctx-meter-fill" style="width: 62%;"></span></span> <span class="mono tabular-nums">62%/75%</span></span>
+            </div>
+            <span class="status-pill success">Verify: cargo nextest 通过 ✓</span>
+          </div>
+
+          <!-- Zero-Bubble Engineering Stream -->
+          <div class="stream-scroll">
+            <div class="stream-col">
+              <!-- User Prompt Anchor -->
+              <div class="user-anchor">
+                <div class="user-anchor-head">
+                  <span class="flex-row" style="gap: 6px;">
+                    <strong style="color: var(--fg-primary);">你</strong>
+                    <span>派发至 Win11-Workstation · worktree/t-105</span>
+                  </span>
+                  <span class="flex-row" style="gap: 6px;">
+                    <span class="harness-pill harness-claude" style="height: 18px; font-size: 10.5px;"><span class="dot dot-claude"></span>Claude · Opus 5.5</span>
+                    <span class="mono tabular-nums">20:14</span>
+                  </span>
+                </div>
+                <div class="user-anchor-text">
+                  实现 Windows ConPTY 孙进程树强制绑定 Win32 Job Object，并在中断任务后跑通多层嵌套子进程零残留集成测试。
+                </div>
+                <div class="flex-row" style="gap: 6px;">
+                  <span class="file-chip" translate="no">@crates/cc-adapters/src/pty_win.rs</span>
+                  <span class="file-chip" translate="no">@docs/adr-v2.md#D2-08</span>
+                </div>
+              </div>
+
+              <!-- Collapsed Thinking & Tool Batch Pills -->
+              <div class="micro-pills-row">
+                <span class="micro-pill">思考了 <strong class="tabular-nums">4.8s</strong> · <span class="tabular-nums">36</span> 行 ▸</span>
+                <span class="micro-pill">查阅了 <strong class="tabular-nums">4</strong> 个文件 · 搜索 <strong class="tabular-nums">1</strong> 次 ▸</span>
+              </div>
+
+              <!-- File Edit Row -->
+              <div class="edit-event-row">
+                <span class="flex-row" style="gap: 8px;">
+                  <span style="color: var(--fg-muted);">已修改</span>
+                  <span class="mono" style="color: var(--fg-primary);" translate="no">crates/cc-adapters/…/pty_win.rs</span>
+                  <span class="mono" style="font-size: 11px; color: var(--fg-muted);">绑定 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE</span>
+                </span>
+                <span class="flex-row" style="gap: 8px;">
+                  <span class="diff-stat-add tabular-nums">+64</span>
+                  <span class="diff-stat-del tabular-nums">-12</span>
+                  <span style="color: var(--accent-primary); font-size: 11.5px;">已定位右栏 Diff</span>
+                </span>
+              </div>
+
+              <!-- Handoff Milestone Divider -->
+              <div class="handoff-divider">
+                <span class="handoff-line"></span>
+                <span class="handoff-pill">
+                  <span class="dot dot-claude"></span><strong style="color: var(--fg-primary);">Claude · Opus 5.5</strong>
+                  <span style="color: var(--status-warning);">额度预警 84%</span>
+                  <span>── /handoff 无损热切 (继承 rmcp + 2 项 Skill) ──▶</span>
+                  <span class="dot dot-agy"></span><strong style="color: var(--fg-primary);">AGY · Opus 5.5 High</strong>
+                </span>
+                <span class="handoff-line"></span>
+              </div>
+
+              <!-- AGY Turn -->
+              <div class="agent-turn">
+                <div class="agent-turn-head">
+                  <span class="flex-row" style="gap: 6px;">
+                    <span class="harness-pill harness-agy"><span class="dot dot-agy"></span>Antigravity · Claude Opus 5.5 High</span>
+                    <span>已读取交接快照与当前 Diff</span>
+                  </span>
+                  <span class="mono tabular-nums">51.8 tok/s · 20:17</span>
+                </div>
+                <div class="micro-pills-row">
+                  <span class="micro-pill">思考了 <strong class="tabular-nums">3.1s</strong> · <span class="tabular-nums">24</span> 行 ▸</span>
+                  <span class="micro-pill">已编写集成测试 <strong class="mono">tests/win_job_object_kill.rs</strong> (+48/-0)</span>
+                </div>
+                <div class="agent-prose">
+                  <p>已接手 <span class="inline-code">worktree/t-105</span>：核对 <span class="inline-code">PtyJobGuard::drop()</span> 会在任务中断或切换执行器时同步关闭 Job Handle 并触发内核级孙进程树回收。接下来将在 Win11 宿主机执行三层嵌套（<span class="inline-code">pwsh → node → child</span>）强杀验收测试，请审批运行指令：</p>
+                </div>
+              </div>
+
+              <!-- 3-Second Permission Approval Card -->
+              <div class="approval-card">
+                <div class="flex-between">
+                  <span class="flex-row" style="gap: 7px;">
+                    <span class="status-pill warning">需确认执行</span>
+                    <strong style="font-size: 13px; color: var(--fg-primary);">运行本地进程树强杀集成测试</strong>
+                  </span>
+                  <span class="mono" style="font-size: 11px; color: var(--fg-muted);">Win11-Workstation · worktree/t-105</span>
+                </div>
+                <div class="approval-cmd">
+                  <span class="truncate" translate="no">cargo nextest run -p cc-adapters --test win_job_object_kill --nocapture</span>
+                  <span class="status-pill" style="height: 18px; font-size: 10px;">防关机护栏 ✓ 已放行</span>
+                </div>
+                <div class="flex-between">
+                  <span style="font-size: 11.5px; color: var(--fg-muted);">范围：仅限当前隔离 Worktree 目录，已开启 Job Object 限制</span>
+                  <div class="flex-row" style="gap: 8px;">
+                    <span class="btn btn-ghost">拒绝并附言 <span class="kbd">Esc</span></span>
+                    <span class="btn">本会话信任 <span class="kbd">⌥ ↵</span></span>
+                    <span class="btn btn-primary">批准并执行 <span class="kbd">⌘ ↵</span></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Bottom Composer (IME Safe + Dual Run-State Controls) -->
+          <div class="composer-wrap">
+            <div class="composer-box">
+              <div class="composer-input-preview">
+                <span>测试通过后再补一条 Worktree 立即删除断言，确认 Windows 文件句柄无锁死</span><span class="caret-bar"></span>
+              </div>
+              <div class="composer-bar">
+                <div class="flex-row" style="gap: 6px;">
+                  <span class="harness-pill harness-agy"><span class="dot dot-agy"></span>AGY · Opus 5.5 High ▾</span>
+                  <span class="status-pill">权限：需审批 ▾</span>
+                  <span class="status-pill">IME 组字保护就绪</span>
+                  <span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">草稿已本地保存</span>
+                </div>
+                <div class="flex-row" style="gap: 6px;">
+                  <span class="btn btn-danger-outline">中断任务</span>
+                  <span class="btn btn-primary">插入引导 <span class="kbd">↵</span></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Right Context Inspector (380px) -->
+        <aside class="inspector">
+          <div class="inspector-tabs">
+            <span class="tab-btn active">Diff 审阅 <span class="diff-stat-add tabular-nums">+64</span></span>
+            <span class="tab-btn">终端 PTY</span>
+            <span class="tab-btn">团队与监督</span>
+            <span class="tab-btn">设计稿</span>
+          </div>
+
+          <div class="diff-header">
+            <span class="mono truncate" style="color: var(--fg-primary);" translate="no">crates/cc-adapters/…/pty_win.rs</span>
+            <div class="flex-row" style="gap: 6px;">
+              <span class="diff-stat-add tabular-nums">+64</span>
+              <span class="diff-stat-del tabular-nums">-12</span>
+              <span class="btn" style="height: 22px; padding: 0 7px; font-size: 11px;">建 PR</span>
+            </div>
+          </div>
+
+          <div class="diff-body">
+            <div class="diff-line"><span class="diff-ln">41</span><span class="diff-sig"> </span><span><span style="color: var(--syn-kw);">pub fn</span> <span style="color: var(--syn-fn);">bind_job_object</span>(pid: <span style="color: var(--syn-type);">u32</span>) -&gt; <span style="color: var(--syn-type);">Result</span>&lt;Guard&gt; {</span></div>
+            <div class="diff-line del"><span class="diff-ln">42</span><span class="diff-sig">-</span><span>    <span style="color: var(--syn-comment);">// legacy: only kills direct child</span></span></div>
+            <div class="diff-line del"><span class="diff-ln">43</span><span class="diff-sig">-</span><span>    <span style="color: var(--syn-type);">Ok</span>(Guard::detached(pid))</span></div>
+            <div class="diff-line add"><span class="diff-ln">42</span><span class="diff-sig">+</span><span>    <span style="color: var(--syn-kw);">let</span> job = <span style="color: var(--syn-kw);">unsafe</span> { create_job_w()? };</span></div>
+            <div class="diff-line add"><span class="diff-ln">43</span><span class="diff-sig">+</span><span>    <span style="color: var(--syn-kw);">let mut</span> info = JobLimitInfo::default();</span></div>
+            <div class="diff-line add"><span class="diff-ln">44</span><span class="diff-sig">+</span><span>    info.flags = JOB_LIMIT_KILL_ON_CLOSE;</span></div>
+            <div class="diff-line add"><span class="diff-ln">45</span><span class="diff-sig">+</span><span>    set_job_limits(job, &amp;info)?;</span></div>
+            <div class="diff-line add"><span class="diff-ln">46</span><span class="diff-sig">+</span><span>    assign_process_to_job(job, pid)?;</span></div>
+            <div class="diff-line add"><span class="diff-ln">47</span><span class="diff-sig">+</span><span>    <span style="color: var(--syn-type);">Ok</span>(Guard { handle: job })</span></div>
+            <div class="diff-line"><span class="diff-ln">48</span><span class="diff-sig"> </span><span>}</span></div>
+
+            <!-- Inline Diff Review Comment -->
+            <div class="diff-comment-box">
+              <div class="flex-between">
+                <span style="font-weight: 600; color: var(--fg-primary);">行内评审 · 第 47 行</span>
+                <span class="status-pill accent" style="height: 17px; font-size: 10px;">将回传给 AGY</span>
+              </div>
+              <div style="color: var(--fg-secondary); line-height: 1.45;">
+                请在 <span class="inline-code">Drop</span> 里补充 <span class="inline-code">CloseHandle</span> 错误日志，避免句柄重复释放时静默失败。
+              </div>
+            </div>
+
+            <div class="diff-line"><span class="diff-ln">49</span><span class="diff-sig"> </span><span></span></div>
+            <div class="diff-line"><span class="diff-ln">50</span><span class="diff-sig"> </span><span><span style="color: var(--syn-kw);">impl</span> <span style="color: var(--syn-type);">Drop</span> <span style="color: var(--syn-kw);">for</span> <span style="color: var(--syn-type);">Guard</span> {</span></div>
+            <div class="diff-line add"><span class="diff-ln">51</span><span class="diff-sig">+</span><span>    <span style="color: var(--syn-kw);">fn</span> <span style="color: var(--syn-fn);">drop</span>(&amp;<span style="color: var(--syn-kw);">mut</span> self) {</span></div>
+            <div class="diff-line add"><span class="diff-ln">52</span><span class="diff-sig">+</span><span>        <span style="color: var(--syn-kw);">unsafe</span> { close_job(self.handle); }</span></div>
+            <div class="diff-line add"><span class="diff-ln">53</span><span class="diff-sig">+</span><span>    }</span></div>
+            <div class="diff-line"><span class="diff-ln">54</span><span class="diff-sig"> </span><span>}</span></div>
+          </div>
+
+          <!-- Embedded Native PTY Panel -->
+          <div class="pty-panel">
+            <div class="pty-head">
+              <span class="flex-row" style="gap: 6px;">
+                <span class="dot dot-success"></span>
+                <strong style="color: #eceef2;">PTY · Win11 ConPTY</strong>
+                <span class="mono" style="color: #22a06b;">ipc::Channel · 0.2ms</span>
+              </span>
+              <span class="mono" style="font-size: 10px;">60fps 零掉帧</span>
+            </div>
+            <div class="pty-body"><span style="color: #68707e;">PS C:\wt\t-105&gt;</span> cargo nextest run -p cc-adapters
+<span style="color: #38bdf8;"> Starting</span> 4 tests across 1 binary (run 9a4f1c)
+<span style="color: #22a06b;">     PASS</span> [0.042s] guard::blocks_utf16_base64
+<span style="color: #22a06b;">     PASS</span> [0.118s] pty_win::resize_no_deadlock
+<span style="color: #22a06b;">     PASS</span> [0.184s] win_job::reaps_grandchild_tree
+<span style="color: #68707e;">   ↳ pwsh -&gt; node -&gt; cargo: orphan_procs = 0</span>
+<span style="color: #22a06b;">  Summary</span> [0.219s] 4 tests run: 4 passed, 0 failed</div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         ARTBOARD 03: DESKTOP 3-COLUMN WORKBENCH — LIGHT PARITY (1440 x 900)
+         ==================================================================== -->
+    <section id="artboard-03" class="artboard artboard-desktop" data-theme="light">
+      <header class="titlebar">
+        <div class="titlebar-left">
+          <div class="traffic-lights">
+            <span class="tl-dot tl-red"></span>
+            <span class="tl-dot tl-yellow"></span>
+            <span class="tl-dot tl-green"></span>
+          </div>
+          <span class="host-chip"><span class="dot dot-success"></span><strong>MacBook-Pro</strong> <span class="rtt">IPC 0.1ms</span></span>
+          <span class="host-chip"><span class="dot dot-success"></span><strong>Win11-Workstation</strong> <span class="rtt">LAN QUIC 1.4ms</span></span>
+        </div>
+
+        <div class="cmdk-trigger">
+          <span class="flex-row" style="gap: 6px;">
+            <svg class="svg-ic svg-ic-sm" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <span>跳转到任务、文件、外部会话或命令…</span>
+          </span>
+          <span class="kbd">⌘ K</span>
+        </div>
+
+        <div class="titlebar-right">
+          <span class="status-pill accent" style="height: 24px;">Light 浅色对等主题</span>
+          <span class="btn" style="height: 24px; padding: 0 8px;">
+            <span>收件箱</span>
+            <span class="count-badge danger">2</span>
+          </span>
+          <span class="icon-btn active"><svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></span>
+          <span class="icon-btn active"><svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg></span>
+        </div>
+      </header>
+
+      <div class="workbench-body">
+        <!-- Left Sidebar (Light Mica) -->
+        <aside class="sidebar">
+          <div style="display: flex; flex-direction: column; gap: 2px;">
+            <div class="nav-item">
+              <span class="flex-row" style="gap: 7px;">
+                <svg class="svg-ic" viewBox="0 0 24 24"><path d="M4 13h5l2 3h2l2-3h5"/><path d="M5 4h14l2 9v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Z"/></svg>
+                <span>待办收件箱</span>
+              </span>
+              <span class="count-badge danger">2</span>
+            </div>
+            <div class="nav-item">
+              <span class="flex-row" style="gap: 7px;">
+                <svg class="svg-ic" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="11" rx="1"/><rect x="17" y="4" width="4" height="14" rx="1"/></svg>
+                <span>全局多机看板</span>
+              </span>
+              <span class="count-badge muted">7</span>
+            </div>
+          </div>
+
+          <div style="height: 1px; background: var(--border-hairline);"></div>
+
+          <div class="host-group">
+            <div class="host-header-row">
+              <span class="flex-row" style="gap: 5px;"><span class="dot dot-success"></span>MacBook-Pro</span>
+              <span class="mono" style="font-size: 10px; color: var(--status-success);">IPC</span>
+            </div>
+            <div class="thread-row selected">
+              <div class="thread-row-top">
+                <span class="dot dot-claude dot-pulse"></span>
+                <span class="thread-title">iroh 四级路由与 E2EE WSS</span>
+              </div>
+              <div class="thread-meta">
+                <span class="mono" style="font-size: 10.5px;">t-104 · 5 角色团队</span>
+                <span style="color: var(--accent-primary); font-weight: 600;">计划待确认</span>
+              </div>
+            </div>
+            <div class="thread-row">
+              <div class="thread-row-top">
+                <span class="dot dot-droid"></span>
+                <span class="thread-title">rusqlite 单写 Actor 压测</span>
+              </div>
+              <div class="thread-meta">
+                <span class="mono" style="font-size: 10.5px;">t-103 · Droid</span>
+                <span class="tabular-nums">0.34ms</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="host-group">
+            <div class="host-header-row">
+              <span class="flex-row" style="gap: 5px;"><span class="dot dot-success"></span>Win11-Workstation</span>
+              <span class="mono" style="font-size: 10px; color: var(--status-success);">QUIC</span>
+            </div>
+            <div class="thread-row">
+              <div class="thread-row-top">
+                <span class="dot dot-agy"></span>
+                <span class="thread-title">ConPTY + JobObject 孙进程回收</span>
+              </div>
+              <div class="thread-meta">
+                <span class="mono" style="font-size: 10.5px;">t-105 · AGY</span>
+                <span class="count-badge warning" style="height: 15px; font-size: 9.5px;">待审批 1</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="sidebar-footer">
+            <div class="flex-between" style="font-size: 11px;">
+              <span style="font-weight: 600; color: var(--fg-primary);">本地 MCP 延迟</span>
+              <span class="mono tabular-nums" style="color: var(--status-success);">0.6ms</span>
+            </div>
+            <div style="font-size: 11px; color: var(--fg-muted); line-height: 1.4;">
+              rmcp 直连宿主机 IPC Socket，零海外 VPS 绕路。
+            </div>
+          </div>
+        </aside>
+
+        <!-- Center Timeline (Light Mode Multi-Role Orchestration) -->
+        <main class="center-pane">
+          <div class="goal-hud">
+            <div class="goal-hud-left">
+              <span class="harness-pill harness-claude" style="height: 19px;"><span class="dot dot-claude"></span>编排者 Claude</span>
+              <span class="tabular-nums">团队模板：默认 5 角色编码团队</span>
+              <span style="color: var(--border-strong);">|</span>
+              <span>本地 rmcp 已挂载</span>
+            </div>
+            <span class="status-pill accent">单宿主机内闭环 · MacBook-Pro</span>
+          </div>
+
+          <div class="stream-scroll">
+            <div class="stream-col">
+              <div class="user-anchor">
+                <div class="user-anchor-head">
+                  <span class="flex-row" style="gap: 6px;">
+                    <strong style="color: var(--fg-primary);">你</strong>
+                    <span>MacBook-Pro · worktree/t-104</span>
+                  </span>
+                  <span class="mono tabular-nums">19:52</span>
+                </div>
+                <div class="user-anchor-text">
+                  设计并实现 cc-transport 四级路由与 iOS PWA 的 E2EE Binary WSS 盲管道，先出架构拓扑图并提交子任务 DAG 计划给我确认。
+                </div>
+              </div>
+
+              <div class="micro-pills-row">
+                <span class="micro-pill">思考了 <strong class="tabular-nums">5.2s</strong> · <span class="tabular-nums">48</span> 行 ▸</span>
+                <span class="micro-pill">调用本地 MCP <strong class="mono">generate_image</strong>（经 Codex 订阅 · 0 API Key）</span>
+              </div>
+
+              <!-- Codex Asset Card (Zero API Key Multimodal Flow) -->
+              <div style="border: 1px solid var(--border-hairline); border-radius: var(--radius-md); padding: 10px 12px; background: var(--bg-subtle); display: flex; align-items: center; justify-content: space-between; gap: 12px;">
+                <div class="flex-row" style="gap: 10px; min-width: 0;">
+                  <div style="width: 58px; height: 40px; border-radius: 6px; border: 1px solid var(--border-strong); background: linear-gradient(135deg, #eef2ff 0%, #e0f2fe 100%); display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
+                    <svg class="svg-ic" style="color: var(--accent-primary);" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-6 6"/></svg>
+                  </div>
+                  <div class="min-w-0">
+                    <div style="font-size: 12.5px; font-weight: 600; color: var(--fg-primary);">transport-4tier-flow.png（已采用 · 经 cc-asset:// 零拷贝直出）</div>
+                    <div class="mono" style="font-size: 11px; color: var(--fg-muted);">blake3:9f4e2a… · 已准备经 ACP image block 传给下游实施者 AGY</div>
+                  </div>
+                </div>
+                <span class="status-pill success">已采用 ✓</span>
+              </div>
+
+              <!-- Plan Confirmation Card -->
+              <div class="approval-card" style="border-left-color: var(--accent-primary);">
+                <div class="flex-between">
+                  <span class="flex-row" style="gap: 7px;">
+                    <span class="status-pill accent">经理计划待确认</span>
+                    <strong style="font-size: 13.5px; color: var(--fg-primary);">四步并行子任务 DAG（本地 rmcp dispatch）</strong>
+                  </span>
+                  <span class="mono tabular-nums" style="font-size: 11px; color: var(--fg-muted);">预计 4 步 · 零 VPS 依赖</span>
+                </div>
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px; font-size: 12px;">
+                  <div style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-hairline); background: var(--bg-subtle);">
+                    <div class="flex-between"><strong>#1 帧头与 E2EE 编解码</strong><span class="harness-pill harness-codex" style="height: 17px; font-size: 10px;">Codex</span></div>
+                    <div style="color: var(--fg-secondary); margin-top: 3px;">固定路由头 + rmp-serde(named) + zstd</div>
+                  </div>
+                  <div style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-hairline); background: var(--bg-subtle);">
+                    <div class="flex-between"><strong>#2 四级路径状态机</strong><span class="harness-pill harness-agy" style="height: 17px; font-size: 10px;">AGY</span></div>
+                    <div style="color: var(--fg-secondary); margin-top: 3px;">IPC → LAN mDNS → iroh → WSS 回退</div>
+                  </div>
+                  <div style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-hairline); background: var(--bg-subtle);">
+                    <div class="flex-between"><strong>#3 cc-relay 盲转发与 redb</strong><span class="harness-pill harness-agy" style="height: 17px; font-size: 10px;">AGY</span></div>
+                    <div style="color: var(--fg-secondary); margin-top: 3px;">8MiB 密文离线信箱 + VAPID web-push</div>
+                  </div>
+                  <div style="padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-hairline); background: var(--bg-subtle);">
+                    <div class="flex-between"><strong>#4 独立交叉审查</strong><span class="harness-pill harness-droid" style="height: 17px; font-size: 10px;">Droid</span></div>
+                    <div style="color: var(--fg-secondary); margin-top: 3px;">零明文泄露审计 + 产出 review.md</div>
+                  </div>
+                </div>
+                <div class="flex-between">
+                  <span style="font-size: 11.5px; color: var(--fg-muted);">监督者 Claude（只读）将在每步完成与 15 分钟增量节点无状态 resume 巡检</span>
+                  <div class="flex-row" style="gap: 8px;">
+                    <span class="btn">修改计划</span>
+                    <span class="btn btn-primary">确认并开始派发 <span class="kbd">⌘ ↵</span></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer-wrap">
+            <div class="composer-box">
+              <div class="composer-input-preview" style="color: var(--fg-muted);">
+                <span>向编排者补充约束条件，或按 ⌘↵ 直接确认派发…</span>
+              </div>
+              <div class="composer-bar">
+                <div class="flex-row" style="gap: 6px;">
+                  <span class="harness-pill harness-claude"><span class="dot dot-claude"></span>Claude · 编排者 ▾</span>
+                  <span class="status-pill">团队模板：标准 5 角色 ▾</span>
+                </div>
+                <span class="btn btn-primary">发送 <span class="kbd">↵</span></span>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Right Inspector (Light Mode: Team DAG & Stateless Supervisor Tab) -->
+        <aside class="inspector">
+          <div class="inspector-tabs">
+            <span class="tab-btn">Diff 审阅</span>
+            <span class="tab-btn">终端 PTY</span>
+            <span class="tab-btn active">团队与监督 <span class="count-badge muted" style="height: 15px;">5</span></span>
+            <span class="tab-btn">设计稿</span>
+          </div>
+
+          <div class="dag-panel">
+            <div class="flex-between" style="font-size: 11.5px;">
+              <strong style="color: var(--fg-primary);">五角色槽位绑定与执行拓扑</strong>
+              <span class="mono" style="color: var(--fg-muted);">Single-Flight 保护</span>
+            </div>
+
+            <div class="dag-step active">
+              <div class="flex-between">
+                <span class="flex-row" style="gap: 6px;"><span class="dot dot-claude dot-pulse"></span><strong style="font-size: 12.5px;">编排者 (Orchestrator)</strong></span>
+                <span class="harness-pill harness-claude" style="height: 18px; font-size: 10.5px;">Claude · Opus 5.5</span>
+              </div>
+              <div style="font-size: 11.5px; color: var(--fg-secondary);">已提交 4 步 DAG，等待人工确认后自动非阻塞 dispatch。</div>
+            </div>
+
+            <div class="dag-step">
+              <div class="flex-between">
+                <span class="flex-row" style="gap: 6px;"><span class="dot dot-success"></span><strong style="font-size: 12.5px;">设计者 (Designer)</strong></span>
+                <span class="harness-pill harness-codex" style="height: 18px; font-size: 10.5px;">Codex · 内置生图</span>
+              </div>
+              <div style="font-size: 11.5px; color: var(--fg-secondary);">已生成 1 张拓扑图并入库 .agents/task/assets/。</div>
+            </div>
+
+            <div class="dag-step">
+              <div class="flex-between">
+                <span class="flex-row" style="gap: 6px;"><span class="dot dot-agy"></span><strong style="font-size: 12.5px;">实施者 (Implementer)</strong></span>
+                <span class="harness-pill harness-agy" style="height: 18px; font-size: 10.5px;">AGY · Opus 5.5 High</span>
+              </div>
+              <div style="font-size: 11.5px; color: var(--fg-secondary);">就绪（备选链：Droid → Codex gpt-6.2-sol）。</div>
+            </div>
+
+            <div class="dag-step">
+              <div class="flex-between">
+                <span class="flex-row" style="gap: 6px;"><span class="dot dot-droid"></span><strong style="font-size: 12.5px;">审查者 (Reviewer)</strong></span>
+                <span class="harness-pill harness-droid" style="height: 18px; font-size: 10.5px;">Droid · 只读审查</span>
+              </div>
+              <div style="font-size: 11.5px; color: var(--fg-secondary);">等待实施完成自动触发安全与协议边界审查。</div>
+            </div>
+
+            <div class="supervisor-note">
+              <div class="flex-between">
+                <span class="flex-row" style="gap: 6px;">
+                  <strong style="color: var(--fg-primary);">独立监督者 (Supervisor · 只读)</strong>
+                </span>
+                <span class="status-pill" style="height: 18px; font-size: 10px;">空闲零驻留进程</span>
+              </div>
+              <div style="color: var(--fg-secondary); line-height: 1.45;">
+                触发策略：事件驱动 + 15m 增量巡检 + 20m 卡死检测。最近唤醒（19:55）：已确认 <span class="inline-code">relay</span> 配置遵循灰云 DNS-Only 约束，无偏航。
+              </div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         ARTBOARD 04: DESKTOP CMD+K PALETTE + KANBAN & QUOTA (1440 x 900)
+         ==================================================================== -->
+    <section id="artboard-04" class="artboard artboard-desktop" data-theme="dark">
+      <header class="titlebar">
+        <div class="titlebar-left">
+          <div class="traffic-lights">
+            <span class="tl-dot tl-red"></span>
+            <span class="tl-dot tl-yellow"></span>
+            <span class="tl-dot tl-green"></span>
+          </div>
+          <span class="host-chip"><span class="dot dot-success"></span><strong>2 台在线</strong> · 1 台休眠</span>
+          <span class="host-chip"><span class="dot dot-success"></span><strong>cc-relay</strong> <span class="rtt">18.4 MB RAM · 0 DB</span></span>
+        </div>
+        <div class="cmdk-trigger" style="border-color: var(--accent-primary);">
+          <span style="color: var(--fg-primary);">命令面板已激活</span>
+          <span class="kbd">⌘ K</span>
+        </div>
+        <div class="titlebar-right">
+          <span class="btn" style="height: 24px; padding: 0 8px;">新建任务 <span class="kbd">⌘ N</span></span>
+        </div>
+      </header>
+
+      <div class="workbench-body">
+        <main class="board-main">
+          <!-- VPS Ultra-Light Telemetry & Multi-Host Quota Strip -->
+          <div class="telemetry-strip">
+            <div class="stat-card">
+              <div class="flex-between" style="font-size: 11px; color: var(--fg-muted);">
+                <span>VPS 薄中继实时负载（cc-relay musl）</span>
+                <span class="status-pill success" style="height: 18px; font-size: 10px;">减负 95%</span>
+              </div>
+              <div class="flex-between">
+                <span class="stat-value mono tabular-nums">18.4 MB <span style="font-size: 11.5px; font-weight: 400; color: var(--fg-muted);">RSS / 0 DB</span></span>
+                <span class="mono tabular-nums" style="font-size: 11.5px; color: var(--status-success);">P2P 直连率 92%</span>
+              </div>
+              <div style="font-size: 11px; color: var(--fg-muted);">redb 密文离线信箱：1 条指令（14 KB / 8 MiB）</div>
+            </div>
+
+            <div class="stat-card">
+              <div class="flex-between" style="font-size: 11px; color: var(--fg-muted);">
+                <span>opus-5.5 互通组 · Claude</span>
+                <span class="status-pill warning" style="height: 18px; font-size: 10px;">84% 预警</span>
+              </div>
+              <div class="stat-value mono tabular-nums" style="color: var(--status-warning);">84.2%</div>
+              <div class="quota-bar-track"><div class="quota-bar-fill" style="width: 84%; background: var(--status-warning);"></div></div>
+            </div>
+
+            <div class="stat-card">
+              <div class="flex-between" style="font-size: 11px; color: var(--fg-muted);">
+                <span>opus-5.5 互通组 · Antigravity</span>
+                <span class="status-pill success" style="height: 18px; font-size: 10px;">健康</span>
+              </div>
+              <div class="stat-value mono tabular-nums" style="color: var(--harness-agy);">22.0%</div>
+              <div class="quota-bar-track"><div class="quota-bar-fill" style="width: 22%; background: var(--harness-agy);"></div></div>
+            </div>
+
+            <div class="stat-card">
+              <div class="flex-between" style="font-size: 11px; color: var(--fg-muted);">
+                <span>备选链 #1 · Codex gpt-6.2-sol</span>
+                <span class="status-pill success" style="height: 18px; font-size: 10px;">健康</span>
+              </div>
+              <div class="stat-value mono tabular-nums" style="color: var(--harness-codex);">31.5%</div>
+              <div class="quota-bar-track"><div class="quota-bar-fill" style="width: 31.5%; background: var(--harness-codex);"></div></div>
+            </div>
+          </div>
+
+          <!-- Background Multi-Host Kanban Columns -->
+          <div class="kanban-cols">
+            <div class="kanban-col">
+              <div class="flex-between" style="font-size: 12px; font-weight: 600;"><span>规划待确认</span><span class="count-badge muted">1</span></div>
+              <div class="kanban-card">
+                <div class="flex-between"><span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">t-104 · MacBook</span><span class="harness-pill harness-claude" style="height: 17px; font-size: 10px;">Claude</span></div>
+                <div style="font-size: 12.5px; font-weight: 500;">iroh 四级路由与 E2EE WSS 降级</div>
+                <div style="font-size: 11px; color: var(--fg-muted);">4 步 DAG 已生成，待确认派发</div>
+              </div>
+              <div class="kanban-card" style="opacity: 0.72;">
+                <div class="flex-between"><span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">t-106 · ThinkPad</span><span class="status-pill" style="height: 17px; font-size: 10px;">离线信箱</span></div>
+                <div style="font-size: 12.5px; font-weight: 500;">生成 cc-relay Dockerfile musl 打包</div>
+              </div>
+            </div>
+
+            <div class="kanban-col">
+              <div class="flex-between" style="font-size: 12px; font-weight: 600;"><span>实施中</span><span class="count-badge muted">2</span></div>
+              <div class="kanban-card" style="border-left: 2px solid var(--status-warning);">
+                <div class="flex-between"><span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">t-105 · Win11</span><span class="harness-pill harness-agy" style="height: 17px; font-size: 10px;">AGY</span></div>
+                <div style="font-size: 12.5px; font-weight: 500;">ConPTY + JobObject 孙进程回收</div>
+                <div class="flex-between" style="font-size: 11px;"><span class="tabular-nums" style="color: var(--fg-muted);">Goal AC 5/7</span><span style="color: var(--status-warning);">待审批 1</span></div>
+              </div>
+              <div class="kanban-card">
+                <div class="flex-between"><span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">t-107 · MacBook</span><span class="harness-pill harness-codex" style="height: 17px; font-size: 10px;">Codex</span></div>
+                <div style="font-size: 12.5px; font-weight: 500;">cc-client-wasm Web Worker 解密基准</div>
+                <div class="tabular-nums" style="font-size: 11px; color: var(--fg-muted);">wasm gzip: 268 KB</div>
+              </div>
+            </div>
+
+            <div class="kanban-col">
+              <div class="flex-between" style="font-size: 12px; font-weight: 600;"><span>监督与交叉审查</span><span class="count-badge muted">1</span></div>
+              <div class="kanban-card">
+                <div class="flex-between"><span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">t-103 · MacBook</span><span class="harness-pill harness-droid" style="height: 17px; font-size: 10px;">Droid</span></div>
+                <div style="font-size: 12.5px; font-weight: 500;">rusqlite 单写 Actor 与 FTS5 trigram</div>
+                <div style="font-size: 11px; color: var(--status-success);">审查通过 · review.md 无阻断项</div>
+              </div>
+            </div>
+
+            <div class="kanban-col">
+              <div class="flex-between" style="font-size: 12px; font-weight: 600;"><span>待审 Diff / PR</span><span class="count-badge muted">2</span></div>
+              <div class="kanban-card">
+                <div class="flex-between"><span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">t-102 · Win11</span><span class="harness-pill harness-codex" style="height: 17px; font-size: 10px;">Codex</span></div>
+                <div style="font-size: 12.5px; font-weight: 500;">Windows Service 用户凭据继承</div>
+                <div class="flex-between"><span class="diff-stat-add tabular-nums">+214 / -19</span><span style="font-size: 11px; color: var(--accent-primary);">一键建 PR</span></div>
+              </div>
+              <div class="kanban-card">
+                <div class="flex-between"><span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">t-101 · MacBook</span><span class="harness-pill harness-agy" style="height: 17px; font-size: 10px;">AGY</span></div>
+                <div style="font-size: 12.5px; font-weight: 500;">26 类防关机与 Base64 护栏单测</div>
+                <div class="flex-between"><span class="diff-stat-add tabular-nums">+312 / -0</span><span style="font-size: 11px; color: var(--status-success);">26/26 全绿</span></div>
+              </div>
+            </div>
+          </div>
+        </main>
+
+        <!-- Foreground Cmd+K Command Palette (--z-palette: 60) -->
+        <div class="cmdk-backdrop">
+          <div class="cmdk-dialog">
+            <div class="cmdk-input-row">
+              <svg class="svg-ic" style="color: var(--accent-primary);" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+              <span style="font-size: 14.5px; color: var(--fg-primary); flex: 1;">切换 opus<span class="caret-bar" style="vertical-align: middle; margin-left: 2px;"></span></span>
+              <span class="mono" style="font-size: 11px; color: var(--status-success);">FTS5 2.1ms</span>
+              <span class="kbd">Esc</span>
+            </div>
+
+            <div class="cmdk-group-title">跨 Harness 等价组热切换（opus-5.5 互通）</div>
+            <div class="cmdk-row selected">
+              <span class="flex-row" style="gap: 8px;">
+                <span class="harness-pill harness-agy"><span class="dot dot-agy"></span>AGY</span>
+                <span>热切换 t-105 至 <strong>Antigravity · Claude Opus 5.5 High</strong>（额度 22%）</span>
+              </span>
+              <span class="kbd">↵</span>
+            </div>
+            <div class="cmdk-row">
+              <span class="flex-row" style="gap: 8px;">
+                <span class="harness-pill harness-droid"><span class="dot dot-droid"></span>Droid</span>
+                <span>热切换 t-105 至 <strong>Factory Droid · claude-opus-5-5</strong>（额度 18%）</span>
+              </span>
+              <span class="kbd">⌘ 2</span>
+            </div>
+
+            <div class="cmdk-group-title">待我审批直达（跨主机实时聚合）</div>
+            <div class="cmdk-row">
+              <span class="flex-row" style="gap: 8px;">
+                <span class="dot dot-warning"></span>
+                <span><strong>[Win11 · t-105]</strong> 审批执行 cargo nextest 孙进程强杀测试</span>
+              </span>
+              <span class="status-pill warning" style="height: 18px; font-size: 10px;">待审批</span>
+            </div>
+            <div class="cmdk-row">
+              <span class="flex-row" style="gap: 8px;">
+                <span class="dot" style="background: var(--accent-primary);"></span>
+                <span><strong>[MacBook · t-104]</strong> 确认编排者 Claude 4 步子任务 DAG 计划</span>
+              </span>
+              <span class="status-pill accent" style="height: 18px; font-size: 10px;">计划确认</span>
+            </div>
+
+            <div class="cmdk-group-title">跨主机任务与外部会话</div>
+            <div class="cmdk-row">
+              <span class="flex-row" style="gap: 8px;">
+                <span class="dot dot-claude"></span>
+                <span>接管外部会话 <span class="mono" style="font-size: 12px;">~/.claude/projects/cc-agent-rs</span>（MacBook-Pro）</span>
+              </span>
+              <span class="kbd">⌘ O</span>
+            </div>
+
+            <div class="cmdk-footer">
+              <div class="flex-row" style="gap: 12px;">
+                <span><span class="kbd">↑</span> <span class="kbd">↓</span> 导航</span>
+                <span><span class="kbd">↵</span> 立即执行</span>
+                <span><span class="kbd">F6</span> 焦点循环</span>
+              </div>
+              <span>本地 SQLite FTS5 trigram · 离线可用</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         ARTBOARD 05: DUAL iPHONE 16 PRO — iOS PWA INBOX & APPROVAL (1440 x 960)
+         ==================================================================== -->
+    <section id="artboard-05" class="artboard artboard-mobile-stage" data-theme="dark">
+      <div class="mobile-stage-header">
+        <div>
+          <div style="font-size: 15px; font-weight: 600; letter-spacing: -0.01em;">iOS 主屏幕轻量 E2EE Web PWA（390×844 Standalone · 免 Apple 99 美元/年签名）</div>
+          <div style="font-size: 12px; color: #9ba1ae;">cc-client-wasm Web Worker 本地解密 + VAPID Web Push 免费唤醒 + 拇指区 &gt;= 44/48px 热区 + 16px 防缩放输入框</div>
+        </div>
+        <div class="flex-row" style="gap: 8px;">
+          <span class="status-pill success">E2EE 零知识盲中继</span>
+          <span class="status-pill accent">viewport-fit=cover</span>
+        </div>
+      </div>
+
+      <div class="phones-pair">
+        <!-- Left Phone: Mobile Global Inbox -->
+        <div class="phone-col">
+          <div class="iphone-bezel">
+            <div class="iphone-screen" data-theme="dark">
+              <div class="ios-statusbar">
+                <span class="tabular-nums">9:41</span>
+                <div class="dynamic-island"></div>
+                <div class="flex-row" style="gap: 5px; font-size: 12px;">
+                  <span>5G</span>
+                  <svg width="22" height="11" viewBox="0 0 24 12" fill="none"><rect x="0.75" y="1" width="19.5" height="10" rx="2.5" stroke="currentColor" stroke-width="1.3"/><rect x="2.5" y="2.8" width="15" height="6.4" rx="1.2" fill="currentColor"/><rect x="21.2" y="4" width="1.8" height="4" rx="0.8" fill="currentColor"/></svg>
+                </div>
+              </div>
+
+              <div class="ios-header">
+                <div class="flex-between">
+                  <div>
+                    <div style="font-size: 19px; font-weight: 700; letter-spacing: -0.02em;">收件箱</div>
+                    <div style="font-size: 11.5px; color: var(--fg-muted);" class="flex-row">
+                      <span class="dot dot-success" style="margin-right: 5px;"></span>E2EE 已加密 · 2 台在线 · WASM 0.3ms
+                    </div>
+                  </div>
+                  <span class="btn" style="height: 44px; width: 44px; padding: 0; border-radius: 10px;">
+                    <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+                  </span>
+                </div>
+                <div class="ios-filter-row">
+                  <span class="ios-filter-pill active">待我决策 <span class="count-badge danger">3</span></span>
+                  <span class="ios-filter-pill">运行中 <span class="tabular-nums">4</span></span>
+                  <span class="ios-filter-pill">离线信箱 <span class="tabular-nums">1</span></span>
+                </div>
+              </div>
+
+              <div class="ios-content">
+                <!-- Card 1: 3-Second Command Approval -->
+                <div class="ios-card warn-border">
+                  <div class="flex-between">
+                    <span class="flex-row" style="gap: 6px;">
+                      <span class="status-pill warning">命令审批</span>
+                      <span class="mono" style="font-size: 11.5px; color: var(--fg-muted);">Win11 · t-105</span>
+                    </span>
+                    <span class="harness-pill harness-agy"><span class="dot dot-agy"></span>AGY</span>
+                  </div>
+                  <div style="font-size: 15px; font-weight: 600; line-height: 1.35;">执行 ConPTY 孙进程强杀集成测试</div>
+                  <div class="approval-cmd" style="font-size: 12px; padding: 8px 9px;">
+                    <span class="truncate">cargo nextest run -p cc-adapters --test win_job_object_kill</span>
+                  </div>
+                  <div class="ios-thumb-actions">
+                    <span class="ios-btn ios-btn-danger-soft">拒绝</span>
+                    <span class="ios-btn ios-btn-primary">批准并执行</span>
+                  </div>
+                </div>
+
+                <!-- Card 2: Plan Confirmation -->
+                <div class="ios-card accent-border">
+                  <div class="flex-between">
+                    <span class="flex-row" style="gap: 6px;">
+                      <span class="status-pill accent">计划待确认</span>
+                      <span class="mono" style="font-size: 11.5px; color: var(--fg-muted);">MacBook · t-104</span>
+                    </span>
+                    <span class="harness-pill harness-claude"><span class="dot dot-claude"></span>Claude</span>
+                  </div>
+                  <div style="font-size: 14.5px; font-weight: 600;">四级路由与 E2EE WSS 4 步 DAG</div>
+                  <div style="font-size: 13px; color: var(--fg-secondary); line-height: 1.45;">
+                    编排 Claude → 生图 Codex → 实施 AGY → 审查 Droid，已附架构设计稿。
+                  </div>
+                  <div class="ios-thumb-actions">
+                    <span class="ios-btn">审阅详情</span>
+                    <span class="ios-btn ios-btn-primary">确认派发</span>
+                  </div>
+                </div>
+
+                <!-- Card 3: Sealed Offline Mailbox (DG-4) -->
+                <div class="ios-card offline-border">
+                  <div class="flex-between">
+                    <span class="flex-row" style="gap: 6px;">
+                      <span class="status-pill">离线密文信箱</span>
+                      <span class="mono" style="font-size: 11px; color: var(--fg-muted);">ThinkPad · 休眠中</span>
+                    </span>
+                    <span style="font-size: 12px; color: var(--status-danger); font-weight: 500;">撤回</span>
+                  </div>
+                  <div style="font-size: 13px; color: var(--fg-secondary); line-height: 1.45;">
+                    1 条新建任务已由 <span class="inline-code">X25519</span> 封箱暂存至 cc-relay，宿主机上线 ACK 即焚执行。
+                  </div>
+                </div>
+              </div>
+
+              <!-- 56px + Safe Area 4-Tab Thumb Bar -->
+              <nav class="ios-tabbar">
+                <div class="ios-tab active">
+                  <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24"><path d="M4 13h5l2 3h2l2-3h5"/><path d="M5 4h14l2 9v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5Z"/></svg>
+                  <span>收件箱</span>
+                  <span class="count-badge danger" style="position: absolute; top: 0px; right: 22px; height: 16px; min-width: 16px; font-size: 9.5px; border: 1.5px solid var(--bg-app);">3</span>
+                </div>
+                <div class="ios-tab">
+                  <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></svg>
+                  <span>会话</span>
+                </div>
+                <div class="ios-tab">
+                  <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24"><rect x="3" y="4" width="5" height="16" rx="1"/><rect x="10" y="4" width="5" height="11" rx="1"/><rect x="17" y="4" width="4" height="14" rx="1"/></svg>
+                  <span>看板与主机</span>
+                </div>
+                <div class="ios-tab">
+                  <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+                  <span>额度与设置</span>
+                </div>
+                <div class="home-indicator"></div>
+              </nav>
+            </div>
+          </div>
+          <div class="phone-caption"><span>图 5A · 移动端收件箱（48px 审批双钮 · 离线密文信箱 · 底部 4 Tab 拇指区）</span></div>
+        </div>
+
+        <!-- Right Phone: Mobile Task Detail Stream & 16px Anti-Zoom Composer -->
+        <div class="phone-col">
+          <div class="iphone-bezel">
+            <div class="iphone-screen" data-theme="dark">
+              <div class="ios-statusbar">
+                <span class="tabular-nums">9:41</span>
+                <div class="dynamic-island"></div>
+                <div class="flex-row" style="gap: 5px; font-size: 12px;">
+                  <span>Wi-Fi</span>
+                  <svg width="22" height="11" viewBox="0 0 24 12" fill="none"><rect x="0.75" y="1" width="19.5" height="10" rx="2.5" stroke="currentColor" stroke-width="1.3"/><rect x="2.5" y="2.8" width="15" height="6.4" rx="1.2" fill="currentColor"/><rect x="21.2" y="4" width="1.8" height="4" rx="0.8" fill="currentColor"/></svg>
+                </div>
+              </div>
+
+              <div class="ios-header" style="padding-bottom: 8px;">
+                <div class="flex-between">
+                  <span class="flex-row" style="gap: 6px; min-width: 0;">
+                    <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>
+                    <div class="min-w-0">
+                      <div class="truncate" style="font-size: 15px; font-weight: 600;">ConPTY + JobObject 回收</div>
+                      <div class="mono" style="font-size: 11px; color: var(--status-success);">Win11 · WebRTC LAN 直连 2.1ms</div>
+                    </div>
+                  </span>
+                  <span class="harness-pill harness-agy"><span class="dot dot-agy"></span>AGY ▾</span>
+                </div>
+                <div class="ios-seg-bar">
+                  <span class="ios-seg active">会话流</span>
+                  <span class="ios-seg">Diff +64</span>
+                  <span class="ios-seg">终端</span>
+                  <span class="ios-seg">计划</span>
+                </div>
+              </div>
+
+              <!-- Compact Mobile Goal 2.0 Strip -->
+              <div class="goal-hud" style="padding: 0 14px; font-size: 11px;">
+                <span class="flex-row" style="gap: 6px;"><span class="dot dot-running"></span><strong style="color: var(--fg-primary);">Goal 2.0</strong> · AC 5/7 · 第 3/10 轮</span>
+                <span style="color: var(--status-success); font-weight: 600;">Verify ✓</span>
+              </div>
+
+              <div class="ios-content" style="gap: 10px;">
+                <div class="micro-pills-row">
+                  <span class="micro-pill">思考 <strong class="tabular-nums">4.8s</strong> ▸</span>
+                  <span class="micro-pill">查阅 <strong class="tabular-nums">4</strong> 文件 ▸</span>
+                </div>
+
+                <div class="handoff-divider">
+                  <span class="handoff-line"></span>
+                  <span class="handoff-pill" style="font-size: 10.5px; padding: 3px 8px;">
+                    <span class="dot dot-claude"></span>Claude 84% ── /handoff ──▶ <span class="dot dot-agy"></span>AGY
+                  </span>
+                  <span class="handoff-line"></span>
+                </div>
+
+                <div style="font-size: 15px; line-height: 1.55; color: var(--fg-primary);">
+                  已按交接快照完成 <span class="inline-code">PtyJobGuard</span> 孙进程树绑定，并补充三层嵌套强杀断言。请审批运行验证测试：
+                </div>
+
+                <div class="edit-event-row" style="padding: 9px 10px;">
+                  <span class="mono truncate" style="font-size: 12px; color: var(--fg-primary);">crates/…/pty_win.rs</span>
+                  <span class="flex-row" style="gap: 6px;"><span class="diff-stat-add tabular-nums">+64</span><span class="diff-stat-del tabular-nums">-12</span></span>
+                </div>
+
+                <div class="ios-card warn-border" style="padding: 11px;">
+                  <div class="flex-between">
+                    <span class="status-pill warning">需确认运行</span>
+                    <span class="mono" style="font-size: 10.5px; color: var(--fg-muted);">护栏 ✓</span>
+                  </div>
+                  <div class="approval-cmd" style="font-size: 11.5px;">
+                    <span class="truncate">cargo nextest run -p cc-adapters</span>
+                  </div>
+                  <div class="ios-thumb-actions">
+                    <span class="ios-btn ios-btn-danger-soft">拒绝</span>
+                    <span class="ios-btn ios-btn-primary">批准并执行</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 16px Anti-Zoom Sticky Composer -->
+              <div class="ios-composer">
+                <div class="ios-input-16">补充一条 Worktree 删除无锁死断言…</div>
+                <div class="flex-between">
+                  <div class="flex-row" style="gap: 8px;">
+                    <span class="btn" style="height: 44px; width: 44px; padding: 0;">+</span>
+                    <span class="mono" style="font-size: 11px; color: var(--fg-muted);">16px 防缩放 · IME 守卫</span>
+                  </div>
+                  <div class="flex-row" style="gap: 8px;">
+                    <span class="btn btn-danger-outline" style="height: 44px; padding: 0 12px; font-size: 13px;">中断</span>
+                    <span class="btn btn-primary" style="height: 44px; padding: 0 16px; font-size: 13.5px;">插入引导</span>
+                  </div>
+                </div>
+                <div class="home-indicator"></div>
+              </div>
+            </div>
+          </div>
+          <div class="phone-caption"><span>图 5B · 移动端结构化会话流（4 分段零刷新切换 · 16px Composer 防 Safari 放大）</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ====================================================================
+         ARTBOARD 06: DUAL iPHONE 16 PRO — BOTTOM SHEET & LIGHT DIFF (1440 x 960)
+         ==================================================================== -->
+    <section id="artboard-06" class="artboard artboard-mobile-stage" data-theme="dark">
+      <div class="mobile-stage-header">
+        <div>
+          <div style="font-size: 15px; font-weight: 600; letter-spacing: -0.01em;">移动端 Bottom Sheet 替代居中弹窗 &amp; iOS 浅色对等代码 Diff 审阅</div>
+          <div style="font-size: 12px; color: #9ba1ae;">左：跨 Harness 等价组无损热切底部抽屉（overscroll-behavior: contain）｜ 右：Light 模式行内审阅与一键建 PR</div>
+        </div>
+        <div class="flex-row" style="gap: 8px;">
+          <span class="status-pill accent">Bottom Sheet 规范</span>
+          <span class="status-pill success">Light 浅色对等</span>
+        </div>
+      </div>
+
+      <div class="phones-pair">
+        <!-- Left Phone (Dark): Bottom Sheet Cross-Harness Hot Switch -->
+        <div class="phone-col">
+          <div class="iphone-bezel">
+            <div class="iphone-screen" data-theme="dark">
+              <div class="ios-statusbar">
+                <span class="tabular-nums">9:42</span>
+                <div class="dynamic-island"></div>
+                <div class="flex-row" style="gap: 5px; font-size: 12px;">
+                  <span>5G</span>
+                  <svg width="22" height="11" viewBox="0 0 24 12" fill="none"><rect x="0.75" y="1" width="19.5" height="10" rx="2.5" stroke="currentColor" stroke-width="1.3"/><rect x="2.5" y="2.8" width="15" height="6.4" rx="1.2" fill="currentColor"/><rect x="21.2" y="4" width="1.8" height="4" rx="0.8" fill="currentColor"/></svg>
+                </div>
+              </div>
+
+              <!-- Background dimmed view -->
+              <div class="ios-header" style="opacity: 0.45;">
+                <div style="font-size: 15px; font-weight: 600;">ConPTY + JobObject 回收</div>
+                <div class="ios-seg-bar">
+                  <span class="ios-seg active">会话流</span>
+                  <span class="ios-seg">Diff</span>
+                  <span class="ios-seg">终端</span>
+                  <span class="ios-seg">计划</span>
+                </div>
+              </div>
+              <div class="ios-content" style="opacity: 0.35;">
+                <div class="ios-card warn-border">
+                  <div style="font-size: 14px;">Claude Code 额度已达 84% 预警线…</div>
+                </div>
+              </div>
+
+              <!-- Bottom Sheet Overlay -->
+              <div class="ios-sheet-scrim">
+                <div class="ios-bottom-sheet">
+                  <div class="sheet-handle"></div>
+                  <div>
+                    <div class="flex-between">
+                      <span style="font-size: 17px; font-weight: 700; letter-spacing: -0.015em;">跨执行器无损热切换</span>
+                      <span class="status-pill warning">opus-5.5 互通</span>
+                    </div>
+                    <div style="font-size: 12.5px; color: var(--fg-secondary); margin-top: 3px;">
+                      当前：Claude Code · Opus 5.5（额度 <strong class="tabular-nums" style="color: var(--status-warning);">84%</strong> 预警）
+                    </div>
+                  </div>
+
+                  <!-- Fidelity Notice -->
+                  <div style="padding: 9px 11px; border-radius: 8px; background: var(--bg-surface); border: 1px solid var(--border-hairline); font-size: 12px; color: var(--fg-secondary); line-height: 1.45;">
+                    自动在同一 Worktree 注入权威 <span class="inline-code">/handoff</span> 快照、最近 Diff 与 2 项 MCP/Skill 血统（不迁移源工具私有缓存）。
+                  </div>
+
+                  <!-- 58px Touch Radio Cards -->
+                  <div style="display: flex; flex-direction: column; gap: 8px;">
+                    <div class="radio-card selected">
+                      <div style="display: flex; flex-direction: column; gap: 3px;">
+                        <div class="flex-row" style="gap: 6px;">
+                          <span class="dot dot-agy"></span>
+                          <strong style="font-size: 14px;">Antigravity · Claude Opus 5.5 High</strong>
+                        </div>
+                        <span style="font-size: 12px; color: var(--fg-secondary);">同等级互通 · 推荐首选 · 额度 <span class="mono tabular-nums" style="color: var(--status-success);">22%</span></span>
+                      </div>
+                      <span style="width: 22px; height: 22px; border-radius: 50%; background: var(--accent-primary); color: #fff; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700;">✓</span>
+                    </div>
+
+                    <div class="radio-card">
+                      <div style="display: flex; flex-direction: column; gap: 3px;">
+                        <div class="flex-row" style="gap: 6px;">
+                          <span class="dot dot-droid"></span>
+                          <strong style="font-size: 14px;">Factory Droid · claude-opus-5-5</strong>
+                        </div>
+                        <span style="font-size: 12px; color: var(--fg-secondary);">同等级互通 · 双池订阅 · 额度 <span class="mono tabular-nums" style="color: var(--status-success);">18%</span></span>
+                      </div>
+                      <span style="width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--border-strong);"></span>
+                    </div>
+
+                    <div class="radio-card">
+                      <div style="display: flex; flex-direction: column; gap: 3px;">
+                        <div class="flex-row" style="gap: 6px;">
+                          <span class="dot dot-codex"></span>
+                          <strong style="font-size: 14px;">Codex · gpt-6.2-sol xhigh</strong>
+                        </div>
+                        <span style="font-size: 12px; color: var(--fg-secondary);">项目备选链 #1 · 额度 <span class="mono tabular-nums">31%</span></span>
+                      </div>
+                      <span style="width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--border-strong);"></span>
+                    </div>
+                  </div>
+
+                  <!-- Safe-Point Switchback Toggle -->
+                  <div class="flex-between" style="padding: 4px 2px;">
+                    <div>
+                      <div style="font-size: 13.5px; font-weight: 500;">额度恢复后安全点自动切回</div>
+                      <div style="font-size: 11.5px; color: var(--fg-muted);">绝不在步骤执行中途打断</div>
+                    </div>
+                    <div class="toggle-track"><div class="toggle-thumb"></div></div>
+                  </div>
+
+                  <span class="ios-btn ios-btn-primary" style="width: 100%;">暂停当前轮次并立即热切换</span>
+                  <div class="home-indicator"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="phone-caption"><span>图 6A · 底部抽屉 Bottom Sheet（58px 单选热区 · 切换保真提示 · 安全点切回）</span></div>
+        </div>
+
+        <!-- Right Phone (Light Parity): Mobile Code Diff Review & One-Tap PR -->
+        <div class="phone-col">
+          <div class="iphone-bezel">
+            <div class="iphone-screen" data-theme="light">
+              <div class="ios-statusbar">
+                <span class="tabular-nums">9:42</span>
+                <div class="dynamic-island"></div>
+                <div class="flex-row" style="gap: 5px; font-size: 12px;">
+                  <span>Wi-Fi</span>
+                  <svg width="22" height="11" viewBox="0 0 24 12" fill="none"><rect x="0.75" y="1" width="19.5" height="10" rx="2.5" stroke="currentColor" stroke-width="1.3"/><rect x="2.5" y="2.8" width="15" height="6.4" rx="1.2" fill="currentColor"/><rect x="21.2" y="4" width="1.8" height="4" rx="0.8" fill="currentColor"/></svg>
+                </div>
+              </div>
+
+              <div class="ios-header" style="padding-bottom: 8px;">
+                <div class="flex-between">
+                  <span class="flex-row" style="gap: 6px; min-width: 0;">
+                    <svg class="svg-ic svg-ic-lg" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>
+                    <div class="min-w-0">
+                      <div class="truncate" style="font-size: 15px; font-weight: 600;">ConPTY + JobObject 回收</div>
+                      <div class="mono" style="font-size: 11px; color: var(--fg-muted);">Light 浅色模式 · 3 个变更文件</div>
+                    </div>
+                  </span>
+                  <span class="status-pill success">测试全绿</span>
+                </div>
+                <div class="ios-seg-bar">
+                  <span class="ios-seg">会话流</span>
+                  <span class="ios-seg active">Diff +64</span>
+                  <span class="ios-seg">终端</span>
+                  <span class="ios-seg">计划</span>
+                </div>
+              </div>
+
+              <!-- Middle-Truncated File Selector -->
+              <div style="height: 44px; padding: 0 14px; border-bottom: 1px solid var(--border-hairline); background: var(--bg-surface); display: flex; align-items: center; justify-content: space-between; flex-shrink: 0;">
+                <span class="mono truncate" style="font-size: 12.5px; font-weight: 600; color: var(--fg-primary);" translate="no">crates/cc-adapters/…/pty_win.rs ▾</span>
+                <span class="flex-row" style="gap: 6px;">
+                  <span class="diff-stat-add tabular-nums">+64</span>
+                  <span class="diff-stat-del tabular-nums">-12</span>
+                </span>
+              </div>
+
+              <!-- Mobile Unified Diff (12.5px Mono) -->
+              <div class="diff-body" style="font-size: 12px; line-height: 1.6;">
+                <div class="diff-line"><span class="diff-ln">41</span><span class="diff-sig"> </span><span><span style="color: var(--syn-kw);">pub fn</span> <span style="color: var(--syn-fn);">bind_job_object</span>(pid: u32) {</span></div>
+                <div class="diff-line del"><span class="diff-ln">42</span><span class="diff-sig">-</span><span>  <span style="color: var(--syn-comment);">// only kills direct child</span></span></div>
+                <div class="diff-line del"><span class="diff-ln">43</span><span class="diff-sig">-</span><span>  Ok(PtyJobGuard::detached(pid))</span></div>
+                <div class="diff-line add"><span class="diff-ln">42</span><span class="diff-sig">+</span><span>  <span style="color: var(--syn-kw);">let</span> job = create_job_object()?;</span></div>
+                <div class="diff-line add"><span class="diff-ln">43</span><span class="diff-sig">+</span><span>  info.LimitFlags =</span></div>
+                <div class="diff-line add"><span class="diff-ln">44</span><span class="diff-sig">+</span><span>    JOB_OBJECT_LIMIT_KILL_ON_CLOSE;</span></div>
+                <div class="diff-line add"><span class="diff-ln">45</span><span class="diff-sig">+</span><span>  assign_process_to_job(job, pid)?;</span></div>
+                <div class="diff-line add"><span class="diff-ln">46</span><span class="diff-sig">+</span><span>  Ok(PtyJobGuard { handle: job })</span></div>
+                <div class="diff-line"><span class="diff-ln">47</span><span class="diff-sig"> </span><span>}</span></div>
+
+                <!-- Inline Review Comment in Light Mode -->
+                <div class="diff-comment-box" style="margin: 10px 12px; padding: 10px 12px; font-size: 13px; box-shadow: var(--shadow-elevated);">
+                  <div class="flex-between">
+                    <strong style="color: var(--fg-primary);">行内评论 · 第 46 行</strong>
+                    <span class="status-pill accent" style="height: 18px; font-size: 10px;">待提交修复</span>
+                  </div>
+                  <div style="color: var(--fg-secondary); line-height: 1.5;">
+                    Drop 中补充 <span class="inline-code">CloseHandle</span> 失败告警，确保 Win11 句柄零泄漏。
+                  </div>
+                  <div class="flex-between" style="margin-top: 2px; font-size: 11.5px; color: var(--fg-muted);">
+                    <span>点击可立即派发给 AGY 修复</span>
+                    <span style="color: var(--accent-primary); font-weight: 600;">发送修改意见 →</span>
+                  </div>
+                </div>
+
+                <div class="diff-line"><span class="diff-ln">48</span><span class="diff-sig"> </span><span></span></div>
+                <div class="diff-line"><span class="diff-ln">49</span><span class="diff-sig"> </span><span><span style="color: var(--syn-kw);">impl</span> <span style="color: var(--syn-type);">Drop</span> <span style="color: var(--syn-kw);">for</span> PtyJobGuard {</span></div>
+                <div class="diff-line add"><span class="diff-ln">50</span><span class="diff-sig">+</span><span>  <span style="color: var(--syn-kw);">fn</span> <span style="color: var(--syn-fn);">drop</span>(&amp;<span style="color: var(--syn-kw);">mut</span> self) {</span></div>
+                <div class="diff-line add"><span class="diff-ln">51</span><span class="diff-sig">+</span><span>    close_job_handle(self.handle);</span></div>
+                <div class="diff-line add"><span class="diff-ln">52</span><span class="diff-sig">+</span><span>  }</span></div>
+                <div class="diff-line"><span class="diff-ln">53</span><span class="diff-sig"> </span><span>}</span></div>
+              </div>
+
+              <!-- Bottom 48px Thumb Action Bar -->
+              <div style="padding: 10px 14px 30px; border-top: 1px solid var(--border-hairline); background: var(--bg-app); position: relative; flex-shrink: 0;">
+                <div class="ios-thumb-actions">
+                  <span class="ios-btn">添加行内评论</span>
+                  <span class="ios-btn ios-btn-primary">一键创建 PR</span>
+                </div>
+                <div class="home-indicator"></div>
+              </div>
+            </div>
+          </div>
+          <div class="phone-caption"><span>图 6B · Light 浅色对等模式（中间省略路径 · 12.5px 代码 Diff · 48px 一键建 PR）</span></div>
+        </div>
+      </div>
+    </section>
+  </div>
+</body>
+</html>

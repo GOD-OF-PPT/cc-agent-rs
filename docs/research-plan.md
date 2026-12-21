@@ -1,8 +1,8 @@
 # CC-AGENT-RS 分层细化调研与技术预研方案
 
-- **文档版本**：v1.1（已同步 `DG-1`–`DG-4` 锁定结论，详见 [adr-v2.md](adr-v2.md)）
+- **文档版本**：v1.2（已同步 `DG-1`–`DG-4` 锁定结论与统一 UI/交互/排版规范，详见 [adr-v2.md](adr-v2.md) 与 [ui-design-spec.md](ui-design-spec.md)）
 - **创建日期**：2026-12-21
-- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**决策基线**：[adr-v2.md](adr-v2.md)（`✅ DG-1 ~ DG-4 已拍板锁定`）
+- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**决策基线**：[adr-v2.md](adr-v2.md)（`✅ DG-1 ~ DG-4 & D2-01 ~ D2-11 已拍板锁定`）；**设计系统规范**：[ui-design-spec.md](ui-design-spec.md)（`✅ v1.0 已定稿`）
 - **文档定位**：将宏观架构方向拆解为 **7 个正交技术层（`L0`–`L6`）** 的细化选型调研、深水区陷阱清单、**11 项量化技术预研验证（`SR-01`–`SR-11`）**、**4 大架构分叉点拍板门禁（`DG-1`–`DG-4`）** 与 **三阶段调研执行计划**，在正式编写生产代码前将技术不确定性清零。
 
 ---
@@ -240,7 +240,7 @@ flowchart TB
 #### 1. 职责边界
 - `cc-client-core`（桌面原生）：运行于 macOS / Windows 11 Tauri v2 壳内的纯 Rust 客户端内核，负责多主机四级连接池调度、本地 `rusqlite`（WAL + FTS5）副本与检索、大文本/JSONL/Diff/语法高亮后台多线程预处理、媒体内容寻址缓存。
 - `cc-client-wasm`（移动 E2EE PWA）：由 `cc-protocol` + `cc-crypto` 编译为 `wasm32` 运行于 iOS Safari 独立 Web Worker 中，负责端到端 `ChaCha20-Poly1305` 加解密、`zstd` 解压、敏感信息脱敏与增量状态归约，确保零知识与 UI 主线程零阻塞。
-- `apps/client`：一套全新模块化的 React 19 + TypeScript 视图层（保留三栏桌面工作台与移动收件箱核心交互范式），经统一 `ClientBridge` 接口同时输出 **桌面 Tauri v2 原生应用** 与 **iOS 主屏幕轻量 E2EE PWA**（并保留未来零重写切换至 Tauri v2 原生 iOS 的兼容能力）。
+- `apps/client`：一套全新模块化的 React 19 + TypeScript 视图层（严格遵循 [ui-design-spec.md](ui-design-spec.md) 的三层设计 Token、中英代码混排排版体系、结构化无气泡工程流与双端分治交互规范），经统一 `ClientBridge` 接口同时输出 **桌面 Tauri v2 原生应用** 与 **iOS 主屏幕轻量 E2EE PWA**（并保留未来零重写切换至 Tauri v2 原生 iOS 的兼容能力）。
 
 #### 2. 细化调研结论与关键选型对比
 
@@ -384,7 +384,7 @@ cc-agent-rs/
 
 ```mermaid
 flowchart LR
-    P1["Phase 1: 领域规格与决策锁定\n(domain-spec.md + adr-v2.md)"]
+    P1["Phase 1: 领域规格、架构与设计规范锁定\n(domain-spec.md + adr-v2.md + ui-design-spec.md)"]
     P2A["Phase 2 Track A: 网络与穿透\n(SR-02 / SR-03)"]
     P2B["Phase 2 Track B: 契约与存储\n(SR-01 / SR-04)"]
     P2C["Phase 2 Track C: 宿主机运行时\n(SR-05 ~ SR-09)"]
@@ -404,8 +404,9 @@ flowchart LR
 ### Phase 1：领域规格提炼与架构决策锁定
 - **核心原则**：只提炼“**必须做什么（行为契约与护城河规格）**”，彻底剥离旧仓库“怎么做（厚云端架构假设）”。
 - **具体行动**：
-  1. 梳理并固化 v2 必须继承的全部功能边界与核心规则（四大 CLI 协议与模型归一化矩阵、等价模型组与额度热切换状态图、Goal Mode 2.0 棘轮与门禁规格、5 角色与无状态监督者 MCP 工具契约、26 类危险命令硬拦截规则、客户端关键交互与快捷键规范），输出 `docs/domain-spec.md`。
-  2. 与用户逐一拍板 `DG-1` ~ `DG-4`，并细化生成 v2 架构决策基线（`D2-01` ~ `D2-xx`），输出 `docs/adr-v2.md`。
+  1. 梳理并固化 v2 必须继承的全部功能边界与核心规则（四大 CLI 协议与模型归一化矩阵、等价模型组与额度热切换状态图、Goal Mode 2.0 棘轮与门禁规格、5 角色与无状态监督者 MCP 工具契约、26 类危险命令硬拦截规则），输出 `docs/domain-spec.md`。
+  2. ✅ 与用户逐一拍板 `DG-1` ~ `DG-4` 并细化生成 v2 架构决策基线（`D2-01` ~ `D2-11`），已输出 [docs/adr-v2.md](adr-v2.md)。
+  3. ✅ 制定跨桌面（Tauri v2）与移动端（iOS 主屏幕 E2EE PWA）的统一交互、排版与三层设计 Token 规范，已输出 [docs/ui-design-spec.md](ui-design-spec.md)。
 
 ### Phase 2：核心深水区 Spike 四轨并行实测（`spikes/` 沙盒）
 - **核心原则**：所有高风险选型必须用真机/真实 CLI/真实网络跑出量化基准，绝不纸上谈兵。
@@ -426,10 +427,11 @@ flowchart LR
 
 ## 六、 调研阶段收官验收清单与启动入口
 
-在正式把 `cc-agent-rs` 从预研推入 `M0` 编码前，必须满足以下 5 条收官门禁：
+在正式把 `cc-agent-rs` 从预研推入 `M0` 编码前，必须满足以下 6 条收官门禁：
 
-- [x] `DG-1` ~ `DG-4` 四大架构分叉点全部完成用户确认并落盘 [docs/adr-v2.md](adr-v2.md)；
-- [ ] 五大护城河与核心交互规格沉淀为独立、无旧架构耦合的 `docs/domain-spec.md`；
+- [x] `DG-1` ~ `DG-4` 四大架构分叉点全部完成用户确认并落盘 [docs/adr-v2.md](adr-v2.md)（`D2-01` ~ `D2-11`）；
+- [x] 交互、排版与双端视觉设计系统规范已定稿落盘 [docs/ui-design-spec.md](ui-design-spec.md)；
+- [ ] 五大护城河核心业务行为契约沉淀为独立、无旧架构耦合的 `docs/domain-spec.md`；
 - [ ] `SR-01` ~ `SR-11` 全部形成可复现实测数据，每一项明确标注「通过」或「已切换预设 Fallback」并汇总至 `docs/spike-report-rs.md`；
 - [ ] 至少完成一次真实环境验证：本机/局域网断外网可控 + 国内 5G ⇄ 家宽 `iroh` 连通率摸底 + Win11 Job Object 回收验证；
 - [ ] 垂直切片路线图 `docs/roadmap-rs.md` 冻结，明确每个切片的独立可运行验收标准与 CI 门禁。
