@@ -3,7 +3,7 @@
 - **文档版本**：v2.0
 - **锁定日期**：2026-12-21
 - **状态**：`✅ DG-1 ~ DG-4 已由用户拍板锁定`（后续由 Phase 2 `SR-01`–`SR-11` 实测数据按需微调细节参数）
-- **关联文档**：[research-plan.md](research-plan.md) ｜ [ui-design-spec.md](ui-design-spec.md)（交互、排版与设计系统规范）｜ 上游调研：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)
+- **关联文档**：[CONTEXT.md](../CONTEXT.md)（领域术语表）｜ [domain-spec.md](domain-spec.md)（五大护城河领域行为契约）｜ [research-plan.md](research-plan.md) ｜ [ui-design-spec.md](ui-design-spec.md)（交互、排版与设计系统规范）｜ 上游调研：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)
 
 ---
 

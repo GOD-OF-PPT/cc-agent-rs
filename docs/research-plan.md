@@ -1,8 +1,8 @@
 # CC-AGENT-RS 分层细化调研与技术预研方案
 
-- **文档版本**：v1.2（已同步 `DG-1`–`DG-4` 锁定结论与统一 UI/交互/排版规范，详见 [adr-v2.md](adr-v2.md) 与 [ui-design-spec.md](ui-design-spec.md)）
+- **文档版本**：v1.3（`✅ Phase 1 全部规格与设计已 100% 定稿`，详见 [CONTEXT.md](../CONTEXT.md)、[domain-spec.md](domain-spec.md)、[adr-v2.md](adr-v2.md) 与 [ui-design-spec.md](ui-design-spec.md)）
 - **创建日期**：2026-12-21
-- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**决策基线**：[adr-v2.md](adr-v2.md)（`✅ DG-1 ~ DG-4 & D2-01 ~ D2-11 已拍板锁定`）；**设计系统规范**：[ui-design-spec.md](ui-design-spec.md)（`✅ v1.0 已定稿`）
+- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**Phase 1 全套定稿基线**：[CONTEXT.md](../CONTEXT.md) ｜ [domain-spec.md](domain-spec.md)（`✅ v1.0`）｜ [adr-v2.md](adr-v2.md)（`✅ D2-01 ~ D2-11`）｜ [ui-design-spec.md](ui-design-spec.md)（`✅ v1.0 + 6 张 @2x 画板`）
 - **文档定位**：将宏观架构方向拆解为 **7 个正交技术层（`L0`–`L6`）** 的细化选型调研、深水区陷阱清单、**11 项量化技术预研验证（`SR-01`–`SR-11`）**、**4 大架构分叉点拍板门禁（`DG-1`–`DG-4`）** 与 **三阶段调研执行计划**，在正式编写生产代码前将技术不确定性清零。
 
 ---
@@ -401,12 +401,12 @@ flowchart LR
     P2D --> P3
 ```
 
-### Phase 1：领域规格提炼与架构决策锁定
+### Phase 1：领域规格提炼与架构决策锁定（✅ 已 100% 完成）
 - **核心原则**：只提炼“**必须做什么（行为契约与护城河规格）**”，彻底剥离旧仓库“怎么做（厚云端架构假设）”。
 - **具体行动**：
-  1. 梳理并固化 v2 必须继承的全部功能边界与核心规则（四大 CLI 协议与模型归一化矩阵、等价模型组与额度热切换状态图、Goal Mode 2.0 棘轮与门禁规格、5 角色与无状态监督者 MCP 工具契约、26 类危险命令硬拦截规则），输出 `docs/domain-spec.md`。
+  1. ✅ 梳理并固化 v2 必须继承的全部功能边界与五大护城河行为契约（统一术语表、四大 CLI 协议与模型归一化矩阵、等价模型组与额度热切换状态图、Goal Mode 2.0 棘轮与门禁规格、5 角色与无状态监督者 MCP 工具契约、26 类危险命令硬拦截规则及 4 条黄金验收场景），已输出 [CONTEXT.md](../CONTEXT.md) 与 [docs/domain-spec.md](domain-spec.md)。
   2. ✅ 与用户逐一拍板 `DG-1` ~ `DG-4` 并细化生成 v2 架构决策基线（`D2-01` ~ `D2-11`），已输出 [docs/adr-v2.md](adr-v2.md)。
-  3. ✅ 制定跨桌面（Tauri v2）与移动端（iOS 主屏幕 E2EE PWA）的统一交互、排版与三层设计 Token 规范，已输出 [docs/ui-design-spec.md](ui-design-spec.md)。
+  3. ✅ 制定跨桌面（Tauri v2）与移动端（iOS 主屏幕 E2EE PWA）的统一交互、排版与三层设计 Token 规范并完成 6 张 `@2x` 高保真设计稿定稿，已输出 [docs/ui-design-spec.md](ui-design-spec.md) 与 `design/`。
 
 ### Phase 2：核心深水区 Spike 四轨并行实测（`spikes/` 沙盒）
 - **核心原则**：所有高风险选型必须用真机/真实 CLI/真实网络跑出量化基准，绝不纸上谈兵。
@@ -430,12 +430,12 @@ flowchart LR
 在正式把 `cc-agent-rs` 从预研推入 `M0` 编码前，必须满足以下 6 条收官门禁：
 
 - [x] `DG-1` ~ `DG-4` 四大架构分叉点全部完成用户确认并落盘 [docs/adr-v2.md](adr-v2.md)（`D2-01` ~ `D2-11`）；
-- [x] 交互、排版与双端视觉设计系统规范已定稿落盘 [docs/ui-design-spec.md](ui-design-spec.md)；
-- [ ] 五大护城河核心业务行为契约沉淀为独立、无旧架构耦合的 `docs/domain-spec.md`；
+- [x] 交互、排版与双端视觉设计系统规范已定稿落盘 [docs/ui-design-spec.md](ui-design-spec.md) 与 6 张 `@2x` 高清画板；
+- [x] 五大护城河核心业务行为契约沉淀为独立、无旧架构耦合的 [docs/domain-spec.md](domain-spec.md)（及根级术语表 [CONTEXT.md](../CONTEXT.md)）；
 - [ ] `SR-01` ~ `SR-11` 全部形成可复现实测数据，每一项明确标注「通过」或「已切换预设 Fallback」并汇总至 `docs/spike-report-rs.md`；
 - [ ] 至少完成一次真实环境验证：本机/局域网断外网可控 + 国内 5G ⇄ 家宽 `iroh` 连通率摸底 + Win11 Job Object 回收验证；
 - [ ] 垂直切片路线图 `docs/roadmap-rs.md` 冻结，明确每个切片的独立可运行验收标准与 CI 门禁。
 
 ### 推荐下一步动作
-1. **完成 Phase 1 剩余半步**：提炼产出无旧架构耦合的五大护城河行为契约文档 `docs/domain-spec.md`（并可将 `docs/` 统一提交推送至 `origin/main`）；
-2. **启动 Phase 2 核心 Spike 实测**：在 `spikes/` 下动手跑代码验证高风险底座（如 `Track A: SR-02/SR-03`、`Track B: SR-01/SR-04`、`Track C: SR-05`）。
+1. **提交 Phase 1 收官文档至 `origin/main`**：将 [CONTEXT.md](../CONTEXT.md)、[docs/domain-spec.md](domain-spec.md) 及更新后的 `adr-v2.md` / `research-plan.md` 固化入库；
+2. **正式启动 Phase 2 四轨技术预研 Spike 实测**：在独立 `spikes/` 沙盒优先跑通高风险底座验证（建议首轮并行推进：`Track B: SR-01 协议 + SR-04 rusqlite 单写 Actor & trigram FTS5`、`Track C: SR-05 官方 ACP crate 实驱本机 agy/droid + SR-06 防关机护栏`、`Track A: SR-02 iroh 四级路由`）。
