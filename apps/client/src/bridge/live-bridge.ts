@@ -650,6 +650,50 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     };
                   }),
                 );
+              } else if (ev.event.kind === 'approval_requested' && ev.taskId) {
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId) return t;
+                    if (t.status === 'completed' || t.status === 'cancelled') return t;
+                    return {
+                      ...t,
+                      status: 'awaiting_approval',
+                      pendingApprovalCount: (t.pendingApprovalCount ?? 0) + 1,
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
+              } else if (ev.event.kind === 'approval_resolved' && ev.taskId) {
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId) return t;
+                    const nextPending = Math.max(0, (t.pendingApprovalCount ?? 1) - 1);
+                    return {
+                      ...t,
+                      status:
+                        nextPending === 0 && t.status === 'awaiting_approval'
+                          ? 'running'
+                          : t.status,
+                      pendingApprovalCount: nextPending,
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
+              } else if (ev.event.kind === 'session_trust_updated' && ev.taskId) {
+                const nextRules = ev.event.rules;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? { ...t, sessionTrustRules: nextRules, updatedAtMs: ev.tsMs }
+                      : t,
+                  ),
+                );
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1036,7 +1080,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'register_project' ||
         command.type === 'update_project_settings' ||
         command.type === 'create_task' ||
-        command.type === 'cancel_task'
+        command.type === 'cancel_task' ||
+        command.type === 'resolve_approval' ||
+        command.type === 'revoke_session_trust'
       ) {
         const rec = findStoredHost(hostId);
         if (rec) {
@@ -1085,7 +1131,19 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                       ? `更新项目设置（${command.project_id}）`
                       : command.type === 'create_task'
                         ? `新建任务：${command.title}`
-                        : `取消任务（${command.task_id}）`;
+                        : command.type === 'cancel_task'
+                          ? `取消任务（${command.task_id}）`
+                          : command.type === 'resolve_approval'
+                            ? `审批裁决：${
+                                command.decision === 'reject'
+                                  ? '拒绝执行'
+                                  : command.decision === 'allow_session'
+                                    ? '本会话信任'
+                                    : '允许本次'
+                              }（${command.approval_id}）`
+                            : command.rule_id
+                              ? '撤销单条本会话临时信任规则'
+                              : '撤销全部本会话临时信任规则';
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,
@@ -1094,7 +1152,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               createdAtMs: now,
               expiresAtMs: now + 7 * 24 * 60 * 60 * 1000,
               taskId:
-                command.type === 'send_turn' || command.type === 'cancel_task'
+                command.type === 'send_turn' ||
+                command.type === 'cancel_task' ||
+                command.type === 'revoke_session_trust'
                   ? command.task_id
                   : null,
             };

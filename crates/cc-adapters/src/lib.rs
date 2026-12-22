@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod harness;
 pub mod mock;
 pub mod process_guard;
+pub mod safe_cmd_ast;
 pub mod safety_guard;
 
 pub use claude::{
@@ -21,8 +22,9 @@ pub use doctor::{
     tool_binary_name,
 };
 pub use harness::{
-    AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities,
-    MidTurnSteerSignal, QuotaSample, SteerReceiver, TurnImageAttachment, TurnOutcome, TurnSpec,
+    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, EventSink, HarnessAdapter,
+    HarnessCapabilities, MidTurnSteerSignal, PendingToolApprovalRequest, QuotaSample,
+    SteerReceiver, TurnApprovalHandler, TurnImageAttachment, TurnOutcome, TurnSpec,
 };
 pub use mock::{MockScenarioId, MockTurnGate, ScriptedMockHarness};
 #[cfg(unix)]
@@ -34,6 +36,10 @@ pub use process_guard::{
     OrphanPgidRecord, OrphanReapReport, ProcessTreeGuard, configure_std_command_process_group,
     configure_tokio_command_process_group, create_native_process_tree_guard,
     default_daemon_pids_dir, is_pid_alive, reap_orphan_process_groups,
+};
+pub use safe_cmd_ast::{
+    AstCommandVerdict, AstFileEditVerdict, SafeCommandAstEvaluator, TRUST_KIND_FILE_EDIT,
+    TRUST_KIND_SHELL_PREFIX, TRUST_PATTERN_WORKTREE_EDIT,
 };
 pub use safety_guard::{
     CommandSafetyGuard, ConstitutionalSafetyGuard, MAX_GUARD_COMMAND_BYTES, MAX_PREVIEW_CHARS,

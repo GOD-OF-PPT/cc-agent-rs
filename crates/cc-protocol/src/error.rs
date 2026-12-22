@@ -43,6 +43,8 @@ pub enum ErrorCode {
     ProjectCloneInvalidUrl,
     ProjectCloneFailed,
     InvalidProjectConfig,
+    InvalidApprovalInputJson,
+    ApprovalAlreadyResolved,
     InternalError,
 }
 
@@ -256,6 +258,16 @@ impl AppError {
                 "项目路径或配置参数校验未通过，请检查标注字段后重试",
                 "edit_project_config",
                 "检查项目配置",
+            ),
+            ErrorCode::InvalidApprovalInputJson => (
+                "修改后的参数格式无效，请检查语法后重试",
+                "restore_approval_input",
+                "还原原参数",
+            ),
+            ErrorCode::ApprovalAlreadyResolved => (
+                "该操作已由其他设备完成裁决，已同步最新状态",
+                "sync_latest_events",
+                "同步最新状态",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

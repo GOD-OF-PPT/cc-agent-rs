@@ -389,11 +389,32 @@ export function ProjectSidebar({
                                 <span className="cc-task-tree-inner">
                                   <span className="cc-task-tree-top">
                                     <span
-                                      className={`cc-task-status-dot cc-task-status-dot--${statusMeta.tone}${statusMeta.pulse ? ' cc-task-status-dot--pulse' : ''}`}
+                                      className={`cc-task-status-dot cc-task-status-dot--${
+                                        task.pendingApprovalCount > 0 ? 'warning' : statusMeta.tone
+                                      }${
+                                        task.pendingApprovalCount > 0 || statusMeta.pulse
+                                          ? ' cc-task-status-dot--pulse'
+                                          : ''
+                                      }`}
+                                      data-testid={
+                                        task.pendingApprovalCount > 0 ||
+                                        task.status === 'awaiting_approval'
+                                          ? `task-pending-approval-dot-${task.taskId}`
+                                          : undefined
+                                      }
                                       aria-hidden="true"
                                     />
                                     <span className="cc-task-tree-title">{task.title}</span>
-                                    <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                                    <Badge
+                                      tone={
+                                        task.pendingApprovalCount > 0 ? 'warning' : statusMeta.tone
+                                      }
+                                      numeric={task.pendingApprovalCount > 0}
+                                    >
+                                      {task.pendingApprovalCount > 0
+                                        ? `待审批 ${task.pendingApprovalCount}`
+                                        : statusMeta.label}
+                                    </Badge>
                                   </span>
                                   <span className="cc-task-tree-bottom">
                                     <span className="cc-task-tree-branch" translate="no">

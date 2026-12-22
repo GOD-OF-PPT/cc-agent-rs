@@ -56,7 +56,7 @@ impl TaskManagerConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TaskCommandOutcome {
     TaskCreated {
-        task: TaskDetail,
+        task: Box<TaskDetail>,
         event_seq: u64,
     },
     TaskCancelled {
@@ -415,6 +415,8 @@ impl<S: HostStore> TaskManager<S> {
             branch_name: branch_name.clone(),
             base_branch: Some(resolved_base_branch),
             worktree_path: normalized_wt.map(|w| self.redactor.redact(&w)),
+            pending_approval_count: 0,
+            session_trust_rules: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -448,7 +450,7 @@ impl<S: HostStore> TaskManager<S> {
                 let seq = envelope.event_seq;
                 let _ = self.broadcast_tx.send(*envelope);
                 Ok(TaskCommandOutcome::TaskCreated {
-                    task: detail,
+                    task: Box::new(detail),
                     event_seq: seq,
                 })
             }

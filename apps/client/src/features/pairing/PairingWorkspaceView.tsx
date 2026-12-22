@@ -748,6 +748,61 @@ export function PairingWorkspaceView() {
               }),
             };
           });
+        } else if (env.event.kind === 'approval_requested' && env.taskId) {
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) => {
+                if (t.taskId !== env.taskId) return t;
+                if (t.status === 'completed' || t.status === 'cancelled') return t;
+                return {
+                  ...t,
+                  status: 'awaiting_approval',
+                  pendingApprovalCount: (t.pendingApprovalCount ?? 0) + 1,
+                  updatedAtMs: env.tsMs,
+                };
+              }),
+            };
+          });
+        } else if (env.event.kind === 'approval_resolved' && env.taskId) {
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) => {
+                if (t.taskId !== env.taskId) return t;
+                const nextPending = Math.max(0, (t.pendingApprovalCount ?? 1) - 1);
+                const nextStatus =
+                  nextPending === 0 && t.status === 'awaiting_approval' ? 'running' : t.status;
+                return {
+                  ...t,
+                  status: nextStatus,
+                  pendingApprovalCount: nextPending,
+                  updatedAtMs: env.tsMs,
+                };
+              }),
+            };
+          });
+        } else if (env.event.kind === 'session_trust_updated' && env.taskId) {
+          const nextRules = env.event.rules;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? { ...t, sessionTrustRules: nextRules, updatedAtMs: env.tsMs }
+                  : t,
+              ),
+            };
+          });
         }
       }
     });
@@ -1744,6 +1799,13 @@ export function PairingWorkspaceView() {
               void handleCancelTask(activeTask.taskId);
             }}
             onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
+            onRevokeSessionTrust={async (ruleId) => {
+              await bridge.sendCommand(activeHost.hostId, {
+                type: 'revoke_session_trust',
+                task_id: activeTask.taskId,
+                rule_id: ruleId,
+              });
+            }}
           />
           <EngineeringStreamView
             key={activeHost.hostId}

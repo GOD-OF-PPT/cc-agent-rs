@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`
 - **前置依赖切片**：`S-10`, `S-11`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`Implemented & Signed Off`
 - **预计代码增量**：`~850 LoC`（`crates/cc-adapters/src/safe_cmd_ast.rs`、`crates/cc-engine/src/approval_manager.rs`、`apps/client/src/features/approvals/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-adapters/src/safe_cmd_ast.rs`、`crates/cc-engine/src/approval_manager.rs`、`apps/client/src/features/approvals/`、`apps/client/e2e/s13-approval-card-race.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -95,22 +95,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-13-approval-rewrite-and-trust`：展示常规命令审批（显示 `本会话信任 "cargo nextest"` + `修改参数` `200 ms` JSON 语法校验 + 顶栏 `已临时信任 1 项 ▾` 撤销闭环）与高危 `git push` 审批（严格隐藏「本会话信任」按钮）；
-- [ ] `scenario-13-dual-device-race-and-sticky-banner`：流内容上滚后审批卡出视口触发吸顶提醒横幅；打开原地改写输入草稿期间模拟手机端抢先批准，验证 `< 100 ms` 平滑转为 `已由 Gordon 的 iPhone 批准并执行` 且保留 5 秒可复制改写草稿；
-- [ ] `scenario-13-hibernated-and-offline-approval`：演示 `hibernated = 1` 休眠待命卡唤醒续跑，以及离线状态下审批入信箱、撤回与过期 `ApprovalAlreadyResolved` 无红框收敛。
+- [x] `scenario-13-approval-rewrite-and-trust`：展示常规命令审批（显示 `本会话信任 "cargo nextest"` + `修改参数` `200 ms` JSON 语法校验 + 顶栏 `已临时信任 1 项 ▾` 撤销闭环）与高危 `git push` 审批（严格隐藏「本会话信任」按钮）；
+- [x] `scenario-13-dual-device-race-and-sticky-banner`：流内容上滚后审批卡出视口触发吸顶提醒横幅；打开原地改写输入草稿期间模拟手机端抢先批准，验证 `< 100 ms` 平滑转为 `已由 Gordon 的 iPhone 批准并执行` 且保留 5 秒可复制改写草稿；
+- [x] `scenario-13-hibernated-and-offline-approval`：演示 `hibernated = 1` 休眠待命卡唤醒续跑，以及离线状态下审批入信箱、撤回与过期 `ApprovalAlreadyResolved` 无红框收敛。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-adapters -p cc-engine -p cc-db` 100% 通过（覆盖 `SafeCommandAstEvaluator` 对 `$(...)` / 反引号 / `tee /etc/hosts` / `.env` 重定向 / `cargo test && rm -rf /tmp/x` 复合命令 100% 升级审批；27 高危命令族 `session_trust_prefix == None`；`30 分钟` 可注入时钟触发 `hibernated = 1` + `ProcessTreeGuard` 回收 + 延迟唤醒续跑；双并发裁决仅 1 胜）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、iOS 审批按钮拒绝居左放行居右且热区 `>= 44×48px`
-  - [ ] 审批卡永不折叠、吸顶横幅点击精准滚回审批卡、高危命令 DOM 中 0 个「本会话信任」按钮
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（覆盖 `SafeCommandAstEvaluator` 对 `$(...)` / 反引号 / `tee /etc/hosts` / `.env*` & `>& file` 重定向 / `env -C/-S` / `cargo test && rm -rf /tmp/x` 复合命令 100% 升级审批；27 高危命令族 `session_trust_prefix == None`；`30 分钟` 可注入时钟触发 `hibernated = 1` + `ProcessTreeGuard` 回收 + 延迟 `--resume` 唤醒续跑；双并发裁决仅 1 胜；取消等待零泄漏）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移 + `WASM_GZIP_BYTES=361893 (< 409,600 B)`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、iOS 审批按钮拒绝居左放行居右且热区 `>= 44×48px`
+  - [x] 审批卡永不折叠、吸顶横幅点击精准滚回审批卡、高危命令 DOM 中 0 个「本会话信任」按钮
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`a238d93771683f193955fad411b7f33c0e16ef30` (`a238d93`)
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round-3 复审 0 缺陷；已闭环 Round-1/2 发现的 `>& file`、敏感路径归一化与 `~/.cc-agent-rs/worktrees/<id>` 绝对路径、`env -C/-S`、服务端复合信任推导、`NotebookEdit` `notebook_path`、温休眠边界竞态、离线入队与收起编辑器脏草稿守卫）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round-3 复审 0 硬违规；零 `unsafe`/`.unwrap()`/`serde_json::Value`、全量 `SecretRedactor`、RAII `WaiterCleanupGuard`、OS 自适应 `<Kbd />`、双 IME 守卫、异步 `ResizeObserver` `VirtualList` 与 0 生产泄漏）
+- **视觉截图抽检结论（4 象限）**：`PASS`（全部 8 张 `@2x` 截图经 `read_file` 人工审视：固体 `3px` 左侧风险色条、高对比按钮顺序、移动端双列热区与抢批草稿保留条清晰无重叠；`/goal` 自动签收通过）

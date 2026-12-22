@@ -23,7 +23,13 @@ import {
   VirtualList,
   useScopedDraft,
   type ComposerSubmissionPhase,
+  type VirtualListViewportRange,
 } from '../../design-system';
+import {
+  ApprovalCard,
+  StickyApprovalBanner,
+  type ApprovalSubmitRequest,
+} from '../approvals';
 import {
   AssetPreviewLightbox,
   ComposerAttachmentBar,
@@ -55,8 +61,10 @@ import {
   applyLiveEventBatch,
   applySavedBlockToggles,
   createEmptyStreamState,
+  markApprovalOfflineQueued,
   prependBackfillEvents,
   prunePreFailureShellToggles,
+  reconcileOfflineQueuedApprovals,
   reconcileOfflineQueuedPrompts,
   removeOfflineQueuedPrompt,
   toggleThinkingBlock,
@@ -83,6 +91,9 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'tool_call_output_delta',
   'tool_call_completed',
   'file_edited',
+  'approval_requested',
+  'approval_resolved',
+  'approval_hibernated',
   'message_delta',
   'message_completed',
 ]);
@@ -281,6 +292,13 @@ export function EngineeringStreamView({
   const [previewTarget, setPreviewTarget] = useState<AssetPreviewTarget | null>(null);
   const [sessionResetNotice, setSessionResetNotice] = useState<string | null>(null);
   const [resolvedThumbUrls, setResolvedThumbUrls] = useState<Record<string, string>>({});
+  const [viewportRange, setViewportRange] = useState<VirtualListViewportRange>({
+    firstVisibleIndex: 0,
+    lastVisibleIndex: Number.MAX_SAFE_INTEGER,
+  });
+  const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
+  const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
 
   const imeComposingRef = useRef(false);
   const mentionsRef = useRef<ContextMention[]>(mentions);
@@ -511,7 +529,8 @@ export function EngineeringStreamView({
   useEffect(() => {
     const activeIds = new Set(offlineQueue.map((item) => item.clientCmdId));
     for (const [cachedScope, cachedTimeline] of streamCacheRef.current.entries()) {
-      const next = reconcileOfflineQueuedPrompts(cachedTimeline, activeIds);
+      const nextPrompts = reconcileOfflineQueuedPrompts(cachedTimeline, activeIds);
+      const next = reconcileOfflineQueuedApprovals(nextPrompts, activeIds);
       if (next !== cachedTimeline) {
         streamCacheRef.current.set(cachedScope, next);
         if (cachedScope === scopeKeyRef.current) {
@@ -1786,6 +1805,99 @@ export function EngineeringStreamView({
     [recordToggleAndCommit],
   );
 
+  const handleSubmitApprovalDecision = useCallback(
+    async (req: ApprovalSubmitRequest) => {
+      const targetScope = scopeKeyRef.current;
+      const ack = await bridge.sendCommand(
+        host.hostId,
+        {
+          type: 'resolve_approval',
+          approval_id: req.approvalId,
+          decision: req.decision,
+          updated_input_json: req.updatedInputJson,
+          trust_prefix: req.trustPrefix,
+        },
+        req.forceOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
+      );
+      if (ack.queuedOffline) {
+        commitScopeStream(targetScope, (prev) =>
+          markApprovalOfflineQueued(prev, req.approvalId, ack.clientCmdId),
+        );
+      }
+    },
+    [bridge, commitScopeStream, host.hostId],
+  );
+
+  const handleRevokeOfflineApproval = useCallback(
+    async (approvalId: string, clientCmdId: string) => {
+      const targetScope = scopeKeyRef.current;
+      if (onRevokeOfflineCmd) {
+        const outcome = await onRevokeOfflineCmd(clientCmdId);
+        if (outcome === 'removed' || outcome === 'already_consumed') {
+          commitScopeStream(targetScope, (prev) =>
+            markApprovalOfflineQueued(prev, approvalId, null),
+          );
+        }
+        return;
+      }
+      await bridge.sendCommand(host.hostId, {
+        type: 'revoke_offline_command',
+        target_cmd_id: clientCmdId,
+      });
+      commitScopeStream(targetScope, (prev) =>
+        markApprovalOfflineQueued(prev, approvalId, null),
+      );
+    },
+    [bridge, commitScopeStream, host.hostId, onRevokeOfflineCmd],
+  );
+
+  const handleSyncLatestApprovalState = useCallback(() => {
+    void onReconnectHost?.();
+  }, [onReconnectHost]);
+
+  const pendingApprovalPositions = useMemo(() => {
+    const indices: Array<{ index: number; approvalId: string }> = [];
+    for (let i = 0; i < stream.blocks.length; i += 1) {
+      const b = stream.blocks[i];
+      if (b && b.kind === 'approval_card' && b.status === 'pending') {
+        indices.push({ index: i, approvalId: b.approvalId });
+      }
+    }
+    return indices;
+  }, [stream.blocks]);
+
+  const firstOutOfViewPending = useMemo(() => {
+    if (pendingApprovalPositions.length === 0) return null;
+    const out = pendingApprovalPositions.find(
+      (entry) =>
+        entry.index < viewportRange.firstVisibleIndex ||
+        entry.index > viewportRange.lastVisibleIndex,
+    );
+    return out ?? null;
+  }, [pendingApprovalPositions, viewportRange]);
+
+  const handleJumpToPendingApproval = useCallback(() => {
+    const target = firstOutOfViewPending ?? pendingApprovalPositions[0];
+    if (!target) return;
+    scrollToIndexRef.current?.(target.index);
+    setHighlightedApprovalId(target.approvalId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedApprovalId(null);
+    }, 1800);
+  }, [firstOutOfViewPending, pendingApprovalPositions]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
   const renderBlock = useCallback(
     (block: StreamBlock) => {
       if (block.kind === 'user_prompt') {
@@ -1930,6 +2042,26 @@ export function EngineeringStreamView({
         );
       }
 
+      if (block.kind === 'approval_card') {
+        return (
+          <div className="cc-stream-row-pad">
+            <ApprovalCard
+              hostId={host.hostId}
+              hostAlias={host.alias}
+              taskId={taskId}
+              block={block}
+              isOffline={isOffline}
+              highlighted={highlightedApprovalId === block.approvalId}
+              onSubmitDecision={handleSubmitApprovalDecision}
+              onRevokeOfflineDecision={(clientCmdId) =>
+                handleRevokeOfflineApproval(block.approvalId, clientCmdId)
+              }
+              onSyncLatestState={handleSyncLatestApprovalState}
+            />
+          </div>
+        );
+      }
+
       if (block.kind === 'steer') {
         const prefix = block.mode === 'native_live' ? '⚡ 已实时注入引导' : '⏳ 已排队引导';
         return (
@@ -2032,12 +2164,19 @@ export function EngineeringStreamView({
       );
     },
     [
+      host.hostId,
       host.alias,
+      taskId,
+      isOffline,
+      highlightedApprovalId,
       task?.defaultTriple.harness,
       resolvedThumbUrls,
       handleRevokeInlineOffline,
       handleToggleThinking,
       handleToggleToolBlock,
+      handleSubmitApprovalDecision,
+      handleRevokeOfflineApproval,
+      handleSyncLatestApprovalState,
       onOpenHostDoctor,
       dispatchTurnPrompt,
       setDraft,
@@ -2148,16 +2287,28 @@ export function EngineeringStreamView({
             onReachTop={handleLoadOlder}
             initialScrollTop={initialScrollTop}
             onScrollOffsetChange={handleSaveScrollOffset}
+            onViewportRangeChange={setViewportRange}
+            scrollToIndexRef={scrollToIndexRef}
             className="cc-stream-vlist"
             topSlot={
-              loadingOlder ? (
-                <div
-                  className="cc-stream-backfill-pill"
-                  role="status"
-                  data-testid="stream-backfill-loading"
-                >
-                  正在加载更早记录…
-                </div>
+              loadingOlder || firstOutOfViewPending !== null ? (
+                <>
+                  {loadingOlder ? (
+                    <div
+                      className="cc-stream-backfill-pill"
+                      role="status"
+                      data-testid="stream-backfill-loading"
+                    >
+                      正在加载更早记录…
+                    </div>
+                  ) : null}
+                  {firstOutOfViewPending !== null ? (
+                    <StickyApprovalBanner
+                      pendingCount={pendingApprovalPositions.length}
+                      onJumpToApproval={handleJumpToPendingApproval}
+                    />
+                  ) : null}
+                </>
               ) : null
             }
             getItemKey={(item) => item.id}

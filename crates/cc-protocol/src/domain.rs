@@ -530,7 +530,18 @@ pub struct ProjectPathPreflight {
     pub suggested_name: Option<String>,
 }
 
-/// Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五).
+/// Fine-grained session trust rule scoped to a single task (`FD-3` §3.2 / `S-13` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTrustRule {
+    pub rule_id: String,
+    pub kind: String,
+    pub pattern: String,
+    pub created_at_ms: i64,
+}
+
+/// Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五, `S-13` §五).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -551,6 +562,10 @@ pub struct TaskDetail {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub pending_approval_count: u32,
+    #[serde(default)]
+    pub session_trust_rules: Vec<SessionTrustRule>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]

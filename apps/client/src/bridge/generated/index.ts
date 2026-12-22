@@ -51,6 +51,7 @@ export type { RoleSlot } from './RoleSlot';
 export type { RollbackStrategy } from './RollbackStrategy';
 export type { RouteTier } from './RouteTier';
 export type { SearchHit } from './SearchHit';
+export type { SessionTrustRule } from './SessionTrustRule';
 export type { SlashCommandItem } from './SlashCommandItem';
 export type { SteerMode } from './SteerMode';
 export type { StreamKind } from './StreamKind';

@@ -1,8 +1,9 @@
 use crate::domain::{
     ApprovalResolution, AssetState, ClientForm, ContextMention, DiffSide, DisposalPolicy,
     EffectiveSettings, ExecutorTriple, GoalControlAction, HarnessKind, OfflineSkipReason,
-    PermissionLevel, ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SteerMode,
-    SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode,
+    PermissionLevel, ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy,
+    SessionTrustRule, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory,
+    TurnErrorCategory, WorkMode,
 };
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -324,6 +325,14 @@ pub enum DomainEvent {
         approval_id: String,
         decision: ApprovalResolution,
         decided_by: String,
+        #[serde(default)]
+        updated_input_json: Option<String>,
+    },
+    ApprovalHibernated {
+        approval_id: String,
+    },
+    SessionTrustUpdated {
+        rules: Vec<SessionTrustRule>,
     },
     PlanSubmitted {
         plan_id: String,
@@ -450,6 +459,8 @@ impl DomainEvent {
             Self::FileEdited { .. } => "file_edited",
             Self::ApprovalRequested { .. } => "approval_requested",
             Self::ApprovalResolved { .. } => "approval_resolved",
+            Self::ApprovalHibernated { .. } => "approval_hibernated",
+            Self::SessionTrustUpdated { .. } => "session_trust_updated",
             Self::PlanSubmitted { .. } => "plan_submitted",
             Self::PlanDecided { .. } => "plan_decided",
             Self::QuotaUpdated { .. } => "quota_updated",

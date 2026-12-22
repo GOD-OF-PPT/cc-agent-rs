@@ -22,6 +22,21 @@ pub struct CausalityWorldSnapshot {
     pub tasks: HashMap<String, (TaskStatus, u32)>,
 }
 
+impl CausalityWorldSnapshot {
+    /// Hydrates live approval pending states and task statuses from `HostStore` (`S-13` / `FD-6`).
+    pub async fn from_host_store<S: HostStore>(store: &S) -> Result<Self, cc_db::DbError> {
+        let mut snap = Self::default();
+        for appr in store.list_pending_approvals(None).await? {
+            snap.approval_pending.insert(appr.approval_id, true);
+        }
+        for task in store.list_tasks(None).await? {
+            snap.tasks
+                .insert(task.task_id, (task.status, task.last_turn_seq));
+        }
+        Ok(snap)
+    }
+}
+
 /// Decision returned by `evaluate_stale_causality` for a decrypted offline command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CausalityVerdict {

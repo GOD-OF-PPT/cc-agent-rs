@@ -1,6 +1,7 @@
 //! L4 Host orchestration engine: device pairing (`S-04`), TaskSupervisorActor, Goal 2.0,
 //! quota hot-switch, 5-role team, local rmcp, and Cron.
 
+pub mod approval_manager;
 pub mod asset_store;
 pub mod file_index;
 pub mod lease;
@@ -14,6 +15,10 @@ pub mod stream_pump;
 pub mod task_manager;
 pub mod worktree;
 
+pub use approval_manager::{
+    ApprovalManager, ApprovalResolveOutcome, DEFAULT_APPROVAL_HIBERNATION_TIMEOUT,
+    build_hibernated_wakeup_prompt, requires_supervised_approval, validate_updated_approval_input,
+};
 pub use asset_store::{
     AssetChunkIngestOutcome, MAX_ASSETS_PER_TURN, TaskAssetStore, is_valid_blake3_hex, mime_to_ext,
 };

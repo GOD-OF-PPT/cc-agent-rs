@@ -472,6 +472,31 @@ export function createFixtureBridge(): ClientBridge {
               updatedAtMs: ev.tsMs,
             };
             mutated = true;
+          } else if (ev.event.kind === 'approval_requested') {
+            next = {
+              ...next,
+              status: 'awaiting_approval',
+              pendingApprovalCount: (next.pendingApprovalCount ?? 0) + 1,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          } else if (ev.event.kind === 'approval_resolved') {
+            const remaining = Math.max(0, (next.pendingApprovalCount ?? 1) - 1);
+            next = {
+              ...next,
+              status:
+                remaining === 0 && next.status === 'awaiting_approval' ? 'running' : next.status,
+              pendingApprovalCount: remaining,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          } else if (ev.event.kind === 'session_trust_updated') {
+            next = {
+              ...next,
+              sessionTrustRules: ev.event.rules,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
           }
         }
         return next;
@@ -735,7 +760,11 @@ export function createFixtureBridge(): ClientBridge {
       });
       return { clientCmdId, item };
     },
-    emitOfflineSkippedNotice: (hostId: string, restoredDraft: string) => {
+    emitOfflineSkippedNotice: (
+      hostId: string,
+      restoredDraft: string,
+      reason: import('./generated').OfflineSkipReason = 'turn_seq_stale',
+    ) => {
       const snap = snapshotsByHost.get(hostId);
       const nextList: OfflineQueueItem[] = [];
       queueByHost.set(hostId, nextList);
@@ -761,8 +790,8 @@ export function createFixtureBridge(): ClientBridge {
           hostId,
           hostAlias: snap?.hostAlias ?? DEFAULT_HOST_ALIAS,
           clientCmdId: nextCmdId(),
-          reason: 'turn_seq_stale',
-          restoredDraft,
+          reason,
+          restoredDraft: restoredDraft || null,
           tsMs: Date.now(),
         },
       });
@@ -1936,6 +1965,8 @@ export function createFixtureBridge(): ClientBridge {
           branchName,
           baseBranch: resolvedBaseBranch,
           worktreePath,
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
           createdAtMs: now,
           updatedAtMs: now,
         };
@@ -2920,6 +2951,8 @@ export function createFixtureBridge(): ClientBridge {
         branchName: project?.defaultBranch ?? 'main',
         baseBranch: project?.defaultBranch ?? 'main',
         worktreePath: project?.repoPath ?? '/Users/gordon/workspace/cc-agent-rs',
+        pendingApprovalCount: 0,
+        sessionTrustRules: [],
         createdAtMs: now,
         updatedAtMs: now,
       };

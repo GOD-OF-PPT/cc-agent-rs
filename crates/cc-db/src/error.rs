@@ -9,6 +9,11 @@ pub enum DbError {
     ProjectPathAlreadyExists(String),
     ProjectNotFound(String),
     TaskNotFound(String),
+    ApprovalNotFound(String),
+    ApprovalAlreadyResolved {
+        approval_id: String,
+        decided_by: Option<String>,
+    },
     InvalidTaskTransition(String),
     WorkspaceMainDirBusy(String),
     InvalidArgument(String),
@@ -33,6 +38,16 @@ impl std::fmt::Display for DbError {
             Self::TaskNotFound(task_id) => {
                 write!(f, "task not found: {task_id}")
             }
+            Self::ApprovalNotFound(approval_id) => {
+                write!(f, "approval not found: {approval_id}")
+            }
+            Self::ApprovalAlreadyResolved {
+                approval_id,
+                decided_by,
+            } => match decided_by {
+                Some(who) => write!(f, "approval {approval_id} already resolved by {who}"),
+                None => write!(f, "approval {approval_id} already resolved"),
+            },
             Self::InvalidTaskTransition(msg) => {
                 write!(f, "invalid task transition: {msg}")
             }
@@ -56,6 +71,8 @@ impl DbError {
             Self::MigrationFailed { .. } => ErrorCode::DbMigrationFailed,
             Self::ProjectPathAlreadyExists(_) => ErrorCode::ProjectPathAlreadyExists,
             Self::ProjectNotFound(_) | Self::TaskNotFound(_) => ErrorCode::InvalidProjectConfig,
+            Self::ApprovalNotFound(_) => ErrorCode::InternalError,
+            Self::ApprovalAlreadyResolved { .. } => ErrorCode::ApprovalAlreadyResolved,
             Self::InvalidTaskTransition(_) => ErrorCode::TaskAlreadyIdle,
             Self::WorkspaceMainDirBusy(_) => ErrorCode::WorkspaceMainDirBusy,
             Self::InvalidArgument(_) => ErrorCode::InternalError,

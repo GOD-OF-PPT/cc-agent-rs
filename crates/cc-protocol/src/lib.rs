@@ -18,8 +18,8 @@ pub use domain::{
     PairingHandshakeRequest, PairingHostEvent, PairingOfferV2, PairingRevokedNotice,
     PermissionLevel, PinnedDraft, ProjectPathPreflight, ProjectSummary, QuotaHealth,
     QuotaUsageSnapshot, RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SearchHit,
-    SlashCommandItem, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory,
-    TurnErrorCategory, WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
+    SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus,
+    ToolCategory, TurnErrorCategory, WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -229,6 +229,7 @@ mod tests {
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
         RouteTier::export_all(&cfg).expect("export RouteTier");
         SearchHit::export_all(&cfg).expect("export SearchHit");
+        SessionTrustRule::export_all(&cfg).expect("export SessionTrustRule");
         SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
         StreamKind::export_all(&cfg).expect("export StreamKind");
         TaskDetail::export_all(&cfg).expect("export TaskDetail");
@@ -417,6 +418,8 @@ mod tests {
             branch_name: Some("cc/fix-mutex-a1b2c3".into()),
             base_branch: Some("main".into()),
             worktree_path: Some("/Users/gordon/.cc-agent-rs/worktrees/proj-01/task-01".into()),
+            pending_approval_count: 0,
+            session_trust_rules: Vec::new(),
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -431,5 +434,57 @@ mod tests {
             let decoded: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("dec ev");
             assert_eq!(decoded, ev);
         }
+    }
+
+    #[test]
+    fn approval_and_session_trust_events_roundtrip_and_preserve_backward_compat() {
+        let rule = SessionTrustRule {
+            rule_id: "rule-01".into(),
+            kind: "shell_prefix".into(),
+            pattern: "cargo nextest".into(),
+            created_at_ms: 1_760_000_000_500,
+        };
+        let events = [
+            DomainEvent::ApprovalResolved {
+                approval_id: "appr-01".into(),
+                decision: ApprovalResolution::AllowSession,
+                decided_by: "Gordon 的 iPhone".into(),
+                updated_input_json: Some(r#"{"command":"cargo nextest run"}"#.into()),
+            },
+            DomainEvent::ApprovalHibernated {
+                approval_id: "appr-01".into(),
+            },
+            DomainEvent::SessionTrustUpdated {
+                rules: vec![rule.clone()],
+            },
+        ];
+        for ev in events {
+            let json = serde_json::to_string(&ev).expect("json ev");
+            let from_json: DomainEvent = serde_json::from_str(&json).expect("parse ev");
+            assert_eq!(from_json, ev);
+            let (bytes, comp) = FrameCodec::encode_named(&ev).expect("rmp ev");
+            let from_rmp: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("dec ev");
+            assert_eq!(from_rmp, ev);
+        }
+
+        // Backward-compat: older ApprovalResolved without updated_input_json decodes cleanly.
+        let legacy_resolved: DomainEvent = serde_json::from_str(
+            r#"{"kind":"approval_resolved","approval_id":"appr-legacy","decision":"allow_once","decided_by":"Mac"}"#,
+        )
+        .expect("decode legacy approval_resolved");
+        assert_eq!(
+            legacy_resolved,
+            DomainEvent::ApprovalResolved {
+                approval_id: "appr-legacy".into(),
+                decision: ApprovalResolution::AllowOnce,
+                decided_by: "Mac".into(),
+                updated_input_json: None,
+            }
+        );
+
+        let err_invalid = AppError::from_code(ErrorCode::InvalidApprovalInputJson, None, None);
+        assert_eq!(err_invalid.recovery.label, "还原原参数");
+        let err_race = AppError::from_code(ErrorCode::ApprovalAlreadyResolved, None, None);
+        assert_eq!(err_race.recovery.label, "同步最新状态");
     }
 }

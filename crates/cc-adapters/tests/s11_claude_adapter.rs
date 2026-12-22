@@ -70,6 +70,9 @@ mod unix_claude_adapter_tests {
             expanded_context: None,
             image_attachments: vec![],
             external_thread_id: ext_id.map(str::to_owned),
+            project_safe_commands: vec![],
+            session_trust_rules: vec![],
+            approval_handler: None,
         }
     }
 

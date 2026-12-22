@@ -541,6 +541,8 @@ describe('S-11 Claude Code readiness guard in CreateTaskOverlay & TaskWorkspaceH
       branchName: 'cc/s11-check',
       baseBranch: 'main',
       worktreePath: '/tmp/wt',
+      pendingApprovalCount: 0,
+      sessionTrustRules: [],
       createdAtMs: 1_760_000_000_000,
       updatedAtMs: 1_760_000_000_000,
     };

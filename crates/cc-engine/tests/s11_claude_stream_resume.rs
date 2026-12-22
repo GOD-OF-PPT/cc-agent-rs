@@ -114,6 +114,8 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-persis
             branch_name: Some("cc/claude-resume-01".to_owned()),
             base_branch: Some("main".to_owned()),
             worktree_path: Some(worktree.to_string_lossy().into_owned()),
+            pending_approval_count: 0,
+            session_trust_rules: Vec::new(),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };

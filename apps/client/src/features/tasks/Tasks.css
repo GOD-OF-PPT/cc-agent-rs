@@ -350,17 +350,17 @@
 
 @media (max-width: 767px), (pointer: coarse) {
   .cc-task-header {
-    padding: var(--space-3);
+    padding: var(--space-2) var(--space-3);
+    gap: var(--space-1);
+  }
+
+  .cc-task-header-meta {
+    gap: var(--space-1);
   }
 
   .cc-task-header-actions {
-    width: 100%;
-    justify-content: stretch;
-  }
-
-  .cc-task-header-actions .cc-btn-wrap,
-  .cc-task-header-actions .cc-btn {
-    width: 100%;
+    width: auto;
+    justify-content: flex-end;
   }
 
   .cc-task-mode-grid,

@@ -5,9 +5,15 @@ import {
   useMemo,
   useRef,
   useState,
+  type MutableRefObject,
   type ReactNode,
 } from 'react';
 import { Button } from './Button';
+
+export interface VirtualListViewportRange {
+  firstVisibleIndex: number;
+  lastVisibleIndex: number;
+}
 
 export interface VirtualListProps<T> {
   items: readonly T[];
@@ -22,12 +28,16 @@ export interface VirtualListProps<T> {
   actionSeq?: number;
   /** Invoked when user scrolls near the top (scrollTop <= 48 px) to trigger upward backfill. */
   onReachTop?: () => void;
-  /** Non-layout-shifting top status indicator (e.g. `正在加载更早记录…`). */
+  /** Non-layout-shifting top status indicator (e.g. `正在加载更早记录…` or sticky approval banner). */
   topSlot?: ReactNode;
   /** Optional restored scrollTop offset for per-(hostId, taskId) scroll persistence (Q4 / FD-1). */
   initialScrollTop?: number;
   /** Called inside rAF scroll handler with latest scrollTop for debounced persistence. */
   onScrollOffsetChange?: (scrollTop: number) => void;
+  /** Reports true un-overscanned visible row index bounds `[firstVisibleIndex, lastVisibleIndex]` (`S-13`). */
+  onViewportRangeChange?: (range: VirtualListViewportRange) => void;
+  /** Imperative scroll-to-index hook exposed to parents (e.g. sticky approval banner jump, `S-13`). */
+  scrollToIndexRef?: MutableRefObject<((index: number) => void) | null>;
   className?: string;
   renderItem: (item: T, index: number) => ReactNode;
   getItemKey?: (item: T, index: number) => string | number;
@@ -77,6 +87,8 @@ export function VirtualList<T>({
   topSlot,
   initialScrollTop,
   onScrollOffsetChange,
+  onViewportRangeChange,
+  scrollToIndexRef,
   className,
   renderItem,
   getItemKey,
@@ -103,6 +115,8 @@ export function VirtualList<T>({
   const [unreadCount, setUnreadCount] = useState(0);
   const [unlocked, setUnlocked] = useState(false);
   const [layoutRev, setLayoutRev] = useState(0);
+  const [measuredViewportHeight, setMeasuredViewportHeight] = useState<number>(height);
+  const lastReportedRangeRef = useRef<{ first: number; last: number } | null>(null);
 
   const keyFor = useCallback(
     (item: T, index: number): string | number => (getItemKey ? getItemKey(item, index) : index),
@@ -130,6 +144,45 @@ export function VirtualList<T>({
   const totalHeight = dynamicOffsets
     ? (dynamicOffsets[items.length] ?? 0)
     : items.length * estimateItemHeight;
+
+  // Async viewport height observation (ResizeObserver + rAF; zero sync clientHeight reads during render)
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    let vpRaf: number | null = null;
+    const syncViewportHeight = (candidate: number) => {
+      if (candidate <= 0) return;
+      setMeasuredViewportHeight((prev) => (Math.abs(prev - candidate) >= 1 ? candidate : prev));
+    };
+    vpRaf = window.requestAnimationFrame(() => {
+      vpRaf = null;
+      const node = viewportRef.current;
+      if (node && node.clientHeight > 0) {
+        syncViewportHeight(node.clientHeight);
+      }
+    });
+    if (typeof ResizeObserver === 'undefined') {
+      return () => {
+        if (vpRaf !== null) window.cancelAnimationFrame(vpRaf);
+      };
+    }
+    const vpObserver = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const nextH = Math.ceil(entry.contentRect.height);
+      if (nextH <= 0) return;
+      if (vpRaf !== null) window.cancelAnimationFrame(vpRaf);
+      vpRaf = window.requestAnimationFrame(() => {
+        vpRaf = null;
+        syncViewportHeight(nextH);
+      });
+    });
+    vpObserver.observe(el);
+    return () => {
+      vpObserver.disconnect();
+      if (vpRaf !== null) window.cancelAnimationFrame(vpRaf);
+    };
+  }, [height]);
 
   // Shared ResizeObserver for dynamic row measurements (zero sync reflow inside render)
   useEffect(() => {
@@ -205,6 +258,51 @@ export function VirtualList<T>({
     setUnreadCount(0);
     onScrollOffsetChange?.(maxTop);
   }, [totalHeight, onScrollOffsetChange]);
+
+  const scrollToIndex = useCallback(
+    (index: number) => {
+      const el = viewportRef.current;
+      if (!el || items.length === 0) return;
+      const clampedIndex = Math.max(0, Math.min(items.length - 1, index));
+      const rawTop = dynamicOffsets
+        ? (dynamicOffsets[clampedIndex] ?? clampedIndex * estimateItemHeight)
+        : clampedIndex * estimateItemHeight;
+      const targetTop = Math.max(0, rawTop - 16);
+      const maxTop = Math.max(0, Math.max(el.scrollHeight, totalHeight) - el.clientHeight);
+      const clampedTop = Math.min(maxTop, targetTop);
+      el.scrollTop = clampedTop;
+      setScrollTop(clampedTop);
+      if (followBottom) {
+        const distFromBottom = Math.max(el.scrollHeight, totalHeight) - clampedTop - el.clientHeight;
+        if (distFromBottom >= stickyThresholdPx) {
+          isStickyRef.current = false;
+          setUnlocked(true);
+        } else {
+          isStickyRef.current = true;
+          setUnlocked(false);
+          setUnreadCount(0);
+        }
+      }
+      onScrollOffsetChange?.(clampedTop);
+    },
+    [
+      items.length,
+      dynamicOffsets,
+      estimateItemHeight,
+      totalHeight,
+      followBottom,
+      stickyThresholdPx,
+      onScrollOffsetChange,
+    ],
+  );
+
+  useEffect(() => {
+    if (!scrollToIndexRef) return;
+    scrollToIndexRef.current = scrollToIndex;
+    return () => {
+      scrollToIndexRef.current = null;
+    };
+  }, [scrollToIndexRef, scrollToIndex]);
 
   const cancelPendingFollow = useCallback(() => {
     if (followRafRef.current !== null) {
@@ -393,14 +491,40 @@ export function VirtualList<T>({
 
   let startIndex: number;
   let endIndex: number;
-  if (dynamicOffsets) {
-    startIndex = Math.max(0, binarySearchStart(dynamicOffsets, scrollTop) - OVERSCAN);
-    endIndex = Math.min(items.length, binarySearchEnd(dynamicOffsets, scrollTop + height) + OVERSCAN);
+  let firstVisibleIndex: number;
+  let lastVisibleIndex: number;
+  const effectiveHeight = measuredViewportHeight > 0 ? measuredViewportHeight : height;
+  if (items.length === 0) {
+    startIndex = 0;
+    endIndex = 0;
+    firstVisibleIndex = 0;
+    lastVisibleIndex = -1;
+  } else if (dynamicOffsets) {
+    const rawFirst = binarySearchStart(dynamicOffsets, scrollTop);
+    const rawEnd = binarySearchEnd(dynamicOffsets, scrollTop + effectiveHeight);
+    firstVisibleIndex = Math.min(items.length - 1, rawFirst);
+    lastVisibleIndex = Math.max(firstVisibleIndex, Math.min(items.length - 1, rawEnd - 1));
+    startIndex = Math.max(0, rawFirst - OVERSCAN);
+    endIndex = Math.min(items.length, rawEnd + OVERSCAN);
   } else {
-    startIndex = Math.max(0, Math.floor(scrollTop / estimateItemHeight) - OVERSCAN);
-    const visibleCount = Math.ceil(height / estimateItemHeight) + OVERSCAN * 2;
+    const rawFirst = Math.floor(scrollTop / estimateItemHeight);
+    const rawEnd = Math.ceil((scrollTop + effectiveHeight) / estimateItemHeight);
+    firstVisibleIndex = Math.min(items.length - 1, rawFirst);
+    lastVisibleIndex = Math.max(firstVisibleIndex, Math.min(items.length - 1, rawEnd - 1));
+    startIndex = Math.max(0, rawFirst - OVERSCAN);
+    const visibleCount = Math.ceil(effectiveHeight / estimateItemHeight) + OVERSCAN * 2;
     endIndex = Math.min(items.length, startIndex + visibleCount);
   }
+
+  useEffect(() => {
+    if (!onViewportRangeChange) return;
+    const prev = lastReportedRangeRef.current;
+    if (prev && prev.first === firstVisibleIndex && prev.last === lastVisibleIndex) {
+      return;
+    }
+    lastReportedRangeRef.current = { first: firstVisibleIndex, last: lastVisibleIndex };
+    onViewportRangeChange({ firstVisibleIndex, lastVisibleIndex });
+  }, [onViewportRangeChange, firstVisibleIndex, lastVisibleIndex]);
 
   const visibleItems: ReactNode[] = [];
   for (let i = startIndex; i < endIndex; i += 1) {

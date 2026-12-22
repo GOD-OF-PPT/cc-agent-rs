@@ -1,5 +1,7 @@
+import { useRef, useState } from 'react';
 import type { AppError, HostDoctorReport, TaskDetail } from '../../bridge/generated';
 import { Badge, Button, ErrorBanner, MiddleTruncate } from '../../design-system';
+import { SessionTrustOverlay } from '../approvals';
 import {
   LAB_MOCK_ENABLED,
   MOCK_DEV_MODEL_ID,
@@ -20,6 +22,7 @@ export interface TaskWorkspaceHeaderProps {
   onCancelTask: () => void;
   onRetryCancelTask: () => void;
   onOpenHostDoctor?: () => void;
+  onRevokeSessionTrust?: (ruleId: string | null) => Promise<void>;
 }
 
 export function TaskWorkspaceHeader({
@@ -31,7 +34,10 @@ export function TaskWorkspaceHeader({
   onCancelTask,
   onRetryCancelTask,
   onOpenHostDoctor,
+  onRevokeSessionTrust,
 }: TaskWorkspaceHeaderProps) {
+  const [trustOpen, setTrustOpen] = useState(false);
+  const trustAnchorRef = useRef<HTMLDivElement | null>(null);
   const statusMeta = getTaskStatusMeta(task.status);
   const canCancel = isCancellableTaskStatus(task.status);
   const branchText = task.branchName ?? task.baseBranch ?? 'main';
@@ -42,6 +48,7 @@ export function TaskWorkspaceHeader({
   const executorBadgeLabel = isMockTask
     ? 'Mock'
     : `Claude Code · ${task.defaultTriple.modelId}`;
+  const trustRules = task.sessionTrustRules ?? [];
 
   return (
     <header className="cc-task-header" data-testid="task-workspace-header">
@@ -80,6 +87,19 @@ export function TaskWorkspaceHeader({
             <Badge tone="neutral" data-testid="task-header-permission">
               {getPermissionLevelLabel(task.permissionLevel)}
             </Badge>
+            {trustRules.length >= 1 && onRevokeSessionTrust ? (
+              <div ref={trustAnchorRef}>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="cc-task-trust-trigger"
+                  onClick={() => setTrustOpen((prev) => !prev)}
+                  data-testid="task-header-trust-trigger"
+                >
+                  {`已临时信任 ${trustRules.length} 项 ▾`}
+                </Button>
+              </div>
+            ) : null}
           </div>
         </div>
 
@@ -122,6 +142,17 @@ export function TaskWorkspaceHeader({
           recoveryLabel={cancelError.recovery.label || '重试取消'}
           onRecover={onRetryCancelTask}
           data-testid="task-cancel-error-banner"
+        />
+      ) : null}
+
+      {onRevokeSessionTrust ? (
+        <SessionTrustOverlay
+          open={trustOpen}
+          onClose={() => setTrustOpen(false)}
+          anchorRef={trustAnchorRef}
+          hostAlias={hostAlias}
+          rules={trustRules}
+          onRevokeRule={onRevokeSessionTrust}
         />
       ) : null}
     </header>

@@ -14,18 +14,20 @@
 
 use crate::doctor::{DoctorProbeConfig, extract_semantic_version, resolve_binary_in_paths};
 use crate::harness::{
-    AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities, QuotaSample,
-    SteerReceiver, TurnImageAttachment, TurnOutcome, TurnSpec,
+    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, EventSink, HarnessAdapter,
+    HarnessCapabilities, PendingToolApprovalRequest, QuotaSample, SteerReceiver,
+    TurnImageAttachment, TurnOutcome, TurnSpec,
 };
-use base64::Engine as _;
 use crate::process_guard::{
     configure_tokio_command_process_group, create_native_process_tree_guard,
 };
+use crate::safe_cmd_ast::SafeCommandAstEvaluator;
 use crate::safety_guard::{CommandSafetyGuard, ConstitutionalSafetyGuard, SafetyVerdict};
+use base64::Engine as _;
 use cc_crypto::SecretRedactor;
 use cc_protocol::{
     AppError, DomainEvent, ErrorCode, HarnessKind, PermissionLevel, QuotaHealth, RecoveryAction,
-    SteerMode, ToolCategory, TurnErrorCategory,
+    RiskLevel, SessionTrustRule, SteerMode, ToolCategory, TurnErrorCategory,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -530,6 +532,8 @@ struct ClaudeToolInput<'a> {
     #[serde(default, borrow)]
     path: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
+    notebook_path: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
     pattern: Option<Cow<'a, str>>,
     #[serde(default, borrow)]
     command: Option<Cow<'a, str>>,
@@ -602,10 +606,14 @@ struct TurnStreamRuntime {
     token_in: u64,
     token_out: u64,
     result_duration_ms: Option<u64>,
+    active_trust_rules: Vec<SessionTrustRule>,
 }
 
 impl TurnStreamRuntime {
-    fn new(initial_external_thread_id: Option<String>) -> Self {
+    fn new(
+        initial_external_thread_id: Option<String>,
+        initial_trust_rules: Vec<SessionTrustRule>,
+    ) -> Self {
         Self {
             started_at: Instant::now(),
             external_thread_id: initial_external_thread_id,
@@ -624,6 +632,7 @@ impl TurnStreamRuntime {
             token_in: 0,
             token_out: 0,
             result_duration_ms: None,
+            active_trust_rules: initial_trust_rules,
         }
     }
 
@@ -782,6 +791,7 @@ fn parse_tool_call(name: &str, raw_input: Option<&RawValue>, worktree: &Path) ->
                 .file_path
                 .as_deref()
                 .or(input.path.as_deref())
+                .or(input.notebook_path.as_deref())
                 .map(|p| relativize_path(p, worktree))
                 .unwrap_or_else(|| "unknown".to_owned());
             let (additions, deletions) = compute_edit_line_delta(&input);
@@ -1195,6 +1205,11 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             if let Some(wt) = &mut task.worktree_path {
                 redact_in_place(wt, redactor);
             }
+            for rule in &mut task.session_trust_rules {
+                redact_in_place(&mut rule.rule_id, redactor);
+                redact_in_place(&mut rule.kind, redactor);
+                redact_in_place(&mut rule.pattern, redactor);
+            }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {
             if let Some(r) = reason {
@@ -1250,11 +1265,32 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(file, redactor);
             }
         }
+        DomainEvent::ApprovalResolved {
+            approval_id,
+            decided_by,
+            updated_input_json,
+            ..
+        } => {
+            redact_in_place(approval_id, redactor);
+            redact_in_place(decided_by, redactor);
+            if let Some(updated) = updated_input_json {
+                redact_in_place(updated, redactor);
+            }
+        }
+        DomainEvent::ApprovalHibernated { approval_id } => {
+            redact_in_place(approval_id, redactor);
+        }
+        DomainEvent::SessionTrustUpdated { rules } => {
+            for rule in rules {
+                redact_in_place(&mut rule.rule_id, redactor);
+                redact_in_place(&mut rule.kind, redactor);
+                redact_in_place(&mut rule.pattern, redactor);
+            }
+        }
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::ApprovalResolved { .. }
         | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
@@ -1322,6 +1358,7 @@ impl ClaudeAdapter {
         sink: &EventSink,
         stdin: &mut Option<ChildStdin>,
         rt: &mut TurnStreamRuntime,
+        cancel: &AdapterCancelToken,
     ) -> Option<TurnOutcome> {
         let Ok(line_str) = std::str::from_utf8(line_bytes) else {
             return None;
@@ -1446,7 +1483,152 @@ impl ClaudeAdapter {
                         ));
                     }
 
-                    // 3. Safe auto-allow in S-11 preserving exact `updatedInput` seam for S-13
+                    // 3. Layer-1 `SafeCommandAstEvaluator` + `TurnApprovalHandler` in `Supervised` mode (`FD-3` / `S-13`)
+                    if spec.permission_level == PermissionLevel::Supervised
+                        && let Some(handler) = spec.approval_handler.as_ref()
+                    {
+                        let raw_input_json = req
+                            .input
+                            .map(|r| r.get().to_owned())
+                            .unwrap_or_else(|| "{}".to_owned());
+
+                        let (needs_approval, risk, session_trust_prefix) = match parsed.category {
+                            ToolCategory::ReadOnly => (false, RiskLevel::Low, None),
+                            ToolCategory::ShellExec => {
+                                let cmd = parsed.shell_command.as_deref().unwrap_or("");
+                                let ast = SafeCommandAstEvaluator::evaluate_shell_command(
+                                    cmd,
+                                    &spec.worktree_path,
+                                    &spec.worktree_path,
+                                    &spec.project_safe_commands,
+                                    &rt.active_trust_rules,
+                                );
+                                (!ast.auto_allow, ast.risk, ast.session_trust_prefix)
+                            }
+                            ToolCategory::FileEdit => {
+                                let raw_target = req
+                                    .input
+                                    .and_then(|r| {
+                                        serde_json::from_str::<ClaudeToolInput<'_>>(r.get()).ok()
+                                    })
+                                    .and_then(|ti| {
+                                        ti.file_path
+                                            .or(ti.path)
+                                            .or(ti.notebook_path)
+                                            .map(|c| c.into_owned())
+                                    })
+                                    .unwrap_or_default();
+                                let ast = SafeCommandAstEvaluator::evaluate_file_edit_trust(
+                                    &raw_target,
+                                    &spec.worktree_path,
+                                    &rt.active_trust_rules,
+                                );
+                                (!ast.auto_allow, ast.risk, ast.session_trust_prefix)
+                            }
+                            ToolCategory::McpCall => (true, RiskLevel::Medium, None),
+                        };
+
+                        if needs_approval {
+                            let req_payload = PendingToolApprovalRequest {
+                                task_id: spec.task_id.clone(),
+                                session_id: spec.session_id.clone(),
+                                risk,
+                                tool_name: tool_name.to_owned(),
+                                input_json: raw_input_json,
+                                supports_updated_input: true,
+                                session_trust_prefix,
+                                external_thread_id: rt.external_thread_id.clone(),
+                            };
+                            let wait_outcome = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    return Some(TurnOutcome::Interrupted {
+                                        duration_ms: rt.started_at.elapsed().as_millis() as u64,
+                                    });
+                                }
+                                res = handler.request_approval(req_payload) => res,
+                            };
+
+                            match wait_outcome {
+                                ApprovalWaitOutcome::Approved {
+                                    updated_input_json,
+                                    added_trust_rule,
+                                } => {
+                                    if let Some(rule) = added_trust_rule {
+                                        rt.active_trust_rules.push(rule);
+                                    }
+                                    if let Some(updated_str) = updated_input_json {
+                                        // Defense-in-depth Layer-0 re-check on rewritten command before forwarding to CLI.
+                                        if parsed.category == ToolCategory::ShellExec
+                                            && let Ok(ti) = serde_json::from_str::<ClaudeToolInput<'_>>(&updated_str)
+                                            && let Some(cmd) = ti.command.as_deref()
+                                        {
+                                            let verdict = self.config.safety_guard.evaluate(cmd);
+                                            if verdict.is_blocked() {
+                                                if let Some(child_stdin) = stdin.as_mut() {
+                                                    let _ = write_control_response(
+                                                        child_stdin,
+                                                        req_id,
+                                                        ClaudePermissionDecision::Deny {
+                                                            message: "Blocked rewritten command by Layer-0 CommandSafetyGuard",
+                                                        },
+                                                    )
+                                                    .await;
+                                                }
+                                                return Some(guard_blocked_outcome(
+                                                    &verdict,
+                                                    &spec.host_id,
+                                                    &self.redactor,
+                                                ));
+                                            }
+                                        }
+                                        let boxed_raw = serde_json::value::RawValue::from_string(updated_str).ok();
+                                        if let Some(child_stdin) = stdin.as_mut() {
+                                            let _ = write_control_response(
+                                                child_stdin,
+                                                req_id,
+                                                ClaudePermissionDecision::Allow {
+                                                    updated_input: boxed_raw.as_deref().or(req.input),
+                                                },
+                                            )
+                                            .await;
+                                        }
+                                    } else if let Some(child_stdin) = stdin.as_mut() {
+                                        let _ = write_control_response(
+                                            child_stdin,
+                                            req_id,
+                                            ClaudePermissionDecision::Allow {
+                                                updated_input: req.input,
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                    return None;
+                                }
+                                ApprovalWaitOutcome::Rejected { reason } => {
+                                    if let Some(child_stdin) = stdin.as_mut() {
+                                        let _ = write_control_response(
+                                            child_stdin,
+                                            req_id,
+                                            ClaudePermissionDecision::Deny { message: &reason },
+                                        )
+                                        .await;
+                                    }
+                                    return None;
+                                }
+                                ApprovalWaitOutcome::Hibernated { approval_id } => {
+                                    // Trigger clean `ProcessTreeGuard` reap of the idle CLI child (`FD-3` §3.3).
+                                    return Some(TurnOutcome::Hibernated {
+                                        approval_id,
+                                        external_thread_id: rt.external_thread_id.clone(),
+                                        duration_ms: rt.started_at.elapsed().as_millis() as u64,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. Auto-allow (ReadOnly / safe_commands / session trust / FullAuto / standalone S-11)
                     if let Some(child_stdin) = stdin.as_mut() {
                         let _ = write_control_response(
                             child_stdin,
@@ -2071,7 +2253,10 @@ impl HarnessAdapter for ClaudeAdapter {
             String::from_utf8_lossy(&tail).into_owned()
         });
 
-        let mut rt = TurnStreamRuntime::new(spec.external_thread_id.clone());
+        let mut rt = TurnStreamRuntime::new(
+            spec.external_thread_id.clone(),
+            spec.session_trust_rules.clone(),
+        );
 
         // Write initial user prompt (plus budgeted `@file`/`@dir` context & native base64 image blocks)
         // as a `stream-json` frame on `stdin` (`FD-2` §2.2–§2.3).
@@ -2140,7 +2325,9 @@ impl HarnessAdapter for ClaudeAdapter {
                     match line_res {
                         Ok(Some(BoundedLine::Complete(bytes))) => {
                             if let Some(outcome) = self
-                                .handle_complete_line(&bytes, &spec, &sink, &mut stdin, &mut rt)
+                                .handle_complete_line(
+                                    &bytes, &spec, &sink, &mut stdin, &mut rt, &cancel,
+                                )
                                 .await
                             {
                                 early_outcome = Some(outcome);

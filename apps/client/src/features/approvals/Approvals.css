@@ -1,0 +1,416 @@
+/* S-13: 3-Second Approval Card, Sticky Banner & Session Trust Overlay (100% semantic tokens) */
+
+.cc-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  margin: var(--space-2) 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  border-left-width: 3px;
+  background-color: var(--bg-surface);
+  color: var(--fg-primary);
+  min-width: 0;
+  transition: border-color 140ms ease-out, background-color 140ms ease-out;
+}
+
+.cc-approval-card:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.cc-approval-card--warning {
+  border-color: var(--status-warning-border);
+  border-left-color: var(--status-warning);
+  border-left-width: 3px;
+}
+
+.cc-approval-card--danger {
+  border-color: var(--status-danger-border);
+  border-left-color: var(--status-danger);
+  border-left-width: 3px;
+}
+
+.cc-approval-card--resolved {
+  border-color: var(--border-hairline);
+  border-left-color: var(--border-strong);
+  border-left-width: 3px;
+  background-color: var(--bg-subtle);
+}
+
+.cc-approval-card--highlighted {
+  box-shadow: var(--ring-focus);
+}
+
+.cc-approval-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-approval-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-approval-heading {
+  font-size: var(--text-title-panel);
+  font-weight: 600;
+  color: var(--fg-primary);
+  line-height: 1.35;
+}
+
+.cc-approval-card--resolved .cc-approval-heading {
+  color: var(--fg-secondary);
+  font-weight: 500;
+}
+
+.cc-approval-preview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cc-approval-preview-label {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+}
+
+.cc-approval-code {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-code);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.5;
+  font-variant-ligatures: none;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cc-approval-offline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  color: var(--fg-primary);
+  font-size: var(--text-body-sm);
+}
+
+.cc-approval-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-approval-editor-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.cc-approval-progress {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: var(--text-body-sm);
+}
+
+.cc-approval-escape-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* Desktop horizontal action bar (`允许本次`, `本会话信任`, `修改参数`, `拒绝`) */
+.cc-approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-approval-btn-allow,
+.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-allow) {
+  order: 1;
+}
+
+.cc-approval-btn-trust,
+.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-trust) {
+  order: 2;
+}
+
+.cc-approval-btn-rewrite,
+.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-rewrite) {
+  order: 3;
+}
+
+.cc-approval-btn-reject,
+.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-reject) {
+  order: 4;
+  margin-left: auto;
+}
+
+.cc-approval-btn-allow > span,
+.cc-approval-btn-trust > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-approval-btn-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-approval-kbd-desktop {
+  display: inline-flex;
+  align-items: center;
+}
+
+/* Dual-device race calm preserved draft strip */
+.cc-approval-race-draft {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+}
+
+.cc-approval-race-draft--fresh {
+  border-color: var(--accent-primary-border);
+  background-color: var(--accent-primary-tint);
+}
+
+.cc-approval-race-draft-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cc-approval-race-code {
+  margin: 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-code);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cc-approval-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.cc-approval-sheet-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+/* Sticky pending approval reminder banner in `VirtualList` `topSlot` */
+.cc-sticky-approval-banner {
+  border-color: var(--status-warning-border);
+  background-color: var(--bg-elevated);
+  color: var(--status-warning);
+  box-shadow: var(--shadow-elevated);
+  max-width: 100%;
+}
+
+.cc-sticky-approval-banner > span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-sticky-approval-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Session Trust Overlay (`已临时信任 N 项 ▾`) */
+.cc-trust-overlay-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 280px;
+}
+
+.cc-trust-rule-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cc-trust-rule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  min-width: 0;
+}
+
+.cc-trust-rule-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-trust-rule-pattern {
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  color: var(--fg-primary);
+  word-break: break-all;
+}
+
+.cc-trust-revoking-status {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: var(--text-body-sm);
+}
+
+.cc-trust-overlay-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* Top-bar trust pill button inside `TaskWorkspaceHeader` */
+.cc-task-trust-trigger {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Mobile iOS PWA: Reject on LEFT, Allow on RIGHT, full-width >= 44x48px touch targets */
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-approval-card {
+    padding: var(--space-3);
+  }
+
+  .cc-approval-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: var(--space-2);
+    width: 100%;
+  }
+
+  .cc-approval-actions .cc-btn-wrap {
+    display: flex;
+    width: 100%;
+  }
+
+  .cc-approval-actions .cc-btn-wrap > .cc-btn {
+    width: 100%;
+    min-height: var(--control-h-md);
+  }
+
+  .cc-approval-btn-reject,
+  .cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-reject) {
+    order: unset;
+    grid-column: 1;
+    grid-row: 1;
+    margin-left: 0;
+    width: 100%;
+    min-height: var(--control-h-md);
+  }
+
+  .cc-approval-btn-allow,
+  .cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-allow) {
+    order: unset;
+    grid-column: 2;
+    grid-row: 1;
+    width: 100%;
+    min-height: var(--control-h-md);
+  }
+
+  .cc-approval-btn-trust,
+  .cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-trust) {
+    order: unset;
+    grid-column: 1 / -1;
+    width: 100%;
+    min-height: var(--control-h-md);
+  }
+
+  .cc-approval-btn-rewrite,
+  .cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-rewrite) {
+    order: unset;
+    grid-column: 1 / -1;
+    width: 100%;
+    min-height: var(--control-h-md);
+  }
+
+  .cc-approval-kbd-desktop {
+    display: none;
+  }
+
+  .cc-trust-overlay-body {
+    min-width: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-approval-card {
+    transition: none;
+  }
+}

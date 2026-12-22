@@ -93,6 +93,8 @@ function makeTask(overrides: Partial<TaskDetail> = {}): TaskDetail {
     branchName: 'main',
     baseBranch: 'main',
     worktreePath: MOCK_PROJECT.repoPath,
+    pendingApprovalCount: 0,
+    sessionTrustRules: [],
     createdAtMs: 1_700_000_000_000,
     updatedAtMs: 1_700_000_000_000,
     ...overrides,

@@ -5,18 +5,26 @@
 //! into `HarnessAdapter::run_turn`, scrubbing all outbound strings via `SecretRedactor`
 //! and broadcasting monotonic `EventEnvelope` batches to every connected client.
 
+use crate::approval_manager::{
+    ApprovalManager, ApprovalResolveOutcome, build_hibernated_wakeup_prompt,
+};
 use crate::asset_store::{MAX_ASSETS_PER_TURN, TaskAssetStore};
 use crate::file_index::{MAX_MENTIONS_PER_TURN, expand_context_mentions};
-use cc_adapters::{AdapterCancelToken, HarnessAdapter, MidTurnSteerSignal, TurnOutcome, TurnSpec};
+use cc_adapters::{
+    AdapterCancelToken, HarnessAdapter, MidTurnSteerSignal, TurnApprovalHandler, TurnOutcome,
+    TurnSpec,
+};
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore, NewHostEvent, StoredSessionRecord};
 use cc_protocol::{
-    AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, EffortLevel, ErrorCode,
-    EventEnvelope, ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot, TaskStatus,
+    AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, DomainEvent, EffortLevel,
+    ErrorCode, EventEnvelope, ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot,
+    TaskStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use uuid::Uuid;
 
@@ -53,6 +61,14 @@ pub enum StreamCommandOutcome {
         session_id: String,
         event_seq: u64,
     },
+    ApprovalResolved {
+        approval_id: String,
+        event_seq: u64,
+        woke_hibernated: bool,
+    },
+    SessionTrustRevoked {
+        event_seq: u64,
+    },
 }
 
 struct ActiveTurnHandle {
@@ -75,6 +91,7 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     default_triple: ExecutorTriple,
     store: Arc<S>,
     adapter: Arc<A>,
+    approvals: Arc<ApprovalManager<S>>,
     redactor: Arc<SecretRedactor>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -86,17 +103,24 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         store: Arc<S>,
         adapter: Arc<A>,
     ) -> Self {
+        let host_id = host_id.into();
         let default_triple = ExecutorTriple {
             harness: adapter.kind(),
             model_id: "gpt-5.4".to_owned(),
             effort: EffortLevel::High,
         };
         let (broadcast_tx, _) = broadcast::channel(1024);
+        let approvals = Arc::new(ApprovalManager::new(
+            host_id.clone(),
+            Arc::clone(&store),
+            broadcast_tx.clone(),
+        ));
         Self {
-            host_id: host_id.into(),
+            host_id,
             default_triple,
             store,
             adapter,
+            approvals,
             redactor: Arc::new(SecretRedactor::new()),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -106,6 +130,22 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
     pub fn with_default_triple(mut self, triple: ExecutorTriple) -> Self {
         self.default_triple = triple;
         self
+    }
+
+    pub fn with_approval_hibernation_timeout(mut self, timeout: Duration) -> Self {
+        self.approvals = Arc::new(
+            ApprovalManager::new(
+                self.host_id.clone(),
+                Arc::clone(&self.store),
+                self.broadcast_tx.clone(),
+            )
+            .with_hibernation_timeout(timeout),
+        );
+        self
+    }
+
+    pub fn approval_manager(&self) -> &Arc<ApprovalManager<S>> {
+        &self.approvals
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
@@ -169,6 +209,32 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 )
                 .await
             }
+            ClientCommand::ResolveApproval {
+                approval_id,
+                decision,
+                updated_input_json,
+                trust_prefix: _,
+            } => {
+                self.handle_resolve_approval(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    approval_id,
+                    decision,
+                    updated_input_json,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::RevokeSessionTrust { task_id, rule_id } => {
+                self.handle_revoke_session_trust(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    rule_id,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -205,19 +271,26 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let mut resolved_triple = self.default_triple.clone();
         let mut resolved_permission = PermissionLevel::Supervised;
         let mut project_id: Option<String> = None;
+        let mut project_safe_commands: Vec<String> = Vec::new();
+        let mut session_trust_rules = Vec::new();
 
         if let Some(ref task) = task_detail {
             project_id = Some(task.project_id.clone());
             resolved_triple = task.default_triple.clone();
             resolved_permission = task.permission_level;
+            session_trust_rules = task.session_trust_rules.clone();
+            let proj = self.store.get_project(&task.project_id).await.ok().flatten();
+            if let Some(ref p) = proj {
+                project_safe_commands = p.safe_commands.clone();
+            }
             if let Some(ref wt) = task.worktree_path
                 && !wt.trim().is_empty()
             {
                 resolved_worktree = expand_tilde_path(wt.trim());
-            } else if let Ok(Some(proj)) = self.store.get_project(&task.project_id).await
-                && !proj.repo_path.trim().is_empty()
+            } else if let Some(ref p) = proj
+                && !p.repo_path.trim().is_empty()
             {
-                resolved_worktree = expand_tilde_path(proj.repo_path.trim());
+                resolved_worktree = expand_tilde_path(p.repo_path.trim());
             }
         }
 
@@ -454,6 +527,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             expanded_context,
             image_attachments,
             external_thread_id,
+            project_safe_commands,
+            session_trust_rules,
+            approval_handler: Some(Arc::clone(&self.approvals) as Arc<dyn TurnApprovalHandler>),
         };
 
         let store = Arc::clone(&self.store);
@@ -497,7 +573,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             let mut final_context_pct = 0.0f32;
             let mut final_session_status = "idle";
 
-            let mut terminal_event = match adapter_task.await {
+            let terminal_event_opt: Option<DomainEvent> = match adapter_task.await {
                 Ok(Ok(TurnOutcome::Completed {
                     token_in,
                     token_out,
@@ -507,47 +583,56 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 })) => {
                     next_ext_thread = external_thread_id;
                     final_context_pct = context_usage_pct;
-                    DomainEvent::TurnCompleted {
+                    Some(DomainEvent::TurnCompleted {
                         turn_seq: next_turn_seq,
                         token_in,
                         token_out,
                         context_usage_pct,
                         duration_ms,
-                    }
+                    })
                 }
-                Ok(Ok(TurnOutcome::Interrupted { duration_ms })) => DomainEvent::TurnCompleted {
+                Ok(Ok(TurnOutcome::Interrupted { duration_ms })) => Some(DomainEvent::TurnCompleted {
                     turn_seq: next_turn_seq,
                     token_in: 0,
                     token_out: 0,
                     context_usage_pct: 0.0,
                     duration_ms,
-                },
+                }),
+                Ok(Ok(TurnOutcome::Hibernated {
+                    external_thread_id, ..
+                })) => {
+                    next_ext_thread = external_thread_id;
+                    final_session_status = "hibernated";
+                    // CLI subprocess has been cleanly reaped by `ProcessTreeGuard`; release active slot
+                    // without completing the turn so delayed approval wakeup can `--resume` seamlessly.
+                    None
+                }
                 Ok(Ok(TurnOutcome::Failed {
                     category,
                     error,
                     retryable,
                 })) => {
                     final_session_status = "failed";
-                    DomainEvent::TurnFailed {
+                    Some(DomainEvent::TurnFailed {
                         turn_seq: next_turn_seq,
                         category,
                         error,
                         retryable,
-                    }
+                    })
                 }
                 Ok(Err(adapter_err)) => {
                     final_session_status = "failed";
-                    DomainEvent::TurnFailed {
+                    Some(DomainEvent::TurnFailed {
                         turn_seq: next_turn_seq,
                         category: cc_protocol::TurnErrorCategory::ProcessCrashed,
                         error: adapter_err
                             .to_app_error(Some(host_id.clone()), Some(triple.harness)),
                         retryable: true,
-                    }
+                    })
                 }
                 Err(_) => {
                     final_session_status = "failed";
-                    DomainEvent::TurnFailed {
+                    Some(DomainEvent::TurnFailed {
                         turn_seq: next_turn_seq,
                         category: cc_protocol::TurnErrorCategory::ProcessCrashed,
                         error: AppError::from_code(
@@ -556,15 +641,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                             Some(triple.harness),
                         ),
                         retryable: true,
-                    }
+                    })
                 }
             };
 
-            // Unconditionally scrub all terminal outbound fields before WAL persistence & broadcast (`CS-10`)
-            redact_stream_event(&mut terminal_event, &redactor);
-
             // Persist returned `external_thread_id` & `context_usage_pct` BEFORE clearing active
-            // and broadcasting `TurnCompleted` so immediate follow-up turns inherit `--resume`.
+            // and broadcasting `TurnCompleted` so immediate follow-up turns or hibernated wakeups inherit `--resume`.
             let persisted_ext_thread = {
                 let mut guard = tasks.lock().await;
                 if let Some(state) = guard.get_mut(&task_id) {
@@ -602,19 +684,23 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 })
                 .await;
 
-            if let Ok(committed) = store
-                .append_system_events(vec![NewHostEvent {
-                    project_id,
-                    task_id: Some(task_id.clone()),
-                    session_id: Some(session_id.clone()),
-                    ts_ms: ts_cursor,
-                    causality_cmd_id: Some(cmd_id),
-                    event: terminal_event,
-                }])
-                .await
-            {
-                for env in committed {
-                    let _ = broadcast_tx.send(env);
+            if let Some(mut terminal_event) = terminal_event_opt {
+                // Unconditionally scrub all terminal outbound fields before WAL persistence & broadcast (`CS-10`)
+                redact_stream_event(&mut terminal_event, &redactor);
+                if let Ok(committed) = store
+                    .append_system_events(vec![NewHostEvent {
+                        project_id,
+                        task_id: Some(task_id.clone()),
+                        session_id: Some(session_id.clone()),
+                        ts_ms: ts_cursor,
+                        causality_cmd_id: Some(cmd_id),
+                        event: terminal_event,
+                    }])
+                    .await
+                {
+                    for env in committed {
+                        let _ = broadcast_tx.send(env);
+                    }
                 }
             }
         });
@@ -623,6 +709,123 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             turn_seq: next_turn_seq,
             event_seq: started_seq,
         })
+    }
+
+    async fn handle_resolve_approval(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        approval_id: String,
+        decision: ApprovalResolution,
+        updated_input_json: Option<String>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let res = self
+            .approvals
+            .resolve_approval(
+                cmd_id,
+                client_pubkey,
+                approval_id,
+                decision,
+                updated_input_json,
+                None,
+                now_ms,
+            )
+            .await?;
+
+        match res {
+            ApprovalResolveOutcome::DuplicateIgnored { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            ApprovalResolveOutcome::Resolved {
+                approval_id,
+                task_id,
+                decision,
+                event_seq,
+                woke_hibernated,
+                tool_name,
+                effective_input_json,
+            } => {
+                if woke_hibernated {
+                    // Wait briefly if the hibernated turn task is finishing releasing `entry.active`
+                    for _ in 0..40 {
+                        if !self.is_task_running(&task_id).await {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let wakeup_prompt =
+                        build_hibernated_wakeup_prompt(decision, &tool_name, &effective_input_json);
+                    let wakeup_cmd_id = Uuid::now_v7();
+                    if let Err(wakeup_err) = self
+                        .handle_send_turn(
+                            wakeup_cmd_id,
+                            client_pubkey,
+                            task_id.clone(),
+                            wakeup_prompt,
+                            Vec::new(),
+                            Vec::new(),
+                            None,
+                            now_ms + 1,
+                        )
+                        .await
+                    {
+                        let project_id = self
+                            .store
+                            .get_task(&task_id)
+                            .await
+                            .ok()
+                            .flatten()
+                            .map(|t| t.project_id);
+                        if let Ok(committed) = self
+                            .store
+                            .append_system_events(vec![NewHostEvent {
+                                project_id,
+                                task_id: Some(task_id),
+                                session_id: None,
+                                causality_cmd_id: Some(wakeup_cmd_id),
+                                ts_ms: now_ms + 2,
+                                event: DomainEvent::TurnFailed {
+                                    turn_seq: 0,
+                                    category: cc_protocol::TurnErrorCategory::ProcessCrashed,
+                                    error: wakeup_err.clone(),
+                                    retryable: true,
+                                },
+                            }])
+                            .await
+                        {
+                            for env in committed {
+                                let _ = self.broadcast_tx.send(env);
+                            }
+                        }
+                        return Err(wakeup_err);
+                    }
+                }
+                Ok(StreamCommandOutcome::ApprovalResolved {
+                    approval_id,
+                    event_seq,
+                    woke_hibernated,
+                })
+            }
+        }
+    }
+
+    async fn handle_revoke_session_trust(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        rule_id: Option<String>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        match self
+            .approvals
+            .revoke_session_trust(cmd_id, client_pubkey, task_id, rule_id, now_ms)
+            .await?
+        {
+            Ok(event_seq) => Ok(StreamCommandOutcome::SessionTrustRevoked { event_seq }),
+            Err(result_seq) => Ok(StreamCommandOutcome::DuplicateIgnored { result_seq }),
+        }
     }
 
     async fn handle_steer_turn(
@@ -809,12 +1012,33 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::ApprovalResolved { .. }
         | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::ApprovalResolved {
+            approval_id,
+            decided_by,
+            updated_input_json,
+            ..
+        } => {
+            redact_in_place(approval_id, redactor);
+            redact_in_place(decided_by, redactor);
+            if let Some(updated) = updated_input_json {
+                redact_in_place(updated, redactor);
+            }
+        }
+        DomainEvent::ApprovalHibernated { approval_id } => {
+            redact_in_place(approval_id, redactor);
+        }
+        DomainEvent::SessionTrustUpdated { rules } => {
+            for rule in rules {
+                redact_in_place(&mut rule.rule_id, redactor);
+                redact_in_place(&mut rule.kind, redactor);
+                redact_in_place(&mut rule.pattern, redactor);
+            }
+        }
         DomainEvent::FileEdited { rel_path, .. } => {
             redact_in_place(rel_path, redactor);
         }
@@ -899,6 +1123,11 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(wt) = &mut task.worktree_path {
                 redact_in_place(wt, redactor);
+            }
+            for rule in &mut task.session_trust_rules {
+                redact_in_place(&mut rule.rule_id, redactor);
+                redact_in_place(&mut rule.kind, redactor);
+                redact_in_place(&mut rule.pattern, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

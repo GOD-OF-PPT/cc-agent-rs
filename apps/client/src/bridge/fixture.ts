@@ -1,5 +1,8 @@
+import { hitsLayer0DangerGuard } from '../features/projects/projectValidation';
+import { validateApprovalInputJson } from '../features/approvals/approvalValidation';
 import type {
   AppError,
+  ApprovalResolution,
   ClientCommand,
   ContextMention,
   DomainEvent,
@@ -7,6 +10,7 @@ import type {
   ExecutorTriple,
   HostConnectionSnapshot,
   OfflineQueueItem,
+  SessionTrustRule,
 } from './generated';
 
 export type S06ScenarioId =
@@ -21,7 +25,10 @@ export type S06ScenarioId =
   | 'scenario-11-native-steer-and-auth-expired'
   | 'scenario-12-at-mentions-and-slash-scope'
   | 'scenario-12-image-chunk-upload-and-preview'
-  | 'scenario-12-ime-harmony-and-offline';
+  | 'scenario-12-ime-harmony-and-offline'
+  | 'scenario-13-approval-rewrite-and-trust'
+  | 'scenario-13-dual-device-race-and-sticky-banner'
+  | 'scenario-13-hibernated-and-offline-approval';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -60,6 +67,18 @@ export interface StreamFixtureController {
   triggerTurnFailed(prompt?: string): void;
   triggerOfflineSkippedReconnect(restoredDraft: string): void;
   emitRemoteDeviceTurnStarted(prompt: string): void;
+  simulateRemoteApprovalResolved(
+    approvalId: string,
+    decision?: ApprovalResolution,
+    decidedBy?: string,
+    updatedInputJson?: string | null,
+  ): void;
+  triggerOfflineApprovalAlreadyResolved(
+    approvalId: string,
+    decidedBy?: string,
+    restoredDraft?: string | null,
+  ): void;
+  setHostOffline(offline: boolean): void;
   getStats(): StreamFixtureStats;
   resetStream(): void;
 }
@@ -77,7 +96,11 @@ export interface StreamTheatreHostHooks {
     summaryLabel: string,
     payloadByteLen: number,
   ): { clientCmdId: string; item: OfflineQueueItem };
-  emitOfflineSkippedNotice(hostId: string, restoredDraft: string): void;
+  emitOfflineSkippedNotice(
+    hostId: string,
+    restoredDraft: string,
+    reason?: import('./generated').OfflineSkipReason,
+  ): void;
   clearBufferedEvents(hostId?: string): void;
   emitEvents(hostId: string, batch: EventEnvelope[]): void;
   nextCmdId(): string;
@@ -163,6 +186,24 @@ export class S06StreamScenarioEngine {
 
   /** Full archived history for `fetchEventsBefore` (indexed ascending by `eventSeq`). */
   private historyByTask = new Map<string, EventEnvelope[]>();
+
+  /** S-13 active approvals & per-task session trust rules tracked in fixture theatre. */
+  private approvalsById = new Map<
+    string,
+    {
+      approvalId: string;
+      hostId: string;
+      taskId: string;
+      toolName: string;
+      inputJson: string;
+      sessionTrustPrefix: string | null;
+      hibernated: boolean;
+      status: 'pending' | 'approved' | 'rejected';
+      decidedBy: string | null;
+    }
+  >();
+  private trustRulesByTask = new Map<string, SessionTrustRule[]>();
+  private trustRuleCounter = 1;
 
   constructor(hooks: StreamTheatreHostHooks) {
     this.hooks = hooks;
@@ -391,6 +432,193 @@ export class S06StreamScenarioEngine {
           kind: 'task_status_changed',
           status: 'queued',
           reason: '已在当前工作区开启新会话',
+        },
+        clientCmdId,
+      );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'resolve_approval') {
+      const snap = this.hooks.getSnapshot(hostId);
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      const appr = this.approvalsById.get(command.approval_id);
+      if (!appr) {
+        throw makeAppError(
+          'APPROVAL_ALREADY_RESOLVED',
+          '该操作已由其他设备完成裁决，已同步最新状态',
+          'sync_latest_events',
+          '同步最新状态',
+          this.hooks.defaultHostAlias,
+          'claude',
+        );
+      }
+
+      if (command.updated_input_json !== null && command.updated_input_json !== undefined) {
+        const check = validateApprovalInputJson(appr.toolName, command.updated_input_json);
+        if (!check.valid) {
+          throw makeAppError(
+            'INVALID_APPROVAL_INPUT_JSON',
+            '修改后的参数格式无效，请检查语法后重试',
+            'restore_approval_input',
+            '还原原参数',
+            this.hooks.defaultHostAlias,
+            'claude',
+          );
+        }
+        try {
+          const parsed = JSON.parse(command.updated_input_json) as Record<string, unknown>;
+          const cmd =
+            typeof parsed.command === 'string'
+              ? parsed.command
+              : typeof parsed.cmd === 'string'
+                ? parsed.cmd
+                : '';
+          if (cmd && hitsLayer0DangerGuard(cmd)) {
+            throw makeAppError(
+              'COMMAND_BLOCKED_BY_HOST_GUARD',
+              '修改后的命令命中系统安全护栏，不可执行',
+              'restore_approval_input',
+              '还原原参数',
+              this.hooks.defaultHostAlias,
+              'claude',
+            );
+          }
+        } catch (err) {
+          if (typeof err === 'object' && err !== null && 'code' in err) {
+            throw err;
+          }
+        }
+      }
+
+      if (isOffline) {
+        const label =
+          command.decision === 'reject'
+            ? `审批拒绝：${appr.toolName}`
+            : `审批放行：${appr.toolName}`;
+        const payloadText = command.updated_input_json ?? appr.inputJson;
+        const byteLen = Math.max(512, new TextEncoder().encode(payloadText).byteLength * 2 + 256);
+        const queued = this.hooks.enqueueOfflineCommand(hostId, appr.taskId, label, byteLen);
+        return { clientCmdId: queued.clientCmdId, queuedOffline: true };
+      }
+
+      if (appr.status !== 'pending') {
+        throw makeAppError(
+          'APPROVAL_ALREADY_RESOLVED',
+          '该操作已由其他设备完成裁决，已同步最新状态',
+          'sync_latest_events',
+          '同步最新状态',
+          this.hooks.defaultHostAlias,
+          'claude',
+        );
+      }
+
+      // Hibernated approval wakeup shows `> 150 ms` `正在唤醒已休眠会话并执行批准操作…` state
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, appr.hibernated ? 220 : 25);
+      });
+
+      const clientCmdId = this.hooks.nextCmdId();
+      appr.status = command.decision === 'reject' ? 'rejected' : 'approved';
+      appr.decidedBy = 'MacBook-Pro-M4 · 当前设备';
+
+      const batch: EventEnvelope[] = [
+        this.makeEnvelope(
+          hostId,
+          appr.taskId,
+          {
+            kind: 'approval_resolved',
+            approval_id: appr.approvalId,
+            decision: command.decision,
+            decided_by: appr.decidedBy,
+            updated_input_json: command.updated_input_json,
+          },
+          clientCmdId,
+        ),
+      ];
+
+      if (command.decision === 'allow_session' && appr.sessionTrustPrefix !== null) {
+        const existing = this.trustRulesByTask.get(appr.taskId) ?? [];
+        if (!existing.some((r) => r.pattern === appr.sessionTrustPrefix)) {
+          const nextRules: SessionTrustRule[] = [
+            ...existing,
+            {
+              ruleId: `trust-s13-${String(this.trustRuleCounter++).padStart(3, '0')}`,
+              kind: 'shell_prefix',
+              pattern: appr.sessionTrustPrefix,
+              createdAtMs: Date.now(),
+            },
+          ];
+          this.trustRulesByTask.set(appr.taskId, nextRules);
+          batch.push(
+            this.makeEnvelope(
+              hostId,
+              appr.taskId,
+              {
+                kind: 'session_trust_updated',
+                rules: nextRules,
+              },
+              clientCmdId,
+            ),
+          );
+        }
+      }
+
+      if (appr.hibernated && command.decision !== 'reject') {
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            appr.taskId,
+            {
+              kind: 'message_completed',
+              full_text: '已通过 `--resume` 无感唤醒休眠会话并继续完成 `pnpm test --filter client`。',
+              tps: 69.2,
+            },
+            clientCmdId,
+          ),
+        );
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            appr.taskId,
+            {
+              kind: 'turn_completed',
+              turn_seq: Math.max(1, this.turnSeq),
+              token_in: 410,
+              token_out: 132,
+              context_usage_pct: 14.1,
+              duration_ms: 920,
+            },
+            clientCmdId,
+          ),
+        );
+        this.activeTurnSeq = null;
+      }
+
+      this.hooks.emitEvents(hostId, batch);
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'revoke_session_trust') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 25);
+      });
+      const existing = this.trustRulesByTask.get(taskId) ?? [];
+      const nextRules =
+        command.rule_id === null
+          ? []
+          : existing.filter((rule) => rule.ruleId !== command.rule_id);
+      this.trustRulesByTask.set(taskId, nextRules);
+      const clientCmdId = this.hooks.nextCmdId();
+      this.emitSingle(
+        hostId,
+        taskId,
+        {
+          kind: 'session_trust_updated',
+          rules: nextRules,
         },
         clientCmdId,
       );
@@ -912,6 +1140,242 @@ export class S06StreamScenarioEngine {
           this.hooks.setDefaultHostOffline();
           return;
         }
+
+        if (scenarioId === 'scenario-13-approval-rewrite-and-trust') {
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = turnSeq;
+          const nextestInput = JSON.stringify({
+            command: 'cargo nextest run -p cc-db --force',
+            cwd: '.',
+          });
+          const pushInput = JSON.stringify({
+            command: 'git push origin main',
+            cwd: '.',
+          });
+          this.approvalsById.set('appr-s13-nextest', {
+            approvalId: 'appr-s13-nextest',
+            hostId,
+            taskId,
+            toolName: 'Bash',
+            inputJson: nextestInput,
+            sessionTrustPrefix: 'cargo nextest',
+            hibernated: false,
+            status: 'pending',
+            decidedBy: null,
+          });
+          this.approvalsById.set('appr-s13-git-push', {
+            approvalId: 'appr-s13-git-push',
+            hostId,
+            taskId,
+            toolName: 'Bash',
+            inputJson: pushInput,
+            sessionTrustPrefix: null,
+            hibernated: false,
+            status: 'pending',
+            decidedBy: null,
+          });
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '运行数据库集成测试并推送当前分支',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'approval_requested',
+              approval_id: 'appr-s13-nextest',
+              risk: 'medium',
+              tool_name: 'Bash',
+              input_json: nextestInput,
+              supports_updated_input: true,
+              session_trust_prefix: 'cargo nextest',
+              hibernated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'approval_requested',
+              approval_id: 'appr-s13-git-push',
+              risk: 'high',
+              tool_name: 'Bash',
+              input_json: pushInput,
+              supports_updated_input: true,
+              session_trust_prefix: null,
+              hibernated: false,
+            }),
+          ]);
+          return;
+        }
+
+        if (scenarioId === 'scenario-13-dual-device-race-and-sticky-banner') {
+          const filler: EventEnvelope[] = [];
+          const baseTs = Date.now() - 16 * 5_000;
+          for (let i = 1; i <= 14; i += 1) {
+            this.turnSeq += 1;
+            const seqNum = this.turnSeq;
+            filler.push(
+              this.makeEnvelope(
+                hostId,
+                taskId,
+                {
+                  kind: 'turn_started',
+                  turn_seq: seqNum,
+                  role: 'implementer',
+                  triple: CLAUDE_TRIPLE,
+                  prompt: `历史验证轮次 #${i}：检查多端抢批与上滚吸顶待审批提醒横幅定位`,
+                  mentions: [],
+                  asset_hashes: [],
+                  missing_mentions: [],
+                },
+                null,
+                baseTs + i * 5_000,
+              ),
+            );
+            filler.push(
+              this.makeEnvelope(
+                hostId,
+                taskId,
+                {
+                  kind: 'message_completed',
+                  full_text: `历史回复 #${i}：已完成当前模块静态检查与单元测试，待下方审批确认后执行后续回归命令。`,
+                  tps: 70.5,
+                },
+                null,
+                baseTs + i * 5_000 + 800,
+              ),
+            );
+            filler.push(
+              this.makeEnvelope(
+                hostId,
+                taskId,
+                {
+                  kind: 'turn_completed',
+                  turn_seq: seqNum,
+                  token_in: 180,
+                  token_out: 96,
+                  context_usage_pct: 12.1,
+                  duration_ms: 800,
+                },
+                null,
+                baseTs + i * 5_000 + 900,
+              ),
+            );
+          }
+          this.turnSeq += 1;
+          const activeSeq = this.turnSeq;
+          this.activeTurnSeq = activeSeq;
+          const raceInput = JSON.stringify({
+            command: 'cargo nextest run -p cc-engine --all-targets',
+            cwd: '.',
+          });
+          this.approvalsById.set('appr-s13-race', {
+            approvalId: 'appr-s13-race',
+            hostId,
+            taskId,
+            toolName: 'Bash',
+            inputJson: raceInput,
+            sessionTrustPrefix: 'cargo nextest',
+            hibernated: false,
+            status: 'pending',
+            decidedBy: null,
+          });
+          filler.push(
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: activeSeq,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '运行 cc-engine 审批流并发测试',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'approval_requested',
+              approval_id: 'appr-s13-race',
+              risk: 'medium',
+              tool_name: 'Bash',
+              input_json: raceInput,
+              supports_updated_input: true,
+              session_trust_prefix: 'cargo nextest',
+              hibernated: false,
+            }),
+          );
+          this.hooks.emitEvents(hostId, filler);
+          return;
+        }
+
+        if (scenarioId === 'scenario-13-hibernated-and-offline-approval') {
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = turnSeq;
+          const hibInput = JSON.stringify({
+            command: 'pnpm test --filter client',
+            cwd: '.',
+          });
+          const offlineInput = JSON.stringify({
+            command: 'cargo clippy --workspace --all-targets',
+            cwd: '.',
+          });
+          this.approvalsById.set('appr-s13-hibernated', {
+            approvalId: 'appr-s13-hibernated',
+            hostId,
+            taskId,
+            toolName: 'Bash',
+            inputJson: hibInput,
+            sessionTrustPrefix: 'pnpm test',
+            hibernated: true,
+            status: 'pending',
+            decidedBy: null,
+          });
+          this.approvalsById.set('appr-s13-offline', {
+            approvalId: 'appr-s13-offline',
+            hostId,
+            taskId,
+            toolName: 'Bash',
+            inputJson: offlineInput,
+            sessionTrustPrefix: 'cargo clippy',
+            hibernated: false,
+            status: 'pending',
+            decidedBy: null,
+          });
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '运行前端测试并等待休眠唤醒演练',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'approval_requested',
+              approval_id: 'appr-s13-hibernated',
+              risk: 'medium',
+              tool_name: 'Bash',
+              input_json: hibInput,
+              supports_updated_input: true,
+              session_trust_prefix: 'pnpm test',
+              hibernated: true,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'approval_requested',
+              approval_id: 'appr-s13-offline',
+              risk: 'medium',
+              tool_name: 'Bash',
+              input_json: offlineInput,
+              supports_updated_input: true,
+              session_trust_prefix: 'cargo clippy',
+              hibernated: false,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -1017,6 +1481,58 @@ export class S06StreamScenarioEngine {
         this.hooks.ensureDefaultHostOnline();
         this.gated = true;
         this.startTurnExecution(this.hooks.defaultHostId, this.hooks.defaultTaskId, prompt, null);
+      },
+
+      simulateRemoteApprovalResolved: (
+        approvalId: string,
+        decision: ApprovalResolution = 'allow_once',
+        decidedBy = 'Gordon 的 iPhone',
+        updatedInputJson: string | null = null,
+      ) => {
+        const appr = this.approvalsById.get(approvalId);
+        if (!appr || appr.status !== 'pending') return;
+        appr.status = decision === 'reject' ? 'rejected' : 'approved';
+        appr.decidedBy = decidedBy;
+        this.emitSingle(appr.hostId, appr.taskId, {
+          kind: 'approval_resolved',
+          approval_id: appr.approvalId,
+          decision,
+          decided_by: decidedBy,
+          updated_input_json: updatedInputJson,
+        });
+      },
+
+      triggerOfflineApprovalAlreadyResolved: (
+        approvalId: string,
+        decidedBy = 'Gordon 的 iPhone',
+        restoredDraft: string | null = null,
+      ) => {
+        this.hooks.ensureDefaultHostOnline();
+        const appr = this.approvalsById.get(approvalId);
+        if (appr && appr.status === 'pending') {
+          appr.status = 'approved';
+          appr.decidedBy = decidedBy;
+          this.emitSingle(appr.hostId, appr.taskId, {
+            kind: 'approval_resolved',
+            approval_id: appr.approvalId,
+            decision: 'allow_once',
+            decided_by: decidedBy,
+            updated_input_json: null,
+          });
+        }
+        this.hooks.emitOfflineSkippedNotice(
+          this.hooks.defaultHostId,
+          restoredDraft ?? '',
+          'approval_already_resolved',
+        );
+      },
+
+      setHostOffline: (offline: boolean) => {
+        if (offline) {
+          this.hooks.setDefaultHostOffline();
+        } else {
+          this.hooks.ensureDefaultHostOnline();
+        }
       },
 
       getStats: (): StreamFixtureStats => ({
@@ -1191,5 +1707,8 @@ export class S06StreamScenarioEngine {
     this.lastMentions = [];
     this.lastAssetHashes = [];
     this.historyByTask.clear();
+    this.approvalsById.clear();
+    this.trustRulesByTask.clear();
+    this.trustRuleCounter = 1;
   }
 }

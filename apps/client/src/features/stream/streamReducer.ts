@@ -1,8 +1,10 @@
 import type {
   AppError,
+  ApprovalResolution,
   ContextMention,
   EventEnvelope,
   HarnessKind,
+  RiskLevel,
   SteerMode,
   ToolCategory,
 } from '../../bridge/generated';
@@ -142,12 +144,33 @@ export interface ShellExecRowBlock {
   userToggled: boolean;
 }
 
+export interface ApprovalCardBlock {
+  kind: 'approval_card';
+  id: string;
+  approvalId: string;
+  eventSeq: number;
+  turnSeq: number | null;
+  risk: RiskLevel;
+  toolName: string;
+  inputJson: string;
+  supportsUpdatedInput: boolean;
+  sessionTrustPrefix: string | null;
+  hibernated: boolean;
+  status: 'pending' | 'approved' | 'rejected';
+  decision: ApprovalResolution | null;
+  decidedBy: string | null;
+  updatedInputJson: string | null;
+  offlineQueuedCmdId: string | null;
+  tsMs: number;
+}
+
 export type StreamBlock =
   | UserPromptBlock
   | ThinkingBlockItem
   | ReadOnlyToolGroupBlock
   | FileEditRowBlock
   | ShellExecRowBlock
+  | ApprovalCardBlock
   | SteerAnchorItem
   | AssistantMessageBlock
   | TurnErrorBlock;
@@ -571,6 +594,78 @@ function applySingleEnvelope(
     return;
   }
 
+  if (domain.kind === 'approval_requested') {
+    const existingIdx = blocks.findIndex(
+      (b) => b.kind === 'approval_card' && b.approvalId === domain.approval_id,
+    );
+    if (existingIdx >= 0) {
+      const prev = blocks[existingIdx] as ApprovalCardBlock;
+      blocks[existingIdx] = {
+        ...prev,
+        risk: domain.risk,
+        toolName: domain.tool_name,
+        inputJson: domain.input_json,
+        supportsUpdatedInput: domain.supports_updated_input,
+        sessionTrustPrefix: domain.session_trust_prefix,
+        hibernated: prev.hibernated || domain.hibernated,
+      };
+      return;
+    }
+    blocks.push({
+      kind: 'approval_card',
+      id: `approval-${domain.approval_id}`,
+      approvalId: domain.approval_id,
+      eventSeq: ev.eventSeq,
+      turnSeq: ctx.activeTurnSeq,
+      risk: domain.risk,
+      toolName: domain.tool_name,
+      inputJson: domain.input_json,
+      supportsUpdatedInput: domain.supports_updated_input,
+      sessionTrustPrefix: domain.session_trust_prefix,
+      hibernated: domain.hibernated,
+      status: 'pending',
+      decision: null,
+      decidedBy: null,
+      updatedInputJson: null,
+      offlineQueuedCmdId: null,
+      tsMs: ev.tsMs,
+    });
+    return;
+  }
+
+  if (domain.kind === 'approval_hibernated') {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'approval_card' && item.approvalId === domain.approval_id) {
+        blocks[i] = {
+          ...item,
+          hibernated: true,
+        };
+        return;
+      }
+    }
+    return;
+  }
+
+  if (domain.kind === 'approval_resolved') {
+    const nextStatus = domain.decision === 'reject' ? 'rejected' : 'approved';
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'approval_card' && item.approvalId === domain.approval_id) {
+        blocks[i] = {
+          ...item,
+          status: nextStatus,
+          decision: domain.decision,
+          decidedBy: domain.decided_by,
+          updatedInputJson: domain.updated_input_json ?? item.updatedInputJson,
+          offlineQueuedCmdId: null,
+        };
+        return;
+      }
+    }
+    return;
+  }
+
   if (domain.kind === 'turn_steered') {
     const optIdx = blocks.findIndex(
       (b) =>
@@ -918,6 +1013,46 @@ export function removeOfflineQueuedPrompt(
  * (handles external revoke from `OfflineMailboxOverlay`/`OfflineQueuedBanner`, `OfflineCommandSkipped`,
  * or host reconnect drain without leaving stale offline badges in the stream).
  */
+export function markApprovalOfflineQueued(
+  state: StreamTimelineState,
+  approvalId: string,
+  clientCmdId: string | null,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (block.kind !== 'approval_card' || block.approvalId !== approvalId) return block;
+    if (block.offlineQueuedCmdId === clientCmdId) return block;
+    changed = true;
+    return {
+      ...block,
+      offlineQueuedCmdId: clientCmdId,
+    };
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
+export function reconcileOfflineQueuedApprovals(
+  state: StreamTimelineState,
+  activeQueueCmdIds: ReadonlySet<string>,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (
+      block.kind === 'approval_card' &&
+      block.offlineQueuedCmdId !== null &&
+      !activeQueueCmdIds.has(block.offlineQueuedCmdId)
+    ) {
+      changed = true;
+      return {
+        ...block,
+        offlineQueuedCmdId: null,
+      };
+    }
+    return block;
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
 export function reconcileOfflineQueuedPrompts(
   state: StreamTimelineState,
   activeQueueCmdIds: ReadonlySet<string>,

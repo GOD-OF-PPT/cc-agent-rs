@@ -874,6 +874,8 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         branch_name: None,
         base_branch: None,
         worktree_path: None,
+        pending_approval_count: 0,
+        session_trust_rules: Vec::new(),
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -893,6 +895,22 @@ fn enrich_replica_tasks_from_events(
              LIMIT 1",
         )
         .map_err(map_rusqlite_error)?;
+    let mut pending_stmt = conn
+        .prepare_cached(
+            "SELECT COUNT(*)
+             FROM replica_approvals
+             WHERE host_id = ?1 AND task_id = ?2 AND status = 'pending'",
+        )
+        .map_err(map_rusqlite_error)?;
+    let mut trust_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'session_trust_updated'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -903,7 +921,26 @@ fn enrich_replica_tasks_from_events(
                     task.branch_name = created.branch_name;
                     task.base_branch = created.base_branch;
                     task.worktree_path = created.worktree_path;
+                    task.session_trust_rules = created.session_trust_rules;
                     task.created_at_ms = created.created_at_ms;
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        if let Ok(cnt) =
+            pending_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, i64>(0))
+        {
+            task.pending_approval_count = u32::try_from(cnt).unwrap_or(0);
+        }
+
+        match trust_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
+            Ok(blob) => {
+                if let Ok(DomainEvent::SessionTrustUpdated { rules }) =
+                    rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    task.session_trust_rules = rules;
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -1403,20 +1440,55 @@ fn apply_replica_projection(
                 ],
             )
             .map_err(map_rusqlite_error)?;
+            if !task_id.is_empty() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET status = 'awaiting_approval', updated_at_ms = ?3
+                     WHERE host_id = ?1 AND task_id = ?2 AND status NOT IN ('completed', 'cancelled')",
+                    params![host_id, task_id, env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
         }
         DomainEvent::ApprovalResolved {
             approval_id,
             decision,
+            updated_input_json,
             ..
         } => {
             tx.execute(
                 "UPDATE replica_approvals
-                 SET status = ?3
+                 SET status = ?3,
+                     input_json = COALESCE(?4, input_json)
                  WHERE host_id = ?1 AND approval_id = ?2",
-                params![host_id, approval_id, approval_status_str(*decision)],
+                params![
+                    host_id,
+                    approval_id,
+                    approval_status_str(*decision),
+                    updated_input_json
+                ],
             )
             .map_err(map_rusqlite_error)?;
+            if let Some(task_id) = env.task_id.as_deref() {
+                let remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM replica_approvals WHERE host_id = ?1 AND task_id = ?2 AND status = 'pending'",
+                        params![host_id, task_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if remaining == 0 {
+                    tx.execute(
+                        "UPDATE replica_tasks
+                         SET status = 'running', updated_at_ms = ?3
+                         WHERE host_id = ?1 AND task_id = ?2 AND status = 'awaiting_approval'",
+                        params![host_id, task_id, env.ts_ms],
+                    )
+                    .map_err(map_rusqlite_error)?;
+                }
+            }
         }
+        DomainEvent::ApprovalHibernated { .. } | DomainEvent::SessionTrustUpdated { .. } => {}
         DomainEvent::QuotaUpdated {
             harness,
             channel_id,

@@ -4,13 +4,15 @@
 //! through `cc_crypto::SecretRedactor` before entering `EventSink` (`CS-10`).
 
 use crate::harness::{
-    AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities,
-    QuotaSample, SteerReceiver, TurnOutcome, TurnSpec,
+    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, EventSink, HarnessAdapter,
+    HarnessCapabilities, PendingToolApprovalRequest, QuotaSample, SteerReceiver, TurnOutcome,
+    TurnSpec,
 };
+use crate::safe_cmd_ast::SafeCommandAstEvaluator;
 use cc_crypto::SecretRedactor;
 use cc_protocol::{
-    AppError, DomainEvent, ErrorCode, HarnessKind, QuotaHealth, RecoveryAction, SteerMode,
-    ToolCategory, TurnErrorCategory,
+    AppError, DomainEvent, ErrorCode, HarnessKind, PermissionLevel, QuotaHealth, RecoveryAction,
+    SteerMode, ToolCategory, TurnErrorCategory,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -47,6 +49,12 @@ pub enum MockScenarioId {
     ImageChunkUploadAndPreview,
     /// `S-12` #3: Chinese IME guard harmony & offline guarded image upload.
     ImeHarmonyAndOffline,
+    /// `S-13` #1: regular command approval with rewrite + session trust + high-risk `git push` without trust.
+    ApprovalRewriteAndTrust,
+    /// `S-13` #2: sticky approval banner + dual-device race while editing `updatedInput`.
+    DualDeviceRaceAndStickyBanner,
+    /// `S-13` #3: 30-min warm hibernation (`hibernated = 1`) wakeup + offline approval mailbox.
+    HibernatedAndOfflineApproval,
 }
 
 impl MockScenarioId {
@@ -65,6 +73,9 @@ impl MockScenarioId {
             Self::AtMentionsAndSlashScope => "scenario-12-at-mentions-and-slash-scope",
             Self::ImageChunkUploadAndPreview => "scenario-12-image-chunk-upload-and-preview",
             Self::ImeHarmonyAndOffline => "scenario-12-ime-harmony-and-offline",
+            Self::ApprovalRewriteAndTrust => "scenario-13-approval-rewrite-and-trust",
+            Self::DualDeviceRaceAndStickyBanner => "scenario-13-dual-device-race-and-sticky-banner",
+            Self::HibernatedAndOfflineApproval => "scenario-13-hibernated-and-offline-approval",
         }
     }
 }
@@ -281,6 +292,11 @@ impl ScriptedMockHarness {
                 if let Some(wt) = &mut task.worktree_path {
                     *wt = self.redact(wt);
                 }
+                for rule in &mut task.session_trust_rules {
+                    rule.rule_id = self.redact(&rule.rule_id);
+                    rule.kind = self.redact(&rule.kind);
+                    rule.pattern = self.redact(&rule.pattern);
+                }
             }
             DomainEvent::TaskStatusChanged { reason, .. } => {
                 if let Some(r) = reason {
@@ -338,11 +354,32 @@ impl ScriptedMockHarness {
             DomainEvent::FileEdited { rel_path, .. } => {
                 *rel_path = self.redact(rel_path);
             }
+            DomainEvent::ApprovalResolved {
+                approval_id,
+                decided_by,
+                updated_input_json,
+                ..
+            } => {
+                *approval_id = self.redact(approval_id);
+                *decided_by = self.redact(decided_by);
+                if let Some(updated) = updated_input_json {
+                    *updated = self.redact(updated);
+                }
+            }
+            DomainEvent::ApprovalHibernated { approval_id } => {
+                *approval_id = self.redact(approval_id);
+            }
+            DomainEvent::SessionTrustUpdated { rules } => {
+                for rule in rules {
+                    rule.rule_id = self.redact(&rule.rule_id);
+                    rule.kind = self.redact(&rule.kind);
+                    rule.pattern = self.redact(&rule.pattern);
+                }
+            }
             DomainEvent::TurnCompleted { .. }
             | DomainEvent::TurnRolledBack { .. }
             | DomainEvent::ThinkingCompleted { .. }
             | DomainEvent::ToolCallCompleted { .. }
-            | DomainEvent::ApprovalResolved { .. }
             | DomainEvent::QuotaUpdated { .. }
             | DomainEvent::ExecutorSwitched { .. }
             | DomainEvent::GoalIterated { .. }
@@ -789,6 +826,144 @@ impl HarnessAdapter for ScriptedMockHarness {
             });
         }
 
+        if matches!(
+            scenario,
+            MockScenarioId::ApprovalRewriteAndTrust
+                | MockScenarioId::DualDeviceRaceAndStickyBanner
+                | MockScenarioId::HibernatedAndOfflineApproval
+        ) {
+            let cmd = match scenario {
+                MockScenarioId::ApprovalRewriteAndTrust => "cargo nextest run -p cc-db --force",
+                MockScenarioId::DualDeviceRaceAndStickyBanner => "cargo nextest run -p cc-engine",
+                MockScenarioId::HibernatedAndOfflineApproval => "pnpm test --filter client",
+                _ => "cargo test",
+            };
+            let input_json = serde_json::json!({
+                "command": cmd,
+                "cwd": spec.worktree_path.to_string_lossy(),
+            })
+            .to_string();
+
+            if spec.permission_level == PermissionLevel::Supervised
+                && let Some(handler) = spec.approval_handler.as_ref()
+            {
+                let ast = SafeCommandAstEvaluator::evaluate_shell_command(
+                    cmd,
+                    &spec.worktree_path,
+                    &spec.worktree_path,
+                    &spec.project_safe_commands,
+                    &spec.session_trust_rules,
+                );
+                if !ast.auto_allow {
+                    let req = PendingToolApprovalRequest {
+                        task_id: spec.task_id.clone(),
+                        session_id: spec.session_id.clone(),
+                        risk: ast.risk,
+                        tool_name: "Bash".to_owned(),
+                        input_json: input_json.clone(),
+                        supports_updated_input: true,
+                        session_trust_prefix: ast.session_trust_prefix,
+                        external_thread_id: Some("claude-mock-thread-s13".to_owned()),
+                    };
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            return Ok(TurnOutcome::Interrupted { duration_ms: 120 });
+                        }
+                        res = handler.request_approval(req) => res,
+                    };
+                    match outcome {
+                        ApprovalWaitOutcome::Hibernated { approval_id } => {
+                            return Ok(TurnOutcome::Hibernated {
+                                approval_id,
+                                external_thread_id: Some("claude-mock-thread-s13".to_owned()),
+                                duration_ms: 150,
+                            });
+                        }
+                        ApprovalWaitOutcome::Rejected { reason } => {
+                            let _ = self
+                                .emit_redacted(
+                                    &sink,
+                                    DomainEvent::MessageCompleted {
+                                        full_text: format!("用户已拒绝执行该命令：{reason}"),
+                                        tps: 55.0,
+                                    },
+                                )
+                                .await;
+                            return Ok(TurnOutcome::Completed {
+                                token_in: 210,
+                                token_out: 48,
+                                context_usage_pct: 9.2,
+                                duration_ms: 240,
+                                external_thread_id: Some("claude-mock-thread-s13".to_owned()),
+                            });
+                        }
+                        ApprovalWaitOutcome::Approved {
+                            updated_input_json, ..
+                        } => {
+                            let effective = updated_input_json.unwrap_or(input_json);
+                            let _ = self
+                                .emit_redacted(
+                                    &sink,
+                                    DomainEvent::ToolCallStarted {
+                                        call_id: "call-s13-approved".to_owned(),
+                                        category: ToolCategory::ShellExec,
+                                        title: "Bash".to_owned(),
+                                        summary: effective.clone(),
+                                    },
+                                )
+                                .await;
+                            let _ = self
+                                .emit_redacted(
+                                    &sink,
+                                    DomainEvent::ToolCallCompleted {
+                                        call_id: "call-s13-approved".to_owned(),
+                                        ok: true,
+                                        duration_ms: 180,
+                                        exit_code: Some(0),
+                                        output_truncated: false,
+                                    },
+                                )
+                                .await;
+                            let _ = self
+                                .emit_redacted(
+                                    &sink,
+                                    DomainEvent::MessageCompleted {
+                                        full_text: format!("已按批准参数完成执行：{effective}"),
+                                        tps: 72.0,
+                                    },
+                                )
+                                .await;
+                            return Ok(TurnOutcome::Completed {
+                                token_in: 360,
+                                token_out: 112,
+                                context_usage_pct: 12.6,
+                                duration_ms: 420,
+                                external_thread_id: Some("claude-mock-thread-s13".to_owned()),
+                            });
+                        }
+                    }
+                }
+            }
+
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: format!("已由白名单或本会话信任自动放行命令：`{cmd}`。"),
+                        tps: 74.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 290,
+                token_out: 80,
+                context_usage_pct: 10.5,
+                duration_ms: 280,
+                external_thread_id: Some("claude-mock-thread-s13".to_owned()),
+            });
+        }
+
         let thinking_lines: &[&str] = &[
             "1. 校验 L0 36B 线缆帧与 ChaCha20-Poly1305 会话密钥…\n",
             "2. 确认 cc-db 单写 Actor 已分配单调 event_seq 游标…\n",
@@ -1012,6 +1187,9 @@ mod tests {
             expanded_context: None,
             image_attachments: vec![],
             external_thread_id: None,
+            project_safe_commands: vec![],
+            session_trust_rules: vec![],
+            approval_handler: None,
         }
     }
 

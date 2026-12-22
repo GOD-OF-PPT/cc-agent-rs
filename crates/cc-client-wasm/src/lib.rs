@@ -150,12 +150,33 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::ApprovalResolved { .. }
         | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::ApprovalResolved {
+            approval_id,
+            decided_by,
+            updated_input_json,
+            ..
+        } => {
+            redact_in_place(approval_id, redactor);
+            redact_in_place(decided_by, redactor);
+            if let Some(updated) = updated_input_json {
+                redact_in_place(updated, redactor);
+            }
+        }
+        DomainEvent::ApprovalHibernated { approval_id } => {
+            redact_in_place(approval_id, redactor);
+        }
+        DomainEvent::SessionTrustUpdated { rules } => {
+            for rule in rules {
+                redact_in_place(&mut rule.rule_id, redactor);
+                redact_in_place(&mut rule.kind, redactor);
+                redact_in_place(&mut rule.pattern, redactor);
+            }
+        }
         DomainEvent::FileEdited { rel_path, .. } => {
             redact_in_place(rel_path, redactor);
         }
@@ -237,6 +258,11 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(wt) = &mut task.worktree_path {
                 redact_in_place(wt, redactor);
+            }
+            for rule in &mut task.session_trust_rules {
+                redact_in_place(&mut rule.rule_id, redactor);
+                redact_in_place(&mut rule.kind, redactor);
+                redact_in_place(&mut rule.pattern, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

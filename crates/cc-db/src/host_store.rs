@@ -1,9 +1,10 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
-    AssetState, AuthorizedClientSummary, ClientForm, DisposalPolicy, DomainEvent,
-    EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport,
-    PermissionLevel, ProjectSummary, RoleSlot, SearchHit, TaskDetail, TaskStatus, WorkMode,
+    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, DisposalPolicy,
+    DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind,
+    HostDoctorReport, PermissionLevel, ProjectSummary, RiskLevel, RoleSlot, SearchHit,
+    SessionTrustRule, TaskDetail, TaskStatus, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -109,6 +110,19 @@ pub enum HostMutation {
         reason: Option<String>,
         updated_at_ms: i64,
     },
+    ResolvePendingApproval {
+        approval_id: String,
+        decision: ApprovalResolution,
+        updated_input_json: Option<String>,
+        trust_rule: Option<SessionTrustRule>,
+        decided_by_fallback: Option<String>,
+        resolved_at_ms: i64,
+    },
+    RevokeSessionTrustRule {
+        task_id: String,
+        rule_id: Option<String>,
+        updated_at_ms: i64,
+    },
 }
 
 /// System/streaming event appended by Host Engine without a client idempotency key.
@@ -135,6 +149,25 @@ pub struct StoredTaskAssetRecord {
     pub height: Option<u32>,
     pub state: AssetState,
     pub created_at_ms: i64,
+}
+
+/// Durable approval record stored in existing `approvals` table (`S-13`, zero schema migration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredApprovalRecord {
+    pub approval_id: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub risk_level: RiskLevel,
+    pub tool_name: String,
+    pub input_json: String,
+    pub supports_rewrite: bool,
+    pub session_trust_prefix: Option<String>,
+    pub hibernated: bool,
+    pub status: String,
+    pub updated_input_json: Option<String>,
+    pub decided_by_client: Option<String>,
+    pub created_at_ms: i64,
+    pub resolved_at_ms: Option<i64>,
 }
 
 /// Durable session anchor record stored in the existing `sessions` table (`S-11`, zero schema migration).
@@ -268,6 +301,28 @@ pub trait HostStore: Send + Sync + 'static {
         task_id: &str,
         blake3_hex: &str,
     ) -> impl Future<Output = Result<Option<StoredTaskAssetRecord>, DbError>> + Send;
+
+    fn create_pending_approval(
+        &self,
+        approval: StoredApprovalRecord,
+        project_id: Option<String>,
+    ) -> impl Future<Output = Result<EventEnvelope, DbError>> + Send;
+
+    fn hibernate_pending_approval(
+        &self,
+        approval_id: &str,
+        updated_at_ms: i64,
+    ) -> impl Future<Output = Result<Option<EventEnvelope>, DbError>> + Send;
+
+    fn get_approval(
+        &self,
+        approval_id: &str,
+    ) -> impl Future<Output = Result<Option<StoredApprovalRecord>, DbError>> + Send;
+
+    fn list_pending_approvals(
+        &self,
+        task_id: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<StoredApprovalRecord>, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -294,6 +349,16 @@ enum WriterCommand {
     UpsertTaskAsset {
         asset: Box<StoredTaskAssetRecord>,
         reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    CreatePendingApproval {
+        approval: Box<StoredApprovalRecord>,
+        project_id: Option<String>,
+        reply: oneshot::Sender<Result<EventEnvelope, DbError>>,
+    },
+    HibernatePendingApproval {
+        approval_id: String,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
     },
     IndexFtsBatch {
         max_rows: i64,
@@ -325,6 +390,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<bool, DbError>>,
         result: Result<bool, DbError>,
     },
+    CreatePendingApproval {
+        reply: oneshot::Sender<Result<EventEnvelope, DbError>>,
+        result: Result<EventEnvelope, DbError>,
+    },
+    HibernatePendingApproval {
+        reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
+        result: Result<Option<EventEnvelope>, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -343,6 +416,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::UpsertTaskAsset { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CreatePendingApproval { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::HibernatePendingApproval { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -379,6 +458,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::UpsertTaskAsset { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CreatePendingApproval { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::HibernatePendingApproval { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1050,7 +1143,7 @@ impl HostStore for SqliteHostStore {
             if let Some(pid) = project_filter {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
                          FROM tasks
                          WHERE project_id = ?1
                          ORDER BY created_at_ms DESC, task_id DESC",
@@ -1065,7 +1158,7 @@ impl HostStore for SqliteHostStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
                          FROM tasks
                          ORDER BY created_at_ms DESC, task_id DESC",
                     )
@@ -1090,7 +1183,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
                      FROM tasks
                      WHERE task_id = ?1",
                 )
@@ -1115,7 +1208,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
                      FROM tasks
                      WHERE project_id = ?1
                        AND work_mode = 'main_dir'
@@ -1229,6 +1322,136 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("get_task_asset join: {e}")))?
     }
+
+    async fn create_pending_approval(
+        &self,
+        approval: StoredApprovalRecord,
+        project_id: Option<String>,
+    ) -> Result<EventEnvelope, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CreatePendingApproval {
+            approval: Box::new(approval),
+            project_id,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn hibernate_pending_approval(
+        &self,
+        approval_id: &str,
+        updated_at_ms: i64,
+    ) -> Result<Option<EventEnvelope>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::HibernatePendingApproval {
+            approval_id: approval_id.to_owned(),
+            updated_at_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn get_approval(
+        &self,
+        approval_id: &str,
+    ) -> Result<Option<StoredApprovalRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let approval_id = approval_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT approval_id, task_id, session_id, risk_level, tool_name, input_json,
+                            supports_rewrite, session_trust_prefix, hibernated, status,
+                            updated_input_json, decided_by_client, created_at_ms, resolved_at_ms
+                     FROM approvals
+                     WHERE approval_id = ?1
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![approval_id], parse_approval_row) {
+                Ok(rec) => Ok(Some(rec)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_approval join: {e}")))?
+    }
+
+    async fn list_pending_approvals(
+        &self,
+        task_id: Option<&str>,
+    ) -> Result<Vec<StoredApprovalRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_filter = task_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut out = Vec::new();
+            if let Some(tid) = task_filter {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT approval_id, task_id, session_id, risk_level, tool_name, input_json,
+                                supports_rewrite, session_trust_prefix, hibernated, status,
+                                updated_input_json, decided_by_client, created_at_ms, resolved_at_ms
+                         FROM approvals
+                         WHERE status = 'pending' AND task_id = ?1
+                         ORDER BY created_at_ms ASC, approval_id ASC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let rows = stmt
+                    .query_map(params![tid], parse_approval_row)
+                    .map_err(map_rusqlite_error)?;
+                for row in rows {
+                    out.push(row.map_err(map_rusqlite_error)?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT approval_id, task_id, session_id, risk_level, tool_name, input_json,
+                                supports_rewrite, session_trust_prefix, hibernated, status,
+                                updated_input_json, decided_by_client, created_at_ms, resolved_at_ms
+                         FROM approvals
+                         WHERE status = 'pending'
+                         ORDER BY created_at_ms ASC, approval_id ASC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let rows = stmt
+                    .query_map([], parse_approval_row)
+                    .map_err(map_rusqlite_error)?;
+                for row in rows {
+                    out.push(row.map_err(map_rusqlite_error)?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_pending_approvals join: {e}")))?
+    }
+}
+
+fn parse_approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredApprovalRecord> {
+    let risk_s: String = row.get(3)?;
+    let supports_rewrite_i64: i64 = row.get(6)?;
+    let hibernated_i64: i64 = row.get(8)?;
+    Ok(StoredApprovalRecord {
+        approval_id: row.get(0)?,
+        task_id: row.get(1)?,
+        session_id: row.get(2)?,
+        risk_level: parse_risk_level(&risk_s),
+        tool_name: row.get(4)?,
+        input_json: row.get(5)?,
+        supports_rewrite: supports_rewrite_i64 != 0,
+        session_trust_prefix: row.get(7)?,
+        hibernated: hibernated_i64 != 0,
+        status: row.get(9)?,
+        updated_input_json: row.get(10)?,
+        decided_by_client: row.get(11)?,
+        created_at_ms: row.get(12)?,
+        resolved_at_ms: row.get(13)?,
+    })
 }
 
 fn parse_task_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTaskAssetRecord> {
@@ -1283,12 +1506,16 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
     let perm_s: String = row.get(9)?;
     let triple_json: String = row.get(10)?;
     let disposal_s: String = row.get(11)?;
+    let trust_rules_json: String = row.get(12)?;
+    let pending_count_i64: i64 = row.get(13)?;
     let default_triple: ExecutorTriple =
         serde_json::from_str(&triple_json).unwrap_or(ExecutorTriple {
             harness: HarnessKind::Claude,
             model_id: "claude-sonnet-4-6".to_owned(),
             effort: EffortLevel::High,
         });
+    let session_trust_rules: Vec<SessionTrustRule> =
+        serde_json::from_str(&trust_rules_json).unwrap_or_default();
     Ok(TaskDetail {
         host_id: host_id.to_owned(),
         task_id: row.get(0)?,
@@ -1303,8 +1530,10 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         permission_level: parse_permission_level(&perm_s),
         default_triple,
         disposal_policy: parse_disposal_policy(&disposal_s),
-        created_at_ms: row.get(12)?,
-        updated_at_ms: row.get(13)?,
+        pending_approval_count: u32::try_from(pending_count_i64).unwrap_or(0),
+        session_trust_rules,
+        created_at_ms: row.get(14)?,
+        updated_at_ms: row.get(15)?,
     })
 }
 
@@ -1558,6 +1787,29 @@ fn execute_live_write_batch(
                 let result = upsert_task_asset_tx(&mut tx, &asset);
                 pending_replies.push(PendingReply::UpsertTaskAsset { reply, result });
             }
+            WriterCommand::CreatePendingApproval {
+                approval,
+                project_id,
+                reply,
+            } => {
+                let result = create_pending_approval_tx(&mut tx, host_id, &approval, project_id);
+                if result.is_ok() {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CreatePendingApproval { reply, result });
+            }
+            WriterCommand::HibernatePendingApproval {
+                approval_id,
+                updated_at_ms,
+                reply,
+            } => {
+                let result =
+                    hibernate_pending_approval_tx(&mut tx, host_id, &approval_id, updated_at_ms);
+                if result.as_ref().is_ok_and(Option::is_some) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::HibernatePendingApproval { reply, result });
+            }
             _ => {}
         }
     }
@@ -1627,7 +1879,7 @@ fn apply_mutation_inner(
     conn: &Connection,
     host_id: &str,
     cmd_id: Uuid,
-    _client_pubkey: &str,
+    client_pubkey: &str,
     mutation: HostMutation,
 ) -> Result<EventEnvelope, DbError> {
     match mutation {
@@ -2067,6 +2319,180 @@ fn apply_mutation_inner(
                 event,
             )
         }
+        HostMutation::ResolvePendingApproval {
+            approval_id,
+            decision,
+            updated_input_json,
+            trust_rule,
+            decided_by_fallback,
+            resolved_at_ms,
+        } => {
+            let (task_id, session_id, existing_decided_by): (String, String, Option<String>) =
+                match conn.query_row(
+                    "SELECT task_id, session_id, decided_by_client FROM approvals WHERE approval_id = ?1",
+                    params![approval_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ) {
+                    Ok(row) => row,
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {
+                        return Err(DbError::ApprovalNotFound(approval_id));
+                    }
+                    Err(e) => return Err(map_rusqlite_error(e)),
+                };
+
+            let decided_by = conn
+                .query_row(
+                    "SELECT device_alias FROM authorized_clients WHERE client_pubkey_hex = ?1",
+                    params![client_pubkey],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .filter(|alias| !alias.trim().is_empty())
+                .or_else(|| {
+                    decided_by_fallback.filter(|alias| !alias.trim().is_empty())
+                })
+                .unwrap_or_else(|| client_pubkey.to_owned());
+
+            let next_status = approval_resolution_status_str(decision);
+            let changed = conn
+                .execute(
+                    "UPDATE approvals
+                     SET status = ?2,
+                         updated_input_json = COALESCE(?3, updated_input_json),
+                         decided_by_client = ?4,
+                         resolved_at_ms = ?5
+                     WHERE approval_id = ?1 AND status = 'pending'",
+                    params![
+                        approval_id,
+                        next_status,
+                        updated_input_json,
+                        decided_by,
+                        resolved_at_ms
+                    ],
+                )
+                .map_err(map_rusqlite_error)?;
+
+            if changed == 0 {
+                return Err(DbError::ApprovalAlreadyResolved {
+                    approval_id,
+                    decided_by: existing_decided_by,
+                });
+            }
+
+            let (project_id, trust_rules_raw, task_status_raw): (String, String, String) = conn
+                .query_row(
+                    "SELECT project_id, session_trust_rules_json, status FROM tasks WHERE task_id = ?1",
+                    params![task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(map_rusqlite_error)?;
+
+            let remaining_pending: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM approvals WHERE task_id = ?1 AND status = 'pending'",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_rusqlite_error)?;
+
+            if remaining_pending == 0 && task_status_raw == "awaiting_approval" {
+                conn.execute(
+                    "UPDATE tasks SET status = 'running', updated_at_ms = ?2 WHERE task_id = ?1",
+                    params![task_id, resolved_at_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+
+            let resolved_event = DomainEvent::ApprovalResolved {
+                approval_id,
+                decision,
+                decided_by,
+                updated_input_json,
+            };
+            let resolved_env = insert_event_row(
+                conn,
+                host_id,
+                Some(project_id.clone()),
+                Some(task_id.clone()),
+                Some(session_id.clone()),
+                resolved_at_ms,
+                Some(cmd_id),
+                resolved_event,
+            )?;
+
+            if decision == ApprovalResolution::AllowSession
+                && let Some(rule) = trust_rule
+            {
+                let mut rules: Vec<SessionTrustRule> =
+                    serde_json::from_str(&trust_rules_raw).unwrap_or_default();
+                let already_exists = rules
+                    .iter()
+                    .any(|r| r.kind == rule.kind && r.pattern == rule.pattern);
+                if !already_exists {
+                    rules.push(rule);
+                    let encoded = serde_json::to_string(&rules)
+                        .map_err(|e| DbError::WriteFailed(format!("encode trust rules: {e}")))?;
+                    conn.execute(
+                        "UPDATE tasks SET session_trust_rules_json = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+                        params![task_id, encoded, resolved_at_ms],
+                    )
+                    .map_err(map_rusqlite_error)?;
+                    insert_event_row(
+                        conn,
+                        host_id,
+                        Some(project_id),
+                        Some(task_id),
+                        Some(session_id),
+                        resolved_at_ms,
+                        Some(cmd_id),
+                        DomainEvent::SessionTrustUpdated { rules },
+                    )?;
+                }
+            }
+
+            Ok(resolved_env)
+        }
+        HostMutation::RevokeSessionTrustRule {
+            task_id,
+            rule_id,
+            updated_at_ms,
+        } => {
+            let (project_id, trust_rules_raw): (String, String) = match conn.query_row(
+                "SELECT project_id, session_trust_rules_json FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(row) => row,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(DbError::TaskNotFound(task_id));
+                }
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+            let mut rules: Vec<SessionTrustRule> =
+                serde_json::from_str(&trust_rules_raw).unwrap_or_default();
+            match rule_id {
+                Some(rid) => rules.retain(|r| r.rule_id != rid),
+                None => rules.clear(),
+            }
+            let encoded = serde_json::to_string(&rules)
+                .map_err(|e| DbError::WriteFailed(format!("encode trust rules: {e}")))?;
+            conn.execute(
+                "UPDATE tasks SET session_trust_rules_json = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+                params![task_id, encoded, updated_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+
+            insert_event_row(
+                conn,
+                host_id,
+                Some(project_id),
+                Some(task_id),
+                None,
+                updated_at_ms,
+                Some(cmd_id),
+                DomainEvent::SessionTrustUpdated { rules },
+            )
+        }
     }
 }
 
@@ -2277,6 +2703,148 @@ fn upsert_task_asset_tx(
     .map_err(map_rusqlite_error)?;
     sp.commit().map_err(map_rusqlite_error)?;
     Ok(true)
+}
+
+fn create_pending_approval_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    approval: &StoredApprovalRecord,
+    project_id_hint: Option<String>,
+) -> Result<EventEnvelope, DbError> {
+    let (project_id, perm_raw, triple_json): (String, String, String) = match tx.query_row(
+        "SELECT project_id, permission_level, default_triple_json FROM tasks WHERE task_id = ?1",
+        params![approval.task_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ) {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Err(DbError::TaskNotFound(approval.task_id.clone()));
+        }
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    let effective_project_id = project_id_hint.unwrap_or(project_id);
+    let triple: ExecutorTriple =
+        serde_json::from_str(&triple_json).unwrap_or(ExecutorTriple {
+            harness: HarnessKind::Claude,
+            model_id: "claude-sonnet-4-6".to_owned(),
+            effort: EffortLevel::High,
+        });
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    // Ensure parent session row exists to satisfy `approvals.session_id REFERENCES sessions(session_id)`.
+    sp.execute(
+        "INSERT OR IGNORE INTO sessions(
+            session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+            channel_id, permission_level, external_thread_id, context_usage_pct, status, updated_at_ms
+         ) VALUES (?1, ?2, 'implementer', 'primary', ?3, ?4, ?5, 'default', ?6, NULL, 0.0, 'active', ?7)",
+        params![
+            approval.session_id,
+            approval.task_id,
+            harness_kind_str(triple.harness),
+            triple.model_id,
+            effort_level_str(triple.effort),
+            perm_raw,
+            approval.created_at_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    sp.execute(
+        "INSERT INTO approvals(
+            approval_id, task_id, session_id, risk_level, tool_name, input_json,
+            supports_rewrite, session_trust_prefix, hibernated, status,
+            updated_input_json, decided_by_client, created_at_ms, resolved_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', NULL, NULL, ?10, NULL)",
+        params![
+            approval.approval_id,
+            approval.task_id,
+            approval.session_id,
+            risk_level_str(approval.risk_level),
+            approval.tool_name,
+            approval.input_json,
+            i64::from(approval.supports_rewrite),
+            approval.session_trust_prefix,
+            i64::from(approval.hibernated),
+            approval.created_at_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    sp.execute(
+        "UPDATE tasks
+         SET status = 'awaiting_approval', updated_at_ms = ?2
+         WHERE task_id = ?1 AND status NOT IN ('completed', 'cancelled')",
+        params![approval.task_id, approval.created_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let env = insert_event_row(
+        &sp,
+        host_id,
+        Some(effective_project_id),
+        Some(approval.task_id.clone()),
+        Some(approval.session_id.clone()),
+        approval.created_at_ms,
+        None,
+        DomainEvent::ApprovalRequested {
+            approval_id: approval.approval_id.clone(),
+            risk: approval.risk_level,
+            tool_name: approval.tool_name.clone(),
+            input_json: approval.input_json.clone(),
+            supports_updated_input: approval.supports_rewrite,
+            session_trust_prefix: approval.session_trust_prefix.clone(),
+            hibernated: approval.hibernated,
+        },
+    )?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(env)
+}
+
+fn hibernate_pending_approval_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    approval_id: &str,
+    updated_at_ms: i64,
+) -> Result<Option<EventEnvelope>, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let changed = sp
+        .execute(
+            "UPDATE approvals
+             SET hibernated = 1
+             WHERE approval_id = ?1 AND status = 'pending' AND hibernated = 0",
+            params![approval_id],
+        )
+        .map_err(map_rusqlite_error)?;
+    if changed == 0 {
+        sp.commit().map_err(map_rusqlite_error)?;
+        return Ok(None);
+    }
+
+    let (task_id, session_id, project_id): (String, String, Option<String>) = sp
+        .query_row(
+            "SELECT a.task_id, a.session_id, t.project_id
+             FROM approvals a
+             LEFT JOIN tasks t ON t.task_id = a.task_id
+             WHERE a.approval_id = ?1",
+            params![approval_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .map_err(map_rusqlite_error)?;
+
+    let env = insert_event_row(
+        &sp,
+        host_id,
+        project_id,
+        Some(task_id),
+        Some(session_id),
+        updated_at_ms,
+        None,
+        DomainEvent::ApprovalHibernated {
+            approval_id: approval_id.to_owned(),
+        },
+    )?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(Some(env))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2503,6 +3071,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
         WriterCommand::UpsertTaskAsset { reply, .. } => {
             let _ = reply.send(Err(err));
         }
+        WriterCommand::CreatePendingApproval { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::HibernatePendingApproval { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
         WriterCommand::IndexFtsBatch {
             reply: Some(reply), ..
         }
@@ -2691,5 +3265,30 @@ pub(crate) fn parse_asset_state(s: &str) -> AssetState {
         "adopted" => AssetState::Adopted,
         "rejected" => AssetState::Rejected,
         _ => AssetState::Ready,
+    }
+}
+
+pub(crate) fn risk_level_str(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Low => "low",
+        RiskLevel::Medium => "medium",
+        RiskLevel::High => "high",
+        RiskLevel::Critical => "critical",
+    }
+}
+
+pub(crate) fn parse_risk_level(s: &str) -> RiskLevel {
+    match s {
+        "low" => RiskLevel::Low,
+        "high" => RiskLevel::High,
+        "critical" => RiskLevel::Critical,
+        _ => RiskLevel::Medium,
+    }
+}
+
+pub(crate) fn approval_resolution_status_str(res: ApprovalResolution) -> &'static str {
+    match res {
+        ApprovalResolution::AllowOnce | ApprovalResolution::AllowSession => "approved",
+        ApprovalResolution::Reject => "rejected",
     }
 }

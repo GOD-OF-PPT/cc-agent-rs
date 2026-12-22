@@ -515,6 +515,7 @@ async fn test_03_multi_host_replica_isolation_projections_and_host_removal() {
                     approval_id: "appr-1".into(),
                     decision: ApprovalResolution::AllowOnce,
                     decided_by: "dev-iphone".into(),
+                    updated_input_json: None,
                 },
             },
             EventEnvelope {

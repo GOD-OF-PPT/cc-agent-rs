@@ -22,7 +22,11 @@ export {
   type DirtyConfirmCopy,
 } from './primitives/ResponsiveOverlay';
 export { SplitPane, type SplitPaneProps } from './primitives/SplitPane';
-export { VirtualList, type VirtualListProps } from './primitives/VirtualList';
+export {
+  VirtualList,
+  type VirtualListProps,
+  type VirtualListViewportRange,
+} from './primitives/VirtualList';
 export {
   ComposerInput,
   type ComposerInputProps,

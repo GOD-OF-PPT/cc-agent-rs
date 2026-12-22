@@ -5,10 +5,11 @@
 
 use cc_protocol::{
     AppError, ContextMention, DomainEvent, ErrorCode, ExecutorTriple, HarnessKind, PermissionLevel,
-    QuotaHealth, RoleSlot, SteerMode, TurnErrorCategory,
+    QuotaHealth, RiskLevel, RoleSlot, SessionTrustRule, SteerMode, TurnErrorCategory,
 };
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Notify, mpsc};
@@ -63,8 +64,45 @@ pub struct TurnImageAttachment {
     pub bytes: Vec<u8>,
 }
 
-/// Immutable specification for executing one normalized turn inside a Harness adapter.
+/// Request submitted by a `HarnessAdapter` to pause and await human approval (`FD-3` / `S-13`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingToolApprovalRequest {
+    pub task_id: String,
+    pub session_id: String,
+    pub risk: RiskLevel,
+    pub tool_name: String,
+    pub input_json: String,
+    pub supports_updated_input: bool,
+    pub session_trust_prefix: Option<String>,
+    /// Current CLI external thread anchor (`--resume` / `session/load`) persisted before warm hibernation.
+    pub external_thread_id: Option<String>,
+}
+
+/// Resolution outcome returned to `HarnessAdapter` while awaiting a pending approval (`S-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalWaitOutcome {
+    Approved {
+        updated_input_json: Option<String>,
+        added_trust_rule: Option<SessionTrustRule>,
+    },
+    Rejected {
+        reason: String,
+    },
+    Hibernated {
+        approval_id: String,
+    },
+}
+
+/// Object-safe async approval callback injected into `TurnSpec` by `cc-engine` (`S-13`).
+pub trait TurnApprovalHandler: Send + Sync + 'static {
+    fn request_approval<'a>(
+        &'a self,
+        req: PendingToolApprovalRequest,
+    ) -> Pin<Box<dyn Future<Output = ApprovalWaitOutcome> + Send + 'a>>;
+}
+
+/// Immutable specification for executing one normalized turn inside a Harness adapter.
+#[derive(Clone)]
 pub struct TurnSpec {
     pub host_id: String,
     pub task_id: String,
@@ -83,6 +121,29 @@ pub struct TurnSpec {
     pub image_attachments: Vec<TurnImageAttachment>,
     /// Optional external CLI thread anchor (`--resume <external_thread_id>` for Claude/Codex, `S-11`).
     pub external_thread_id: Option<String>,
+    /// Project `safe_commands` whitelist rules evaluated by Layer-1 `SafeCommandAstEvaluator` (`FD-3` §3.1).
+    pub project_safe_commands: Vec<String>,
+    /// Task-scoped temporary session trust rules (`FD-3` §3.2).
+    pub session_trust_rules: Vec<SessionTrustRule>,
+    /// Optional Host-Engine approval coordinator for `PermissionLevel::Supervised` (`S-13`).
+    pub approval_handler: Option<Arc<dyn TurnApprovalHandler>>,
+}
+
+impl std::fmt::Debug for TurnSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TurnSpec")
+            .field("host_id", &self.host_id)
+            .field("task_id", &self.task_id)
+            .field("session_id", &self.session_id)
+            .field("turn_seq", &self.turn_seq)
+            .field("role", &self.role)
+            .field("triple", &self.triple)
+            .field("permission_level", &self.permission_level)
+            .field("worktree_path", &self.worktree_path)
+            .field("external_thread_id", &self.external_thread_id)
+            .field("has_approval_handler", &self.approval_handler.is_some())
+            .finish()
+    }
 }
 
 /// Probed capability metadata for a local CLI harness (`S-07` / `S-11`..`S-19`).
@@ -116,6 +177,13 @@ pub enum TurnOutcome {
         external_thread_id: Option<String>,
     },
     Interrupted {
+        duration_ms: u64,
+    },
+    /// Turn entered 30-minute warm hibernation (`FD-3` §3.3): CLI subprocess was cleanly reaped
+    /// via `ProcessTreeGuard` and the pending approval awaits delayed `--resume` wakeup.
+    Hibernated {
+        approval_id: String,
+        external_thread_id: Option<String>,
         duration_ms: u64,
     },
     Failed {

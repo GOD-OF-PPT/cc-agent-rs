@@ -71,6 +71,8 @@ function makeTask(taskId: string, harness: 'claude' | 'codex' = 'claude'): TaskD
     branchName: `cc/${taskId}`,
     baseBranch: 'main',
     worktreePath: '/tmp/wt',
+    pendingApprovalCount: 0,
+    sessionTrustRules: [],
     createdAtMs: 1_760_000_000_000,
     updatedAtMs: 1_760_000_000_000,
   };

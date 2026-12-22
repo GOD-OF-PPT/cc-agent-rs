@@ -467,6 +467,8 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         branch_name: Some("cc/s12".to_owned()),
                         base_branch: Some("main".to_owned()),
                         worktree_path: Some(worktree.display().to_string()),
+                        pending_approval_count: 0,
+                        session_trust_rules: Vec::new(),
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },

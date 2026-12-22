@@ -5,10 +5,13 @@ export interface TextFieldProps {
   value: string;
   onChange: (nextValue: string) => void;
   onSubmit?: () => void;
+  onKeyDown?: (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
   placeholder?: string;
   helperText?: string;
   error?: string | null;
   monospace?: boolean;
+  multiline?: boolean;
+  rows?: number;
   autoFocusDesktop?: boolean;
   disabled?: boolean;
   readOnly?: boolean;
@@ -17,6 +20,7 @@ export interface TextFieldProps {
   inputMode?: 'text' | 'url' | 'numeric';
   spellCheck?: boolean;
   inputRef?: RefObject<HTMLInputElement | null>;
+  textareaRef?: RefObject<HTMLTextAreaElement | null>;
   'data-testid'?: string;
 }
 
@@ -27,10 +31,13 @@ export function TextField({
   value,
   onChange,
   onSubmit,
+  onKeyDown,
   placeholder,
   helperText,
   error,
   monospace = false,
+  multiline = false,
+  rows = 5,
   autoFocusDesktop = false,
   disabled = false,
   readOnly = false,
@@ -39,15 +46,18 @@ export function TextField({
   inputMode = 'text',
   spellCheck = false,
   inputRef,
+  textareaRef,
   'data-testid': testId,
 }: TextFieldProps) {
   const inputId = useId();
   const helperId = useId();
   const errorId = useId();
-  const internalRef = useRef<HTMLInputElement | null>(null);
+  const internalInputRef = useRef<HTMLInputElement | null>(null);
+  const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composingRef = useRef(false);
 
-  const resolvedRef = inputRef ?? internalRef;
+  const resolvedInputRef = inputRef ?? internalInputRef;
+  const resolvedTextareaRef = textareaRef ?? internalTextareaRef;
 
   // Desktop-only autofocus (CS-06 / S-04 §3: strictly suppressed on iOS / coarse pointer)
   useEffect(() => {
@@ -57,17 +67,24 @@ export function TextField({
       typeof window.matchMedia === 'function' && window.matchMedia(MOBILE_MEDIA_QUERY).matches;
     if (isMobile) return;
     const rafId = window.requestAnimationFrame(() => {
-      resolvedRef.current?.focus();
+      if (multiline) {
+        resolvedTextareaRef.current?.focus();
+      } else {
+        resolvedInputRef.current?.focus();
+      }
     });
     return () => window.cancelAnimationFrame(rafId);
-  }, [autoFocusDesktop, disabled, readOnly, resolvedRef]);
+  }, [autoFocusDesktop, disabled, readOnly, multiline, resolvedInputRef, resolvedTextareaRef]);
 
-  const handleChange = (event: ChangeEvent<HTMLInputElement>) => {
+  const handleChange = (event: ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     onChange(event.target.value);
   };
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    onKeyDown?.(event);
+    if (event.defaultPrevented) return;
     if (!onSubmit || event.key !== 'Enter') return;
+    if (multiline && !event.metaKey && !event.ctrlKey) return;
     // Dual Chinese IME guard (CS-05): ignore Enter during composition
     const native = event.nativeEvent as globalThis.KeyboardEvent & { keyCode?: number };
     if (composingRef.current || native.isComposing || native.keyCode === 229) {
@@ -83,6 +100,7 @@ export function TextField({
   const inputClasses = [
     'cc-textfield-input',
     monospace ? 'cc-textfield-input--mono' : '',
+    multiline ? 'cc-textfield-input--multiline' : '',
     error ? 'cc-textfield-input--invalid' : '',
   ]
     .filter(Boolean)
@@ -93,32 +111,60 @@ export function TextField({
       <label className="cc-textfield-label" htmlFor={inputId}>
         {label}
       </label>
-      <input
-        ref={resolvedRef}
-        id={inputId}
-        type="text"
-        className={inputClasses}
-        value={value}
-        placeholder={placeholder}
-        disabled={disabled}
-        readOnly={readOnly}
-        maxLength={maxLength}
-        autoComplete={autoComplete}
-        inputMode={inputMode}
-        spellCheck={spellCheck}
-        translate={monospace ? 'no' : undefined}
-        aria-invalid={error ? true : undefined}
-        aria-describedby={describedBy}
-        data-testid={testId}
-        onChange={handleChange}
-        onCompositionStart={() => {
-          composingRef.current = true;
-        }}
-        onCompositionEnd={() => {
-          composingRef.current = false;
-        }}
-        onKeyDown={handleKeyDown}
-      />
+      {multiline ? (
+        <textarea
+          ref={resolvedTextareaRef}
+          id={inputId}
+          rows={rows}
+          className={inputClasses}
+          value={value}
+          placeholder={placeholder}
+          disabled={disabled}
+          readOnly={readOnly}
+          maxLength={maxLength}
+          autoComplete={autoComplete}
+          spellCheck={spellCheck}
+          translate={monospace ? 'no' : undefined}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={describedBy}
+          data-testid={testId}
+          onChange={handleChange}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
+          onKeyDown={handleKeyDown}
+        />
+      ) : (
+        <input
+          ref={resolvedInputRef}
+          id={inputId}
+          type="text"
+          className={inputClasses}
+          value={value}
+          placeholder={placeholder}
+          disabled={disabled}
+          readOnly={readOnly}
+          maxLength={maxLength}
+          autoComplete={autoComplete}
+          inputMode={inputMode}
+          spellCheck={spellCheck}
+          translate={monospace ? 'no' : undefined}
+          aria-invalid={error ? true : undefined}
+          aria-describedby={describedBy}
+          data-testid={testId}
+          onChange={handleChange}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            composingRef.current = false;
+          }}
+          onKeyDown={handleKeyDown}
+        />
+      )}
       {error ? (
         <span id={errorId} className="cc-textfield-error" role="alert">
           {error}
