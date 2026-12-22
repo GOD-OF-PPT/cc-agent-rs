@@ -1,0 +1,9 @@
+# CC-AGENT-RS Workspace Cargo Configuration
+# Multi-worktree caching: export RUSTC_WRAPPER=sccache in shells/CI where sccache is installed.
+
+[env]
+TS_RS_EXPORT_DIR = { value = "apps/client/src/bridge/generated", relative = true }
+TS_RS_LARGE_INT = "number"
+
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"

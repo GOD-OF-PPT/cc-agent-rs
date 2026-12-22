@@ -1,0 +1,289 @@
+/* ==========================================================================
+   CC-AGENT-RS Design System Tokens v1.1 (Promoted from design/tokens.css)
+   Three-Tier Architecture: Primitive -> Semantic -> Component
+   Source of truth: docs/ui-design-spec.md (D2-11) & S-01
+   ========================================================================== */
+
+:root {
+  /* ---------------- Layer 1: Primitive Tokens ---------------- */
+  --p-slate-950: #090a0c;
+  --p-slate-925: #0d0f12;
+  --p-slate-900: #0f1115;
+  --p-slate-850: #161920;
+  --p-slate-800: #1d212b;
+  --p-slate-700: #2b303c;
+  --p-slate-600: #454b57;
+  --p-slate-500: #68707e;
+  --p-slate-400: #9ba1ae;
+  --p-slate-100: #eceef2;
+
+  --p-paper-50: #ffffff;
+  --p-paper-100: #f7f8fa;
+  --p-paper-150: #f0f2f5;
+  --p-paper-200: #e5e8ee;
+  --p-ink-900: #111318;
+  --p-ink-700: #4b5262;
+  --p-ink-500: #7a8292;
+  --p-ink-300: #b0b7c3;
+
+  --p-indigo-500: #5e6ad2;
+  --p-indigo-600: #4f5bd5;
+  --p-indigo-700: #434ec0;
+  --p-green-500: #22a06b;
+  --p-green-700: #15803d;
+  --p-amber-500: #e09112;
+  --p-amber-700: #b45309;
+  --p-red-500: #e5484d;
+  --p-red-600: #dc2626;
+  --p-red-700: #b91c1c;
+  --p-blue-500: #3b82f6;
+  --p-blue-600: #2563eb;
+
+  /* Typography Stacks (Offline Native High-DPI) */
+  --font-sans: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text',
+    'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', sans-serif;
+  --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Mono', Menlo, Monaco, Consolas,
+    'PingFang SC', monospace;
+
+  /* 4px Base Spacing Scale */
+  --space-0-5: 2px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Engineering Corner Radii */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-pill: 9999px;
+
+  /* Typography Scale (Desktop Default) */
+  --text-title-lg: 18px;
+  --text-title-panel: 14px;
+  --text-body: 13.5px;
+  --text-composer: 14px;
+  --text-body-sm: 12.5px;
+  --text-label: 12px;
+  --text-caption: 11px;
+  --text-mono: 12px;
+
+  --control-h-sm: 28px;
+  --control-h-md: 32px;
+  --control-min-w: 0px;
+
+  /* Global z-index Elevation Scale */
+  --z-base: 0;
+  --z-sticky: 10;
+  --z-sash: 20;
+  --z-hud: 30;
+  --z-popover: 40;
+  --z-overlay: 50;
+  --z-palette: 60;
+  --z-critical: 70;
+
+  /* Tap highlight for touch devices */
+  --tap-highlight: rgba(94, 106, 210, 0.14);
+}
+
+/* Mobile / Coarse-Pointer Adaptive Touch Density (docs/ui-design-spec.md §3.2) */
+@media (max-width: 767px), (pointer: coarse) {
+  :root {
+    --text-title-lg: 19px;
+    --text-title-panel: 15px;
+    --text-body: 15px;
+    --text-composer: 16px;
+    --text-body-sm: 13.5px;
+    --text-label: 13px;
+    --text-caption: 12px;
+    --text-mono: 12.5px;
+
+    --control-h-sm: 44px;
+    --control-h-md: 48px;
+    --control-min-w: 44px;
+  }
+}
+
+/* ---------------- Layer 2: Semantic Tokens (Dark Primary) ---------------- */
+:root,
+[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg-app: var(--p-slate-950);
+  --bg-sidebar: rgba(13, 15, 18, 0.82);
+  --bg-sidebar-solid: var(--p-slate-925);
+  --bg-surface: var(--p-slate-900);
+  --bg-elevated: var(--p-slate-850);
+  --bg-subtle: rgba(255, 255, 255, 0.025);
+  --bg-hover: rgba(255, 255, 255, 0.04);
+  --bg-active: rgba(255, 255, 255, 0.07);
+  --bg-code: #0b0d11;
+
+  --fg-primary: var(--p-slate-100);
+  --fg-secondary: var(--p-slate-400);
+  --fg-muted: var(--p-slate-500);
+  --fg-disabled: var(--p-slate-600);
+  --fg-on-accent: var(--p-paper-50);
+  --fg-on-danger: var(--p-paper-50);
+
+  --border-hairline: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --border-subtle: rgba(255, 255, 255, 0.045);
+
+  --accent-primary: var(--p-indigo-500);
+  --accent-primary-hover: var(--p-indigo-600);
+  --accent-primary-tint: rgba(94, 106, 210, 0.14);
+  --accent-primary-border: rgba(94, 106, 210, 0.36);
+  --ring-focus: 0 0 0 2px #5e6ad2;
+
+  --status-success: var(--p-green-500);
+  --status-success-tint: rgba(34, 160, 107, 0.12);
+  --status-success-border: rgba(34, 160, 107, 0.32);
+
+  --status-warning: var(--p-amber-500);
+  --status-warning-tint: rgba(224, 145, 18, 0.12);
+  --status-warning-border: rgba(224, 145, 18, 0.34);
+
+  --status-danger: var(--p-red-500);
+  --status-danger-hover: var(--p-red-600);
+  --status-danger-tint: rgba(229, 72, 77, 0.12);
+  --status-danger-border: rgba(229, 72, 77, 0.34);
+
+  --status-running: var(--p-blue-500);
+  --status-running-tint: rgba(59, 130, 246, 0.13);
+
+  /* Harness Semantic Identity Colors (Dark) */
+  --harness-codex: #10b981;
+  --harness-codex-tint: rgba(16, 185, 129, 0.11);
+  --harness-codex-border: rgba(16, 185, 129, 0.32);
+
+  --harness-claude: #e07a47;
+  --harness-claude-tint: rgba(224, 122, 71, 0.12);
+  --harness-claude-border: rgba(224, 122, 71, 0.34);
+
+  --harness-droid: #a855f7;
+  --harness-droid-tint: rgba(168, 85, 247, 0.12);
+  --harness-droid-border: rgba(168, 85, 247, 0.34);
+
+  --harness-agy: #38bdf8;
+  --harness-agy-tint: rgba(56, 189, 248, 0.11);
+  --harness-agy-border: rgba(56, 189, 248, 0.34);
+
+  --diff-add-bg: rgba(34, 160, 107, 0.13);
+  --diff-add-gutter: rgba(34, 160, 107, 0.22);
+  --diff-add-fg: #6ee7b7;
+  --diff-del-bg: rgba(229, 72, 77, 0.13);
+  --diff-del-gutter: rgba(229, 72, 77, 0.22);
+  --diff-del-fg: #fca5a5;
+
+  --shadow-elevated: 0 12px 36px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.36);
+  --shadow-window: 0 24px 72px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --backdrop-scrim: rgba(4, 5, 8, 0.68);
+  --handle-bar: rgba(255, 255, 255, 0.24);
+
+  --syn-kw: #c084fc;
+  --syn-fn: #60a5fa;
+  --syn-type: #38bdf8;
+  --syn-str: #86efac;
+  --syn-comment: #68707e;
+  --syn-num: #fbbf24;
+}
+
+/* ---------------- Layer 2: Semantic Tokens (Light Parity) ---------------- */
+[data-theme='light'] {
+  color-scheme: light;
+
+  --bg-app: var(--p-paper-100);
+  --bg-sidebar: rgba(240, 242, 245, 0.88);
+  --bg-sidebar-solid: var(--p-paper-150);
+  --bg-surface: var(--p-paper-50);
+  --bg-elevated: var(--p-paper-50);
+  --bg-subtle: rgba(15, 23, 42, 0.024);
+  --bg-hover: rgba(15, 23, 42, 0.04);
+  --bg-active: rgba(15, 23, 42, 0.07);
+  --bg-code: #f5f7fa;
+
+  --fg-primary: var(--p-ink-900);
+  --fg-secondary: var(--p-ink-700);
+  --fg-muted: var(--p-ink-500);
+  --fg-disabled: var(--p-ink-300);
+  --fg-on-accent: var(--p-paper-50);
+  --fg-on-danger: var(--p-paper-50);
+
+  --border-hairline: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.16);
+  --border-subtle: rgba(15, 23, 42, 0.05);
+
+  --accent-primary: var(--p-indigo-600);
+  --accent-primary-hover: var(--p-indigo-700);
+  --accent-primary-tint: rgba(79, 91, 213, 0.10);
+  --accent-primary-border: rgba(79, 91, 213, 0.30);
+  --ring-focus: 0 0 0 2px #4f5bd5;
+
+  --status-success: var(--p-green-700);
+  --status-success-tint: rgba(21, 128, 61, 0.09);
+  --status-success-border: rgba(21, 128, 61, 0.28);
+
+  --status-warning: var(--p-amber-700);
+  --status-warning-tint: rgba(180, 83, 9, 0.09);
+  --status-warning-border: rgba(180, 83, 9, 0.28);
+
+  --status-danger: var(--p-red-600);
+  --status-danger-hover: var(--p-red-700);
+  --status-danger-tint: rgba(220, 38, 38, 0.09);
+  --status-danger-border: rgba(220, 38, 38, 0.28);
+
+  --status-running: var(--p-blue-600);
+  --status-running-tint: rgba(37, 99, 235, 0.10);
+
+  /* Harness Semantic Identity Colors (Light) */
+  --harness-codex: #059669;
+  --harness-codex-tint: rgba(5, 150, 105, 0.09);
+  --harness-codex-border: rgba(5, 150, 105, 0.28);
+
+  --harness-claude: #c85a28;
+  --harness-claude-tint: rgba(200, 90, 40, 0.09);
+  --harness-claude-border: rgba(200, 90, 40, 0.28);
+
+  --harness-droid: #7e22ce;
+  --harness-droid-tint: rgba(126, 34, 206, 0.09);
+  --harness-droid-border: rgba(126, 34, 206, 0.28);
+
+  --harness-agy: #0284c7;
+  --harness-agy-tint: rgba(2, 132, 199, 0.09);
+  --harness-agy-border: rgba(2, 132, 199, 0.28);
+
+  --diff-add-bg: rgba(21, 128, 61, 0.10);
+  --diff-add-gutter: rgba(21, 128, 61, 0.16);
+  --diff-add-fg: #14532d;
+  --diff-del-bg: rgba(220, 38, 38, 0.09);
+  --diff-del-gutter: rgba(220, 38, 38, 0.15);
+  --diff-del-fg: #7f1d1d;
+
+  --shadow-elevated: 0 10px 30px rgba(15, 23, 42, 0.10), 0 1px 4px rgba(15, 23, 42, 0.06);
+  --shadow-window: 0 22px 60px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.10);
+  --backdrop-scrim: rgba(15, 23, 42, 0.42);
+  --handle-bar: rgba(15, 23, 42, 0.20);
+
+  --syn-kw: #7e22ce;
+  --syn-fn: #1d4ed8;
+  --syn-type: #0369a1;
+  --syn-str: #15803d;
+  --syn-comment: #7a8292;
+  --syn-num: #b45309;
+}
+
+/* ---------------- Layer 3: Component & Utility Tokens ---------------- */
+:root {
+  --composer-bg: var(--bg-surface);
+  --composer-border: var(--border-strong);
+  --approval-danger-border: var(--status-danger-border);
+  --kbd-on-primary-bg: rgba(255, 255, 255, 0.18);
+  --kbd-on-primary-border: rgba(255, 255, 255, 0.34);
+  --theme-color-dark: #090a0c;
+  --theme-color-light: #f7f8fa;
+}

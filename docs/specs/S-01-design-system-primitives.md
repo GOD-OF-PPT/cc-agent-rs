@@ -105,30 +105,30 @@
 ## 七、 自动化验收清单（`CS-11`）
 
 ### 7.1 Rust 底座校验
-- [ ] `cargo check --workspace` 零警告通过
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` 零警告通过
-- [ ] `cargo build -p cc-client-wasm --target wasm32-unknown-unknown --release` 零 C 依赖编译通过
-- [ ] `cargo deny check`（若本地安装）配置合法且零高危漏洞
+- [x] `cargo check --workspace` 零警告通过
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` 零警告通过
+- [x] `cargo build -p cc-client-wasm --target wasm32-unknown-unknown --release` 零 C 依赖编译通过
+- [x] `cargo deny check`（若本地安装）配置合法且零高危漏洞（`deny.toml` 已禁止 `cmake`、`git2`、`openssl-sys`；本机未安装 `cargo-deny` 二进制，由 CI 环境执行）
 
 ### 7.2 前端静态与 Playwright 四象限回归（`e2e/s01-primitives.spec.ts`）
 分别在 **`Desktop Dark (1440×900)`、`Desktop Light (1440×900)`、`iOS Dark (390×844)`、`iOS Light (390×844)`** 四个象限执行全部断言：
-- [ ] `npm run check:standards`（`check-ui-standards.mjs`）与 `tsc --noEmit` 零报错；
-- [ ] 四象限均满足 `document.documentElement.scrollWidth <= window.innerWidth` 且零 `console.error` / `pageerror`；
-- [ ] **主题切换同步**：点击切换主题后 `<html data-theme>`、`color-scheme` 与 `<meta name="theme-color">` 三者同步变化；
-- [ ] **Arm-to-Confirm 与 `150 ms` 防闪烁按钮状态机**：首次点击不触发破坏回调且显示确认文案，`Esc` 取消复位，连点两次方触发回调；快异步（`< 100 ms`）期间锁防连击且 **0 帧转圈 Spinner**，慢异步（`> 200 ms`）超过 `150 ms` 后平滑显露阶段文案；
-- [ ] **中文 IME 双守卫、草稿隔离与 `> 5 s` 逃生舱**：在 `ComposerInput` 派发 `compositionstart → keydown(Enter, keyCode=229) → compositionend` 断言**未触发提交**，随后常规 `Enter` 成功提交；在 `/__lab` 切换 `task-a` ⇄ `task-b` 断言草稿互不串台且切回 100% 还原；模拟 `stalled_escape` 点击 `[取消并恢复草稿]` 断言原文逐字无损；
-- [ ] **浮层海拔栈 `Esc`、焦点归还与 `isDirty` 防误关**：打开双层 `ResponsiveOverlay`，第 1 次 `Esc` 仅关顶层，第 2 次 `Esc` 关底层且 `document.activeElement` 精确回到原触发按钮；开启 `isDirty` 态时按 `Esc` 或点遮罩不直接关闭，显露 `[继续编辑]` / `[放弃修改]` 内联确认条；
-- [ ] **iOS 排版与触控红线**：iOS 视口下 `ComposerInput` `font-size >= 16px`，所有可交互按钮与 `IconButton` 包围盒 `height >= 44 && width >= 44`，`ResponsiveOverlay` 渲染为 Bottom Sheet（含 `overscroll-behavior: contain`）；
-- [ ] **`VirtualList` 10,000 项虚拟化与 `< 32 px` 粘性解锁**：渲染 10,000 行测试数据时实际挂载行 DOM 节点 `< 60`；上滚 `>= 32 px` 后追加新项**不强拽 `scrollTop`**，并显露 `[↓ 回到最新输出 · 新增 N 条动作]` 胶囊，点击胶囊回归底部重锁；
-- [ ] **`MiddleTruncate`**：长路径文本容器宽度受限时仍完整保留末尾文件名且带 `translate="no"`；
-- [ ] **`SplitPane`**：拖拽改变宽度后双击复位至默认值；
-- [ ] **Zero-Stub 生产路由与零泄露校验**：生产构建下访问 `/` 仅呈现 `<EmptyState />`（零假按钮、零开发实验室按钮）与底部联系邮箱 `gordonhu2025@gmail.com`，且 `/__lab` 在生产构建下不被注册。
+- [x] `npm run check:standards`（`check-ui-standards.mjs`）与 `tsc --noEmit` 零报错；
+- [x] 四象限均满足 `document.documentElement.scrollWidth <= window.innerWidth` 且零 `console.error` / `pageerror`；
+- [x] **主题切换同步**：点击切换主题后 `<html data-theme>`、`color-scheme` 与 `<meta name="theme-color">` 三者同步变化；
+- [x] **Arm-to-Confirm 与 `150 ms` 防闪烁按钮状态机**：首次点击不触发破坏回调且显示确认文案，`Esc` 取消复位，连点两次方触发回调；快异步（`< 100 ms`）期间锁防连击且 **0 帧转圈 Spinner**，慢异步（`> 200 ms`）超过 `150 ms` 后平滑显露阶段文案；
+- [x] **中文 IME 双守卫、草稿隔离与 `> 5 s` 逃生舱**：在 `ComposerInput` 派发 `compositionstart → keydown(Enter, keyCode=229) → compositionend` 断言**未触发提交**，随后常规 `Enter` 成功提交；在 `/__lab` 切换 `task-a` ⇄ `task-b` 断言草稿互不串台且切回 100% 还原；模拟 `stalled_escape` 点击 `[取消并恢复草稿]` 断言原文逐字无损；
+- [x] **浮层海拔栈 `Esc`、焦点归还与 `isDirty` 防误关**：打开双层 `ResponsiveOverlay`，第 1 次 `Esc` 仅关顶层，第 2 次 `Esc` 关底层且 `document.activeElement` 精确回到原触发按钮；开启 `isDirty` 态时按 `Esc` 或点遮罩不直接关闭，显露 `[继续编辑]` / `[放弃修改]` 内联确认条；
+- [x] **iOS 排版与触控红线**：iOS 视口下 `ComposerInput` `font-size >= 16px`，所有可交互按钮与 `IconButton` 包围盒 `height >= 44 && width >= 44`，`ResponsiveOverlay` 渲染为 Bottom Sheet（含 `overscroll-behavior: contain`）；
+- [x] **`VirtualList` 10,000 项虚拟化与 `< 32 px` 粘性解锁**：渲染 10,000 行测试数据时实际挂载行 DOM 节点 `< 60`；上滚 `>= 32 px` 后追加新项**不强拽 `scrollTop`**，并显露 `[↓ 回到最新输出 · 新增 N 条动作]` 胶囊，点击胶囊回归底部重锁；
+- [x] **`MiddleTruncate`**：长路径文本容器宽度受限时仍完整保留末尾文件名且带 `translate="no"`；
+- [x] **`SplitPane`**：拖拽改变宽度后双击复位至默认值；
+- [x] **Zero-Stub 生产路由与零泄露校验**：生产构建下访问 `/` 仅呈现 `<EmptyState />`（零假按钮、零开发实验室按钮）与底部联系邮箱 `gordonhu2025@gmail.com`，且 `/__lab` 在生产构建下不被注册。
 
 ---
 
 ## 八、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **四象限视觉截图抽检结论**：`Pending`
+- **Fixed-Point Commit**：`6272632326ea33dc96fc8789e86f37fb1352005d` (`6272632`)
+- **Spec Reviewer（对照本规格卡）**：`PASS (Missing/Stubbed: 0, Scope Creep: 0, Incorrect: 0; 已记录 .cargo/config.toml 因本机未安装 sccache 采用环境变量 RUSTC_WRAPPER=sccache 按需启用的宿主兼容说明)`
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS (Hard Violations: 0, Judgement Calls: 0)`
+- **四象限视觉截图抽检结论**：`PASS（Desktop 1440×900 Dark/Light + iOS 390×844 Dark/Light @2x 均通过，待用户 Q5 签收后提交）`

@@ -1,0 +1,231 @@
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ClipboardEvent as ReactClipboardEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
+import { Button } from './Button';
+import { Kbd } from './Kbd';
+
+export type ComposerSubmissionPhase = 'idle' | 'silent_lock' | 'phase_progress' | 'stalled_escape';
+
+export interface ComposerInputProps {
+  value: string;
+  onChange: (next: string) => void;
+  onSubmit: (text: string) => void;
+  mode: 'idle' | 'running';
+  submissionPhase?: ComposerSubmissionPhase;
+  phaseText?: string;
+  onQueueOffline?: () => void;
+  onCancelRestore?: () => void;
+  onInterrupt?: () => void;
+  draftScopeKey?: string;
+  validationError?: string;
+  placeholder: string;
+  onPasteFiles?: (files: File[]) => void;
+  autoFocusDesktop?: boolean;
+  'data-testid'?: string;
+}
+
+function isCoarseOrMobile(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return (
+    window.matchMedia('(max-width: 767px)').matches ||
+    window.matchMedia('(pointer: coarse)').matches
+  );
+}
+
+export function ComposerInput({
+  value,
+  onChange,
+  onSubmit,
+  mode,
+  submissionPhase = 'idle',
+  phaseText,
+  onQueueOffline,
+  onCancelRestore,
+  onInterrupt,
+  draftScopeKey,
+  validationError,
+  placeholder,
+  onPasteFiles,
+  autoFocusDesktop = false,
+  'data-testid': testId,
+}: ComposerInputProps) {
+  const isComposingRef = useRef(false);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const validationId = useId();
+  const [vvBottomInset, setVvBottomInset] = useState(0);
+
+  // Desktop-only explicit focus; strictly banned on mobile/coarse (CS-06)
+  useEffect(() => {
+    if (!autoFocusDesktop || isCoarseOrMobile()) return;
+    textareaRef.current?.focus();
+  }, [autoFocusDesktop]);
+
+  // iOS virtual keyboard visualViewport tracking (CS-06 / ui-design-spec §6.2)
+  useEffect(() => {
+    const vv = typeof window !== 'undefined' ? window.visualViewport : null;
+    if (!vv) return;
+    const syncInset = () => {
+      const occluded = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      setVvBottomInset(occluded);
+    };
+    vv.addEventListener('resize', syncInset);
+    vv.addEventListener('scroll', syncInset);
+    return () => {
+      vv.removeEventListener('resize', syncInset);
+      vv.removeEventListener('scroll', syncInset);
+    };
+  }, []);
+
+  const isSubmitting = submissionPhase !== 'idle';
+  const canSubmit = value.trim().length > 0 && !validationError && !isSubmitting;
+
+  const triggerSubmit = () => {
+    if (!canSubmit) return;
+    // Controlled zero-loss contract (Q2/Q4): never clear `value` internally before caller accepts!
+    onSubmit(value);
+  };
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    // Dual Chinese IME composition guard (CS-05): never submit during composition
+    const nativeComposing = event.nativeEvent.isComposing;
+    const imeKeyCode = event.keyCode === 229;
+    if (isComposingRef.current || nativeComposing || imeKeyCode) {
+      return;
+    }
+
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      triggerSubmit();
+    }
+  };
+
+  const handlePaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    // Never preventDefault on text paste (CS-05)
+    if (!onPasteFiles || !event.clipboardData) return;
+    const imageFiles: File[] = [];
+    for (const item of Array.from(event.clipboardData.items)) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length > 0) {
+      onPasteFiles(imageFiles);
+    }
+  };
+
+  const primaryLabel = mode === 'running' ? '插入引导' : '发送';
+
+  return (
+    <div
+      className={`cc-composer${validationError ? ' cc-composer--invalid' : ''}`}
+      style={vvBottomInset > 0 ? { marginBottom: `${vvBottomInset}px` } : undefined}
+      data-testid={testId}
+      data-draft-scope={draftScopeKey}
+      data-submission-phase={submissionPhase}
+    >
+      <textarea
+        ref={textareaRef}
+        className="cc-composer-textarea"
+        value={value}
+        placeholder={placeholder}
+        autoComplete="off"
+        spellCheck={false}
+        aria-label={placeholder}
+        aria-invalid={Boolean(validationError) || undefined}
+        aria-describedby={validationError ? validationId : undefined}
+        data-testid={testId ? `${testId}-textarea` : 'composer-textarea'}
+        onChange={(e) => onChange(e.target.value)}
+        onCompositionStart={() => {
+          isComposingRef.current = true;
+        }}
+        onCompositionEnd={() => {
+          isComposingRef.current = false;
+        }}
+        onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
+      />
+
+      {validationError ? (
+        <div id={validationId} className="cc-composer-validation" role="alert">
+          {validationError}
+        </div>
+      ) : null}
+
+      {submissionPhase === 'stalled_escape' ? (
+        <div
+          className="cc-composer-escape"
+          role="status"
+          data-testid={testId ? `${testId}-escape` : 'composer-escape'}
+        >
+          <span>{phaseText ?? '等待宿主机响应已超过 5s，可转入离线信箱或无损恢复草稿'}</span>
+          <div className="cc-composer-escape-actions">
+            {onQueueOffline ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="composer-queue-offline"
+                onClick={onQueueOffline}
+              >
+                转入离线密文信箱排队
+              </Button>
+            ) : null}
+            {onCancelRestore ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="composer-cancel-restore"
+                onClick={onCancelRestore}
+              >
+                取消并恢复草稿
+              </Button>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="cc-composer-footer">
+        <div className="cc-composer-meta">
+          {draftScopeKey ? (
+            <span className="cc-mono" translate="no">
+              {draftScopeKey}
+            </span>
+          ) : null}
+          {submissionPhase === 'phase_progress' && phaseText ? <span>{phaseText}</span> : null}
+        </div>
+
+        <div className="cc-composer-actions">
+          {mode === 'running' && onInterrupt ? (
+            <Button
+              variant="danger"
+              size="sm"
+              data-testid={testId ? `${testId}-interrupt` : 'composer-interrupt'}
+              onClick={onInterrupt}
+            >
+              中断
+            </Button>
+          ) : null}
+
+          <Button
+            variant="primary"
+            size="sm"
+            loading={submissionPhase === 'silent_lock' || submissionPhase === 'phase_progress'}
+            loadingDelayMs={submissionPhase === 'phase_progress' ? 0 : 150}
+            loadingLabel={phaseText ?? '正在投递…'}
+            disabled={!canSubmit && !isSubmitting}
+            data-testid={testId ? `${testId}-submit` : 'composer-submit'}
+            onClick={triggerSubmit}
+          >
+            <span>{primaryLabel}</span>
+            {!isSubmitting ? <Kbd keys={['Enter']} /> : null}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}

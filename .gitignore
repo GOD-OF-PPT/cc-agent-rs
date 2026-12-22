@@ -1,5 +1,10 @@
 /target
 /spikes/target
+node_modules/
+apps/client/dist/
+apps/client/dist-lab/
+apps/client/test-results/
+apps/client/playwright-report/
 .DS_Store
 .env
 .env.local

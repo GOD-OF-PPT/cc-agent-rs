@@ -1,6 +1,90 @@
-[package]
-name = "cc-agent-rs"
+[workspace]
+resolver = "2"
+members = [
+    "crates/cc-protocol",
+    "crates/cc-crypto",
+    "crates/cc-db",
+    "crates/cc-transport",
+    "crates/cc-adapters",
+    "crates/cc-engine",
+    "crates/cc-client-core",
+    "crates/cc-client-wasm",
+    "bins/cc-daemon",
+    "bins/cc-relay",
+]
+exclude = ["spikes"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
 
-[dependencies]
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[workspace.dependencies]
+# Internal workspace DAG crates (docs/roadmap-rs.md §1.2)
+cc-protocol = { path = "crates/cc-protocol" }
+cc-crypto = { path = "crates/cc-crypto" }
+cc-db = { path = "crates/cc-db" }
+cc-transport = { path = "crates/cc-transport" }
+cc-adapters = { path = "crates/cc-adapters" }
+cc-engine = { path = "crates/cc-engine" }
+cc-client-core = { path = "crates/cc-client-core" }
+cc-client-wasm = { path = "crates/cc-client-wasm" }
+
+# L0: Protocol contract, zero-knowledge crypto, cross-language types (zero-cmake)
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rmp-serde = "1.3.1"
+zstd = "0.13"
+ruzstd = "0.9.1"
+ts-rs = "12.0.1"
+ed25519-dalek = "3.0.0"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+chacha20poly1305 = "0.11.0"
+blake3 = "1.8.9"
+uuid = { version = "1", features = ["v7"] }
+
+# L1: Smart transport, zero-knowledge relay, PWA wireless stack (zero-cmake pure Rust/ring)
+tokio = { version = "1", features = ["full"] }
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
+tokio-tungstenite = "0.26"
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+redb = "5.0.1"
+web-push = { version = "0.11.0", default-features = false }
+
+# L2: Local SQLite WAL SSoT & FTS5 trigram
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# L3: Host CLI adapters, PTY, incremental repo scanner & diff
+agent-client-protocol-schema = "1.26.0"
+portable-pty = "0.9.0"
+ignore = "0.4.35"
+imara-diff = { version = "0.2.0", features = ["unified_diff"] }
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+aho-corasick = "1.1.5"
+regex = "1.13.2"
+base64 = "0.22"
+
+# L4: Local zero-detour MCP orchestration server
+rmcp = { version = "3.16.0", features = ["server", "client", "macros", "transport-io", "transport-async-rw"] }
+schemars = "1"
+
+# L5: iOS E2EE PWA WASM runtime
+wasm-bindgen = "0.2.130"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[profile.release.package.cc-client-wasm]
+opt-level = "z"
+
+[profile.release.package.cc-relay]
+opt-level = "z"
