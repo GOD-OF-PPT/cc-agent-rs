@@ -1,8 +1,8 @@
 # CC-AGENT-RS 分层细化调研与技术预研方案
 
-- **文档版本**：v1.4（`✅ Phase 1 已 100% 定稿`；`✅ Phase 2 本机可验证 Spike SR-01 ~ SR-11 已全部实测过关`，详见 [spike-report-rs.md](spike-report-rs.md)）
-- **创建日期**：2026-12-21
-- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**Phase 1–2 定稿基线**：[CONTEXT.md](../CONTEXT.md) ｜ [domain-spec.md](domain-spec.md)（`✅ v1.0`）｜ [adr-v2.md](adr-v2.md)（`✅ D2-01 ~ D2-11`）｜ [ui-design-spec.md](ui-design-spec.md)（`✅ v1.0 + 6 张 @2x 画板`）｜ [spike-report-rs.md](spike-report-rs.md)（`✅ v1.0 本机全量实测`）
+- **文档版本**：v1.5（`✅ Phase 1 ~ Phase 3 调研、实测与契约冻结全部收官，具备 M0 编码启动条件`）
+- **创建日期**：2026-12-21（收官更新：2026-12-22）
+- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**Phase 1–3 收官全套基线**：[CONTEXT.md](../CONTEXT.md) ｜ [domain-spec.md](domain-spec.md)（`✅ v1.0`）｜ [adr-v2.md](adr-v2.md)（`✅ v2.1 / D2-01 ~ D2-11`）｜ [ui-design-spec.md](ui-design-spec.md)（`✅ v1.0 + 6 张 @2x 画板`）｜ [spike-report-rs.md](spike-report-rs.md)（`✅ v1.0 本机全量实测`）｜ [roadmap-rs.md](roadmap-rs.md)（`✅ v1.0 契约冻结与 M0–M5 切片`）
 - **文档定位**：将宏观架构方向拆解为 **7 个正交技术层（`L0`–`L6`）** 的细化选型调研、深水区陷阱清单、**11 项量化技术预研验证（`SR-01`–`SR-11`）**、**4 大架构分叉点拍板门禁（`DG-1`–`DG-4`）** 与 **三阶段调研执行计划**，在正式编写生产代码前将技术不确定性清零。
 
 ---
@@ -417,11 +417,11 @@ flowchart LR
   - **Track D（Tauri v2 桌面与 iOS PWA 满帧质感）**：✅ 完成 `SR-10-CPU`（`5.06 MiB` 强类型 `Cow<str>` JSONL 脱敏解析 `16.40 ms` / `308.8 MiB/s`，零泄漏）与 `SR-11`（`sr-wasm` `wasm32` `gzip -9` 仅 `167.85 KiB`，远低于 `400 KB` 门禁）；⏳ Tauri WebView 60fps UI 压测与 iPhone Safari 真机前后台切换纳入 `M0`。
 - **阶段交付物**：✅ [docs/spike-report-rs.md](spike-report-rs.md)（含全部 11 项预研实测数据、6 大架构反哺发现与冻结的 2026 Crate 依赖清单）及可复现沙盒 [spikes/](../spikes/)。
 
-### Phase 3：Workspace 蓝图与垂直切片路线图定稿
+### Phase 3：Workspace 蓝图与垂直切片路线图定稿（✅ 已 100% 完成）
 - **具体行动**：
-  1. 基于 `docs/spike-report-rs.md` 回写修正 `docs/adr-v2.md`（将实测发现的平台边界与降级方案彻底固化）。
-  2. 冻结 `crates/` 与 `bins/` 之间所有核心 Trait、数据库 Schema 与线缆协议草案。
-  3. 输出按里程碑（如 `M0 端到端四级通信骨架 → M1 单宿主机单 CLI 深度闭环 → M2 四大 CLI 与额度热切 → M3 Goal 2.0 / 本地 MCP / 监督者 → M4 多机聚合与 iOS 质感打磨`）切分的垂直开发路线图 `docs/roadmap-rs.md`。
+  1. ✅ 基于 [docs/spike-report-rs.md](spike-report-rs.md) 揭示的 6 大实测工程发现完成 [docs/adr-v2.md](adr-v2.md)（v2.1）回写固化（`ts-rs 12.0.1` 预设 Fallback、零 `cmake` 纯 Rust 特性锁、禁止同步 FTS5 触发器、Droid ACP `>= 15 s` 握手超时、`SyntaxSet` 启动后台预热与两阶段视口万行 Diff、零拷贝 `Cow<str>` JSONL 解析）。
+  2. ✅ 按深模块接缝原则冻结 11 包 Workspace DAG、36 字节 E2EE 线缆帧布局、宿主机 SSoT / 客户端副本完整 SQLite DDL、五大核心 Rust Trait 与双态前端 `ClientBridge` 接口。
+  3. ✅ 定稿按 `M0 → M5` 六阶段切分的垂直切片路线图、多 Worktree `sccache` 并行开发规范、四端 CI/CD 门禁矩阵与 v1↔v2 零干扰切流核对表，已输出 [docs/roadmap-rs.md](roadmap-rs.md)。
 
 ---
 
@@ -429,13 +429,13 @@ flowchart LR
 
 在正式把 `cc-agent-rs` 从预研推入 `M0` 编码前，必须满足以下 6 条收官门禁：
 
-- [x] `DG-1` ~ `DG-4` 四大架构分叉点全部完成用户确认并落盘 [docs/adr-v2.md](adr-v2.md)（`D2-01` ~ `D2-11`）；
+- [x] `DG-1` ~ `DG-4` 四大架构分叉点全部完成用户确认并落盘 [docs/adr-v2.md](adr-v2.md)（`v2.1` / `D2-01` ~ `D2-11`）；
 - [x] 交互、排版与双端视觉设计系统规范已定稿落盘 [docs/ui-design-spec.md](ui-design-spec.md) 与 6 张 `@2x` 高清画板；
 - [x] 五大护城河核心业务行为契约沉淀为独立、无旧架构耦合的 [docs/domain-spec.md](domain-spec.md)（及根级术语表 [CONTEXT.md](../CONTEXT.md)）；
 - [x] `SR-01` ~ `SR-11` 本机可验证项全部形成可复现实测数据，每一项明确标注「通过」或「已切换预设 Fallback」并汇总至 [docs/spike-report-rs.md](spike-report-rs.md)；
-- [ ] 跨机/真机专项联调补测（海外 VPS `cc-relay` musl RSS `< 30 MB` + 国内 5G ⇄ 家宽 `iroh` 穿透 + iPhone 主屏幕 PWA 真实 VAPID 推送 + Win11 Job Object 回收验证，随 `M0` 首版可运行切片落地）；
-- [ ] 垂直切片路线图 `docs/roadmap-rs.md` 冻结，明确每个切片的独立可运行验收标准与 CI 门禁。
+- [x] 垂直切片路线图 [docs/roadmap-rs.md](roadmap-rs.md) 冻结，明确核心 Trait / Schema / 线缆协议、`M0`–`M5` 独立可运行验收标准与四端 CI 门禁；
+- [ ] 跨机/真机专项联调补测（海外 VPS `cc-relay` musl RSS `< 30 MB` + 国内 5G ⇄ 家宽 `iroh` 穿透 + iPhone 主屏幕 PWA 真实 VAPID 推送 + Win11 Job Object 回收验证，已作为硬性出口门禁显式绑定至 `M0` 与 `M1` 切片）。
 
 ### 推荐下一步动作
-1. **提交 Phase 2 实测沙盒与报告至 `origin/main`**：将 `spikes/`、[docs/spike-report-rs.md](spike-report-rs.md) 及更新后的 [docs/research-plan.md](research-plan.md) 固化入库；
-2. **启动 Phase 3（Workspace 蓝图与垂直切片路线图定稿）**：基于 6 大 Spike 工程发现回写修正 [docs/adr-v2.md](adr-v2.md)，并冻结 [docs/roadmap-rs.md](roadmap-rs.md) 与 `M0` 验收门禁。
+1. **提交 Phase 3 收官文档至 `origin/main`**：将更新后的 [docs/adr-v2.md](adr-v2.md)（v2.1）、[docs/roadmap-rs.md](roadmap-rs.md)（v1.0）、[docs/research-plan.md](research-plan.md)（v1.5）与 [README.md](../README.md) 固化入库；
+2. **正式启动 `M0`（骨架贯通、设计系统原语与四级 E2EE 通信底座）**：搭建 11 包 Cargo Workspace、`.cargo/config.toml`（`sccache`）、`cc-protocol`/`cc-crypto`/`cc-db`/`cc-transport` 基础实现、`apps/client/src/design-system/` 原语库与可运行的 `cc-daemon` + `cc-relay` + `cc-client-wasm` 最小闭环。
