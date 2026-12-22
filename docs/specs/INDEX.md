@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v2.1（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 微规格卡全量齐备）
+- **文档版本**：v2.2（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 已签收收官 + `M1` `11/11` 微规格卡全量齐备）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 全量完稿**；进入 `M1` 前将先一次性写全并审定 `S-07`–`S-17` 全部 11 张卡，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 全部 11 张卡已全量审定**；进入 `M2` 前将先一次性写全并审定 `S-18`–`S-22`，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -75,28 +75,28 @@ flowchart TD
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-01`** | [S-01-design-system-primitives.md](S-01-design-system-primitives.md) | 11 包 Cargo Workspace 骨架、`.cargo/config.toml`、`deny.toml`、`tokens.css`、10 大受控原语、CI 静态检查脚本与开发门控 `/__lab` 实验室 | `UC-01`–`UC-16` / `B-01`, `B-04` | `UI-Visible` | `D2-11`, `CS-04`–`CS-07` | ✅ 规格卡已完稿 (`M0 6/6`) |
-| **`S-02`** | [S-02-protocol-crypto-wasm.md](S-02-protocol-crypto-wasm.md) | 36B 明文路由头 + `ChaCha20-Poly1305` + named `rmp-serde` + `zstd`/`ruzstd` + `SecretRedactor` + `ts-rs` 零漂移校验 + `cc-client-wasm` Worker & iOS 48MiB LRU | `UC-01`, `UC-05`, `UC-16` / `B-04`, `B-07` | `Headless-Foundation` | `SR-01`, `SR-11` (`<400KB gz`) | ✅ 规格卡已完稿 (`M0 6/6`) |
-| **`S-03`** | [S-03-db-actor-async-fts.md](S-03-db-actor-async-fts.md) | `cc-db` 单写线程 Actor、`v2.0` 全量 `0001_init.sql` Host SSoT & 桌面多主机副本、`cmd_dedup_log` UUIDv7 幂等、单调 `event_seq` 与后台 `FtsIndexerWorker` | `UC-01`, `UC-16` / `B-04`, `B-07` | `Headless-Foundation` | `SR-04` (`BUSY==0`, 异步 FTS) | ✅ 规格卡已完稿 (`M0 6/6`) |
-| **`S-04`** | [S-04-device-pairing-sas.md](S-04-device-pairing-sas.md) | 首次启动空态引导 → `cc-daemon pair` 全网二维码/8 位短码 → 桌面与 iOS PWA 6 位 SAS 核验 → `AuthorizedClient` 登记与 `Arm-to-Confirm` 吊销即断流 | `UC-01` / `B-04` | `UI-Visible` | `D2-05`, `CS-07`, `FD-6` | ✅ 规格卡已完稿 (`M0 6/6`) |
-| **`S-05`** | [S-05-transport-relay-mailbox-vapid.md](S-05-transport-relay-mailbox-vapid.md) | `cc-transport` 四级自动路由 + `bins/cc-relay`（静态 `musl`、`redb` `8 MiB` 离线信箱排队/撤回/ACK 即焚/陈旧跳过 + VAPID `15s` 合并防轰炸）+ 顶栏连接态徽标 | `UC-01`, `UC-06`, `UC-16` / `B-04`, `B-07` | `UI-Visible` | 闭环 **`SR-02` VPS `<30MB`**, **`SR-03`/`SR-11` iPhone 真机** | ✅ 规格卡已完稿 (`M0 6/6`) |
-| **`S-06`** | [S-06-scenario-replay-and-stream.md](S-06-scenario-replay-and-stream.md) | `ScriptedMockHarness` + `PlaywrightFixtureBridge` 6 套极端剧本回放剧场 + 最小无气泡工程流（5 行思考折叠、`userToggled` 免疫、`<32px` 粘性追底、IME 双守卫与 Steer/Interrupt） | `UC-05` / `B-01`, `B-04` | `UI-Visible` | `CS-05`, `CS-11`（6 套极端剧本全绿） | ✅ 规格卡已完稿 (`M0 6/6`) |
+| **`S-01`** | [S-01-design-system-primitives.md](S-01-design-system-primitives.md) | 11 包 Cargo Workspace 骨架、`.cargo/config.toml`、`deny.toml`、`tokens.css`、10 大受控原语、CI 静态检查脚本与开发门控 `/__lab` 实验室 | `UC-01`–`UC-16` / `B-01`, `B-04` | `UI-Visible` | `D2-11`, `CS-04`–`CS-07` | ✅ 已签收收官 (`M0 6/6`) |
+| **`S-02`** | [S-02-protocol-crypto-wasm.md](S-02-protocol-crypto-wasm.md) | 36B 明文路由头 + `ChaCha20-Poly1305` + named `rmp-serde` + `zstd`/`ruzstd` + `SecretRedactor` + `ts-rs` 零漂移校验 + `cc-client-wasm` Worker & iOS 48MiB LRU | `UC-01`, `UC-05`, `UC-16` / `B-04`, `B-07` | `Headless-Foundation` | `SR-01`, `SR-11` (`<400KB gz`) | ✅ 已签收收官 (`M0 6/6`) |
+| **`S-03`** | [S-03-db-actor-async-fts.md](S-03-db-actor-async-fts.md) | `cc-db` 单写线程 Actor、`v2.0` 全量 `0001_init.sql` Host SSoT & 桌面多主机副本、`cmd_dedup_log` UUIDv7 幂等、单调 `event_seq` 与后台 `FtsIndexerWorker` | `UC-01`, `UC-16` / `B-04`, `B-07` | `Headless-Foundation` | `SR-04` (`BUSY==0`, 异步 FTS) | ✅ 已签收收官 (`M0 6/6`) |
+| **`S-04`** | [S-04-device-pairing-sas.md](S-04-device-pairing-sas.md) | 首次启动空态引导 → `cc-daemon pair` 全网二维码/8 位短码 → 桌面与 iOS PWA 6 位 SAS 核验 → `AuthorizedClient` 登记与 `Arm-to-Confirm` 吊销即断流 | `UC-01` / `B-04` | `UI-Visible` | `D2-05`, `CS-07`, `FD-6` | ✅ 已签收收官 (`M0 6/6`) |
+| **`S-05`** | [S-05-transport-relay-mailbox-vapid.md](S-05-transport-relay-mailbox-vapid.md) | `cc-transport` 四级自动路由 + `bins/cc-relay`（静态 `musl`、`redb` `8 MiB` 离线信箱排队/撤回/ACK 即焚/陈旧跳过 + VAPID `15s` 合并防轰炸）+ 顶栏连接态徽标 | `UC-01`, `UC-06`, `UC-16` / `B-04`, `B-07` | `UI-Visible` | 闭环 **`SR-02` VPS `<30MB`**, **`SR-03`/`SR-11` iPhone 真机** | ✅ 已签收收官 (`M0 6/6`) |
+| **`S-06`** | [S-06-scenario-replay-and-stream.md](S-06-scenario-replay-and-stream.md) | `ScriptedMockHarness` + `PlaywrightFixtureBridge` 6 套极端剧本回放剧场 + 最小无气泡工程流（5 行思考折叠、`userToggled` 免疫、`<32px` 粘性追底、IME 双守卫与 Steer/Interrupt） | `UC-05` / `B-01`, `B-04` | `UI-Visible` | `CS-05`, `CS-11`（6 套极端剧本全绿） | ✅ 已签收收官 (`M0 6/6`) |
 
 ### `M1` 环境体检、日常 1v1 深度编码闭环、回滚收尾与 Win11 对等（`S-07` ~ `S-17`）
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-07`** | `S-07-host-doctor-and-settings.md` | **宿主机环境体检（Host Doctor）与全局唯一设置中心壳**：探测四大 CLI/`git`/`gh` 安装版本与登录就绪态、未装复制安装命令、配置 `Relay URL`、外跳 IDE（`Zed/Cursor/VS Code`）与通知免打扰 | `UC-02` / `B-01`, `B-03`, `B-07` | `UI-Visible` | 统一设置入口防缝合 | ⏳ 待写卡 |
-| **`S-08`** | `S-08-project-registry-and-clone.md` | **`Project` 本地路径注册 + 远程 Git URL 流式 Clone / 空仓 Init**：macOS/Win11 UNC 路径规范化、`200 ms` `.git` 预检、远程 URL 克隆至 `managed_clone_root` 流式进度与取消清理、`safe_commands`/`deploy_command` | `UC-03` / `B-02` | `UI-Visible` | `D2-08` 路径归一化 | ⏳ 待写卡 |
-| **`S-09`** | `S-09-task-worktree-mutex.md` | `Task` 生命周期状态机、隔离 Git Worktree 自动建删、`main_dir` 同目录并发写互斥守卫、`.agents/task/` 布局与左栏 `240px` 项目/任务树正式显露 | `UC-04` / `B-05` | `UI-Visible` | 同目录互斥硬守卫 | ⏳ 待写卡 |
-| **`S-10`** | `S-10-safety-guard-proc-tree-service.md` | 30+ 高危命令护栏（含 PowerShell UTF-16LE Base64 解码）+ `ProcessTreeGuard`（macOS `killpg` / Win11 `JobObject`）+ `launchd` / 用户态 `windows-service` | `UC-02`, `UC-05` / `B-03` | `Headless-Foundation` | 闭环 **`SR-07` Win11 真机** & **`GAS-04`** | ⏳ 待写卡 |
-| **`S-11`** | `S-11-claude-adapter-tool-pills.md` | `ClaudeAdapter`（`stream-json` 双向管道 + `>4 MiB` 超长行防 OOM）+ 连续只读工具自动归并微胶囊、命令执行行与文件修改锚点行 | `UC-05`, `UC-09` / `B-03` | `UI-Visible` | `SR-06`, 零气泡工程流 | ⏳ 待写卡 |
-| **`S-12`** | `S-12-context-mentions-and-attachments.md` | **日常上下文精准投喂**：Worktree 文件索引驱动 Composer `@文件/@目录` `<20 ms` 模糊补全、`/` 本地 Skill 与快捷动作面板、粘贴/选图报错截图转为附件芯片直传 Harness | `UC-05` / `B-01` | `UI-Visible` | IME + `@`/`/` 防冲突 | ⏳ 待写卡 |
-| **`S-13`** | `S-13-approval-card-rewrite-race.md` | “3 秒决策”审批卡全状态机（流内锚定 + 上滚吸顶横幅 + `updatedInput` `200 ms` 预检原地改写 + 本会话信任前缀 + 双端抢批平滑消解 + 离线信箱审批） | `UC-06` / `B-01`, `B-07` | `UI-Visible` | `CS-07` 多端并发消解 | ⏳ 待写卡 |
-| **`S-14`** | `S-14-viewport-diff-inline-review-ide.md` | **`notify`/`WalkParallel` 脏快照 + 启动预热 `SyntaxSet` 两阶段视口万行 Diff（首屏 `<20 ms`）+ 行内评论攒批返工 + 一键外跳 `Zed/Cursor/VS Code/Finder/Explorer`**（右栏检查器正式显露） | `UC-07` / `B-01` | `UI-Visible` | `SR-08` 首屏 `<20ms` | ⏳ 待写卡 |
-| **`S-15`** | `S-15-pty-terminal-60fps.md` | `portable-pty` 拆线程读写/`resize` + 右栏 `xterm.js` / 移动终端分段 + `localhost:PORT` 链接点击外跳系统浏览器 + `tauri::ipc::Channel` 60fps 洪流压测 | `UC-07` / `B-01`, `B-06` | `UI-Visible` | 闭环 **`SR-10` Tauri 60fps & `<80MB` RSS** | ⏳ 待写卡 |
-| **`S-16`** | `S-16-turn-checkpoint-and-disposal-pr.md` | **Turn 级文件快照一键回滚（Undo Last Turn + 原 Prompt 恢复，披露 `B-05`）+ 5 种 `DisposalPolicy` 交付收尾（`gh pr create` / 无 `gh` 自动降级 Compare PR URL / 合并遇冲突一键派执行器自动解冲突跑测试）** | `UC-08` / `B-02`, `B-05` | `UI-Visible` | 交付闭环零死胡同 | ⏳ 待写卡 |
-| **`S-17`** | `S-17-agy-acp-adapter.md` | `AgyAcpAdapter`（`acp-schema 1.26` + `_meta` 透传 + 动态模型目录 + ACP 原生 `image` 块读取 + `auth_expired` 联动桌面 PTY 重登恢复） | `UC-02`, `UC-09` / `B-03` | `UI-Visible` | `SR-05` AGY 实驱 | ⏳ 待写卡 |
+| **`S-07`** | [S-07-host-doctor-and-settings.md](S-07-host-doctor-and-settings.md) | **宿主机环境体检（Host Doctor）与全局唯一设置中心壳**：探测四大 CLI/`git`/`gh` 安装版本与登录就绪态、未装复制安装命令、配置 `Relay URL`、外跳 IDE（`Zed/Cursor/VS Code`）与通知免打扰 | `UC-02` / `B-01`, `B-03`, `B-07` | `UI-Visible` | 统一设置入口防缝合 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-08`** | [S-08-project-registry-and-clone.md](S-08-project-registry-and-clone.md) | **`Project` 本地路径注册 + 远程 Git URL 流式 Clone / 空仓 Init**：macOS/Win11 UNC 路径规范化、`200 ms` `.git` 预检、远程 URL 克隆至 `managed_clone_root` 流式进度与取消清理、`safe_commands`/`deploy_command` | `UC-03` / `B-02` | `UI-Visible` | `D2-08` 路径归一化 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-09`** | [S-09-task-worktree-mutex.md](S-09-task-worktree-mutex.md) | `Task` 生命周期状态机、隔离 Git Worktree 自动建删、`main_dir` 同目录并发写互斥守卫、`.agents/task/` 布局与左栏 `240px` 项目/任务树正式显露 | `UC-04` / `B-05` | `UI-Visible` | 同目录互斥硬守卫 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-10`** | [S-10-safety-guard-proc-tree-service.md](S-10-safety-guard-proc-tree-service.md) | 30+ 高危命令护栏（含 PowerShell UTF-16LE Base64 解码）+ `ProcessTreeGuard`（macOS `killpg` / Win11 `JobObject`）+ `launchd` / 用户态 `windows-service` | `UC-02`, `UC-05` / `B-03` | `Headless-Foundation` | 闭环 **`SR-07` Win11 真机** & **`GAS-04`** | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-11`** | [S-11-claude-adapter-tool-pills.md](S-11-claude-adapter-tool-pills.md) | `ClaudeAdapter`（`stream-json` 双向管道 + `>4 MiB` 超长行防 OOM）+ 连续只读工具自动归并微胶囊、命令执行行与文件修改锚点行 | `UC-05`, `UC-09` / `B-03` | `UI-Visible` | `SR-06`, 零气泡工程流 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-12`** | [S-12-context-mentions-and-attachments.md](S-12-context-mentions-and-attachments.md) | **日常上下文精准投喂**：Worktree 文件索引驱动 Composer `@文件/@目录` `<20 ms` 模糊补全、`/` 本地 Skill 与快捷动作面板、粘贴/选图报错截图转为附件芯片直传 Harness | `UC-05` / `B-01` | `UI-Visible` | IME + `@`/`/` 防冲突 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-13`** | [S-13-approval-card-rewrite-race.md](S-13-approval-card-rewrite-race.md) | “3 秒决策”审批卡全状态机（流内锚定 + 上滚吸顶横幅 + `updatedInput` `200 ms` 预检原地改写 + 本会话信任前缀 + 双端抢批平滑消解 + 离线信箱审批） | `UC-06` / `B-01`, `B-07` | `UI-Visible` | `CS-07` 多端并发消解 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-14`** | [S-14-viewport-diff-inline-review-ide.md](S-14-viewport-diff-inline-review-ide.md) | **`notify`/`WalkParallel` 脏快照 + 启动预热 `SyntaxSet` 两阶段视口万行 Diff（首屏 `<20 ms`）+ 行内评论攒批返工 + 一键外跳 `Zed/Cursor/VS Code/Finder/Explorer`**（右栏检查器正式显露） | `UC-07` / `B-01` | `UI-Visible` | `SR-08` 首屏 `<20ms` | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-15`** | [S-15-pty-terminal-60fps.md](S-15-pty-terminal-60fps.md) | `portable-pty` 拆线程读写/`resize` + 右栏 `xterm.js` / 移动终端分段 + `localhost:PORT` 链接点击外跳系统浏览器 + `tauri::ipc::Channel` 60fps 洪流压测 | `UC-07` / `B-01`, `B-06` | `UI-Visible` | 闭环 **`SR-10` Tauri 60fps & `<80MB` RSS** | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-16`** | [S-16-turn-checkpoint-and-disposal-pr.md](S-16-turn-checkpoint-and-disposal-pr.md) | **Turn 级文件快照一键回滚（Undo Last Turn + 原 Prompt 恢复，披露 `B-05`）+ 5 种 `DisposalPolicy` 交付收尾（`gh pr create` / 无 `gh` 自动降级 Compare PR URL / 合并遇冲突一键派执行器自动解冲突跑测试）** | `UC-08` / `B-02`, `B-05` | `UI-Visible` | 交付闭环零死胡同 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-17`** | [S-17-agy-acp-adapter.md](S-17-agy-acp-adapter.md) | `AgyAcpAdapter`（`acp-schema 1.26` + `_meta` 透传 + 动态模型目录 + ACP 原生 `image` 块读取 + `auth_expired` 联动桌面 PTY 重登恢复） | `UC-02`, `UC-09` / `B-03` | `UI-Visible` | `SR-05` AGY 实驱 | ✅ 规格卡已审定 (`M1 11/11`) |
 
 ### `M2` 四大 Harness 全满贯、额度治理与外部会话接管（`S-18` ~ `S-22`）
 
