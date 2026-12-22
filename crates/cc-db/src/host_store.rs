@@ -3,7 +3,7 @@ use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
     AuthorizedClientSummary, ClientForm, DisposalPolicy, DomainEvent, EffectiveSettings,
     EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel,
-    ProjectSummary, SearchHit, TaskDetail, TaskStatus, WorkMode,
+    ProjectSummary, RoleSlot, SearchHit, TaskDetail, TaskStatus, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -122,6 +122,22 @@ pub struct NewHostEvent {
     pub event: DomainEvent,
 }
 
+/// Durable session anchor record stored in the existing `sessions` table (`S-11`, zero schema migration).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredSessionRecord {
+    pub session_id: String,
+    pub task_id: String,
+    pub role_slot: RoleSlot,
+    pub session_kind: String,
+    pub triple: ExecutorTriple,
+    pub channel_id: String,
+    pub permission_level: PermissionLevel,
+    pub external_thread_id: Option<String>,
+    pub context_usage_pct: f32,
+    pub status: String,
+    pub updated_at_ms: i64,
+}
+
 /// L2 Host SSoT Seam (`docs/roadmap-rs.md` §2.3 & `S-03` §3).
 pub trait HostStore: Send + Sync + 'static {
     fn commit_idempotent(
@@ -208,6 +224,17 @@ pub trait HostStore: Send + Sync + 'static {
         &self,
         project_id: &str,
     ) -> impl Future<Output = Result<Option<TaskDetail>, DbError>> + Send;
+
+    fn get_active_session(
+        &self,
+        task_id: &str,
+        role_slot: RoleSlot,
+    ) -> impl Future<Output = Result<Option<StoredSessionRecord>, DbError>> + Send;
+
+    fn upsert_session(
+        &self,
+        session: StoredSessionRecord,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -220,6 +247,10 @@ enum WriterCommand {
     AppendSystemEvents {
         events: Vec<NewHostEvent>,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+    },
+    UpsertSession {
+        session: Box<StoredSessionRecord>,
+        reply: oneshot::Sender<Result<bool, DbError>>,
     },
     IndexFtsBatch {
         max_rows: i64,
@@ -239,6 +270,10 @@ enum PendingReply {
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
         result: Result<Vec<EventEnvelope>, DbError>,
     },
+    UpsertSession {
+        reply: oneshot::Sender<Result<bool, DbError>>,
+        result: Result<bool, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -248,6 +283,9 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::AppendSystemEvents { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertSession { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -263,6 +301,13 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::AppendSystemEvents { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpsertSession { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1018,6 +1063,72 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("find_active_main_dir_write_task join: {e}")))?
     }
+
+    async fn get_active_session(
+        &self,
+        task_id: &str,
+        role_slot: RoleSlot,
+    ) -> Result<Option<StoredSessionRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        let role_str = role_slot_str(&role_slot).into_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+                            channel_id, permission_level, external_thread_id, context_usage_pct, status, updated_at_ms
+                     FROM sessions
+                     WHERE task_id = ?1 AND role_slot = ?2 AND status != 'switched_out'
+                     ORDER BY updated_at_ms DESC, session_id DESC
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![task_id, role_str], parse_session_row) {
+                Ok(sess) => Ok(Some(sess)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_active_session join: {e}")))?
+    }
+
+    async fn upsert_session(&self, session: StoredSessionRecord) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertSession {
+            session: Box::new(session),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+}
+
+fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSessionRecord> {
+    let role_s: String = row.get(2)?;
+    let harness_s: String = row.get(4)?;
+    let model_id: String = row.get(5)?;
+    let effort_s: String = row.get(6)?;
+    let perm_s: String = row.get(8)?;
+    let usage_f64: f64 = row.get(10)?;
+    Ok(StoredSessionRecord {
+        session_id: row.get(0)?,
+        task_id: row.get(1)?,
+        role_slot: parse_role_slot(&role_s),
+        session_kind: row.get(3)?,
+        triple: ExecutorTriple {
+            harness: parse_harness_kind(&harness_s),
+            model_id,
+            effort: parse_effort_level(&effort_s),
+        },
+        channel_id: row.get(7)?,
+        permission_level: parse_permission_level(&perm_s),
+        external_thread_id: row.get(9)?,
+        context_usage_pct: usage_f64 as f32,
+        status: row.get(11)?,
+        updated_at_ms: row.get(12)?,
+    })
 }
 
 fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDetail> {
@@ -1284,6 +1395,10 @@ fn execute_live_write_batch(
                     appended_any = true;
                 }
                 pending_replies.push(PendingReply::AppendSystemEvents { reply, result });
+            }
+            WriterCommand::UpsertSession { session, reply } => {
+                let result = upsert_session_tx(&mut tx, &session);
+                pending_replies.push(PendingReply::UpsertSession { reply, result });
             }
             _ => {}
         }
@@ -1884,6 +1999,62 @@ fn append_system_events_tx(
     Ok(out)
 }
 
+fn upsert_session_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    session: &StoredSessionRecord,
+) -> Result<bool, DbError> {
+    // Respect `PRAGMA foreign_keys = ON`: standalone S-06 synthetic task IDs without a `tasks` row
+    // return `Ok(false)` cleanly rather than raising a foreign-key constraint violation.
+    let task_exists: bool = match tx.query_row(
+        "SELECT 1 FROM tasks WHERE task_id = ?1",
+        params![session.task_id],
+        |_| Ok(true),
+    ) {
+        Ok(exists) => exists,
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    if !task_exists {
+        return Ok(false);
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    sp.execute(
+        "INSERT INTO sessions(
+            session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+            channel_id, permission_level, external_thread_id, context_usage_pct, status, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(session_id) DO UPDATE SET
+            harness = excluded.harness,
+            model_id = excluded.model_id,
+            effort_level = excluded.effort_level,
+            channel_id = excluded.channel_id,
+            permission_level = excluded.permission_level,
+            external_thread_id = COALESCE(excluded.external_thread_id, sessions.external_thread_id),
+            context_usage_pct = excluded.context_usage_pct,
+            status = excluded.status,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            session.session_id,
+            session.task_id,
+            role_slot_str(&session.role_slot).as_ref(),
+            session.session_kind,
+            harness_kind_str(session.triple.harness),
+            session.triple.model_id,
+            effort_level_str(session.triple.effort),
+            session.channel_id,
+            permission_level_str(session.permission_level),
+            session.external_thread_id,
+            f64::from(session.context_usage_pct),
+            session.status,
+            session.updated_at_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_event_row(
     conn: &Connection,
@@ -2099,6 +2270,9 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
         WriterCommand::AppendSystemEvents { reply, .. } => {
             let _ = reply.send(Err(err));
         }
+        WriterCommand::UpsertSession { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
         WriterCommand::IndexFtsBatch {
             reply: Some(reply), ..
         }
@@ -2207,5 +2381,67 @@ pub(crate) fn parse_disposal_policy(s: &str) -> DisposalPolicy {
         "merge_push_deploy" => DisposalPolicy::MergePushDeploy,
         "keep_worktree" => DisposalPolicy::KeepWorktree,
         _ => DisposalPolicy::CreatePr,
+    }
+}
+
+pub(crate) fn role_slot_str(role: &RoleSlot) -> std::borrow::Cow<'static, str> {
+    match role {
+        RoleSlot::Orchestrator => std::borrow::Cow::Borrowed("orchestrator"),
+        RoleSlot::Designer => std::borrow::Cow::Borrowed("designer"),
+        RoleSlot::Implementer => std::borrow::Cow::Borrowed("implementer"),
+        RoleSlot::Reviewer => std::borrow::Cow::Borrowed("reviewer"),
+        RoleSlot::Supervisor => std::borrow::Cow::Borrowed("supervisor"),
+        RoleSlot::Custom(name) => std::borrow::Cow::Owned(format!("custom:{name}")),
+    }
+}
+
+pub(crate) fn parse_role_slot(s: &str) -> RoleSlot {
+    if let Some(custom) = s.strip_prefix("custom:") {
+        return RoleSlot::Custom(custom.to_owned());
+    }
+    match s {
+        "orchestrator" => RoleSlot::Orchestrator,
+        "designer" => RoleSlot::Designer,
+        "reviewer" => RoleSlot::Reviewer,
+        "supervisor" => RoleSlot::Supervisor,
+        _ => RoleSlot::Implementer,
+    }
+}
+
+pub(crate) fn harness_kind_str(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Droid => "droid",
+        HarnessKind::Agy => "agy",
+    }
+}
+
+pub(crate) fn parse_harness_kind(s: &str) -> HarnessKind {
+    match s {
+        "codex" => HarnessKind::Codex,
+        "droid" => HarnessKind::Droid,
+        "agy" => HarnessKind::Agy,
+        _ => HarnessKind::Claude,
+    }
+}
+
+pub(crate) fn effort_level_str(effort: EffortLevel) -> &'static str {
+    match effort {
+        EffortLevel::Low => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::High => "high",
+        EffortLevel::Xhigh => "xhigh",
+        EffortLevel::Max => "max",
+    }
+}
+
+pub(crate) fn parse_effort_level(s: &str) -> EffortLevel {
+    match s {
+        "low" => EffortLevel::Low,
+        "medium" => EffortLevel::Medium,
+        "xhigh" => EffortLevel::Xhigh,
+        "max" => EffortLevel::Max,
+        _ => EffortLevel::High,
     }
 }

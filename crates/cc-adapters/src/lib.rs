@@ -4,11 +4,16 @@
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
+pub mod claude;
 pub mod doctor;
 pub mod harness;
 pub mod mock;
 pub mod process_guard;
 pub mod safety_guard;
+
+pub use claude::{
+    ClaudeAdapter, ClaudeAdapterConfig, DEFAULT_MAX_LINE_BYTES, TRUNCATED_OUTPUT_MARKER,
+};
 
 pub use doctor::{
     DEFAULT_OVERALL_TIMEOUT, DEFAULT_PER_TOOL_TIMEOUT, DOCTOR_TOOL_ORDER, DoctorProbeConfig,

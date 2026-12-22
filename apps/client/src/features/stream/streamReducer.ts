@@ -1,4 +1,10 @@
-import type { AppError, EventEnvelope, HarnessKind, SteerMode } from '../../bridge/generated';
+import type {
+  AppError,
+  EventEnvelope,
+  HarnessKind,
+  SteerMode,
+  ToolCategory,
+} from '../../bridge/generated';
 
 export interface UserPromptBlock {
   kind: 'user_prompt';
@@ -64,9 +70,78 @@ export interface TurnErrorBlock {
   tsMs: number;
 }
 
+export interface ReadOnlyToolCallEntry {
+  callId: string;
+  eventSeq: number;
+  title: string;
+  summary: string;
+  output: string;
+  completed: boolean;
+  ok: boolean;
+  durationMs: number | null;
+  outputTruncated: boolean;
+}
+
+export interface ReadOnlyToolGroupBlock {
+  kind: 'readonly_tool_group';
+  id: string;
+  eventSeq: number;
+  turnSeq: number | null;
+  items: ReadOnlyToolCallEntry[];
+  startedAtMs: number;
+  totalDurationMs: number;
+  streaming: boolean;
+  expanded: boolean;
+  /** CS-05: Once manually toggled (`userToggled = true`), streaming updates NEVER auto-collapse it. */
+  userToggled: boolean;
+}
+
+export interface FileEditRowBlock {
+  kind: 'file_edit_row';
+  id: string;
+  callId: string | null;
+  eventSeq: number;
+  turnSeq: number | null;
+  relPath: string;
+  title: string;
+  summary: string;
+  output: string;
+  additions: number | null;
+  deletions: number | null;
+  completed: boolean;
+  ok: boolean;
+  durationMs: number | null;
+  outputTruncated: boolean;
+  expanded: boolean;
+  userToggled: boolean;
+}
+
+export interface ShellExecRowBlock {
+  kind: 'shell_exec_row';
+  id: string;
+  callId: string;
+  category: Extract<ToolCategory, 'shell_exec' | 'mcp_call'>;
+  eventSeq: number;
+  turnSeq: number | null;
+  title: string;
+  command: string;
+  output: string;
+  startedAtMs: number;
+  durationMs: number | null;
+  exitCode: number | null;
+  completed: boolean;
+  ok: boolean;
+  outputTruncated: boolean;
+  expanded: boolean;
+  userToggled: boolean;
+}
+
 export type StreamBlock =
   | UserPromptBlock
   | ThinkingBlockItem
+  | ReadOnlyToolGroupBlock
+  | FileEditRowBlock
+  | ShellExecRowBlock
   | SteerAnchorItem
   | AssistantMessageBlock
   | TurnErrorBlock;
@@ -240,6 +315,246 @@ function applySingleEnvelope(
     return;
   }
 
+  if (domain.kind === 'tool_call_started') {
+    if (domain.category === 'read_only') {
+      const entry: ReadOnlyToolCallEntry = {
+        callId: domain.call_id,
+        eventSeq: ev.eventSeq,
+        title: domain.title,
+        summary: domain.summary,
+        output: '',
+        completed: false,
+        ok: true,
+        durationMs: null,
+        outputTruncated: false,
+      };
+      // Strictly merge ONLY contiguous adjacent `ReadOnly` calls in the same turn (`S-11` §4.2)
+      const last = blocks[blocks.length - 1];
+      if (
+        last &&
+        last.kind === 'readonly_tool_group' &&
+        last.turnSeq === ctx.activeTurnSeq
+      ) {
+        if (last.items.some((item) => item.callId === domain.call_id)) {
+          return;
+        }
+        blocks[blocks.length - 1] = {
+          ...last,
+          items: [...last.items, entry],
+          streaming: true,
+          expanded: last.userToggled ? last.expanded : false,
+        };
+        return;
+      }
+      blocks.push({
+        kind: 'readonly_tool_group',
+        id: `ro-group-seq-${ev.eventSeq}`,
+        eventSeq: ev.eventSeq,
+        turnSeq: ctx.activeTurnSeq,
+        items: [entry],
+        startedAtMs: ev.tsMs,
+        totalDurationMs: 0,
+        streaming: true,
+        expanded: false,
+        userToggled: false,
+      });
+      return;
+    }
+
+    if (domain.category === 'file_edit') {
+      // Avoid duplicate row if same call_id replayed
+      if (blocks.some((b) => b.kind === 'file_edit_row' && b.callId === domain.call_id)) {
+        return;
+      }
+      blocks.push({
+        kind: 'file_edit_row',
+        id: `file-edit-seq-${ev.eventSeq}`,
+        callId: domain.call_id,
+        eventSeq: ev.eventSeq,
+        turnSeq: ctx.activeTurnSeq,
+        relPath: domain.summary || domain.title,
+        title: domain.title,
+        summary: domain.summary,
+        output: '',
+        additions: null,
+        deletions: null,
+        completed: false,
+        ok: true,
+        durationMs: null,
+        outputTruncated: false,
+        expanded: false,
+        userToggled: false,
+      });
+      return;
+    }
+
+    // ShellExec or McpCall -> independent row
+    if (blocks.some((b) => b.kind === 'shell_exec_row' && b.callId === domain.call_id)) {
+      return;
+    }
+    blocks.push({
+      kind: 'shell_exec_row',
+      id: `shell-seq-${ev.eventSeq}`,
+      callId: domain.call_id,
+      category: domain.category === 'mcp_call' ? 'mcp_call' : 'shell_exec',
+      eventSeq: ev.eventSeq,
+      turnSeq: ctx.activeTurnSeq,
+      title: domain.title,
+      command: domain.summary || domain.title,
+      output: '',
+      startedAtMs: ev.tsMs,
+      durationMs: null,
+      exitCode: null,
+      completed: false,
+      ok: true,
+      outputTruncated: false,
+      expanded: false,
+      userToggled: false,
+    });
+    return;
+  }
+
+  if (domain.kind === 'tool_call_output_delta') {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (!item) continue;
+      if (item.kind === 'shell_exec_row' && item.callId === domain.call_id) {
+        blocks[i] = {
+          ...item,
+          output: `${item.output}${domain.chunk}`,
+        };
+        return;
+      }
+      if (item.kind === 'file_edit_row' && item.callId === domain.call_id) {
+        blocks[i] = {
+          ...item,
+          output: `${item.output}${domain.chunk}`,
+        };
+        return;
+      }
+      if (item.kind === 'readonly_tool_group') {
+        const entryIdx = item.items.findIndex((entry) => entry.callId === domain.call_id);
+        if (entryIdx >= 0) {
+          const nextItems = [...item.items];
+          const prevEntry = nextItems[entryIdx]!;
+          nextItems[entryIdx] = {
+            ...prevEntry,
+            output: `${prevEntry.output}${domain.chunk}`,
+          };
+          blocks[i] = {
+            ...item,
+            items: nextItems,
+          };
+          return;
+        }
+      }
+    }
+    return;
+  }
+
+  if (domain.kind === 'file_edited') {
+    // Enrich matching FileEditRow in current turn instead of duplicating rows
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (!item) continue;
+      if (item.kind === 'user_prompt') break;
+      if (
+        item.kind === 'file_edit_row' &&
+        (item.relPath === domain.rel_path || (!item.completed && item.additions === null))
+      ) {
+        blocks[i] = {
+          ...item,
+          relPath: domain.rel_path,
+          additions: domain.additions,
+          deletions: domain.deletions,
+        };
+        return;
+      }
+    }
+    blocks.push({
+      kind: 'file_edit_row',
+      id: `file-edit-seq-${ev.eventSeq}`,
+      callId: null,
+      eventSeq: ev.eventSeq,
+      turnSeq: ctx.activeTurnSeq,
+      relPath: domain.rel_path,
+      title: 'Edit',
+      summary: domain.rel_path,
+      output: `已修改 ${domain.rel_path} (+${domain.additions} -${domain.deletions})`,
+      additions: domain.additions,
+      deletions: domain.deletions,
+      completed: true,
+      ok: true,
+      durationMs: null,
+      outputTruncated: false,
+      expanded: false,
+      userToggled: false,
+    });
+    return;
+  }
+
+  if (domain.kind === 'tool_call_completed') {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (!item) continue;
+      if (item.kind === 'readonly_tool_group') {
+        const entryIdx = item.items.findIndex((entry) => entry.callId === domain.call_id);
+        if (entryIdx >= 0) {
+          const nextItems = [...item.items];
+          const prevEntry = nextItems[entryIdx]!;
+          nextItems[entryIdx] = {
+            ...prevEntry,
+            completed: true,
+            ok: domain.ok,
+            durationMs: domain.duration_ms,
+            outputTruncated: prevEntry.outputTruncated || domain.output_truncated,
+          };
+          const totalDurationMs = nextItems.reduce(
+            (sum, entry) => sum + (entry.durationMs ?? 0),
+            0,
+          );
+          const stillStreaming = nextItems.some((entry) => !entry.completed);
+          blocks[i] = {
+            ...item,
+            items: nextItems,
+            totalDurationMs,
+            streaming: stillStreaming,
+            // CS-05 invariant: NEVER auto-collapse when `userToggled === true`
+            expanded: item.userToggled ? item.expanded : false,
+          };
+          return;
+        }
+      }
+      if (item.kind === 'file_edit_row' && item.callId === domain.call_id) {
+        blocks[i] = {
+          ...item,
+          completed: true,
+          ok: domain.ok,
+          durationMs: domain.duration_ms,
+          outputTruncated: item.outputTruncated || domain.output_truncated,
+          expanded: item.userToggled ? item.expanded : false,
+        };
+        return;
+      }
+      if (item.kind === 'shell_exec_row' && item.callId === domain.call_id) {
+        const failed = !domain.ok || (domain.exit_code !== null && domain.exit_code !== 0);
+        blocks[i] = {
+          ...item,
+          completed: true,
+          ok: domain.ok,
+          durationMs: domain.duration_ms,
+          exitCode: domain.exit_code,
+          outputTruncated: item.outputTruncated || domain.output_truncated,
+          // CS-05 / S-11 §17: non-zero exit code or !ok FORCES auto-expand & NEVER auto-collapses
+          expanded: failed ? true : item.userToggled ? item.expanded : false,
+          userToggled: failed ? false : item.userToggled,
+        };
+        return;
+      }
+    }
+    return;
+  }
+
   if (domain.kind === 'turn_steered') {
     const optIdx = blocks.findIndex(
       (b) =>
@@ -339,6 +654,13 @@ function applySingleEnvelope(
           expanded: item.userToggled ? item.expanded : false,
         };
       }
+      if (item && item.kind === 'readonly_tool_group' && item.streaming) {
+        blocks[i] = {
+          ...item,
+          streaming: false,
+          expanded: item.userToggled ? item.expanded : false,
+        };
+      }
       if (item && item.kind === 'assistant_message' && item.streaming) {
         blocks[i] = { ...item, streaming: false };
       }
@@ -359,6 +681,13 @@ function applySingleEnvelope(
           ...item,
           completed: true,
           durationMs: item.durationMs ?? Math.max(200, ev.tsMs - item.startedAtMs),
+          expanded: item.userToggled ? item.expanded : false,
+        };
+      }
+      if (item && item.kind === 'readonly_tool_group' && item.streaming) {
+        blocks[i] = {
+          ...item,
+          streaming: false,
           expanded: item.userToggled ? item.expanded : false,
         };
       }
@@ -477,6 +806,8 @@ export function appendOptimisticUserPrompt(
     hostAlias: string;
     tsMs: number;
     offlineQueued: boolean;
+    harness?: HarnessKind;
+    modelId?: string;
   },
 ): StreamTimelineState {
   // Deduplicate if `turn_started` already arrived synchronously before command promise resolved
@@ -498,8 +829,8 @@ export function appendOptimisticUserPrompt(
     clientCmdId: opts.clientCmdId,
     prompt: opts.prompt,
     hostAlias: opts.hostAlias,
-    harness: 'codex',
-    modelId: 'gpt-5.4',
+    harness: opts.harness ?? 'claude',
+    modelId: opts.modelId ?? 'claude-sonnet-4-6',
     tsMs: opts.tsMs,
     offlineQueued: opts.offlineQueued,
   };
@@ -598,4 +929,85 @@ export function toggleThinkingBlock(
       };
     }),
   };
+}
+
+export function toggleToolBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: state.blocks.map((block) => {
+      if (block.id !== blockId) return block;
+      if (
+        block.kind === 'readonly_tool_group' ||
+        block.kind === 'file_edit_row' ||
+        block.kind === 'shell_exec_row'
+      ) {
+        return {
+          ...block,
+          expanded: !block.expanded,
+          userToggled: true,
+        };
+      }
+      return block;
+    }),
+  };
+}
+
+export function isFailedShellExecBlock(block: StreamBlock | undefined): boolean {
+  return (
+    block?.kind === 'shell_exec_row' &&
+    block.completed &&
+    (!block.ok || (block.exitCode !== null && block.exitCode !== 0))
+  );
+}
+
+/**
+ * Clears any pre-failure saved toggle for a `shell_exec_row` that just transitioned
+ * into a failed completed state (`exit_code != 0 || !ok`), ensuring forced auto-expand
+ * is never suppressed by a collapse toggle made while the command was still running
+ * (`S-11` §17 & §二 State 6), while preserving manual toggles made after failure.
+ */
+export function prunePreFailureShellToggles(
+  prev: StreamTimelineState,
+  rawNext: StreamTimelineState,
+  savedToggles: Map<string, boolean>,
+): void {
+  if (savedToggles.size === 0) return;
+  for (const block of rawNext.blocks) {
+    if (!isFailedShellExecBlock(block)) continue;
+    const prevBlock = prev.blocks.find((b) => b.id === block.id);
+    if (!isFailedShellExecBlock(prevBlock)) {
+      savedToggles.delete(block.id);
+    }
+  }
+}
+
+export function applySavedBlockToggles(
+  state: StreamTimelineState,
+  toggles: ReadonlyMap<string, boolean>,
+): StreamTimelineState {
+  if (toggles.size === 0) return state;
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    const saved = toggles.get(block.id);
+    if (saved === undefined) return block;
+    if (
+      block.kind === 'readonly_tool_group' ||
+      block.kind === 'file_edit_row' ||
+      block.kind === 'shell_exec_row' ||
+      block.kind === 'thinking'
+    ) {
+      if (block.expanded === saved && block.userToggled) return block;
+      changed = true;
+      return {
+        ...block,
+        expanded: saved,
+        userToggled: true,
+      };
+    }
+    return block;
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
 }

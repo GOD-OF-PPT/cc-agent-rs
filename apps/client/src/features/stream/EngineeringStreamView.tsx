@@ -20,17 +20,24 @@ import {
   useScopedDraft,
   type ComposerSubmissionPhase,
 } from '../../design-system';
+import { FileEditRow } from './FileEditRow';
 import { MarkdownMessage } from './MarkdownMessage';
+import { ReadOnlyToolGroupCapsule } from './ReadOnlyToolGroupCapsule';
+import { ShellExecRow } from './ShellExecRow';
 import { ThinkingBlock } from './ThinkingBlock';
+import { LAB_MOCK_ENABLED, MOCK_DEV_MODEL_ID } from '../tasks/taskValidation';
 import {
   appendOptimisticSteer,
   appendOptimisticUserPrompt,
   applyLiveEventBatch,
+  applySavedBlockToggles,
   createEmptyStreamState,
   prependBackfillEvents,
+  prunePreFailureShellToggles,
   reconcileOfflineQueuedPrompts,
   removeOfflineQueuedPrompt,
   toggleThinkingBlock,
+  toggleToolBlock,
   type StreamBlock,
   type StreamTimelineState,
 } from './streamReducer';
@@ -48,6 +55,10 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'turn_steered',
   'thinking_delta',
   'thinking_completed',
+  'tool_call_started',
+  'tool_call_output_delta',
+  'tool_call_completed',
+  'file_edited',
   'message_delta',
   'message_completed',
 ]);
@@ -125,6 +136,8 @@ export interface StreamHostCache {
   timelines: Map<string, StreamTimelineState>;
   scrollOffsets: Map<string, number>;
   hydratedColdScopes: Set<string>;
+  /** CS-07 / S-11 §4.1: `userToggled` expanded state persisted in memory per `hostId:taskId` -> `blockId`. */
+  toggledBlocks: Map<string, Map<string, boolean>>;
 }
 
 export function createStreamHostCache(): StreamHostCache {
@@ -132,6 +145,7 @@ export function createStreamHostCache(): StreamHostCache {
     timelines: new Map(),
     scrollOffsets: new Map(),
     hydratedColdScopes: new Set(),
+    toggledBlocks: new Map(),
   };
 }
 
@@ -155,6 +169,7 @@ export interface EngineeringStreamViewProps {
   onRevokeOfflineCmd?: (clientCmdId: string) => Promise<InlineOfflineRevokeOutcome>;
   onReconnectHost?: () => Promise<void>;
   onOpenOfflineQueue?: () => void;
+  onOpenHostDoctor?: () => void;
 }
 
 /**
@@ -176,6 +191,7 @@ export function EngineeringStreamView({
   onRevokeOfflineCmd,
   onReconnectHost,
   onOpenOfflineQueue,
+  onOpenHostDoctor,
 }: EngineeringStreamViewProps) {
   const bridge = useClientBridge();
   const scopeKey = `${host.hostId}:${taskId}`;
@@ -192,6 +208,8 @@ export function EngineeringStreamView({
   inMemoryScrollOffsetsRef.current = activeCache.scrollOffsets;
   const hydratedColdScopesRef = useRef<Set<string>>(activeCache.hydratedColdScopes);
   hydratedColdScopesRef.current = activeCache.hydratedColdScopes;
+  const toggledBlocksRef = useRef<Map<string, Map<string, boolean>>>(activeCache.toggledBlocks);
+  toggledBlocksRef.current = activeCache.toggledBlocks;
 
   const scrollSaveTimersRef = useRef<Map<string, number>>(new Map());
   const pendingScrollSavesRef = useRef<Map<string, number>>(new Map());
@@ -243,7 +261,12 @@ export function EngineeringStreamView({
   const commitScopeStream = useCallback(
     (targetScope: string, updater: (prev: StreamTimelineState) => StreamTimelineState) => {
       const prev = streamCacheRef.current.get(targetScope) ?? createEmptyStreamState();
-      const next = updater(prev);
+      const rawNext = updater(prev);
+      const savedToggles = toggledBlocksRef.current.get(targetScope);
+      if (savedToggles) {
+        prunePreFailureShellToggles(prev, rawNext, savedToggles);
+      }
+      const next = savedToggles ? applySavedBlockToggles(rawNext, savedToggles) : rawNext;
       streamCacheRef.current.set(targetScope, next);
       if (scopeKeyRef.current === targetScope) {
         setStreamState({ scopeKey: targetScope, timeline: next });
@@ -356,6 +379,14 @@ export function EngineeringStreamView({
           setColdLoading(false);
         }
       });
+
+    return () => {
+      scopeGenRef.current += 1;
+      if (coldLoadTimerRef.current !== null) {
+        window.clearTimeout(coldLoadTimerRef.current);
+        coldLoadTimerRef.current = null;
+      }
+    };
   }, [
     scopeKey,
     host.hostId,
@@ -544,10 +575,19 @@ export function EngineeringStreamView({
       clearSendTimers();
 
       // Q2 3-tier envelope: 0–150 ms silent lock -> 150 ms–5 s phase copy -> > 5 s dual escape hatch
+      const activeHarness = task?.defaultTriple.harness ?? 'claude';
+      const activeModelId = task?.defaultTriple.modelId ?? 'claude-sonnet-4-6';
+      const isDevMockModel =
+        LAB_MOCK_ENABLED && task?.defaultTriple.modelId === MOCK_DEV_MODEL_ID;
+      const isInitialClaudeBoot =
+        task !== null &&
+        task.defaultTriple.harness === 'claude' &&
+        !isDevMockModel &&
+        stream.lastTurnSeq === 0;
       phaseTimerRef.current = window.setTimeout(() => {
         if (sendAttemptIdRef.current !== attemptId) return;
         setSubmissionPhase('phase_progress');
-        setPhaseText('正在投递指令…');
+        setPhaseText(isInitialClaudeBoot ? '正在启动 Claude Code 会话…' : '正在投递指令…');
       }, 150);
 
       escapeTimerRef.current = window.setTimeout(() => {
@@ -579,6 +619,8 @@ export function EngineeringStreamView({
             hostAlias: host.alias,
             tsMs: Date.now(),
             offlineQueued: ack.queuedOffline,
+            harness: activeHarness,
+            modelId: activeModelId,
           }),
         );
       } catch (err) {
@@ -595,14 +637,25 @@ export function EngineeringStreamView({
             : {
                 code: 'TURN_SEND_TIMEOUT',
                 hostId: host.alias,
-                harness: 'codex',
+                harness: task?.defaultTriple.harness ?? 'claude',
                 summary: '指令投递失败，原草稿已完整保留在输入框中',
                 recovery: { kind: 'restore_draft', label: '恢复草稿' },
               },
         );
       }
     },
-    [bridge, host.hostId, host.alias, taskId, stream.lastTurnSeq, clearSendTimers, setDraft],
+    [
+      bridge,
+      host.hostId,
+      host.alias,
+      taskId,
+      task?.defaultTriple.harness,
+      task?.defaultTriple.modelId,
+      stream.lastTurnSeq,
+      clearSendTimers,
+      setDraft,
+      commitScopeStream,
+    ],
   );
 
   const dispatchSteer = useCallback(
@@ -657,14 +710,23 @@ export function EngineeringStreamView({
             : {
                 code: 'TURN_EXECUTION_FAILED',
                 hostId: host.alias,
-                harness: 'codex',
+                harness: task?.defaultTriple.harness ?? 'claude',
                 summary: '插入引导失败，引导文本已退回输入框',
                 recovery: { kind: 'retry_turn', label: '重试操作' },
               },
         );
       }
     },
-    [bridge, host.hostId, host.alias, taskId, clearSendTimers, setDraft],
+    [
+      bridge,
+      host.hostId,
+      host.alias,
+      taskId,
+      task?.defaultTriple.harness,
+      clearSendTimers,
+      setDraft,
+      commitScopeStream,
+    ],
   );
 
   const isTaskCancelled = task?.status === 'cancelled';
@@ -735,6 +797,8 @@ export function EngineeringStreamView({
           hostAlias: host.alias,
           tsMs: Date.now(),
           offlineQueued: ack.queuedOffline,
+          harness: task?.defaultTriple.harness ?? 'claude',
+          modelId: task?.defaultTriple.modelId ?? 'claude-sonnet-4-6',
         }),
       );
     } catch (err) {
@@ -773,7 +837,7 @@ export function EngineeringStreamView({
       setStreamActionError({
         code: 'TURN_SEND_TIMEOUT',
         hostId: host.alias,
-        harness: 'codex',
+        harness: task?.defaultTriple.harness ?? 'claude',
         summary: '中断任务响应超时，宿主机尚未确认停止，请重新连接宿主机同步状态',
         recovery: { kind: 'reconnect_now', label: '立即重连' },
       });
@@ -801,14 +865,24 @@ export function EngineeringStreamView({
             : {
                 code: 'TURN_EXECUTION_FAILED',
                 hostId: host.alias,
-                harness: 'codex',
+                harness: task?.defaultTriple.harness ?? 'claude',
                 summary: '中断任务请求失败，请重新连接宿主机后重试',
                 recovery: { kind: 'reconnect_now', label: '立即重连' },
               },
         );
       }
     }
-  }, [bridge, host.hostId, host.alias, taskId, stream.running, interrupting, clearInterruptTimer]);
+  }, [
+    bridge,
+    host.hostId,
+    host.alias,
+    taskId,
+    task?.defaultTriple.harness,
+    stream.running,
+    interrupting,
+    clearInterruptTimer,
+    commitScopeStream,
+  ]);
 
   const handleRevokeInlineOffline = useCallback(
     async (clientCmdId: string, originalPrompt: string) => {
@@ -885,6 +959,11 @@ export function EngineeringStreamView({
       return;
     }
 
+    if (err.recovery.kind === 'open_host_doctor' && onOpenHostDoctor) {
+      onOpenHostDoctor();
+      return;
+    }
+
     if (err.recovery.kind === 'retry_turn' && lastFailedActionRef.current) {
       const pending = lastFailedActionRef.current;
       if (pending.kind === 'steer_turn') {
@@ -902,17 +981,53 @@ export function EngineeringStreamView({
     streamActionError,
     onReconnectHost,
     onOpenOfflineQueue,
+    onOpenHostDoctor,
     bridge,
     host.hostId,
     dispatchSteer,
     dispatchTurnPrompt,
   ]);
 
+  const recordToggleAndCommit = useCallback(
+    (blockId: string, updater: (prev: StreamTimelineState) => StreamTimelineState) => {
+      const targetScope = scopeKeyRef.current;
+      const prev = streamCacheRef.current.get(targetScope) ?? createEmptyStreamState();
+      const next = updater(prev);
+      const toggled = next.blocks.find((b) => b.id === blockId);
+      if (
+        toggled &&
+        (toggled.kind === 'thinking' ||
+          toggled.kind === 'readonly_tool_group' ||
+          toggled.kind === 'file_edit_row' ||
+          toggled.kind === 'shell_exec_row')
+      ) {
+        let scopeMap = toggledBlocksRef.current.get(targetScope);
+        if (!scopeMap) {
+          scopeMap = new Map<string, boolean>();
+          toggledBlocksRef.current.set(targetScope, scopeMap);
+        }
+        scopeMap.set(blockId, toggled.expanded);
+      }
+      streamCacheRef.current.set(targetScope, next);
+      if (scopeKeyRef.current === targetScope) {
+        setStreamState({ scopeKey: targetScope, timeline: next });
+      }
+    },
+    [],
+  );
+
   const handleToggleThinking = useCallback(
     (blockId: string) => {
-      commitScopeStream(scopeKeyRef.current, (prev) => toggleThinkingBlock(prev, blockId));
+      recordToggleAndCommit(blockId, (prev) => toggleThinkingBlock(prev, blockId));
     },
-    [commitScopeStream],
+    [recordToggleAndCommit],
+  );
+
+  const handleToggleToolBlock = useCallback(
+    (blockId: string) => {
+      recordToggleAndCommit(blockId, (prev) => toggleToolBlock(prev, blockId));
+    },
+    [recordToggleAndCommit],
   );
 
   const renderBlock = useCallback(
@@ -969,6 +1084,30 @@ export function EngineeringStreamView({
         );
       }
 
+      if (block.kind === 'readonly_tool_group') {
+        return (
+          <div className="cc-stream-row-pad">
+            <ReadOnlyToolGroupCapsule block={block} onToggle={handleToggleToolBlock} />
+          </div>
+        );
+      }
+
+      if (block.kind === 'file_edit_row') {
+        return (
+          <div className="cc-stream-row-pad">
+            <FileEditRow block={block} onToggle={handleToggleToolBlock} />
+          </div>
+        );
+      }
+
+      if (block.kind === 'shell_exec_row') {
+        return (
+          <div className="cc-stream-row-pad">
+            <ShellExecRow block={block} onToggle={handleToggleToolBlock} />
+          </div>
+        );
+      }
+
       if (block.kind === 'steer') {
         const prefix = block.mode === 'native_live' ? '⚡ 已实时注入引导' : '⏳ 已排队引导';
         return (
@@ -989,34 +1128,72 @@ export function EngineeringStreamView({
         );
       }
 
-      // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06 §2 row 6)
+      // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06 & S-11 §2 row 6)
+      const isDoctorRecovery = block.error.recovery.kind === 'open_host_doctor';
+      const canRetryPrompt = block.retryable && block.prompt.trim().length > 0;
+      const primaryLabel = isDoctorRecovery
+        ? block.error.recovery.label || '打开环境体检'
+        : canRetryPrompt
+          ? '重试本轮'
+          : '恢复草稿';
+      const handlePrimaryRecover = () => {
+        if (isDoctorRecovery) {
+          onOpenHostDoctor?.();
+          return;
+        }
+        if (canRetryPrompt) {
+          void dispatchTurnPrompt(block.prompt, false);
+          return;
+        }
+        setDraft(block.prompt);
+      };
+      const secondaryLabel = isDoctorRecovery
+        ? canRetryPrompt
+          ? '重试本轮'
+          : '恢复草稿'
+        : canRetryPrompt
+          ? '恢复草稿'
+          : undefined;
+      const handleSecondaryRecover = () => {
+        if (isDoctorRecovery && canRetryPrompt) {
+          void dispatchTurnPrompt(block.prompt, false);
+          return;
+        }
+        setDraft(block.prompt);
+        if (!isCoarseOrMobile()) {
+          window.requestAnimationFrame(() => {
+            composerTextareaRef.current?.focus();
+          });
+        }
+      };
+
       return (
         <div className="cc-stream-row-pad">
           <ErrorBanner
-            summary={`本次执行中断：${block.error.summary}`}
+            summary={
+              isDoctorRecovery ? block.error.summary : `本次执行中断：${block.error.summary}`
+            }
             hostLabel={block.error.hostId ?? host.alias}
-            harness={block.error.harness ?? 'codex'}
-            recoveryLabel="重试本轮"
-            onRecover={() => {
-              if (block.prompt.trim().length > 0) {
-                void dispatchTurnPrompt(block.prompt, false);
-              }
-            }}
-            secondaryLabel="恢复草稿"
-            onSecondary={() => {
-              setDraft(block.prompt);
-              if (!isCoarseOrMobile()) {
-                window.requestAnimationFrame(() => {
-                  composerTextareaRef.current?.focus();
-                });
-              }
-            }}
+            harness={block.error.harness ?? task?.defaultTriple.harness ?? 'claude'}
+            recoveryLabel={primaryLabel}
+            onRecover={handlePrimaryRecover}
+            secondaryLabel={secondaryLabel}
+            onSecondary={secondaryLabel ? handleSecondaryRecover : undefined}
             data-testid="stream-turn-error-banner"
           />
         </div>
       );
     },
-    [host.alias, handleRevokeInlineOffline, handleToggleThinking, dispatchTurnPrompt, setDraft],
+    [
+      host.alias,
+      task?.defaultTriple.harness,
+      handleRevokeInlineOffline,
+      handleToggleThinking,
+      handleToggleToolBlock,
+      onOpenHostDoctor,
+      dispatchTurnPrompt,
+      setDraft,
+    ],
   );
 
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';

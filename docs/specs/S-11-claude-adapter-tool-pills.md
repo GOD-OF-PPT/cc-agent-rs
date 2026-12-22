@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`（闭环 **`SR-06` Claude `stream-json` 实驱**）
 - **前置依赖切片**：`S-06`, `S-09`, `S-10`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`✅ 已签收收官（/goal 自动签收 · 双轴 /review PASS）`
 - **预计代码增量**：`~800 LoC`（`crates/cc-adapters/src/claude.rs` + `apps/client/src/features/stream/` 工具胶囊与行组件）
 - **涉及包与目录**：`crates/cc-adapters/src/claude.rs`、`crates/cc-engine/`、`apps/client/src/features/stream/`、`apps/client/e2e/s11-claude-tool-pills.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -92,22 +92,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-11-readonly-collapse-and-user-toggle`：依次发射 5 个连续 `ReadOnly` 工具 → `FileEdit` → 2 个 `ReadOnly` → `ShellExec(exit 0)`，验证精确归并数量、手动展开 `userToggled = true` 面对后续流事件永不自动合上；
-- [ ] `scenario-11-shell-fail-and-truncated-output`：演示 `ShellExec(exit 101)` 自动展开红色错误日志且后续新消息抵达后仍保持展开、以及 `output_truncated: true` 截断徽标；
-- [ ] `scenario-11-native-steer-and-auth-expired`：运行中注入 `NativeLive` 引导语呈现 `⚡ 已实时注入引导`；另设剧本触发 `TurnErrorCategory::AuthExpired` 渲染三要素 `<ErrorBanner />`。
+- [x] `scenario-11-readonly-collapse-and-user-toggle`：依次发射 5 个连续 `ReadOnly` 工具 → `FileEdit` → 2 个 `ReadOnly` → `ShellExec(exit 0)`，验证精确归并数量、手动展开 `userToggled = true` 面对后续流事件永不自动合上；
+- [x] `scenario-11-shell-fail-and-truncated-output`：演示 `ShellExec(exit 101)` 自动展开红色错误日志且后续新消息抵达后仍保持展开、以及 `output_truncated: true` 截断徽标；
+- [x] `scenario-11-native-steer-and-auth-expired`：运行中注入 `NativeLive` 引导语呈现 `⚡ 已实时注入引导`；另设剧本触发 `TurnErrorCategory::AuthExpired` 渲染三要素 `<ErrorBanner />`。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-adapters -p cc-engine` 100% 通过（使用可编程伪 `claude` 二进制覆盖完整 `stream-json` 协议解析、`--resume` 参数透传、stdin 实时 Steer、`6 MiB` 超长单行防 OOM 截断、第 0 层护栏阻断与 `SecretRedactor` 脱敏、`ProcessTreeGuard` 中断零残留）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、移动端所有胶囊/行热区 `>= 44×44px`
-  - [ ] 断言 `userToggled = true` 永久免疫折叠与 `exit_code != 0` 强制展开不折叠
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（`s11_claude_adapter` 7/7 + `s11_claude_stream_resume` 1/1，覆盖完整 `stream-json` 协议解析、`--resume` 参数透传、stdin 实时 Steer、`6 MiB` 超长单行防 OOM 截断、第 0 层护栏阻断与 `SecretRedactor` 脱敏、`ProcessTreeGuard` 中断零残留、关闭 `steer_rx` 零活锁）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `WASM_GZIP_BYTES=355963 < 409600` + `ZERO_PROD_LEAK_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、移动端所有胶囊/行热区 `>= 44×44px`
+  - [x] 断言 `userToggled = true` 永久免疫折叠与 `exit_code != 0` 强制展开不折叠（含运行期手动折叠后失败复位展开）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`12c223549235c1af5aa370a0a3b5d7173ea8ed4b`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（第 2 轮复审 0 项问题；首轮 4 项问题与 2 项建议全部闭环修复）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（第 2 轮复审 0 项违规；首轮 3 项硬性违规与 2 项建议全部闭环修复）
+- **视觉截图抽检结论（4 象限）**：`PASS`（8 张 `@2x` 实机截图全量人工自检通过，修复并验证移动端 `ShellExecRow` 折行无裁切与 `<Button>` 内部弹性间距）

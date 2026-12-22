@@ -7,7 +7,7 @@
 
 use cc_adapters::{AdapterCancelToken, HarnessAdapter, MidTurnSteerSignal, TurnOutcome, TurnSpec};
 use cc_crypto::SecretRedactor;
-use cc_db::{CommitOutcome, HostMutation, HostStore, NewHostEvent};
+use cc_db::{CommitOutcome, HostMutation, HostStore, NewHostEvent, StoredSessionRecord};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, EffortLevel, ErrorCode,
     EventEnvelope, ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot,
@@ -17,6 +17,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast, mpsc};
 use uuid::Uuid;
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+        && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(raw)
+}
 
 /// Outcome of handling a stream control command (`SendTurn` / `SteerTurn` / `InterruptTask`).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +58,8 @@ struct ActiveTurnHandle {
 #[derive(Default)]
 struct TaskPumpState {
     last_turn_seq: u32,
+    session_id: Option<String>,
+    external_thread_id: Option<String>,
     active: Option<ActiveTurnHandle>,
 }
 
@@ -167,11 +178,52 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let (steer_tx, steer_rx) = mpsc::channel::<MidTurnSteerSignal>(16);
         let cancel = AdapterCancelToken::new();
 
+        // Hydrate durable task & session metadata before reserving the turn slot (`S-11`)
+        let task_detail = self.store.get_task(&task_id).await.ok().flatten();
+        let stored_session = self
+            .store
+            .get_active_session(&task_id, RoleSlot::Implementer)
+            .await
+            .ok()
+            .flatten();
+        let mut resolved_worktree = PathBuf::from(".");
+        let mut resolved_triple = self.default_triple.clone();
+        let mut resolved_permission = PermissionLevel::Supervised;
+        let mut project_id: Option<String> = None;
+
+        if let Some(ref task) = task_detail {
+            project_id = Some(task.project_id.clone());
+            resolved_triple = task.default_triple.clone();
+            resolved_permission = task.permission_level;
+            if let Some(ref wt) = task.worktree_path
+                && !wt.trim().is_empty()
+            {
+                resolved_worktree = expand_tilde_path(wt.trim());
+            } else if let Ok(Some(proj)) = self.store.get_project(&task.project_id).await
+                && !proj.repo_path.trim().is_empty()
+            {
+                resolved_worktree = expand_tilde_path(proj.repo_path.trim());
+            }
+        }
+
         // Atomically check stale causality (`FD-6` §6.2), prevent concurrent active-turn clobbering,
         // and reserve the active turn slot under one lock acquisition.
         let reservation = {
             let mut guard = self.tasks.lock().await;
             let entry = guard.entry(task_id.clone()).or_default();
+            if let Some(ref task) = task_detail {
+                entry.last_turn_seq = entry.last_turn_seq.max(task.last_turn_seq);
+            }
+            if entry.session_id.is_none()
+                && let Some(ref sess) = stored_session
+            {
+                entry.session_id = Some(sess.session_id.clone());
+            }
+            if entry.external_thread_id.is_none()
+                && let Some(ref sess) = stored_session
+            {
+                entry.external_thread_id = sess.external_thread_id.clone();
+            }
             let current_seq = entry.last_turn_seq;
             let is_stale = expected_last_turn_seq
                 .map(|expected| expected < current_seq)
@@ -182,17 +234,22 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 Err((false, current_seq))
             } else {
                 let next_turn_seq = current_seq + 1;
+                let session_id = entry
+                    .session_id
+                    .get_or_insert_with(|| format!("sess-{task_id}-implementer"))
+                    .clone();
+                let ext_thread = entry.external_thread_id.clone();
                 entry.active = Some(ActiveTurnHandle {
                     turn_seq: next_turn_seq,
                     steer_tx,
                     cancel: cancel.clone(),
                 });
-                Ok(next_turn_seq)
+                Ok((next_turn_seq, session_id, ext_thread))
             }
         };
 
-        let next_turn_seq = match reservation {
-            Ok(seq) => seq,
+        let (next_turn_seq, session_id, external_thread_id) = match reservation {
+            Ok(tuple) => tuple,
             Err((true, _)) => {
                 let outcome = self
                     .store
@@ -200,7 +257,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         cmd_id,
                         client_pubkey,
                         HostMutation::AppendEvent {
-                            project_id: None,
+                            project_id: project_id.clone(),
                             task_id: Some(task_id.clone()),
                             session_id: None,
                             ts_ms: now_ms,
@@ -232,22 +289,21 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 let mut err = AppError::from_code(
                     ErrorCode::TurnExecutionFailed,
                     Some(self.host_id.clone()),
-                    Some(self.default_triple.harness),
+                    Some(resolved_triple.harness),
                 );
                 err.summary = "当前任务仍在执行中，请使用插入引导或先中断当前轮次".to_owned();
                 return Err(err);
             }
         };
 
-        let triple = self.default_triple.clone();
-        let session_id = format!("sess-{task_id}-t{next_turn_seq}");
+        let triple = resolved_triple;
         let commit_res = self
             .store
             .commit_idempotent(
                 cmd_id,
                 client_pubkey,
                 HostMutation::AppendEvent {
-                    project_id: None,
+                    project_id: project_id.clone(),
                     task_id: Some(task_id.clone()),
                     session_id: Some(session_id.clone()),
                     ts_ms: now_ms,
@@ -296,6 +352,24 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             }
         }
 
+        // Persist active session anchor into existing `sessions` table (zero schema migration)
+        let _ = self
+            .store
+            .upsert_session(StoredSessionRecord {
+                session_id: session_id.clone(),
+                task_id: task_id.clone(),
+                role_slot: RoleSlot::Implementer,
+                session_kind: "managed".to_owned(),
+                triple: triple.clone(),
+                channel_id: "default".to_owned(),
+                permission_level: resolved_permission,
+                external_thread_id: external_thread_id.clone(),
+                context_usage_pct: 0.0,
+                status: "active".to_owned(),
+                updated_at_ms: now_ms,
+            })
+            .await;
+
         let _ = self.broadcast_tx.send(started_envelope);
 
         let spec = TurnSpec {
@@ -305,11 +379,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             turn_seq: next_turn_seq,
             role: RoleSlot::Implementer,
             triple: triple.clone(),
-            permission_level: PermissionLevel::Supervised,
-            worktree_path: PathBuf::from("."),
+            permission_level: resolved_permission,
+            worktree_path: resolved_worktree,
             prompt: redacted_prompt,
             mentions,
             asset_hashes,
+            external_thread_id,
         };
 
         let store = Arc::clone(&self.store);
@@ -334,7 +409,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 ts_cursor += 1;
                 if let Ok(committed) = store
                     .append_system_events(vec![NewHostEvent {
-                        project_id: None,
+                        project_id: project_id.clone(),
                         task_id: Some(task_id.clone()),
                         session_id: Some(session_id.clone()),
                         ts_ms: ts_cursor,
@@ -349,19 +424,28 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 }
             }
 
+            let mut next_ext_thread: Option<String> = None;
+            let mut final_context_pct = 0.0f32;
+            let mut final_session_status = "idle";
+
             let mut terminal_event = match adapter_task.await {
                 Ok(Ok(TurnOutcome::Completed {
                     token_in,
                     token_out,
                     context_usage_pct,
                     duration_ms,
-                })) => DomainEvent::TurnCompleted {
-                    turn_seq: next_turn_seq,
-                    token_in,
-                    token_out,
-                    context_usage_pct,
-                    duration_ms,
-                },
+                    external_thread_id,
+                })) => {
+                    next_ext_thread = external_thread_id;
+                    final_context_pct = context_usage_pct;
+                    DomainEvent::TurnCompleted {
+                        turn_seq: next_turn_seq,
+                        token_in,
+                        token_out,
+                        context_usage_pct,
+                        duration_ms,
+                    }
+                }
                 Ok(Ok(TurnOutcome::Interrupted { duration_ms })) => DomainEvent::TurnCompleted {
                     turn_seq: next_turn_seq,
                     token_in: 0,
@@ -373,52 +457,85 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     category,
                     error,
                     retryable,
-                })) => DomainEvent::TurnFailed {
-                    turn_seq: next_turn_seq,
-                    category,
-                    error,
-                    retryable,
-                },
-                Ok(Err(adapter_err)) => DomainEvent::TurnFailed {
-                    turn_seq: next_turn_seq,
-                    category: cc_protocol::TurnErrorCategory::ProcessCrashed,
-                    error: adapter_err.to_app_error(Some(host_id.clone()), Some(triple.harness)),
-                    retryable: true,
-                },
-                Err(_) => DomainEvent::TurnFailed {
-                    turn_seq: next_turn_seq,
-                    category: cc_protocol::TurnErrorCategory::ProcessCrashed,
-                    error: AppError::from_code(
-                        ErrorCode::TurnExecutionFailed,
-                        Some(host_id.clone()),
-                        Some(triple.harness),
-                    ),
-                    retryable: true,
-                },
+                })) => {
+                    final_session_status = "failed";
+                    DomainEvent::TurnFailed {
+                        turn_seq: next_turn_seq,
+                        category,
+                        error,
+                        retryable,
+                    }
+                }
+                Ok(Err(adapter_err)) => {
+                    final_session_status = "failed";
+                    DomainEvent::TurnFailed {
+                        turn_seq: next_turn_seq,
+                        category: cc_protocol::TurnErrorCategory::ProcessCrashed,
+                        error: adapter_err
+                            .to_app_error(Some(host_id.clone()), Some(triple.harness)),
+                        retryable: true,
+                    }
+                }
+                Err(_) => {
+                    final_session_status = "failed";
+                    DomainEvent::TurnFailed {
+                        turn_seq: next_turn_seq,
+                        category: cc_protocol::TurnErrorCategory::ProcessCrashed,
+                        error: AppError::from_code(
+                            ErrorCode::TurnExecutionFailed,
+                            Some(host_id.clone()),
+                            Some(triple.harness),
+                        ),
+                        retryable: true,
+                    }
+                }
             };
 
             // Unconditionally scrub all terminal outbound fields before WAL persistence & broadcast (`CS-10`)
             redact_stream_event(&mut terminal_event, &redactor);
 
-            // Clear active turn before broadcasting terminal event so clients observing
-            // TurnCompleted/TurnFailed see Idle immediately on next command.
-            {
+            // Persist returned `external_thread_id` & `context_usage_pct` BEFORE clearing active
+            // and broadcasting `TurnCompleted` so immediate follow-up turns inherit `--resume`.
+            let persisted_ext_thread = {
                 let mut guard = tasks.lock().await;
-                if let Some(state) = guard.get_mut(&task_id)
-                    && state
+                if let Some(state) = guard.get_mut(&task_id) {
+                    if let Some(ext) = next_ext_thread.take() {
+                        state.external_thread_id = Some(ext);
+                    }
+                    if state
                         .active
                         .as_ref()
                         .map(|h| h.turn_seq == next_turn_seq)
                         .unwrap_or(false)
-                {
-                    state.active = None;
+                    {
+                        state.active = None;
+                    }
+                    state.external_thread_id.clone()
+                } else {
+                    next_ext_thread
                 }
-            }
+            };
 
             ts_cursor += 1;
+            let _ = store
+                .upsert_session(StoredSessionRecord {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    role_slot: RoleSlot::Implementer,
+                    session_kind: "managed".to_owned(),
+                    triple: triple.clone(),
+                    channel_id: "default".to_owned(),
+                    permission_level: resolved_permission,
+                    external_thread_id: persisted_ext_thread,
+                    context_usage_pct: final_context_pct,
+                    status: final_session_status.to_owned(),
+                    updated_at_ms: ts_cursor,
+                })
+                .await;
+
             if let Ok(committed) = store
                 .append_system_events(vec![NewHostEvent {
-                    project_id: None,
+                    project_id,
                     task_id: Some(task_id.clone()),
                     session_id: Some(session_id.clone()),
                     ts_ms: ts_cursor,
@@ -521,13 +638,15 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::FileEdited { .. }
         | DomainEvent::ApprovalResolved { .. }
         | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::FileEdited { rel_path, .. } => {
+            redact_in_place(rel_path, redactor);
+        }
         DomainEvent::TurnFailed { error, .. } => {
             redact_in_place(&mut error.summary, redactor);
             if let Some(host) = &mut error.host_id {

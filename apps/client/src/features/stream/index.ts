@@ -7,6 +7,12 @@ export {
   type StreamHostCache,
 } from './EngineeringStreamView';
 export { ThinkingBlock, type ThinkingBlockProps } from './ThinkingBlock';
+export {
+  ReadOnlyToolGroupCapsule,
+  type ReadOnlyToolGroupCapsuleProps,
+} from './ReadOnlyToolGroupCapsule';
+export { FileEditRow, type FileEditRowProps } from './FileEditRow';
+export { ShellExecRow, type ShellExecRowProps } from './ShellExecRow';
 export { MarkdownMessage, type MarkdownMessageProps } from './MarkdownMessage';
 export {
   parseStreamMarkdown,
@@ -18,16 +24,22 @@ export {
 export {
   createEmptyStreamState,
   applyLiveEventBatch,
+  applySavedBlockToggles,
   prependBackfillEvents,
   appendOptimisticUserPrompt,
   appendOptimisticSteer,
   removeOfflineQueuedPrompt,
   reconcileOfflineQueuedPrompts,
   toggleThinkingBlock,
+  toggleToolBlock,
   type StreamBlock,
   type StreamTimelineState,
   type UserPromptBlock,
   type ThinkingBlockItem,
+  type ReadOnlyToolCallEntry,
+  type ReadOnlyToolGroupBlock,
+  type FileEditRowBlock,
+  type ShellExecRowBlock,
   type SteerAnchorItem,
   type AssistantMessageBlock,
   type TurnErrorBlock,

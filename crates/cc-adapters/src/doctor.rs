@@ -493,7 +493,7 @@ async fn has_local_auth_marker(tool: HostToolKind, home: &Path) -> bool {
     false
 }
 
-fn resolve_binary_in_paths(bin_name: &str, search_paths: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn resolve_binary_in_paths(bin_name: &str, search_paths: &[PathBuf]) -> Option<PathBuf> {
     for dir in search_paths {
         #[cfg(target_os = "windows")]
         {

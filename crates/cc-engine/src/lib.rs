@@ -11,7 +11,10 @@ pub mod stream_pump;
 pub mod task_manager;
 pub mod worktree;
 
-pub use cc_adapters::{HostDoctorProber, default_daemon_pids_dir, reap_orphan_process_groups};
+pub use cc_adapters::{
+    ClaudeAdapter, ClaudeAdapterConfig, HostDoctorProber, default_daemon_pids_dir,
+    reap_orphan_process_groups,
+};
 pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseManager};
 pub use offline_guard::{
     CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,

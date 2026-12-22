@@ -10,7 +10,7 @@ use crate::harness::{
 use cc_crypto::SecretRedactor;
 use cc_protocol::{
     AppError, DomainEvent, ErrorCode, HarnessKind, QuotaHealth, RecoveryAction, SteerMode,
-    TurnErrorCategory,
+    ToolCategory, TurnErrorCategory,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -35,6 +35,12 @@ pub enum MockScenarioId {
     LongStreamBackfill,
     /// State 6 (`Error-Recoverable`): scripted `TurnFailed` with `TURN_EXECUTION_FAILED`.
     TurnExecutionFailure,
+    /// `S-11` #1: 5 contiguous `ReadOnly` -> `FileEdit` -> 2 `ReadOnly` -> `ShellExec(exit 0)`.
+    ReadonlyCollapseAndUserToggle,
+    /// `S-11` #2: truncated `ShellExec` + failed `ShellExec(exit 101)` auto-expanded + trailing text.
+    ShellFailAndTruncatedOutput,
+    /// `S-11` #3: `NativeLive` mid-turn steer + `AuthExpired` (`HARNESS_AUTH_EXPIRED`) classification.
+    NativeSteerAndAuthExpired,
 }
 
 impl MockScenarioId {
@@ -47,6 +53,9 @@ impl MockScenarioId {
             Self::OfflineMailboxAndSkip => "scenario-06-offline-mailbox-and-skip",
             Self::LongStreamBackfill => "scenario-06-long-stream-backfill",
             Self::TurnExecutionFailure => "scenario-06-turn-execution-failure",
+            Self::ReadonlyCollapseAndUserToggle => "scenario-11-readonly-collapse-and-user-toggle",
+            Self::ShellFailAndTruncatedOutput => "scenario-11-shell-fail-and-truncated-output",
+            Self::NativeSteerAndAuthExpired => "scenario-11-native-steer-and-auth-expired",
         }
     }
 }
@@ -302,11 +311,13 @@ impl ScriptedMockHarness {
                     *file = self.redact(file);
                 }
             }
+            DomainEvent::FileEdited { rel_path, .. } => {
+                *rel_path = self.redact(rel_path);
+            }
             DomainEvent::TurnCompleted { .. }
             | DomainEvent::TurnRolledBack { .. }
             | DomainEvent::ThinkingCompleted { .. }
             | DomainEvent::ToolCallCompleted { .. }
-            | DomainEvent::FileEdited { .. }
             | DomainEvent::ApprovalResolved { .. }
             | DomainEvent::QuotaUpdated { .. }
             | DomainEvent::ExecutorSwitched { .. }
@@ -470,6 +481,256 @@ impl HarnessAdapter for ScriptedMockHarness {
                     },
                 },
                 retryable: true,
+            });
+        }
+
+        if (scenario == MockScenarioId::NativeSteerAndAuthExpired
+            && spec.prompt.contains("[AUTH_EXPIRED]"))
+            || spec.prompt.contains("[MOCK_AUTH_EXPIRED]")
+        {
+            let safe_host = self.redact(&spec.host_id);
+            return Ok(TurnOutcome::Failed {
+                category: TurnErrorCategory::AuthExpired,
+                error: AppError {
+                    code: ErrorCode::HarnessAuthExpired,
+                    host_id: Some(safe_host.clone()),
+                    harness: Some(HarnessKind::Claude),
+                    summary: format!(
+                        "Claude Code 订阅登录已过期，请在本机重新登录（{safe_host} · Claude）"
+                    ),
+                    recovery: RecoveryAction {
+                        kind: "open_host_doctor".to_owned(),
+                        label: "打开环境体检".to_owned(),
+                    },
+                },
+                retryable: true,
+            });
+        }
+
+        if scenario == MockScenarioId::ReadonlyCollapseAndUserToggle {
+            let batch_a = [
+                ("call-ro-1", "Read", "读取 crates/cc-adapters/src/lib.rs", 180u64),
+                ("call-ro-2", "Grep", "搜索 CommandSafetyGuard (crates/cc-adapters)", 210),
+                ("call-ro-3", "Glob", "匹配 crates/cc-adapters/src/**/*.rs", 140),
+                ("call-ro-4", "Read", "读取 crates/cc-adapters/src/process_guard.rs", 260),
+                ("call-ro-5", "LS", "列出 crates/cc-engine/src", 110),
+            ];
+            for (call_id, title, summary, dur) in batch_a {
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallStarted {
+                            call_id: call_id.to_owned(),
+                            category: ToolCategory::ReadOnly,
+                            title: title.to_owned(),
+                            summary: summary.to_owned(),
+                        },
+                    )
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallCompleted {
+                            call_id: call_id.to_owned(),
+                            ok: true,
+                            duration_ms: dur,
+                            exit_code: None,
+                            output_truncated: false,
+                        },
+                    )
+                    .await;
+            }
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallStarted {
+                        call_id: "call-edit-1".to_owned(),
+                        category: ToolCategory::FileEdit,
+                        title: "Edit".to_owned(),
+                        summary: "crates/cc-adapters/src/claude.rs".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::FileEdited {
+                        rel_path: "crates/cc-adapters/src/claude.rs".to_owned(),
+                        additions: 48,
+                        deletions: 6,
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallCompleted {
+                        call_id: "call-edit-1".to_owned(),
+                        ok: true,
+                        duration_ms: 320,
+                        exit_code: None,
+                        output_truncated: false,
+                    },
+                )
+                .await;
+            for (call_id, title, summary, dur) in [
+                ("call-ro-6", "Read", "读取 crates/cc-engine/src/stream_pump.rs", 190u64),
+                ("call-ro-7", "Grep", "搜索 external_thread_id (crates/cc-db)", 150),
+            ] {
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallStarted {
+                            call_id: call_id.to_owned(),
+                            category: ToolCategory::ReadOnly,
+                            title: title.to_owned(),
+                            summary: summary.to_owned(),
+                        },
+                    )
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallCompleted {
+                            call_id: call_id.to_owned(),
+                            ok: true,
+                            duration_ms: dur,
+                            exit_code: None,
+                            output_truncated: false,
+                        },
+                    )
+                    .await;
+            }
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallStarted {
+                        call_id: "call-sh-1".to_owned(),
+                        category: ToolCategory::ShellExec,
+                        title: "Bash".to_owned(),
+                        summary: "cargo test -p cc-adapters".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallOutputDelta {
+                        call_id: "call-sh-1".to_owned(),
+                        chunk: "running 16 tests\ntest result: ok. 16 passed; 0 failed\n".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallCompleted {
+                        call_id: "call-sh-1".to_owned(),
+                        ok: true,
+                        duration_ms: 2_400,
+                        exit_code: Some(0),
+                        output_truncated: false,
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: "已完成连续只读归并、文件修改锚点与命令执行校验。".to_owned(),
+                        tps: 68.4,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 620,
+                token_out: 240,
+                context_usage_pct: 16.0,
+                duration_ms: 3_960,
+                external_thread_id: Some("claude-mock-thread-s11".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::ShellFailAndTruncatedOutput {
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallStarted {
+                        call_id: "call-sh-trunc".to_owned(),
+                        category: ToolCategory::ShellExec,
+                        title: "Bash".to_owned(),
+                        summary: "cargo test --workspace -- --nocapture".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallOutputDelta {
+                        call_id: "call-sh-trunc".to_owned(),
+                        chunk: "test output stream…\n[内容超过 4 MiB 已截断]".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallCompleted {
+                        call_id: "call-sh-trunc".to_owned(),
+                        ok: true,
+                        duration_ms: 1_850,
+                        exit_code: Some(0),
+                        output_truncated: true,
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallStarted {
+                        call_id: "call-sh-fail".to_owned(),
+                        category: ToolCategory::ShellExec,
+                        title: "Bash".to_owned(),
+                        summary: "cargo nextest run -p cc-adapters".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallOutputDelta {
+                        call_id: "call-sh-fail".to_owned(),
+                        chunk: "error[E0308]: mismatched types\n  --> crates/cc-adapters/src/claude.rs:42:5\n".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallCompleted {
+                        call_id: "call-sh-fail".to_owned(),
+                        ok: false,
+                        duration_ms: 1_120,
+                        exit_code: Some(101),
+                        output_truncated: false,
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: "检测到 `cargo nextest` 返回 `exit 101`，失败日志保持强制展开。".to_owned(),
+                        tps: 64.2,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 540,
+                token_out: 190,
+                context_usage_pct: 15.2,
+                duration_ms: 3_120,
+                external_thread_id: Some("claude-mock-thread-s11-fail".to_owned()),
             });
         }
 
@@ -646,6 +907,7 @@ impl HarnessAdapter for ScriptedMockHarness {
             token_out: 216,
             context_usage_pct: 14.2,
             duration_ms: thinking_duration_ms + 1_150,
+            external_thread_id: None,
         })
     }
 
@@ -692,6 +954,7 @@ mod tests {
             prompt: prompt.to_owned(),
             mentions: vec![],
             asset_hashes: vec![],
+            external_thread_id: None,
         }
     }
 

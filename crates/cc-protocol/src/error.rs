@@ -29,6 +29,7 @@ pub enum ErrorCode {
     DisposalMergeConflict,
     RollbackExternalDrift,
     HarnessAuthExpired,
+    HarnessNotInstalled,
     HarnessBootTimeout,
     ExternalSessionLocked,
     TurnSendTimeout,
@@ -181,8 +182,13 @@ impl AppError {
             ),
             ErrorCode::HarnessAuthExpired => (
                 "当前执行器订阅登录已过期，任务已安全挂起",
-                "switch_equivalent_harness",
-                "切换同等价组执行器",
+                "open_host_doctor",
+                "打开环境体检",
+            ),
+            ErrorCode::HarnessNotInstalled => (
+                "宿主机未检测到目标执行器 CLI，请先完成安装",
+                "open_host_doctor",
+                "打开环境体检",
             ),
             ErrorCode::HarnessBootTimeout => (
                 "执行器启动超时，本地工作区未受影响",

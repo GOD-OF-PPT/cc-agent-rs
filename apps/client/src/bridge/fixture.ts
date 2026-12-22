@@ -14,7 +14,10 @@ export type S06ScenarioId =
   | 'scenario-06-scroll-lock-and-manual-toggle'
   | 'scenario-06-ime-and-draft-persistence'
   | 'scenario-06-offline-mailbox-and-skip'
-  | 'scenario-06-long-stream-backfill';
+  | 'scenario-06-long-stream-backfill'
+  | 'scenario-11-readonly-collapse-and-user-toggle'
+  | 'scenario-11-shell-fail-and-truncated-output'
+  | 'scenario-11-native-steer-and-auth-expired';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -34,12 +37,19 @@ export interface StreamFixtureStats {
 export interface StreamFixtureController {
   seedScenario(
     scenarioId: S06ScenarioId,
-    options?: { loadFull10k?: boolean; backfillDelayMs?: number },
+    options?: {
+      loadFull10k?: boolean;
+      backfillDelayMs?: number;
+      taskId?: string;
+      gated?: boolean;
+    },
   ): void;
   setStreamMode(opts: StreamFixtureModeOptions): void;
   startThinkingStream(prompt?: string): void;
   burstMessageDeltas(count: number): void;
   completeActiveTurn(opts?: { includeCodeBlock?: boolean; tps?: number }): void;
+  advanceS11ToolScenario(taskId?: string): void;
+  triggerClaudeAuthExpired(prompt?: string, taskId?: string): void;
   triggerTurnFailed(prompt?: string): void;
   triggerOfflineSkippedReconnect(restoredDraft: string): void;
   emitRemoteDeviceTurnStarted(prompt: string): void;
@@ -65,6 +75,12 @@ export interface StreamTheatreHostHooks {
   emitEvents(hostId: string, batch: EventEnvelope[]): void;
   nextCmdId(): string;
 }
+
+const CLAUDE_TRIPLE: ExecutorTriple = {
+  harness: 'claude',
+  modelId: 'claude-sonnet-4-6',
+  effort: 'high',
+};
 
 const DEFAULT_TRIPLE: ExecutorTriple = {
   harness: 'codex',
@@ -590,12 +606,19 @@ export class S06StreamScenarioEngine {
     return {
       seedScenario: (
         scenarioId: S06ScenarioId,
-        options?: { loadFull10k?: boolean; backfillDelayMs?: number },
+        options?: {
+          loadFull10k?: boolean;
+          backfillDelayMs?: number;
+          taskId?: string;
+          gated?: boolean;
+        },
       ) => {
+        const preservedSeq = this.eventSeq;
         this.reset();
+        this.eventSeq = Math.max(this.eventSeq, preservedSeq);
         this.hooks.clearBufferedEvents();
         const hostId = this.hooks.defaultHostId;
-        const taskId = this.hooks.defaultTaskId;
+        const taskId = options?.taskId || this.hooks.defaultTaskId;
 
         if (scenarioId === 'scenario-06-offline-mailbox-and-skip') {
           this.hooks.ensureDefaultHostOnline();
@@ -621,7 +644,212 @@ export class S06StreamScenarioEngine {
           this.historyByTask.set(`${hostId}:${taskId}`, all10k);
           const initialSlice = options?.loadFull10k ? all10k : all10k.slice(-200);
           this.hooks.emitEvents(hostId, initialSlice);
+          return;
         }
+
+        if (scenarioId === 'scenario-11-readonly-collapse-and-user-toggle') {
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = turnSeq;
+          this.activeTurnPrompt = '分析 crates/cc-adapters 结构、接入 ClaudeAdapter 并运行单测';
+          const initialBatch: EventEnvelope[] = [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: this.activeTurnPrompt,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's11-ro-1',
+              category: 'read_only',
+              title: 'Read',
+              summary: '读取 crates/cc-adapters/src/lib.rs',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's11-ro-1',
+              ok: true,
+              duration_ms: 220,
+              exit_code: null,
+              output_truncated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's11-ro-2',
+              category: 'read_only',
+              title: 'Grep',
+              summary: '搜索 CommandSafetyGuard (crates/cc-adapters/src)',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's11-ro-2',
+              ok: true,
+              duration_ms: 280,
+              exit_code: null,
+              output_truncated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's11-ro-3',
+              category: 'read_only',
+              title: 'Glob',
+              summary: '匹配 crates/cc-adapters/src/**/*.rs',
+            }),
+          ];
+          this.hooks.emitEvents(hostId, initialBatch);
+          if (!options?.gated) {
+            this.emitS11ReadonlyTail(hostId, taskId, turnSeq);
+          }
+          return;
+        }
+
+        if (scenarioId === 'scenario-11-shell-fail-and-truncated-output') {
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = null;
+          this.activeTurnPrompt = '运行全量工作区测试并检查超长输出与编译报错';
+          const batch: EventEnvelope[] = [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: this.activeTurnPrompt,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's11-sh-trunc',
+              category: 'shell_exec',
+              title: 'Bash',
+              summary: 'cargo test --workspace -- --nocapture',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_output_delta',
+              call_id: 's11-sh-trunc',
+              chunk:
+                'running 128 tests\ntest claude::tests::bounded_line_reader ... ok\n[内容超过 4 MiB 已截断]',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's11-sh-trunc',
+              ok: true,
+              duration_ms: 2400,
+              exit_code: 0,
+              output_truncated: true,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's11-sh-fail',
+              category: 'shell_exec',
+              title: 'Bash',
+              summary: 'cargo nextest run -p cc-adapters',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_output_delta',
+              call_id: 's11-sh-fail',
+              chunk:
+                'error[E0308]: mismatched types\n  --> crates/cc-adapters/src/claude.rs:118:14\n   |\n118|     let code: i32 = "101";\n   |               ^^^ expected `i32`, found `&str`\n',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's11-sh-fail',
+              ok: false,
+              duration_ms: 1120,
+              exit_code: 101,
+              output_truncated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text:
+                '检测到 `cargo nextest run -p cc-adapters` 以非零退出码 `101` 结束，失败命令日志保持自动展开供排查。',
+              tps: 64.8,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: turnSeq,
+              token_in: 640,
+              token_out: 210,
+              context_usage_pct: 18.4,
+              duration_ms: 3650,
+            }),
+          ];
+          this.hooks.emitEvents(hostId, batch);
+          return;
+        }
+
+        if (scenarioId === 'scenario-11-native-steer-and-auth-expired') {
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = turnSeq;
+          this.activeTurnPrompt = '在隔离 Worktree 内使用 Claude Code 运行流式重构任务';
+          this.gated = true;
+          const batch: EventEnvelope[] = [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: this.activeTurnPrompt,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's11-steer-ro-1',
+              category: 'read_only',
+              title: 'Read',
+              summary: '读取 crates/cc-engine/src/stream_pump.rs',
+            }),
+          ];
+          this.hooks.emitEvents(hostId, batch);
+        }
+      },
+
+      advanceS11ToolScenario: (taskId?: string) => {
+        if (this.activeTurnSeq === null) return;
+        this.emitS11ReadonlyTail(
+          this.hooks.defaultHostId,
+          taskId || this.hooks.defaultTaskId,
+          this.activeTurnSeq,
+        );
+      },
+
+      triggerClaudeAuthExpired: (
+        prompt = '请执行 Claude Code 订阅鉴权过期恢复演练',
+        taskId?: string,
+      ) => {
+        this.hooks.ensureDefaultHostOnline();
+        this.clearActiveTimers();
+        this.turnSeq += 1;
+        const turnSeq = this.turnSeq;
+        this.activeTurnSeq = null;
+        this.activeTurnPrompt = prompt;
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        const batch: EventEnvelope[] = [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_started',
+            turn_seq: turnSeq,
+            role: 'implementer',
+            triple: CLAUDE_TRIPLE,
+            prompt,
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_failed',
+            turn_seq: turnSeq,
+            category: 'auth_expired',
+            error: makeAppError(
+              'HARNESS_AUTH_EXPIRED',
+              `Claude Code 订阅登录已过期，请在本机重新登录（${this.hooks.defaultHostAlias} · Claude）`,
+              'open_host_doctor',
+              '打开环境体检',
+              this.hooks.defaultHostAlias,
+              'claude',
+            ),
+            retryable: true,
+          }),
+        ];
+        this.hooks.emitEvents(hostId, batch);
       },
 
       setStreamMode: (opts: StreamFixtureModeOptions) => {
@@ -691,6 +919,141 @@ export class S06StreamScenarioEngine {
         this.reset();
       },
     };
+  }
+
+  private emitS11ReadonlyTail(hostId: string, taskId: string, turnSeq: number): void {
+    const tail: EventEnvelope[] = [
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_completed',
+        call_id: 's11-ro-3',
+        ok: true,
+        duration_ms: 190,
+        exit_code: null,
+        output_truncated: false,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_started',
+        call_id: 's11-ro-4',
+        category: 'read_only',
+        title: 'Read',
+        summary: '读取 crates/cc-adapters/src/process_guard.rs',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_completed',
+        call_id: 's11-ro-4',
+        ok: true,
+        duration_ms: 260,
+        exit_code: null,
+        output_truncated: false,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_started',
+        call_id: 's11-ro-5',
+        category: 'read_only',
+        title: 'LS',
+        summary: '列出 crates/cc-engine/src',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_completed',
+        call_id: 's11-ro-5',
+        ok: true,
+        duration_ms: 150,
+        exit_code: null,
+        output_truncated: false,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_started',
+        call_id: 's11-edit-1',
+        category: 'file_edit',
+        title: 'Edit',
+        summary: 'crates/cc-adapters/src/claude.rs',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_output_delta',
+        call_id: 's11-edit-1',
+        chunk: '已新增 BoundedLineReader (4 MiB 上限) 与 CommandSafetyGuard 硬护栏检查。',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'file_edited',
+        rel_path: 'crates/cc-adapters/src/claude.rs',
+        additions: 48,
+        deletions: 6,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_completed',
+        call_id: 's11-edit-1',
+        ok: true,
+        duration_ms: 340,
+        exit_code: null,
+        output_truncated: false,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_started',
+        call_id: 's11-ro-6',
+        category: 'read_only',
+        title: 'Read',
+        summary: '读取 crates/cc-engine/src/stream_pump.rs',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_completed',
+        call_id: 's11-ro-6',
+        ok: true,
+        duration_ms: 210,
+        exit_code: null,
+        output_truncated: false,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_started',
+        call_id: 's11-ro-7',
+        category: 'read_only',
+        title: 'Grep',
+        summary: '搜索 external_thread_id (crates/cc-db/src)',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_completed',
+        call_id: 's11-ro-7',
+        ok: true,
+        duration_ms: 190,
+        exit_code: null,
+        output_truncated: false,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_started',
+        call_id: 's11-sh-ok',
+        category: 'shell_exec',
+        title: 'Bash',
+        summary: 'cargo test -p cc-adapters',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_output_delta',
+        call_id: 's11-sh-ok',
+        chunk: 'running 22 tests\ntest result: ok. 22 passed; 0 failed; 0 ignored\n',
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'tool_call_completed',
+        call_id: 's11-sh-ok',
+        ok: true,
+        duration_ms: 2400,
+        exit_code: 0,
+        output_truncated: false,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'message_completed',
+        full_text:
+          '已完成 `ClaudeAdapter` 实现与全量回归：连续只读探索按严格相邻分段归并（5 处 → 文件修改 → 2 处），单测 `exit 0` 通过。',
+        tps: 71.4,
+      }),
+      this.makeEnvelope(hostId, taskId, {
+        kind: 'turn_completed',
+        turn_seq: turnSeq,
+        token_in: 780,
+        token_out: 290,
+        context_usage_pct: 16.8,
+        duration_ms: 4240,
+      }),
+    ];
+    this.activeTurnSeq = null;
+    this.hooks.emitEvents(hostId, tail);
   }
 
   public reset(): void {

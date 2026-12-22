@@ -5,6 +5,7 @@ import type {
   EffortLevel,
   ExecutorTriple,
   HostConnectionSnapshot,
+  HostDoctorReport,
   HostSummary,
   PermissionLevel,
   ProjectSummary,
@@ -22,10 +23,13 @@ import {
 import {
   CLAUDE_MODEL_OPTIONS,
   EFFORT_OPTIONS,
+  LAB_MOCK_ENABLED,
+  MOCK_DEV_MODEL_ID,
   PERMISSION_LEVEL_OPTIONS,
   deriveBranchPreview,
   findActiveMainDirWriteTask,
   getPermissionLevelLabel,
+  parseClaudeDoctorReadiness,
   resolveSupportedClaudeModel,
   validateTaskBaseBranch,
   validateTaskTitle,
@@ -48,6 +52,7 @@ export interface CreateTaskOverlayProps {
   snapshot: HostConnectionSnapshot | null;
   project: ProjectSummary | null;
   effectiveSettings: EffectiveSettings | null;
+  doctorReport?: HostDoctorReport | null;
   existingTasks: readonly TaskDetail[];
   /** Optional draft text carried over from a cancelled task (`[复制草稿新建任务]`, `S-09` §4.2). */
   carriedDraftText?: string | null;
@@ -56,12 +61,14 @@ export interface CreateTaskOverlayProps {
     options?: { preferOfflineMailbox?: boolean },
   ) => Promise<{ queuedOffline: boolean }>;
   onOpenOfflineQueue: () => void;
+  onOpenHostDoctor?: () => void;
 }
 
 interface CreateTaskFormDraft {
   title: string;
   workMode: WorkMode;
   baseBranch: string;
+  executorMode: 'claude' | 'mock';
   modelId: string;
   effort: EffortLevel;
   /** `null` inherits Host default (`FD-7` §7.1); non-null overrides for this task only. */
@@ -96,6 +103,7 @@ function makeDefaultDraft(
     title: '',
     workMode: 'worktree',
     baseBranch: project?.defaultBranch || 'main',
+    executorMode: 'claude',
     modelId: resolveSupportedClaudeModel(effectiveSettings?.defaultTriple.modelId),
     effort: effectiveSettings?.defaultTriple.effort ?? 'high',
     permissionOverride: null,
@@ -109,10 +117,12 @@ export function CreateTaskOverlay({
   snapshot,
   project,
   effectiveSettings,
+  doctorReport = null,
   existingTasks,
   carriedDraftText,
   onCreateTask,
   onOpenOfflineQueue,
+  onOpenHostDoctor,
 }: CreateTaskOverlayProps) {
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
   const scopeKey = host && project ? `${host.hostId}:${project.projectId}` : null;
@@ -184,6 +194,7 @@ export function CreateTaskOverlay({
       candidate.title.trim().length > 0 ||
       candidate.workMode !== defaultDraft.workMode ||
       candidate.baseBranch.trim() !== defaultDraft.baseBranch.trim() ||
+      candidate.executorMode !== defaultDraft.executorMode ||
       candidate.modelId !== defaultDraft.modelId ||
       candidate.effort !== defaultDraft.effort ||
       candidate.permissionOverride !== null,
@@ -270,6 +281,12 @@ export function CreateTaskOverlay({
     onClose();
   }, [defaultDraft, onClose, clearSubmitTimers]);
 
+  const claudeReadiness = useMemo(
+    () => parseClaudeDoctorReadiness(doctorReport),
+    [doctorReport],
+  );
+  const claudeBlockedLocally = draft.executorMode === 'claude' && !claudeReadiness.ready;
+
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
   const hostDefaultPerm: PermissionLevel = effectiveSettings?.permissionLevel ?? 'supervised';
   const effectivePerm: PermissionLevel = draft.permissionOverride ?? hostDefaultPerm;
@@ -347,7 +364,10 @@ export function CreateTaskOverlay({
             baseBranch: draft.baseBranch.trim(),
             triple: {
               harness: 'claude',
-              modelId: resolveSupportedClaudeModel(draft.modelId),
+              modelId:
+                LAB_MOCK_ENABLED && draft.executorMode === 'mock'
+                  ? MOCK_DEV_MODEL_ID
+                  : resolveSupportedClaudeModel(draft.modelId),
               effort: draft.effort,
             },
             permissionLevel: draft.permissionOverride,
@@ -400,13 +420,15 @@ export function CreateTaskOverlay({
   const submitDisabledReason =
     submitPhase === 'stalled'
       ? '响应较慢，请选择转入离线信箱或取消等待'
-      : liveTitleError
-        ? liveTitleError
-        : liveBranchError
-          ? liveBranchError
-          : mainDirBlockedLocally && activeMainDirTask
-            ? `主目录正被「${activeMainDirTask.title}」占用，请切换隔离 Worktree`
-            : undefined;
+      : claudeBlockedLocally
+        ? '宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置'
+        : liveTitleError
+          ? liveTitleError
+          : liveBranchError
+            ? liveBranchError
+            : mainDirBlockedLocally && activeMainDirTask
+              ? `主目录正被「${activeMainDirTask.title}」占用，请切换隔离 Worktree`
+              : undefined;
 
   const isSubmitDisabled = submitPhase !== 'idle' || Boolean(submitDisabledReason);
 
@@ -602,32 +624,100 @@ export function CreateTaskOverlay({
             </span>
           </div>
 
-          <div className="cc-task-pill-group" data-testid="create-task-model-group">
-            <Badge tone="claude" dot>
-              <span translate="no">Claude</span>
-            </Badge>
+          <div className="cc-task-pill-group" data-testid="create-task-executor-group">
             <div
               className="cc-task-pill-group"
               role="radiogroup"
-              aria-label="模型"
-              data-testid="create-task-model-radios"
+              aria-label="执行器"
+              data-testid="create-task-executor-radios"
             >
-              {CLAUDE_MODEL_OPTIONS.map((opt) => (
+              <Button
+                variant="secondary"
+                size="sm"
+                role="radio"
+                aria-checked={draft.executorMode === 'claude'}
+                className={draft.executorMode === 'claude' ? 'cc-task-pill--active' : undefined}
+                onClick={() => updateDraft({ executorMode: 'claude' })}
+                data-testid="create-task-executor-claude"
+              >
+                <Badge tone={claudeReadiness.ready ? 'claude' : 'warning'} dot>
+                  <span translate="no">
+                    {claudeReadiness.version
+                      ? `Claude Code v${claudeReadiness.version}`
+                      : 'Claude Code'}
+                  </span>
+                </Badge>
+              </Button>
+              {LAB_MOCK_ENABLED ? (
                 <Button
-                  key={opt.id}
                   variant="secondary"
                   size="sm"
                   role="radio"
-                  aria-checked={draft.modelId === opt.id}
-                  className={draft.modelId === opt.id ? 'cc-task-pill--active' : undefined}
-                  onClick={() => updateDraft({ modelId: opt.id })}
-                  data-testid={`create-task-model-${opt.id}`}
+                  aria-checked={draft.executorMode === 'mock'}
+                  className={draft.executorMode === 'mock' ? 'cc-task-pill--active' : undefined}
+                  onClick={() => updateDraft({ executorMode: 'mock' })}
+                  data-testid="create-task-executor-mock"
                 >
-                  <span translate="no">{opt.label}</span>
+                  <span translate="no">Mock</span>
                 </Button>
-              ))}
+              ) : null}
             </div>
           </div>
+
+          {claudeBlockedLocally ? (
+            <div
+              className="cc-task-mutex-guard"
+              role="status"
+              data-testid="create-task-claude-guarded"
+            >
+              <span>宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置</span>
+              {onOpenHostDoctor ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    onClose();
+                    onOpenHostDoctor();
+                  }}
+                  data-testid="create-task-open-doctor-btn"
+                >
+                  打开环境体检
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {draft.executorMode === 'claude' ? (
+            <div className="cc-task-pill-group" data-testid="create-task-model-group">
+              <div
+                className="cc-task-pill-group"
+                role="radiogroup"
+                aria-label="模型"
+                data-testid="create-task-model-radios"
+              >
+                {CLAUDE_MODEL_OPTIONS.map((opt) => (
+                  <Button
+                    key={opt.id}
+                    variant="secondary"
+                    size="sm"
+                    role="radio"
+                    aria-checked={draft.modelId === opt.id}
+                    className={draft.modelId === opt.id ? 'cc-task-pill--active' : undefined}
+                    disabled={claudeBlockedLocally}
+                    disabledReason={
+                      claudeBlockedLocally
+                        ? '宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置'
+                        : undefined
+                    }
+                    onClick={() => updateDraft({ modelId: opt.id })}
+                    data-testid={`create-task-model-${opt.id}`}
+                  >
+                    <span translate="no">{opt.label}</span>
+                  </Button>
+                ))}
+              </div>
+            </div>
+          ) : null}
 
           <div
             className="cc-task-pill-group"

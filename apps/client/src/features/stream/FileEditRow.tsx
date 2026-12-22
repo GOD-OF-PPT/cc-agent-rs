@@ -1,0 +1,70 @@
+import { Badge, Button, MiddleTruncate } from '../../design-system';
+import type { FileEditRowBlock } from './streamReducer';
+
+export interface FileEditRowProps {
+  block: FileEditRowBlock;
+  onToggle: (blockId: string) => void;
+}
+
+/**
+ * Independent file edit anchor row (`S-11` §16 / `CS-02` / `CS-05`):
+ * - Displays `<MiddleTruncate />` file path (`translate="no"`) + monospace `+add / -del` badges (`tabular-nums`).
+ * - Clicking toggles inline concise change summary (no stub `S-14` right-pane Diff button).
+ */
+export function FileEditRow({ block, onToggle }: FileEditRowProps) {
+  const chevron = block.expanded ? '▾' : '▸';
+  const summaryText =
+    block.output.trim().length > 0
+      ? block.output.trim()
+      : block.additions !== null || block.deletions !== null
+        ? `已修改 ${block.relPath} (+${block.additions ?? 0} -${block.deletions ?? 0})`
+        : `已应用对 ${block.relPath} 的文件编辑。`;
+
+  return (
+    <section
+      className={`cc-file-edit-row${block.expanded ? ' cc-file-edit-row--expanded' : ''}`}
+      data-testid="file-edit-row"
+      data-block-id={block.id}
+      data-expanded={block.expanded ? 'true' : 'false'}
+      data-user-toggled={block.userToggled ? 'true' : 'false'}
+    >
+      <Button
+        variant="ghost"
+        size="sm"
+        className="cc-file-edit-toggle-btn"
+        aria-expanded={block.expanded}
+        onClick={() => onToggle(block.id)}
+        data-testid="file-edit-toggle-btn"
+      >
+        <span
+          className={`cc-tool-status-dot${block.completed ? ' cc-tool-status-dot--success' : ' cc-tool-status-dot--running'}`}
+          aria-hidden="true"
+        />
+        <span className="cc-file-edit-verb">{block.completed ? '已修改' : '正在修改'}</span>
+        <span className="cc-file-edit-path">
+          <MiddleTruncate text={block.relPath} />
+        </span>
+        {block.additions !== null || block.deletions !== null ? (
+          <span className="cc-file-edit-stats" data-testid="file-edit-stats">
+            <span className="cc-diff-stat-add" translate="no">
+              {`+${block.additions ?? 0}`}
+            </span>
+            <span className="cc-diff-stat-del" translate="no">
+              {`-${block.deletions ?? 0}`}
+            </span>
+          </span>
+        ) : null}
+        {block.outputTruncated ? <Badge tone="warning">已截断超长输出</Badge> : null}
+        <span className="cc-tool-chevron" aria-hidden="true">
+          {chevron}
+        </span>
+      </Button>
+
+      {block.expanded ? (
+        <div className="cc-file-edit-detail" data-testid="file-edit-detail">
+          <pre className="cc-tool-log-pre">{summaryText}</pre>
+        </div>
+      ) : null}
+    </section>
+  );
+}

@@ -1721,12 +1721,14 @@ export function PairingWorkspaceView() {
           onRevokeOfflineCmd={handleRevokeOfflineItem}
           onReconnectHost={handleReconnectNow}
           onOpenOfflineQueue={() => setMailboxOpen(true)}
+          onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
         />
       ) : activeProject && activeTask ? (
         <>
           <TaskWorkspaceHeader
             task={activeTask}
             hostAlias={activeHost.alias}
+            doctorReport={activeDoctor}
             cancelling={cancellingTaskId === activeTask.taskId}
             cancelError={
               cancelTaskError &&
@@ -1741,6 +1743,7 @@ export function PairingWorkspaceView() {
             onRetryCancelTask={() => {
               void handleCancelTask(activeTask.taskId);
             }}
+            onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
           />
           <EngineeringStreamView
             key={activeHost.hostId}
@@ -1755,6 +1758,7 @@ export function PairingWorkspaceView() {
             onRevokeOfflineCmd={handleRevokeOfflineItem}
             onReconnectHost={handleReconnectNow}
             onOpenOfflineQueue={() => setMailboxOpen(true)}
+            onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
           />
         </>
       ) : activeProject ? (
@@ -2011,6 +2015,7 @@ export function PairingWorkspaceView() {
         snapshot={activeSnapshot}
         project={createTaskProject}
         effectiveSettings={activeSettings}
+        doctorReport={activeDoctor}
         existingTasks={activeTasks}
         carriedDraftText={carriedDraftText}
         onCreateTask={handleCreateTask}
@@ -2019,6 +2024,7 @@ export function PairingWorkspaceView() {
           setCarriedDraftText(null);
           setMailboxOpen(true);
         }}
+        onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
       />
 
       <PairingWizardOverlay open={wizardOpen} onClose={() => setWizardOpen(false)} />

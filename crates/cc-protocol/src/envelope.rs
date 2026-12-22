@@ -291,6 +291,8 @@ pub enum DomainEvent {
         duration_ms: u64,
         #[serde(default)]
         exit_code: Option<i32>,
+        #[serde(default)]
+        output_truncated: bool,
     },
     FileEdited {
         rel_path: String,

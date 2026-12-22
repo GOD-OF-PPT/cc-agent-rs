@@ -135,13 +135,15 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::FileEdited { .. }
         | DomainEvent::ApprovalResolved { .. }
         | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::FileEdited { rel_path, .. } => {
+            redact_in_place(rel_path, redactor);
+        }
         DomainEvent::TurnFailed { error, .. } => {
             redact_in_place(&mut error.summary, redactor);
         }

@@ -22,6 +22,7 @@ export interface ButtonProps {
   role?: 'tab' | 'radio';
   'aria-selected'?: boolean;
   'aria-checked'?: boolean;
+  'aria-expanded'?: boolean;
   'aria-current'?: 'page' | 'step' | 'location' | 'date' | 'time' | 'true' | 'false' | boolean;
   children: ReactNode;
   'data-testid'?: string;
@@ -46,6 +47,7 @@ export function Button({
   role,
   'aria-selected': ariaSelected,
   'aria-checked': ariaChecked,
+  'aria-expanded': ariaExpanded,
   'aria-current': ariaCurrent,
   children,
   'data-testid': testId,
@@ -169,6 +171,7 @@ export function Button({
       disabled={isDisabled}
       aria-selected={ariaSelected}
       aria-checked={ariaChecked}
+      aria-expanded={ariaExpanded}
       aria-current={ariaCurrent}
       aria-busy={loading || undefined}
       aria-disabled={isDisabled || loading || undefined}

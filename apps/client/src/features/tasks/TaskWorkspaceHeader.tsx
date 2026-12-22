@@ -1,33 +1,47 @@
-import type { AppError, TaskDetail } from '../../bridge/generated';
+import type { AppError, HostDoctorReport, TaskDetail } from '../../bridge/generated';
 import { Badge, Button, ErrorBanner, MiddleTruncate } from '../../design-system';
 import {
+  LAB_MOCK_ENABLED,
+  MOCK_DEV_MODEL_ID,
   getPermissionLevelLabel,
   getTaskStatusMeta,
   getWorkModeLabel,
   isCancellableTaskStatus,
+  parseClaudeDoctorReadiness,
 } from './taskValidation';
 import './Tasks.css';
 
 export interface TaskWorkspaceHeaderProps {
   task: TaskDetail;
   hostAlias: string;
+  doctorReport?: HostDoctorReport | null;
   cancelling: boolean;
   cancelError: AppError | null;
   onCancelTask: () => void;
   onRetryCancelTask: () => void;
+  onOpenHostDoctor?: () => void;
 }
 
 export function TaskWorkspaceHeader({
   task,
   hostAlias,
+  doctorReport = null,
   cancelling,
   cancelError,
   onCancelTask,
   onRetryCancelTask,
+  onOpenHostDoctor,
 }: TaskWorkspaceHeaderProps) {
   const statusMeta = getTaskStatusMeta(task.status);
   const canCancel = isCancellableTaskStatus(task.status);
   const branchText = task.branchName ?? task.baseBranch ?? 'main';
+  const claudeReadiness = parseClaudeDoctorReadiness(doctorReport);
+  const isMockTask = LAB_MOCK_ENABLED && task.defaultTriple.modelId === MOCK_DEV_MODEL_ID;
+  const showClaudeGuard =
+    !isMockTask && task.defaultTriple.harness === 'claude' && !claudeReadiness.ready;
+  const executorBadgeLabel = isMockTask
+    ? 'Mock'
+    : `Claude Code · ${task.defaultTriple.modelId}`;
 
   return (
     <header className="cc-task-header" data-testid="task-workspace-header">
@@ -48,6 +62,13 @@ export function TaskWorkspaceHeader({
           </div>
           <div className="cc-task-header-meta">
             <Badge
+              tone={isMockTask ? 'neutral' : showClaudeGuard ? 'warning' : 'claude'}
+              dot
+              data-testid="task-header-executor-badge"
+            >
+              <span translate="no">{executorBadgeLabel}</span>
+            </Badge>
+            <Badge
               tone={task.workMode === 'worktree' ? 'success' : 'neutral'}
               data-testid="task-header-work-mode"
             >
@@ -62,8 +83,18 @@ export function TaskWorkspaceHeader({
           </div>
         </div>
 
-        {canCancel ? (
-          <div className="cc-task-header-actions">
+        <div className="cc-task-header-actions">
+          {showClaudeGuard && onOpenHostDoctor ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={onOpenHostDoctor}
+              data-testid="task-header-open-doctor-btn"
+            >
+              打开环境体检
+            </Button>
+          ) : null}
+          {canCancel ? (
             <Button
               variant="danger"
               size="sm"
@@ -80,8 +111,8 @@ export function TaskWorkspaceHeader({
             >
               取消任务
             </Button>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
 
       {cancelError ? (

@@ -68,6 +68,8 @@ pub struct TurnSpec {
     pub prompt: String,
     pub mentions: Vec<ContextMention>,
     pub asset_hashes: Vec<String>,
+    /// Optional external CLI thread anchor (`--resume <external_thread_id>` for Claude/Codex, `S-11`).
+    pub external_thread_id: Option<String>,
 }
 
 /// Probed capability metadata for a local CLI harness (`S-07` / `S-11`..`S-19`).
@@ -98,6 +100,7 @@ pub enum TurnOutcome {
         token_out: u64,
         context_usage_pct: f32,
         duration_ms: u64,
+        external_thread_id: Option<String>,
     },
     Interrupted {
         duration_ms: u64,
@@ -112,6 +115,7 @@ pub enum TurnOutcome {
 /// Structured adapter-layer error convertible to `cc_protocol::AppError` (`CS-09`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterError {
+    NotInstalled { detail: String },
     BootTimeout { detail: String },
     AuthExpired { detail: String },
     ExecutionFailed { detail: String },
@@ -121,6 +125,13 @@ pub enum AdapterError {
 impl AdapterError {
     pub fn to_app_error(&self, host_id: Option<String>, harness: Option<HarnessKind>) -> AppError {
         match self {
+            Self::NotInstalled { detail } => {
+                let mut err = AppError::from_code(ErrorCode::HarnessNotInstalled, host_id, harness);
+                if !detail.is_empty() {
+                    err.summary = detail.clone();
+                }
+                err
+            }
             Self::BootTimeout { detail } => {
                 let mut err = AppError::from_code(ErrorCode::HarnessBootTimeout, host_id, harness);
                 if !detail.is_empty() {
@@ -156,6 +167,7 @@ impl AdapterError {
 impl std::fmt::Display for AdapterError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotInstalled { detail } => write!(f, "adapter not installed: {detail}"),
             Self::BootTimeout { detail } => write!(f, "adapter boot timeout: {detail}"),
             Self::AuthExpired { detail } => write!(f, "adapter auth expired: {detail}"),
             Self::ExecutionFailed { detail } => write!(f, "adapter execution failed: {detail}"),

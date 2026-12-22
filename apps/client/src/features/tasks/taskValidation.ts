@@ -1,5 +1,7 @@
 import type {
   EffortLevel,
+  HostDoctorReport,
+  HostToolProbeItem,
   PermissionLevel,
   TaskDetail,
   TaskStatus,
@@ -143,6 +145,40 @@ export function slugifyTaskTitle(title: string): string {
 
 export function deriveBranchPreview(title: string, shortId = 'xxxxxx'): string {
   return `cc/${slugifyTaskTitle(title)}-${shortId}`;
+}
+
+export const LAB_MOCK_ENABLED =
+  import.meta.env.DEV || import.meta.env.VITE_CC_LAB === '1';
+
+export const MOCK_DEV_MODEL_ID = LAB_MOCK_ENABLED ? 'mock-scripted' : '';
+
+export interface ClaudeDoctorReadiness {
+  /** True when Claude CLI is installed and authenticated (`authState === 'ready'`), or when doctorReport is not provided yet. */
+  ready: boolean;
+  installed: boolean;
+  version: string | null;
+}
+
+export function parseClaudeDoctorReadiness(
+  doctorReport?: HostDoctorReport | null,
+): ClaudeDoctorReadiness {
+  if (!doctorReport || !doctorReport.toolsJson) {
+    return { ready: true, installed: true, version: null };
+  }
+  try {
+    const items = JSON.parse(doctorReport.toolsJson) as HostToolProbeItem[];
+    const claude = items.find((item) => item.tool === 'claude');
+    if (!claude) {
+      return { ready: false, installed: false, version: null };
+    }
+    return {
+      ready: claude.installed && claude.authState === 'ready',
+      installed: claude.installed,
+      version: claude.version,
+    };
+  } catch {
+    return { ready: true, installed: true, version: null };
+  }
 }
 
 export function resolveSupportedClaudeModel(modelId?: string | null): string {
