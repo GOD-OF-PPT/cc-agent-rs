@@ -3,7 +3,7 @@
 - **文档版本**：v1.0（Phase 3 收官冻结基线 — `M0` 编码直接可执行依据）
 - **创建日期**：2026-12-22
 - **状态**：`✅ Phase 1–3 全套规格、实测与契约已冻结`
-- **关联基线**：[CONTEXT.md](../CONTEXT.md)（统一领域术语表）｜ [domain-spec.md](domain-spec.md)（五大护城河与 `GAS-01`–`GAS-04`）｜ [adr-v2.md](adr-v2.md)（`v2.1` 架构决策）｜ [ui-design-spec.md](ui-design-spec.md)（`D2-11` 视觉与交互规范）｜ [spike-report-rs.md](spike-report-rs.md)（`SR-01`–`SR-11` 实测数据与依赖锁）｜ [research-plan.md](research-plan.md)
+- **关联基线**：[CONTEXT.md](../CONTEXT.md)（统一领域术语表）｜ [CODING_STANDARDS.md](../CODING_STANDARDS.md)（`CS-01`–`CS-12` 防缝合红线）｜ [docs/specs/INDEX.md](specs/INDEX.md)（28 张原子微切片施工索引）｜ [domain-spec.md](domain-spec.md)（五大护城河与 `GAS-01`–`GAS-04`）｜ [adr-v2.md](adr-v2.md)（`v2.1` 架构决策）｜ [ui-design-spec.md](ui-design-spec.md)（`D2-11` 视觉与交互规范）｜ [spike-report-rs.md](spike-report-rs.md)（`SR-01`–`SR-11` 实测数据与依赖锁）｜ [research-plan.md](research-plan.md)
 
 ---
 
@@ -516,6 +516,8 @@ export interface ClientBridge {
 ## 三、 六阶段垂直切片研发路线图（`M0` ~ `M5`）与可运行验收门禁
 
 每个里程碑都是 **垂直贯通「宿主机 → 传输/中继 → 客户端 UI」的可运行切片**，且在 `M0` 与 `M1` 优先清零 Phase 2 遗留的 4 项跨机/真机补测项（`⏳`），确保风险前置清零。
+
+> **施工细化铁律**：实际开发不得以整块 `M0`–`M5` 粗粒度推进，必须按 [docs/specs/INDEX.md](specs/INDEX.md) 拆解后的 **28 张原子微切片（`S-01` ~ `S-28`）** 逐张填写 [五维穷举微规格卡](specs/_TEMPLATE.md) 并通过 [CODING_STANDARDS.md](../CODING_STANDARDS.md) 双轴独立 `/review` 门禁后方可推进下一张切片（`M0` 排头兵样板见 [S-01](specs/S-01-design-system-primitives.md)）。
 
 ```mermaid
 flowchart LR
