@@ -2,11 +2,13 @@ use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use crate::host_store::{
     MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, client_form_str,
-    parse_client_form,
+    disposal_policy_str, parse_client_form, parse_disposal_policy, parse_permission_level,
+    parse_task_status, parse_work_mode, permission_level_str, task_status_str, work_mode_str,
 };
 use cc_protocol::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, DomainEvent, EventEnvelope,
-    HarnessKind, HostSummary, ProjectSummary, QuotaHealth, RiskLevel, SearchHit,
+    ApprovalResolution, AssetState, AuthorizedClientSummary, DomainEvent, EffortLevel,
+    EventEnvelope, ExecutorTriple, HarnessKind, HostSummary, ProjectSummary, QuotaHealth,
+    RiskLevel, SearchHit, TaskDetail,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -76,6 +78,18 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         &self,
         host_id: &str,
     ) -> impl Future<Output = Result<Vec<ProjectSummary>, DbError>> + Send;
+
+    fn list_tasks(
+        &self,
+        host_id: &str,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<TaskDetail>, DbError>> + Send;
+
+    fn get_task(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Option<TaskDetail>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -729,6 +743,98 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         .map_err(|e| DbError::WriteFailed(format!("replica list_projects join: {e}")))?
     }
 
+    async fn list_tasks(
+        &self,
+        host_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<TaskDetail>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let host_id = host_id.to_owned();
+        let project_filter = project_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut base_rows: Vec<TaskDetail> = Vec::new();
+            if let Some(pid) = project_filter {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT task_id, project_id, title, work_mode, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, updated_at_ms
+                         FROM replica_tasks
+                         WHERE host_id = ?1 AND project_id = ?2
+                         ORDER BY updated_at_ms DESC, task_id DESC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let iter = stmt
+                    .query_map(params![host_id, pid], |r| parse_replica_task_row(&host_id, r))
+                    .map_err(map_rusqlite_error)?;
+                for row in iter {
+                    base_rows.push(row.map_err(map_rusqlite_error)?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT task_id, project_id, title, work_mode, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, updated_at_ms
+                         FROM replica_tasks
+                         WHERE host_id = ?1
+                         ORDER BY updated_at_ms DESC, task_id DESC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let iter = stmt
+                    .query_map(params![host_id], |r| parse_replica_task_row(&host_id, r))
+                    .map_err(map_rusqlite_error)?;
+                for row in iter {
+                    base_rows.push(row.map_err(map_rusqlite_error)?);
+                }
+            }
+
+            enrich_replica_tasks_from_events(&conn, &host_id, &mut base_rows)?;
+            base_rows.sort_by(|a, b| {
+                b.created_at_ms
+                    .cmp(&a.created_at_ms)
+                    .then_with(|| b.task_id.cmp(&a.task_id))
+            });
+            Ok(base_rows)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_tasks join: {e}")))?
+    }
+
+    async fn get_task(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Result<Option<TaskDetail>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let host_id = host_id.to_owned();
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, project_id, title, work_mode, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, updated_at_ms
+                     FROM replica_tasks
+                     WHERE host_id = ?1 AND task_id = ?2",
+                )
+                .map_err(map_rusqlite_error)?;
+            let found = match stmt.query_row(params![host_id, task_id], |r| {
+                parse_replica_task_row(&host_id, r)
+            }) {
+                Ok(t) => Some(t),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+            if let Some(mut task) = found {
+                let mut vec = vec![task];
+                enrich_replica_tasks_from_events(&conn, &host_id, &mut vec)?;
+                task = vec.remove(0);
+                Ok(Some(task))
+            } else {
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica get_task join: {e}")))?
+    }
+
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(ReplicaCmd::RemoveHost {
@@ -738,6 +844,73 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         .await?;
         rx.await.map_err(|_| DbError::ActorClosed)?
     }
+}
+
+fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDetail> {
+    let work_mode_s: String = row.get(3)?;
+    let status_s: String = row.get(4)?;
+    let last_turn_i64: i64 = row.get(5)?;
+    let perm_s: String = row.get(6)?;
+    let triple_json: String = row.get(7)?;
+    let disposal_s: String = row.get(8)?;
+    let updated_at_ms: i64 = row.get(9)?;
+    let default_triple: ExecutorTriple =
+        serde_json::from_str(&triple_json).unwrap_or(ExecutorTriple {
+            harness: HarnessKind::Claude,
+            model_id: "claude-sonnet-4-6".to_owned(),
+            effort: EffortLevel::High,
+        });
+    Ok(TaskDetail {
+        host_id: host_id.to_owned(),
+        task_id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        work_mode: parse_work_mode(&work_mode_s),
+        status: parse_task_status(&status_s),
+        last_turn_seq: u32::try_from(last_turn_i64).unwrap_or(0),
+        permission_level: parse_permission_level(&perm_s),
+        default_triple,
+        disposal_policy: parse_disposal_policy(&disposal_s),
+        branch_name: None,
+        base_branch: None,
+        worktree_path: None,
+        created_at_ms: updated_at_ms,
+        updated_at_ms,
+    })
+}
+
+fn enrich_replica_tasks_from_events(
+    conn: &Connection,
+    host_id: &str,
+    tasks: &mut [TaskDetail],
+) -> Result<(), DbError> {
+    let mut detail_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'task_created'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
+
+    for task in tasks {
+        match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
+            Ok(blob) => {
+                if let Ok(DomainEvent::TaskCreated { task: created }) =
+                    rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    task.branch_name = created.branch_name;
+                    task.base_branch = created.base_branch;
+                    task.worktree_path = created.worktree_path;
+                    task.created_at_ms = created.created_at_ms;
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+    Ok(())
 }
 
 fn parse_replica_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
@@ -1290,6 +1463,81 @@ fn apply_replica_projection(
                 ],
             )
             .map_err(map_rusqlite_error)?;
+        }
+        DomainEvent::TaskCreated { task } => {
+            let triple_json = serde_json::to_string(&task.default_triple)
+                .map_err(|e| DbError::WriteFailed(format!("encode replica task triple: {e}")))?;
+            tx.execute(
+                "INSERT INTO replica_tasks(host_id, task_id, project_id, title, work_mode, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(host_id, task_id) DO UPDATE SET
+                   title = excluded.title,
+                   work_mode = excluded.work_mode,
+                   status = excluded.status,
+                   last_turn_seq = excluded.last_turn_seq,
+                   permission_level = excluded.permission_level,
+                   default_triple_json = excluded.default_triple_json,
+                   disposal_policy = excluded.disposal_policy,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    host_id,
+                    task.task_id,
+                    task.project_id,
+                    task.title,
+                    work_mode_str(task.work_mode),
+                    task_status_str(task.status),
+                    i64::from(task.last_turn_seq),
+                    permission_level_str(task.permission_level),
+                    triple_json,
+                    disposal_policy_str(task.disposal_policy),
+                    task.updated_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+        }
+        DomainEvent::TaskStatusChanged { status, .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET status = ?3, updated_at_ms = ?4
+                     WHERE host_id = ?1 AND task_id = ?2",
+                    params![host_id, task_id, task_status_str(*status), env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::TurnStarted { turn_seq, .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET status = 'running', last_turn_seq = MAX(last_turn_seq, ?3), updated_at_ms = ?4
+                     WHERE host_id = ?1 AND task_id = ?2 AND status NOT IN ('completed', 'cancelled')",
+                    params![host_id, task_id, i64::from(*turn_seq), env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::TurnCompleted { .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET status = 'paused_standby', updated_at_ms = ?3
+                     WHERE host_id = ?1 AND task_id = ?2 AND status = 'running'",
+                    params![host_id, task_id, env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::TurnFailed { .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET status = 'failed', updated_at_ms = ?3
+                     WHERE host_id = ?1 AND task_id = ?2 AND status NOT IN ('completed', 'cancelled')",
+                    params![host_id, task_id, env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
         }
         DomainEvent::AssetProduced {
             blake3_hex,

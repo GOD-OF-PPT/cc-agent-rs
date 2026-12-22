@@ -11,6 +11,7 @@ import type {
   PairingRevokedNotice,
   ProjectPathPreflight,
   ProjectSummary,
+  TaskDetail,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
 import {
@@ -36,8 +37,10 @@ import {
 } from '../connection';
 import {
   EngineeringStreamView,
+  createStreamHostCache,
   type InlineOfflineRevokeOutcome,
   type RestoredDraftInjection,
+  type StreamHostCache,
 } from '../stream';
 import {
   HostDoctorSettingsOverlay,
@@ -50,14 +53,42 @@ import {
   ProjectSidebar,
   type ActiveCloneJobView,
   type AddProjectMode,
+  type PendingOfflineTaskView,
   type ProjectSettingsPatchPayload,
 } from '../projects';
+import {
+  CreateTaskOverlay,
+  TaskWorkspaceHeader,
+  type CreateTaskSubmitPayload,
+} from '../tasks';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
 
 const MOBILE_MEDIA_QUERY = '(max-width: 767px), (pointer: coarse)';
 const SIDEBAR_COLLAPSED_KEY = 'cc-agent-left-sidebar-collapsed';
+const PENDING_OFFLINE_TASKS_KEY = 'cc-agent-pending-offline-tasks-v1';
+
+function readStoredPendingOfflineTasks(): Record<string, PendingOfflineTaskView[]> {
+  try {
+    const raw = localStorage.getItem(PENDING_OFFLINE_TASKS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, PendingOfflineTaskView[]>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredPendingOfflineTasks(next: Record<string, PendingOfflineTaskView[]>): void {
+  try {
+    localStorage.setItem(PENDING_OFFLINE_TASKS_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
 
 function detectMobileViewport(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
@@ -96,9 +127,14 @@ export function PairingWorkspaceView() {
   const [doctorByHost, setDoctorByHost] = useState<Record<string, HostDoctorReport>>({});
   const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
   const [projectsByHost, setProjectsByHost] = useState<Record<string, ProjectSummary[]>>({});
+  const [tasksByHost, setTasksByHost] = useState<Record<string, TaskDetail[]>>({});
+  const [pendingOfflineTasksByHost, setPendingOfflineTasksByHost] = useState<
+    Record<string, PendingOfflineTaskView[]>
+  >(readStoredPendingOfflineTasks);
   const [activeProjectIdByHost, setActiveProjectIdByHost] = useState<
     Record<string, string | null>
   >({});
+  const [activeTaskIdByHost, setActiveTaskIdByHost] = useState<Record<string, string | null>>({});
   const [cloneJobsByHost, setCloneJobsByHost] = useState<Record<string, ActiveCloneJobView[]>>({});
   const [doctorLoading, setDoctorLoading] = useState(false);
   const [settingsLoading, setSettingsLoading] = useState(false);
@@ -116,6 +152,14 @@ export function PairingWorkspaceView() {
     initialTargetDir?: string;
   }>({});
   const [settingsProjectId, setSettingsProjectId] = useState<string | null>(null);
+  const [createTaskProjectId, setCreateTaskProjectId] = useState<string | null>(null);
+  const [carriedDraftText, setCarriedDraftText] = useState<string | null>(null);
+  const [cancellingTaskId, setCancellingTaskId] = useState<string | null>(null);
+  const [cancelTaskError, setCancelTaskError] = useState<{
+    hostId: string;
+    taskId: string;
+    error: AppError;
+  } | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -149,15 +193,73 @@ export function PairingWorkspaceView() {
   const liveDoctorVerRef = useRef<Record<string, number>>({});
   const liveSettingsVerRef = useRef<Record<string, number>>({});
   const liveProjectsVerRef = useRef<Record<string, number>>({});
+  const liveTasksVerRef = useRef<Record<string, number>>({});
   const doctorByHostRef = useRef<Record<string, HostDoctorReport>>({});
   doctorByHostRef.current = doctorByHost;
   const settingsByHostRef = useRef<Record<string, EffectiveSettings>>({});
   settingsByHostRef.current = settingsByHost;
   const projectsByHostRef = useRef<Record<string, ProjectSummary[]>>({});
   projectsByHostRef.current = projectsByHost;
+  const tasksByHostRef = useRef<Record<string, TaskDetail[]>>({});
+  tasksByHostRef.current = tasksByHost;
+  const activeProjectIdRef = useRef<string | null>(null);
+  const pendingCopiedDraftRef = useRef<{ projectId: string; text: string } | null>(null);
   const pendingCloneDirByUrlRef = useRef<Record<string, string | null>>({});
+  const streamCachesByHostRef = useRef<Map<string, StreamHostCache>>(new Map());
+  const globalComposingRef = useRef(false);
+  const anyOverlayOpenRef = useRef(false);
+  anyOverlayOpenRef.current = Boolean(
+    createTaskProjectId ||
+      addProjectOpen ||
+      settingsProjectId ||
+      settingsOpen ||
+      wizardOpen ||
+      devicesOpen ||
+      mailboxOpen ||
+      upgradeGuideOpen,
+  );
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
+
+  const getHostStreamCache = useCallback((hostId: string): StreamHostCache => {
+    let cache = streamCachesByHostRef.current.get(hostId);
+    if (!cache) {
+      cache = createStreamHostCache();
+      streamCachesByHostRef.current.set(hostId, cache);
+    }
+    return cache;
+  }, []);
+
+  const updatePendingOfflineTasks = useCallback(
+    (
+      updater: (
+        prev: Record<string, PendingOfflineTaskView[]>,
+      ) => Record<string, PendingOfflineTaskView[]>,
+    ) => {
+      setPendingOfflineTasksByHost((prev) => {
+        const next = updater(prev);
+        if (next !== prev) {
+          writeStoredPendingOfflineTasks(next);
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const reconcilePendingOfflineTasks = useCallback(
+    (hostId: string, queueItems: readonly OfflineQueueItem[]) => {
+      const liveIds = new Set(queueItems.map((item) => item.clientCmdId));
+      updatePendingOfflineTasks((prev) => {
+        const existing = prev[hostId];
+        if (!existing || existing.length === 0) return prev;
+        const filtered = existing.filter((p) => liveIds.has(p.clientCmdId));
+        if (filtered.length === existing.length) return prev;
+        return { ...prev, [hostId]: filtered };
+      });
+    },
+    [updatePendingOfflineTasks],
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -185,13 +287,33 @@ export function PairingWorkspaceView() {
   const activeProjects: ProjectSummary[] = activeHost
     ? (projectsByHost[activeHost.hostId] ?? [])
     : [];
+  const activeTasks: TaskDetail[] = activeHost ? (tasksByHost[activeHost.hostId] ?? []) : [];
+  const activePendingOfflineTasks: PendingOfflineTaskView[] = activeHost
+    ? (pendingOfflineTasksByHost[activeHost.hostId] ?? [])
+    : [];
   const activeProjectId: string | null = activeHost
     ? (activeProjectIdByHost[activeHost.hostId] ?? activeProjects[0]?.projectId ?? null)
     : null;
+  activeProjectIdRef.current = activeProjectId;
   const activeProject: ProjectSummary | null =
     activeProjects.find((p) => p.projectId === activeProjectId) ?? null;
+  const activeProjectTasks: TaskDetail[] = activeProject
+    ? activeTasks.filter((t) => t.projectId === activeProject.projectId)
+    : [];
+  const activeProjectPendingOfflineTasks: PendingOfflineTaskView[] = activeProject
+    ? activePendingOfflineTasks.filter((t) => t.projectId === activeProject.projectId)
+    : [];
+  const rawActiveTaskId: string | null = activeHost
+    ? (activeTaskIdByHost[activeHost.hostId] ?? null)
+    : null;
+  const activeTask: TaskDetail | null = activeProject
+    ? (activeProjectTasks.find((t) => t.taskId === rawActiveTaskId) ?? activeProjectTasks[0] ?? null)
+    : null;
   const settingsProject: ProjectSummary | null = settingsProjectId
     ? (activeProjects.find((p) => p.projectId === settingsProjectId) ?? null)
+    : null;
+  const createTaskProject: ProjectSummary | null = createTaskProjectId
+    ? (activeProjects.find((p) => p.projectId === createTaskProjectId) ?? null)
     : null;
   const activeCloneJobs: ActiveCloneJobView[] = activeHost
     ? (cloneJobsByHost[activeHost.hostId] ?? [])
@@ -205,6 +327,7 @@ export function PairingWorkspaceView() {
       const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
+      const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
       setSettingsLoading(true);
       setProjectsLoading(true);
@@ -212,15 +335,23 @@ export function PairingWorkspaceView() {
       setSettingsLoadError(null);
       setProjectsError(null);
       try {
-        const [nextClients, nextSnapshot, nextQueue, nextDoctor, nextSettings, nextProjects] =
-          await Promise.all([
-            bridge.listAuthorizedClients(hostId),
-            bridge.getConnectionSnapshot(hostId),
-            bridge.listOfflineQueue(hostId),
-            bridge.getHostDoctor(hostId),
-            bridge.getEffectiveSettings(hostId),
-            bridge.listProjects(hostId),
-          ]);
+        const [
+          nextClients,
+          nextSnapshot,
+          nextQueue,
+          nextDoctor,
+          nextSettings,
+          nextProjects,
+          nextTasks,
+        ] = await Promise.all([
+          bridge.listAuthorizedClients(hostId),
+          bridge.getConnectionSnapshot(hostId),
+          bridge.listOfflineQueue(hostId),
+          bridge.getHostDoctor(hostId),
+          bridge.getEffectiveSettings(hostId),
+          bridge.listProjects(hostId),
+          bridge.listTasks(hostId),
+        ]);
         if (hostLoadSeqRef.current !== seq) return;
         setClients(nextClients);
         if ((liveSnapshotVerRef.current[hostId] ?? 0) === snapVerBefore) {
@@ -228,6 +359,7 @@ export function PairingWorkspaceView() {
         }
         if ((liveQueueVerRef.current[hostId] ?? 0) === queueVerBefore) {
           setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
+          reconcilePendingOfflineTasks(hostId, nextQueue);
         }
         if ((liveDoctorVerRef.current[hostId] ?? 0) === doctorVerBefore) {
           setDoctorByHost((prev) => ({ ...prev, [hostId]: nextDoctor }));
@@ -241,6 +373,14 @@ export function PairingWorkspaceView() {
             const cur = prev[hostId];
             if (cur && nextProjects.some((p) => p.projectId === cur)) return prev;
             return { ...prev, [hostId]: nextProjects[0]?.projectId ?? null };
+          });
+        }
+        if ((liveTasksVerRef.current[hostId] ?? 0) === tasksVerBefore) {
+          setTasksByHost((prev) => ({ ...prev, [hostId]: nextTasks }));
+          setActiveTaskIdByHost((prev) => {
+            const cur = prev[hostId];
+            if (cur && nextTasks.some((t) => t.taskId === cur)) return prev;
+            return { ...prev, [hostId]: nextTasks[0]?.taskId ?? null };
           });
         }
       } finally {
@@ -319,6 +459,7 @@ export function PairingWorkspaceView() {
         const doctorVerBefore = liveDoctorVerRef.current[confirmedHost.hostId] ?? 0;
         const settingsVerBefore = liveSettingsVerRef.current[confirmedHost.hostId] ?? 0;
         const projectsVerBefore = liveProjectsVerRef.current[confirmedHost.hostId] ?? 0;
+        const tasksVerBefore = liveTasksVerRef.current[confirmedHost.hostId] ?? 0;
         void bridge
           .getConnectionSnapshot(confirmedHost.hostId)
           .then((snap) => {
@@ -332,6 +473,7 @@ export function PairingWorkspaceView() {
           .then((items) => {
             if ((liveQueueVerRef.current[confirmedHost.hostId] ?? 0) === queueVerBefore) {
               setQueueByHost((prev) => ({ ...prev, [confirmedHost.hostId]: items }));
+              reconcilePendingOfflineTasks(confirmedHost.hostId, items);
             }
           })
           .catch(() => {});
@@ -363,12 +505,26 @@ export function PairingWorkspaceView() {
             }
           })
           .catch(() => {});
+        void bridge
+          .listTasks(confirmedHost.hostId)
+          .then((tasks) => {
+            if ((liveTasksVerRef.current[confirmedHost.hostId] ?? 0) === tasksVerBefore) {
+              setTasksByHost((prev) => ({ ...prev, [confirmedHost.hostId]: tasks }));
+              setActiveTaskIdByHost((prev) => ({
+                ...prev,
+                [confirmedHost.hostId]: prev[confirmedHost.hostId] ?? tasks[0]?.taskId ?? null,
+              }));
+            }
+          })
+          .catch(() => {});
       } else if (event.type === 'device_revoked') {
         const notice = event.revokedNotice;
         setDevicesOpen(false);
         setSettingsOpen(false);
         setAddProjectOpen(false);
         setSettingsProjectId(null);
+        setCreateTaskProjectId(null);
+        setCarriedDraftText(null);
         setMobileProjectsOpen(false);
         setHostPopoverOpen(false);
         setMailboxOpen(false);
@@ -404,6 +560,7 @@ export function PairingWorkspaceView() {
       } else if (event.type === 'queue_updated') {
         liveQueueVerRef.current[event.hostId] = (liveQueueVerRef.current[event.hostId] ?? 0) + 1;
         setQueueByHost((prev) => ({ ...prev, [event.hostId]: event.items }));
+        reconcilePendingOfflineTasks(event.hostId, event.items);
       } else if (event.type === 'offline_command_consumed') {
         setConsumedNotice(event.message);
       } else if (event.type === 'offline_command_skipped') {
@@ -507,6 +664,90 @@ export function PairingWorkspaceView() {
               };
             });
           }
+        } else if (env.event.kind === 'task_created') {
+          const created = env.event.task;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            const exists = list.some((t) => t.taskId === created.taskId);
+            return {
+              ...prev,
+              [env.hostId]: exists
+                ? list.map((t) => (t.taskId === created.taskId ? created : t))
+                : [created, ...list],
+            };
+          });
+          setActiveProjectIdByHost((prev) => ({
+            ...prev,
+            [env.hostId]: created.projectId,
+          }));
+          setActiveTaskIdByHost((prev) => ({
+            ...prev,
+            [env.hostId]: created.taskId,
+          }));
+          setCancelTaskError(null);
+          const pendingDraft = pendingCopiedDraftRef.current;
+          if (pendingDraft && pendingDraft.projectId === created.projectId) {
+            pendingCopiedDraftRef.current = null;
+            setCarriedDraftText(null);
+            draftInjectSeqRef.current += 1;
+            setRestoredDraftInjection({
+              token: draftInjectSeqRef.current,
+              text: pendingDraft.text,
+              targetTaskId: created.taskId,
+            });
+          }
+        } else if (env.event.kind === 'task_status_changed' && env.taskId) {
+          const nextStatus = env.event.status;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? { ...t, status: nextStatus, updatedAtMs: env.tsMs }
+                  : t,
+              ),
+            };
+          });
+        } else if (
+          (env.event.kind === 'turn_started' ||
+            env.event.kind === 'turn_completed' ||
+            env.event.kind === 'turn_failed') &&
+          env.taskId
+        ) {
+          const nextStatus =
+            env.event.kind === 'turn_started'
+              ? ('running' as const)
+              : env.event.kind === 'turn_completed'
+                ? ('paused_standby' as const)
+                : ('failed' as const);
+          const turnSeq = env.event.turn_seq;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) => {
+                if (t.taskId !== env.taskId) return t;
+                // Terminal states (`completed` / `cancelled`) must never be resurrected by late turn events
+                if (t.status === 'completed' || t.status === 'cancelled') return t;
+                const resolvedStatus =
+                  nextStatus === 'paused_standby' && t.status !== 'running'
+                    ? t.status
+                    : nextStatus;
+                return {
+                  ...t,
+                  status: resolvedStatus,
+                  lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
+                  updatedAtMs: env.tsMs,
+                };
+              }),
+            };
+          });
         }
       }
     });
@@ -657,24 +898,70 @@ export function PairingWorkspaceView() {
     [refreshDoctorForHost, refreshSettingsForHost],
   );
 
-  // Global shortcuts: Cmd+, / Ctrl+, (Unified Settings Center, S-07) & Cmd+B / Ctrl+B (Sidebar, S-08)
+  const refreshEffectiveSettingsForProject = useCallback(
+    (hostId: string, projectId: string) => {
+      const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
+      void bridge
+        .getEffectiveSettings(hostId, projectId)
+        .then((settings) => {
+          if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
+            setSettingsByHost((prev) => ({ ...prev, [hostId]: settings }));
+          }
+        })
+        .catch(() => {
+          // Retain cached host settings cleanly on transient read failure
+        });
+    },
+    [bridge],
+  );
+
+  // Global shortcuts: Cmd/Ctrl+, (Settings, S-07), Cmd/Ctrl+B (Sidebar, S-08), Cmd/Ctrl+N (New Task, S-09)
   useEffect(() => {
+    const onCompStart = () => {
+      globalComposingRef.current = true;
+    };
+    const onCompEnd = () => {
+      globalComposingRef.current = false;
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if ((!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey) {
         return;
       }
-      if (event.isComposing || event.keyCode === 229 || !selectedHostIdRef.current) return;
+      if (
+        globalComposingRef.current ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        !selectedHostIdRef.current
+      ) {
+        return;
+      }
       if (event.key === ',') {
         event.preventDefault();
         handleOpenDoctorSettings('doctor');
       } else if (event.key.toLowerCase() === 'b') {
         event.preventDefault();
         handleToggleSidebar();
+      } else if (event.key.toLowerCase() === 'n') {
+        const targetProjectId = activeProjectIdRef.current;
+        const targetHostId = selectedHostIdRef.current;
+        if (targetProjectId && targetHostId && !anyOverlayOpenRef.current) {
+          event.preventDefault();
+          setMobileProjectsOpen(false);
+          setCarriedDraftText(null);
+          setCreateTaskProjectId(targetProjectId);
+          refreshEffectiveSettingsForProject(targetHostId, targetProjectId);
+        }
       }
     };
+    window.addEventListener('compositionstart', onCompStart, true);
+    window.addEventListener('compositionend', onCompEnd, true);
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleOpenDoctorSettings, handleToggleSidebar]);
+    return () => {
+      window.removeEventListener('compositionstart', onCompStart, true);
+      window.removeEventListener('compositionend', onCompEnd, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [handleOpenDoctorSettings, handleToggleSidebar, refreshEffectiveSettingsForProject]);
 
   useEffect(() => {
     const triggerForegroundCatchup = () => {
@@ -834,6 +1121,7 @@ export function PairingWorkspaceView() {
             }
             if ((liveQueueVerRef.current[targetHostId] ?? 0) === queueVerBefore) {
               setQueueByHost((prev) => ({ ...prev, [targetHostId]: nextQueue }));
+              reconcilePendingOfflineTasks(targetHostId, nextQueue);
             }
           }
         } catch {
@@ -1128,10 +1416,139 @@ export function PairingWorkspaceView() {
     const hostId = selectedHostIdRef.current;
     if (!hostId) return;
     setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: projectId }));
+    const projectTasks = (tasksByHostRef.current[hostId] ?? []).filter(
+      (t) => t.projectId === projectId,
+    );
+    setActiveTaskIdByHost((prev) => {
+      const cur = prev[hostId];
+      if (cur && projectTasks.some((t) => t.taskId === cur)) return prev;
+      return { ...prev, [hostId]: projectTasks[0]?.taskId ?? null };
+    });
+    setCancelTaskError(null);
     if (isMobileRef.current) {
       setMobileProjectsOpen(false);
     }
   }, []);
+
+  const handleSelectTask = useCallback((projectId: string, taskId: string) => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: projectId }));
+    setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: taskId }));
+    setCancelTaskError(null);
+    if (isMobileRef.current) {
+      setMobileProjectsOpen(false);
+    }
+  }, []);
+
+  const handleOpenCreateTask = useCallback(
+    (projectId: string, draftToCarry?: string | null) => {
+      setMobileProjectsOpen(false);
+      setCarriedDraftText(draftToCarry && draftToCarry.trim().length > 0 ? draftToCarry : null);
+      setCreateTaskProjectId(projectId);
+      const hostId = selectedHostIdRef.current;
+      if (hostId) {
+        refreshEffectiveSettingsForProject(hostId, projectId);
+      }
+    },
+    [refreshEffectiveSettingsForProject],
+  );
+
+  const handleCreateTask = useCallback(
+    async (
+      payload: CreateTaskSubmitPayload,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ queuedOffline: boolean }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return { queuedOffline: false };
+      const draftToCarry = carriedDraftText;
+      if (draftToCarry && draftToCarry.trim().length > 0) {
+        pendingCopiedDraftRef.current = { projectId: payload.projectId, text: draftToCarry };
+      } else {
+        pendingCopiedDraftRef.current = null;
+      }
+      try {
+        const res = await bridge.sendCommand(
+          hostId,
+          {
+            type: 'create_task',
+            project_id: payload.projectId,
+            title: payload.title,
+            work_mode: payload.workMode,
+            base_branch: payload.baseBranch,
+            triple: payload.triple,
+            permission_level: payload.permissionLevel,
+            team_template_id: null,
+          },
+          options,
+        );
+        if (res.queuedOffline) {
+          pendingCopiedDraftRef.current = null;
+          setCarriedDraftText(null);
+          updatePendingOfflineTasks((prev) => ({
+            ...prev,
+            [hostId]: [
+              {
+                clientCmdId: res.clientCmdId,
+                projectId: payload.projectId,
+                title: payload.title,
+                workMode: payload.workMode,
+                baseBranch: payload.baseBranch,
+              },
+              ...(prev[hostId] ?? []),
+            ],
+          }));
+        }
+        return { queuedOffline: res.queuedOffline };
+      } catch (err) {
+        pendingCopiedDraftRef.current = null;
+        throw err;
+      }
+    },
+    [bridge, carriedDraftText, updatePendingOfflineTasks],
+  );
+
+  const handleCancelTask = useCallback(
+    async (taskId: string) => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return;
+      const hostAlias = activeHost?.alias ?? hostId;
+      setCancellingTaskId(taskId);
+      setCancelTaskError((prev) =>
+        prev && prev.hostId === hostId && prev.taskId === taskId ? null : prev,
+      );
+      try {
+        await bridge.sendCommand(hostId, {
+          type: 'cancel_task',
+          task_id: taskId,
+        });
+      } catch (err) {
+        if (selectedHostIdRef.current !== hostId) return;
+        const mapped: AppError = isStructuredAppError(err)
+          ? err
+          : {
+              code: 'INTERNAL_ERROR',
+              hostId: hostAlias,
+              harness: null,
+              summary: '取消任务失败，请确认宿主机连接正常后重试',
+              recovery: { kind: 'retry_operation', label: '重试取消' },
+            };
+        setCancelTaskError({ hostId, taskId, error: mapped });
+      } finally {
+        setCancellingTaskId((prev) => (prev === taskId ? null : prev));
+      }
+    },
+    [bridge, activeHost?.alias],
+  );
+
+  const handleCopyDraftToNewTask = useCallback(
+    (draftText: string) => {
+      const targetProjectId = activeProjectIdRef.current;
+      if (!targetProjectId) return;
+      handleOpenCreateTask(targetProjectId, draftText);
+    },
+    [handleOpenCreateTask],
+  );
 
   const handleOpenAddProject = useCallback(
     (init?: {
@@ -1197,8 +1614,17 @@ export function PairingWorkspaceView() {
       projectsLoading={projectsLoading}
       projectsError={projectsError}
       activeProjectId={activeProjectId}
+      tasks={activeTasks}
+      pendingOfflineTasks={activePendingOfflineTasks}
+      activeTaskId={activeTask?.taskId ?? null}
+      revokingOfflineIds={revokingOfflineIds}
       cloneJobs={activeCloneJobs}
       onSelectProject={handleSelectProject}
+      onSelectTask={handleSelectTask}
+      onOpenCreateTask={(projectId) => handleOpenCreateTask(projectId)}
+      onRevokeOfflineTask={(clientCmdId) => {
+        void handleRevokeOfflineItem(clientCmdId);
+      }}
       onOpenAddProject={() => handleOpenAddProject()}
       onOpenProjectSettings={handleOpenProjectSettings}
       onCancelClone={(cloneJobId) => {
@@ -1284,16 +1710,91 @@ export function PairingWorkspaceView() {
         ) : null}
       </div>
 
-      <EngineeringStreamView
-        key={activeHost.hostId}
-        host={activeHost}
-        snapshot={activeSnapshot}
-        offlineQueue={activeQueue}
-        restoredDraftInjection={restoredDraftInjection}
-        onRevokeOfflineCmd={handleRevokeOfflineItem}
-        onReconnectHost={handleReconnectNow}
-        onOpenOfflineQueue={() => setMailboxOpen(true)}
-      />
+      {activeProjects.length === 0 ? (
+        <EngineeringStreamView
+          key={activeHost.hostId}
+          host={activeHost}
+          snapshot={activeSnapshot}
+          offlineQueue={activeQueue}
+          hostCache={getHostStreamCache(activeHost.hostId)}
+          restoredDraftInjection={restoredDraftInjection}
+          onRevokeOfflineCmd={handleRevokeOfflineItem}
+          onReconnectHost={handleReconnectNow}
+          onOpenOfflineQueue={() => setMailboxOpen(true)}
+        />
+      ) : activeProject && activeTask ? (
+        <>
+          <TaskWorkspaceHeader
+            task={activeTask}
+            hostAlias={activeHost.alias}
+            cancelling={cancellingTaskId === activeTask.taskId}
+            cancelError={
+              cancelTaskError &&
+              cancelTaskError.hostId === activeHost.hostId &&
+              cancelTaskError.taskId === activeTask.taskId
+                ? cancelTaskError.error
+                : null
+            }
+            onCancelTask={() => {
+              void handleCancelTask(activeTask.taskId);
+            }}
+            onRetryCancelTask={() => {
+              void handleCancelTask(activeTask.taskId);
+            }}
+          />
+          <EngineeringStreamView
+            key={activeHost.hostId}
+            host={activeHost}
+            snapshot={activeSnapshot}
+            offlineQueue={activeQueue}
+            taskId={activeTask.taskId}
+            task={activeTask}
+            hostCache={getHostStreamCache(activeHost.hostId)}
+            restoredDraftInjection={restoredDraftInjection}
+            onCopyDraftToNewTask={handleCopyDraftToNewTask}
+            onRevokeOfflineCmd={handleRevokeOfflineItem}
+            onReconnectHost={handleReconnectNow}
+            onOpenOfflineQueue={() => setMailboxOpen(true)}
+          />
+        </>
+      ) : activeProject ? (
+        <div className="cc-project-tasks-empty-wrap">
+          {activeProjectPendingOfflineTasks.length > 0 ? (
+            <div
+              className="cc-project-banner"
+              role="status"
+              data-testid="project-offline-create-task-banner"
+            >
+              <span>
+                <Badge tone="warning" dot>
+                  待同步任务
+                </Badge>{' '}
+                宿主机离线 · 新建任务指令已加密入队（上线后自动建 Worktree）
+              </span>
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={revokingOfflineIds.has(activeProjectPendingOfflineTasks[0]!.clientCmdId)}
+                loadingDelayMs={150}
+                loadingLabel="正在撤回…"
+                onClick={() => {
+                  void handleRevokeOfflineItem(activeProjectPendingOfflineTasks[0]!.clientCmdId);
+                }}
+                data-testid="project-offline-create-task-revoke"
+              >
+                撤回
+              </Button>
+            </div>
+          ) : null}
+          <EmptyState
+            title={`${activeProject.name} 暂无任务`}
+            description="每个任务默认在独立 Git Worktree 中运行，互不踩踏改动。"
+            actionLabel="在此项目新建任务"
+            onAction={() => handleOpenCreateTask(activeProject.projectId)}
+            data-testid="project-tasks-empty-state"
+          />
+        </div>
+      ) : null}
     </div>
   ) : null;
 
@@ -1496,6 +1997,26 @@ export function PairingWorkspaceView() {
         onSaveProjectSettings={handleSaveProjectSettings}
         onOpenOfflineQueue={() => {
           setSettingsProjectId(null);
+          setMailboxOpen(true);
+        }}
+      />
+
+      <CreateTaskOverlay
+        open={Boolean(createTaskProjectId && createTaskProject)}
+        onClose={() => {
+          setCreateTaskProjectId(null);
+          setCarriedDraftText(null);
+        }}
+        host={activeHost}
+        snapshot={activeSnapshot}
+        project={createTaskProject}
+        effectiveSettings={activeSettings}
+        existingTasks={activeTasks}
+        carriedDraftText={carriedDraftText}
+        onCreateTask={handleCreateTask}
+        onOpenOfflineQueue={() => {
+          setCreateTaskProjectId(null);
+          setCarriedDraftText(null);
           setMailboxOpen(true);
         }}
       />

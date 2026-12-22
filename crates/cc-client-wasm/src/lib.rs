@@ -206,6 +206,27 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(deploy, redactor);
             }
         }
+        DomainEvent::TaskCreated { task } => {
+            redact_in_place(&mut task.host_id, redactor);
+            redact_in_place(&mut task.task_id, redactor);
+            redact_in_place(&mut task.project_id, redactor);
+            redact_in_place(&mut task.title, redactor);
+            redact_in_place(&mut task.default_triple.model_id, redactor);
+            if let Some(branch) = &mut task.branch_name {
+                redact_in_place(branch, redactor);
+            }
+            if let Some(base) = &mut task.base_branch {
+                redact_in_place(base, redactor);
+            }
+            if let Some(wt) = &mut task.worktree_path {
+                redact_in_place(wt, redactor);
+            }
+        }
+        DomainEvent::TaskStatusChanged { reason, .. } => {
+            if let Some(r) = reason {
+                redact_in_place(r, redactor);
+            }
+        }
         DomainEvent::ProjectCloneProgress {
             repo_url,
             phase,

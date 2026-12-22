@@ -3,7 +3,7 @@ use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
     AuthorizedClientSummary, ClientForm, DisposalPolicy, DomainEvent, EffectiveSettings,
     EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel,
-    ProjectSummary, SearchHit, TaskStatus, WorkMode,
+    ProjectSummary, SearchHit, TaskDetail, TaskStatus, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -103,6 +103,12 @@ pub enum HostMutation {
         max_concurrent: Option<u32>,
         updated_at_ms: i64,
     },
+    UpdateTaskStatus {
+        task_id: String,
+        status: TaskStatus,
+        reason: Option<String>,
+        updated_at_ms: i64,
+    },
 }
 
 /// System/streaming event appended by Host Engine without a client idempotency key.
@@ -187,6 +193,21 @@ pub trait HostStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<ProjectSummary>, DbError>> + Send;
 
     fn get_managed_clone_root(&self) -> impl Future<Output = Result<String, DbError>> + Send;
+
+    fn list_tasks(
+        &self,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<TaskDetail>, DbError>> + Send;
+
+    fn get_task(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Option<TaskDetail>, DbError>> + Send;
+
+    fn find_active_main_dir_write_task(
+        &self,
+        project_id: &str,
+    ) -> impl Future<Output = Result<Option<TaskDetail>, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -903,6 +924,132 @@ impl HostStore for SqliteHostStore {
             Ok("~/.cc-agent-rs/repos".to_owned())
         }
     }
+
+    async fn list_tasks(&self, project_id: Option<&str>) -> Result<Vec<TaskDetail>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let project_filter = project_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut out = Vec::new();
+            if let Some(pid) = project_filter {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                         FROM tasks
+                         WHERE project_id = ?1
+                         ORDER BY created_at_ms DESC, task_id DESC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let rows = stmt
+                    .query_map(params![pid], |row| parse_task_row(&inner.host_id, row))
+                    .map_err(map_rusqlite_error)?;
+                for row in rows {
+                    out.push(row.map_err(map_rusqlite_error)?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                         FROM tasks
+                         ORDER BY created_at_ms DESC, task_id DESC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let rows = stmt
+                    .query_map([], |row| parse_task_row(&inner.host_id, row))
+                    .map_err(map_rusqlite_error)?;
+                for row in rows {
+                    out.push(row.map_err(map_rusqlite_error)?);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_tasks join: {e}")))?
+    }
+
+    async fn get_task(&self, task_id: &str) -> Result<Option<TaskDetail>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                     FROM tasks
+                     WHERE task_id = ?1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![task_id], |row| parse_task_row(&inner.host_id, row)) {
+                Ok(task) => Ok(Some(task)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_task join: {e}")))?
+    }
+
+    async fn find_active_main_dir_write_task(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<TaskDetail>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let project_id = project_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms
+                     FROM tasks
+                     WHERE project_id = ?1
+                       AND work_mode = 'main_dir'
+                       AND permission_level != 'read_only'
+                       AND status NOT IN ('completed', 'cancelled', 'failed')
+                     ORDER BY created_at_ms DESC
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![project_id], |row| parse_task_row(&inner.host_id, row)) {
+                Ok(task) => Ok(Some(task)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("find_active_main_dir_write_task join: {e}")))?
+    }
+}
+
+fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDetail> {
+    let work_mode_s: String = row.get(3)?;
+    let status_s: String = row.get(7)?;
+    let last_turn_i64: i64 = row.get(8)?;
+    let perm_s: String = row.get(9)?;
+    let triple_json: String = row.get(10)?;
+    let disposal_s: String = row.get(11)?;
+    let default_triple: ExecutorTriple =
+        serde_json::from_str(&triple_json).unwrap_or(ExecutorTriple {
+            harness: HarnessKind::Claude,
+            model_id: "claude-sonnet-4-6".to_owned(),
+            effort: EffortLevel::High,
+        });
+    Ok(TaskDetail {
+        host_id: host_id.to_owned(),
+        task_id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        work_mode: parse_work_mode(&work_mode_s),
+        branch_name: row.get(4)?,
+        base_branch: row.get(5)?,
+        worktree_path: row.get(6)?,
+        status: parse_task_status(&status_s),
+        last_turn_seq: u32::try_from(last_turn_i64).unwrap_or(0),
+        permission_level: parse_permission_level(&perm_s),
+        default_triple,
+        disposal_policy: parse_disposal_policy(&disposal_s),
+        created_at_ms: row.get(12)?,
+        updated_at_ms: row.get(13)?,
+    })
 }
 
 fn parse_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSummary> {
@@ -1363,13 +1510,14 @@ fn apply_mutation_inner(
             created_at_ms,
             event,
         } => {
-            // Main-dir concurrent write mutex guard (S-03 §2 row 7 / domain-spec.md §1.2)
-            if work_mode == WorkMode::MainDir {
+            // Main-dir concurrent write mutex guard (`S-03` §2 row 7 / `S-09` §1 #2 / `FD-5`)
+            if work_mode == WorkMode::MainDir && permission_level != PermissionLevel::ReadOnly {
                 let active_count: i64 = conn
                     .query_row(
                         "SELECT COUNT(*) FROM tasks
                          WHERE project_id = ?1 AND work_mode = 'main_dir'
-                           AND status IN ('queued', 'planning', 'running', 'awaiting_approval', 'paused_standby')",
+                           AND permission_level != 'read_only'
+                           AND status NOT IN ('completed', 'cancelled', 'failed')",
                         params![project_id],
                         |r| r.get(0),
                     )
@@ -1378,11 +1526,15 @@ fn apply_mutation_inner(
                     return Err(DbError::WorkspaceMainDirBusy(project_id));
                 }
             }
+            let disposal_policy = match &event {
+                DomainEvent::TaskCreated { task } => task.disposal_policy,
+                _ => DisposalPolicy::CreatePr,
+            };
             let triple_json = serde_json::to_string(&default_triple)
                 .map_err(|e| DbError::WriteFailed(e.to_string()))?;
             conn.execute(
-                "INSERT INTO tasks(task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, permission_level, default_triple_json, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                "INSERT INTO tasks(task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
                 params![
                     task_id,
                     project_id,
@@ -1394,6 +1546,7 @@ fn apply_mutation_inner(
                     task_status_str(status),
                     permission_level_str(permission_level),
                     triple_json,
+                    disposal_policy_str(disposal_policy),
                     created_at_ms
                 ],
             )
@@ -1561,6 +1714,150 @@ fn apply_mutation_inner(
                 event,
             )
         }
+        HostMutation::UpdateTaskStatus {
+            task_id,
+            status,
+            reason,
+            updated_at_ms,
+        } => {
+            let (project_id, work_mode_raw, perm_raw, current_status_raw): (
+                String,
+                String,
+                String,
+                String,
+            ) = match conn.query_row(
+                "SELECT project_id, work_mode, permission_level, status FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ) {
+                Ok(row) => row,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(DbError::TaskNotFound(task_id));
+                }
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+
+            let current_status = parse_task_status(&current_status_raw);
+            if !is_valid_task_status_transition(current_status, status) {
+                return Err(DbError::InvalidTaskTransition(format!(
+                    "{} -> {}",
+                    task_status_str(current_status),
+                    task_status_str(status)
+                )));
+            }
+
+            // Re-enforce main_dir write mutex atomically when reviving a Failed task (`FD-5`)
+            let work_mode = parse_work_mode(&work_mode_raw);
+            let perm = parse_permission_level(&perm_raw);
+            if current_status == TaskStatus::Failed
+                && work_mode == WorkMode::MainDir
+                && perm != PermissionLevel::ReadOnly
+                && !matches!(
+                    status,
+                    TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Failed
+                )
+            {
+                let busy: Option<String> = match conn.query_row(
+                    "SELECT task_id FROM tasks
+                     WHERE project_id = ?1
+                       AND task_id != ?2
+                       AND work_mode = 'main_dir'
+                       AND permission_level != 'read_only'
+                       AND status NOT IN ('completed', 'cancelled', 'failed')
+                     LIMIT 1",
+                    params![project_id, task_id],
+                    |r| r.get(0),
+                ) {
+                    Ok(tid) => Some(tid),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(map_rusqlite_error(e)),
+                };
+                if let Some(active_task_id) = busy {
+                    return Err(DbError::WorkspaceMainDirBusy(active_task_id));
+                }
+            }
+
+            conn.execute(
+                "UPDATE tasks SET status = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+                params![task_id, task_status_str(status), updated_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+            let event = DomainEvent::TaskStatusChanged { status, reason };
+            insert_event_row(
+                conn,
+                host_id,
+                Some(project_id),
+                Some(task_id),
+                None,
+                updated_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
+    }
+}
+
+/// Canonical 9-state task lifecycle transition guard (`domain-spec.md` §1.3, single source of truth).
+pub fn is_valid_task_status_transition(from: TaskStatus, to: TaskStatus) -> bool {
+    if from == to {
+        return false;
+    }
+    match from {
+        TaskStatus::Queued => matches!(
+            to,
+            TaskStatus::Planning
+                | TaskStatus::Running
+                | TaskStatus::PausedStandby
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+        ),
+        TaskStatus::Planning => matches!(
+            to,
+            TaskStatus::Running
+                | TaskStatus::AwaitingApproval
+                | TaskStatus::PausedStandby
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+        ),
+        TaskStatus::Running => matches!(
+            to,
+            TaskStatus::Planning
+                | TaskStatus::AwaitingApproval
+                | TaskStatus::PausedStandby
+                | TaskStatus::UnderReview
+                | TaskStatus::Completed
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+        ),
+        TaskStatus::AwaitingApproval => matches!(
+            to,
+            TaskStatus::Running
+                | TaskStatus::PausedStandby
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+        ),
+        TaskStatus::PausedStandby => matches!(
+            to,
+            TaskStatus::Planning
+                | TaskStatus::Running
+                | TaskStatus::UnderReview
+                | TaskStatus::Completed
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+        ),
+        TaskStatus::UnderReview => matches!(
+            to,
+            TaskStatus::Running
+                | TaskStatus::PausedStandby
+                | TaskStatus::Completed
+                | TaskStatus::Failed
+                | TaskStatus::Cancelled
+        ),
+        TaskStatus::Failed => matches!(
+            to,
+            TaskStatus::Queued | TaskStatus::Running | TaskStatus::Cancelled
+        ),
+        TaskStatus::Completed | TaskStatus::Cancelled => false,
     }
 }
 
@@ -1835,14 +2132,21 @@ pub(crate) fn parse_client_form(s: &str) -> ClientForm {
     }
 }
 
-fn work_mode_str(mode: WorkMode) -> &'static str {
+pub(crate) fn work_mode_str(mode: WorkMode) -> &'static str {
     match mode {
         WorkMode::Worktree => "worktree",
         WorkMode::MainDir => "main_dir",
     }
 }
 
-fn task_status_str(status: TaskStatus) -> &'static str {
+pub(crate) fn parse_work_mode(s: &str) -> WorkMode {
+    match s {
+        "main_dir" => WorkMode::MainDir,
+        _ => WorkMode::Worktree,
+    }
+}
+
+pub(crate) fn task_status_str(status: TaskStatus) -> &'static str {
     match status {
         TaskStatus::Queued => "queued",
         TaskStatus::Planning => "planning",
@@ -1856,10 +2160,52 @@ fn task_status_str(status: TaskStatus) -> &'static str {
     }
 }
 
-fn permission_level_str(level: PermissionLevel) -> &'static str {
+pub(crate) fn parse_task_status(s: &str) -> TaskStatus {
+    match s {
+        "planning" => TaskStatus::Planning,
+        "running" => TaskStatus::Running,
+        "awaiting_approval" => TaskStatus::AwaitingApproval,
+        "paused_standby" => TaskStatus::PausedStandby,
+        "under_review" => TaskStatus::UnderReview,
+        "completed" => TaskStatus::Completed,
+        "failed" => TaskStatus::Failed,
+        "cancelled" => TaskStatus::Cancelled,
+        _ => TaskStatus::Queued,
+    }
+}
+
+pub(crate) fn permission_level_str(level: PermissionLevel) -> &'static str {
     match level {
         PermissionLevel::ReadOnly => "read_only",
         PermissionLevel::Supervised => "supervised",
         PermissionLevel::FullAuto => "full_auto",
+    }
+}
+
+pub(crate) fn parse_permission_level(s: &str) -> PermissionLevel {
+    match s {
+        "read_only" => PermissionLevel::ReadOnly,
+        "full_auto" => PermissionLevel::FullAuto,
+        _ => PermissionLevel::Supervised,
+    }
+}
+
+pub(crate) fn disposal_policy_str(policy: DisposalPolicy) -> &'static str {
+    match policy {
+        DisposalPolicy::CreatePr => "create_pr",
+        DisposalPolicy::Merge => "merge",
+        DisposalPolicy::MergeAndPush => "merge_and_push",
+        DisposalPolicy::MergePushDeploy => "merge_push_deploy",
+        DisposalPolicy::KeepWorktree => "keep_worktree",
+    }
+}
+
+pub(crate) fn parse_disposal_policy(s: &str) -> DisposalPolicy {
+    match s {
+        "merge" => DisposalPolicy::Merge,
+        "merge_and_push" => DisposalPolicy::MergeAndPush,
+        "merge_push_deploy" => DisposalPolicy::MergePushDeploy,
+        "keep_worktree" => DisposalPolicy::KeepWorktree,
+        _ => DisposalPolicy::CreatePr,
     }
 }

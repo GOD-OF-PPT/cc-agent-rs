@@ -23,6 +23,7 @@ export interface ComposerInputProps {
   onInterrupt?: () => void;
   interrupting?: boolean;
   emptyDisabledReason?: string;
+  submitDisabledReason?: string;
   draftScopeKey?: string;
   validationError?: string;
   placeholder: string;
@@ -52,6 +53,7 @@ export function ComposerInput({
   onInterrupt,
   interrupting = false,
   emptyDisabledReason,
+  submitDisabledReason,
   draftScopeKey,
   validationError,
   placeholder,
@@ -95,7 +97,8 @@ export function ComposerInput({
   }, []);
 
   const isSubmitting = submissionPhase !== 'idle';
-  const canSubmit = value.trim().length > 0 && !validationError && !isSubmitting;
+  const canSubmit =
+    value.trim().length > 0 && !validationError && !submitDisabledReason && !isSubmitting;
 
   const triggerSubmit = () => {
     if (!canSubmit) return;
@@ -241,11 +244,13 @@ export function ComposerInput({
             disabledReason={
               submissionPhase === 'stalled_escape'
                 ? (phaseText ?? '响应较慢（已等待 5s）')
-                : emptyDisabledReason !== undefined
-                  ? !isSubmitting && !validationError && value.trim().length === 0
-                    ? emptyDisabledReason
-                    : ''
-                  : undefined
+                : submitDisabledReason
+                  ? submitDisabledReason
+                  : emptyDisabledReason !== undefined
+                    ? !isSubmitting && !validationError && value.trim().length === 0
+                      ? emptyDisabledReason
+                      : ''
+                    : undefined
             }
             data-testid={testId ? `${testId}-submit` : 'composer-submit'}
             onClick={triggerSubmit}

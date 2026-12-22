@@ -1,6 +1,7 @@
 export {
   ProjectSidebar,
   type ActiveCloneJobView,
+  type PendingOfflineTaskView,
   type ProjectSidebarProps,
 } from './ProjectSidebar';
 export {

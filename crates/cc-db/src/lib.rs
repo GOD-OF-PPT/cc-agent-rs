@@ -10,6 +10,7 @@ pub use error::DbError;
 pub use host_store::{
     CommitOutcome, HOST_SCHEMA_SQL, HostMutation, HostStore, MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT,
     NewHostEvent, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, SqliteHostStore,
+    is_valid_task_status_transition,
 };
 pub use replica_store::{
     CLIENT_REPLICA_SCHEMA_SQL, ClientReplicaStore, SqliteClientReplicaStore,

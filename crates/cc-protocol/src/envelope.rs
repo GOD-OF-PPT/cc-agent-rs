@@ -2,7 +2,7 @@ use crate::domain::{
     ApprovalResolution, AssetState, ClientForm, ContextMention, DiffSide, DisposalPolicy,
     EffectiveSettings, ExecutorTriple, GoalControlAction, HarnessKind, OfflineSkipReason,
     PermissionLevel, ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SteerMode,
-    SupervisorTrigger, ToolCategory, TurnErrorCategory, WorkMode,
+    SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode,
 };
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,9 @@ pub enum ClientCommand {
         permission_level: Option<PermissionLevel>,
         #[serde(default)]
         team_template_id: Option<String>,
+    },
+    CancelTask {
+        task_id: String,
     },
     SendTurn {
         task_id: String,
@@ -378,6 +381,14 @@ pub enum DomainEvent {
     ProjectUpdated {
         project: ProjectSummary,
     },
+    TaskCreated {
+        task: TaskDetail,
+    },
+    TaskStatusChanged {
+        status: TaskStatus,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     ProjectCloneProgress {
         clone_job_id: String,
         repo_url: String,
@@ -439,6 +450,8 @@ impl DomainEvent {
             Self::OfflineCommandSkipped { .. } => "offline_command_skipped",
             Self::ProjectRegistered { .. } => "project_registered",
             Self::ProjectUpdated { .. } => "project_updated",
+            Self::TaskCreated { .. } => "task_created",
+            Self::TaskStatusChanged { .. } => "task_status_changed",
             Self::ProjectCloneProgress { .. } => "project_clone_progress",
             Self::HostDoctorUpdated { .. } => "host_doctor_updated",
             Self::HostSettingsUpdated { .. } => "host_settings_updated",
@@ -464,6 +477,12 @@ impl DomainEvent {
             Self::ProjectRegistered { project } | Self::ProjectUpdated { project } => {
                 Some(format!("{} {}", project.name, project.repo_path))
             }
+            Self::TaskCreated { task } => Some(format!(
+                "{} {}",
+                task.title,
+                task.branch_name.as_deref().unwrap_or("")
+            )),
+            Self::TaskStatusChanged { reason, .. } => reason.clone(),
             _ => None,
         }
     }

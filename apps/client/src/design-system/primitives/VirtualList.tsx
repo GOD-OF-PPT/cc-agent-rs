@@ -224,11 +224,11 @@ export function VirtualList<T>({
     });
   }, [cancelPendingFollow, scrollToBottom]);
 
-  // Initial scroll positioning (restored offset or stick-to-bottom)
+  // Initial scroll positioning (restored offset including explicit 0px top, or stick-to-bottom)
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
-    if (initialScrollTop !== undefined && initialScrollTop > 0) {
+    if (initialScrollTop !== undefined && initialScrollTop >= 0) {
       el.scrollTop = initialScrollTop;
       setScrollTop(initialScrollTop);
       const dist = Math.max(el.scrollHeight, totalHeight) - initialScrollTop - height;
@@ -343,14 +343,17 @@ export function VirtualList<T>({
   }, [cancelPendingFollow]);
 
   const handleScroll = () => {
-    // Synchronously detach sticky lock & cancel any queued follow-bottom rAF the instant user scrolls up >= 32px
+    // Synchronously detach sticky lock, record latest offset & cancel queued follow-bottom rAF
     const immediateEl = viewportRef.current;
-    if (immediateEl && followBottom) {
-      const immediateDist =
-        immediateEl.scrollHeight - immediateEl.scrollTop - immediateEl.clientHeight;
-      if (immediateDist >= stickyThresholdPx) {
-        isStickyRef.current = false;
-        cancelPendingFollow();
+    if (immediateEl) {
+      onScrollOffsetChange?.(immediateEl.scrollTop);
+      if (followBottom) {
+        const immediateDist =
+          immediateEl.scrollHeight - immediateEl.scrollTop - immediateEl.clientHeight;
+        if (immediateDist >= stickyThresholdPx) {
+          isStickyRef.current = false;
+          cancelPendingFollow();
+        }
       }
     }
 
@@ -361,7 +364,6 @@ export function VirtualList<T>({
       if (!el) return;
       const nextTop = el.scrollTop;
       setScrollTop(nextTop);
-      onScrollOffsetChange?.(nextTop);
 
       if (onReachTop) {
         const isScrollable = el.scrollHeight > el.clientHeight + 48;

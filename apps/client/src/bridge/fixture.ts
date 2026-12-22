@@ -213,6 +213,59 @@ export class S06StreamScenarioEngine {
     return matched;
   }
 
+  public seedTaskHistory(hostId: string, taskId: string, pairsCount: number): EventEnvelope[] {
+    const out: EventEnvelope[] = [];
+    const baseTs = Date.now() - pairsCount * 6_000;
+    for (let i = 1; i <= pairsCount; i += 1) {
+      out.push(
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'turn_started',
+            turn_seq: i,
+            role: 'implementer',
+            triple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+            prompt: `[${taskId}] 轮次 #${i}：校验多任务工作树隔离与独立滚动位`,
+          },
+          null,
+          baseTs + i * 6_000,
+        ),
+      );
+      out.push(
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'message_completed',
+            full_text: `[${taskId}] 回复 #${i}：当前隔离 Worktree 事件流独立持久化，切换任务时零白闪、零串草稿且滚动位完整保留。`,
+            tps: 71.2,
+          },
+          null,
+          baseTs + i * 6_000 + 800,
+        ),
+      );
+      out.push(
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'turn_completed',
+            turn_seq: i,
+            token_in: 180,
+            token_out: 140,
+            context_usage_pct: 14.5,
+            duration_ms: 800,
+          },
+          null,
+          baseTs + i * 6_000 + 900,
+        ),
+      );
+    }
+    this.historyByTask.set(`${hostId}:${taskId}`, out);
+    return out;
+  }
+
   public async handleStreamCommand(
     hostId: string,
     command: ClientCommand,

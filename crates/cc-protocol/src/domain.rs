@@ -530,7 +530,7 @@ pub struct ProjectPathPreflight {
     pub suggested_name: Option<String>,
 }
 
-/// Task projection summary/detail (`ClientBridge::getTaskDetail`).
+/// Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -545,6 +545,16 @@ pub struct TaskDetail {
     pub permission_level: PermissionLevel,
     pub default_triple: ExecutorTriple,
     pub disposal_policy: DisposalPolicy,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 /// Stage-1 viewport slice of a unified diff (`ClientBridge::getDiffViewport`).

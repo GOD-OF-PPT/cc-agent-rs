@@ -5,7 +5,7 @@ use cc_crypto::DeviceIdentity;
 use cc_db::ClientReplicaStore;
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope, HostCapabilities,
-    HostConnectionSnapshot, OfflineSkippedNotice, ProjectSummary,
+    HostConnectionSnapshot, OfflineSkippedNotice, ProjectSummary, TaskDetail,
 };
 use cc_transport::{CommandAck, HostTransport, TransportError};
 use uuid::Uuid;
@@ -70,6 +70,25 @@ impl<R: ClientReplicaStore, T: HostTransport> DesktopConnectionController<R, T> 
     pub async fn list_projects(&self) -> Result<Vec<ProjectSummary>, AppError> {
         self.replica
             .list_projects(&self.host_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
+    }
+
+    /// Reads the host's projected `TaskDetail` list from the local `ClientReplicaStore` (`S-09`).
+    pub async fn list_tasks(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<TaskDetail>, AppError> {
+        self.replica
+            .list_tasks(&self.host_id, project_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
+    }
+
+    /// Reads a single projected `TaskDetail` from the local `ClientReplicaStore` (`S-09`).
+    pub async fn get_task(&self, task_id: &str) -> Result<Option<TaskDetail>, AppError> {
+        self.replica
+            .get_task(&self.host_id, task_id)
             .await
             .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
     }

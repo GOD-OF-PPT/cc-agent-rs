@@ -1,4 +1,5 @@
-import type { AppError, ProjectSummary } from '../../bridge/generated';
+import { useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { AppError, ProjectSummary, TaskDetail, WorkMode } from '../../bridge/generated';
 import {
   Badge,
   Button,
@@ -8,6 +9,7 @@ import {
   MiddleTruncate,
   Skeleton,
 } from '../../design-system';
+import { getTaskStatusMeta } from '../tasks/taskValidation';
 import './Projects.css';
 
 export interface ActiveCloneJobView {
@@ -20,14 +22,29 @@ export interface ActiveCloneJobView {
   error: AppError | null;
 }
 
+export interface PendingOfflineTaskView {
+  clientCmdId: string;
+  projectId: string;
+  title: string;
+  workMode: WorkMode;
+  baseBranch: string;
+}
+
 export interface ProjectSidebarProps {
   hostAlias: string;
   projects: ProjectSummary[];
   projectsLoading: boolean;
   projectsError: AppError | null;
   activeProjectId: string | null;
+  tasks?: readonly TaskDetail[];
+  pendingOfflineTasks?: readonly PendingOfflineTaskView[];
+  activeTaskId?: string | null;
+  revokingOfflineIds?: ReadonlySet<string>;
   cloneJobs: ActiveCloneJobView[];
   onSelectProject: (projectId: string) => void;
+  onSelectTask?: (projectId: string, taskId: string) => void;
+  onOpenCreateTask?: (projectId: string) => void;
+  onRevokeOfflineTask?: (clientCmdId: string) => void;
   onOpenAddProject: () => void;
   onOpenProjectSettings: (projectId: string) => void;
   onCancelClone: (cloneJobId: string) => void;
@@ -43,8 +60,15 @@ export function ProjectSidebar({
   projectsLoading,
   projectsError,
   activeProjectId,
+  tasks = [],
+  pendingOfflineTasks = [],
+  activeTaskId = null,
+  revokingOfflineIds,
   cloneJobs,
   onSelectProject,
+  onSelectTask,
+  onOpenCreateTask,
+  onRevokeOfflineTask,
   onOpenAddProject,
   onOpenProjectSettings,
   onCancelClone,
@@ -53,8 +77,28 @@ export function ProjectSidebar({
   onOpenHostDoctor,
   onRetryLoadProjects,
 }: ProjectSidebarProps) {
+  const handleTreeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    const target = event.target as HTMLElement | null;
+    const container = event.currentTarget;
+    const focusables = Array.from(
+      container.querySelectorAll<HTMLButtonElement>(
+        '[data-testid^="project-item-"], [data-testid^="task-tree-item-"]',
+      ),
+    );
+    if (focusables.length === 0) return;
+    const idx = target ? focusables.findIndex((btn) => btn === target || btn.contains(target)) : -1;
+    if (idx < 0) return;
+    event.preventDefault();
+    const nextIdx =
+      event.key === 'ArrowDown'
+        ? (idx + 1) % focusables.length
+        : (idx - 1 + focusables.length) % focusables.length;
+    focusables[nextIdx]?.focus();
+  }, []);
+
   return (
-    <aside className="cc-project-sidebar" aria-label="项目列表" data-testid="project-sidebar">
+    <aside className="cc-project-sidebar" aria-label="项目与任务列表" data-testid="project-sidebar">
       <div className="cc-project-sidebar-head">
         <div className="cc-project-sidebar-title-wrap">
           <span className="cc-project-sidebar-title">项目</span>
@@ -211,48 +255,162 @@ export function ProjectSidebar({
             data-testid="projects-empty-state"
           />
         ) : (
-          <div className="cc-project-list" role="list" data-testid="project-list">
+          <div
+            className="cc-project-list"
+            role="list"
+            onKeyDown={handleTreeKeyDown}
+            data-testid="project-list"
+          >
             {projects.map((project) => {
               const isSelected = project.projectId === activeProjectId;
+              const projectTasks = tasks.filter((t) => t.projectId === project.projectId);
+              const projectPendingTasks = pendingOfflineTasks.filter(
+                (t) => t.projectId === project.projectId,
+              );
               return (
                 <div
                   key={project.projectId}
                   role="listitem"
-                  className={`cc-project-row${isSelected ? ' cc-project-row--active' : ''}`}
-                  data-testid={`project-row-${project.projectId}`}
+                  className="cc-project-group"
+                  data-testid={`project-group-${project.projectId}`}
                 >
-                  <Button
-                    variant="ghost"
-                    size="md"
-                    className="cc-project-select-btn"
-                    aria-current={isSelected ? 'true' : undefined}
-                    onClick={() => onSelectProject(project.projectId)}
-                    data-testid={`project-item-${project.projectId}`}
+                  <div
+                    className={`cc-project-row${isSelected ? ' cc-project-row--active' : ''}`}
+                    data-testid={`project-row-${project.projectId}`}
                   >
-                    <span className="cc-project-select-inner">
-                      <span className="cc-project-name-line">
-                        <span className="cc-project-name">{project.name}</span>
-                        <Badge tone="neutral">
-                          <span className="cc-project-branch-badge">
-                            <span>默认分支：</span>
-                            <span className="cc-project-branch-text" translate="no">
-                              <MiddleTruncate text={project.defaultBranch} />
+                    <Button
+                      variant="ghost"
+                      size="md"
+                      className="cc-project-select-btn"
+                      aria-current={isSelected && !activeTaskId ? 'true' : undefined}
+                      onClick={() => onSelectProject(project.projectId)}
+                      data-testid={`project-item-${project.projectId}`}
+                    >
+                      <span className="cc-project-select-inner">
+                        <span className="cc-project-name-line">
+                          <span className="cc-project-name">{project.name}</span>
+                          <Badge tone="neutral">
+                            <span className="cc-project-branch-badge">
+                              <span>默认分支：</span>
+                              <span className="cc-project-branch-text" translate="no">
+                                <MiddleTruncate text={project.defaultBranch} />
+                              </span>
                             </span>
-                          </span>
-                        </Badge>
+                          </Badge>
+                        </span>
+                        <span className="cc-project-path" translate="no">
+                          <MiddleTruncate text={project.repoPath} />
+                        </span>
                       </span>
-                      <span className="cc-project-path" translate="no">
-                        <MiddleTruncate text={project.repoPath} />
-                      </span>
-                    </span>
-                  </Button>
-                  <IconButton
-                    ariaLabel={`项目设置 ${project.name}`}
-                    onClick={() => onOpenProjectSettings(project.projectId)}
-                    data-testid={`project-settings-btn-${project.projectId}`}
+                    </Button>
+                    <IconButton
+                      ariaLabel={`项目设置 ${project.name}`}
+                      onClick={() => onOpenProjectSettings(project.projectId)}
+                      data-testid={`project-settings-btn-${project.projectId}`}
+                    >
+                      <span aria-hidden="true">⚙</span>
+                    </IconButton>
+                  </div>
+
+                  <div
+                    className="cc-project-task-tree"
+                    data-testid={`project-task-tree-${project.projectId}`}
                   >
-                    <span aria-hidden="true">⚙</span>
-                  </IconButton>
+                    {onOpenCreateTask ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="cc-tree-new-task-btn"
+                        onClick={() => onOpenCreateTask(project.projectId)}
+                        data-testid={`project-new-task-btn-${project.projectId}`}
+                      >
+                        + 新建任务
+                      </Button>
+                    ) : null}
+
+                    {projectPendingTasks.map((pending) => {
+                      const revoking = revokingOfflineIds?.has(pending.clientCmdId) ?? false;
+                      return (
+                        <div
+                          key={pending.clientCmdId}
+                          className="cc-task-offline-row"
+                          role="status"
+                          data-testid={`offline-pending-task-${pending.clientCmdId}`}
+                        >
+                          <div className="cc-task-offline-head">
+                            <span className="cc-task-tree-title">{pending.title}</span>
+                            <Badge tone="warning" dot>
+                              待同步
+                            </Badge>
+                          </div>
+                          <div className="cc-task-offline-desc">
+                            宿主机离线 · 新建任务指令已加密入队（上线后自动建 Worktree）
+                          </div>
+                          {onRevokeOfflineTask ? (
+                            <div className="cc-task-offline-actions">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                loading={revoking}
+                                loadingDelayMs={150}
+                                loadingLabel="正在撤回…"
+                                disabled={revoking}
+                                onClick={() => onRevokeOfflineTask(pending.clientCmdId)}
+                                data-testid={`offline-pending-task-revoke-${pending.clientCmdId}`}
+                              >
+                                撤回
+                              </Button>
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+
+                    {projectTasks.length > 0 ? (
+                      <div className="cc-task-tree-list" role="list">
+                        {projectTasks.map((task) => {
+                          const isTaskSelected = task.taskId === activeTaskId;
+                          const statusMeta = getTaskStatusMeta(task.status);
+                          const branchText = task.branchName ?? task.baseBranch ?? project.defaultBranch;
+                          return (
+                            <div
+                              key={task.taskId}
+                              role="listitem"
+                              className="cc-task-tree-listitem"
+                            >
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className={`cc-task-tree-btn${isTaskSelected ? ' cc-task-tree-btn--active' : ''}`}
+                                aria-current={isTaskSelected ? 'true' : undefined}
+                                data-testid={`task-tree-item-${task.taskId}`}
+                                onClick={() => onSelectTask?.(project.projectId, task.taskId)}
+                              >
+                                <span className="cc-task-tree-inner">
+                                  <span className="cc-task-tree-top">
+                                    <span
+                                      className={`cc-task-status-dot cc-task-status-dot--${statusMeta.tone}${statusMeta.pulse ? ' cc-task-status-dot--pulse' : ''}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span className="cc-task-tree-title">{task.title}</span>
+                                    <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                                  </span>
+                                  <span className="cc-task-tree-bottom">
+                                    <span className="cc-task-tree-branch" translate="no">
+                                      <MiddleTruncate text={branchText} />
+                                    </span>
+                                    <span className="cc-task-tree-mode-tag">
+                                      {task.workMode === 'worktree' ? 'Worktree' : '主目录'}
+                                    </span>
+                                  </span>
+                                </span>
+                              </Button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
               );
             })}

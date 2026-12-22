@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`
 - **前置依赖切片**：`S-06`, `S-08`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`✅ 已签收收官 (M1 3/11 · /goal 自动签收)`
 - **预计代码增量**：`~800 LoC`（`crates/cc-engine/src/task_manager.rs`、`crates/cc-engine/src/worktree.rs`、`apps/client/src/features/tasks/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/`、`crates/cc-engine/src/{task_manager.rs,worktree.rs,lease.rs}`、`apps/client/src/features/tasks/`、`apps/client/src/features/stream/`、`apps/client/e2e/s09-task-worktree-mutex.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -93,23 +93,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-09-worktree-create-and-switch`：在两项目下新建 3 个 Worktree 任务，验证 `Project → Task` 树渲染、每任务独立 `hostId + taskId` 草稿与滚动位切换（零串草稿）及 `Arm-to-Confirm` 取消任务；
-- [ ] `scenario-09-main-dir-mutex-recovery`：已有 1 个 `main_dir` 活跃任务时尝试再建 `main_dir` 任务，验证 `WORKSPACE_MAIN_DIR_BUSY` 横幅与一键 `[改为隔离 Worktree 启动]` 闭环；
-- [ ] `scenario-09-offline-create-and-remote-cancel`：宿主机离线提交建任务进入离线信箱并可撤回；另一端取消任务时保留当前未发草稿。
+- [x] `scenario-09-worktree-create-and-switch`：在两项目下新建 3 个 Worktree 任务，验证 `Project → Task` 树渲染、每任务独立 `hostId + taskId` 草稿与滚动位切换（零串草稿）及 `Arm-to-Confirm` 取消任务；
+- [x] `scenario-09-main-dir-mutex-recovery`：已有 1 个 `main_dir` 活跃任务时尝试再建 `main_dir` 任务，验证 `WORKSPACE_MAIN_DIR_BUSY` 横幅与一键 `[改为隔离 Worktree 启动]` 闭环；
+- [x] `scenario-09-offline-create-and-remote-cancel`：宿主机离线提交建任务进入离线信箱并可撤回；另一端取消任务时保留当前未发草稿。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-protocol -p cc-db -p cc-engine` 100% 通过（覆盖真实 `git worktree add` + `.agents/task/` 目录在 `.git/info/exclude` 隐藏后 `git status --porcelain` 为空 + 双并发 `main_dir` 请求恰有 `1` 胜 `1` 报 `WORKSPACE_MAIN_DIR_BUSY` + `WorktreeAccessLease` `1` 写 `N` 读并发验证 + 9 态状态机合法/非法迁移）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、生产包零 fixture 泄漏
-  - [ ] 任务切换后 `Composer` 文本与滚动位置 100% 独立保留；iOS 选中任务自动收起侧栏抽屉且热区 `>= 44×44px`
-  - [ ] 严格校验 DOM 中 0 个未实现的右栏 Diff/PTY、额度条、外部会话或审批卡假壳
+- [x] Rust 垂直 TDD：`cargo test -p cc-protocol -p cc-db -p cc-engine -p cc-client-core -p cc-client-wasm -p cc-adapters` 100% 通过（覆盖真实 `git worktree add` + `.agents/task/` 目录在 `<git-common-dir>/info/exclude` 隐藏后 `git status --porcelain` 为空 + 双并发 `main_dir` 请求恰有 `1` 胜 `1` 报 `WORKSPACE_MAIN_DIR_BUSY` + `ReadOnly` 豁免 + `Failed` 复活互斥 + `B-05` 规范路径双向防嵌套与孙级 Worktree 拦截 + 完整回滚删分支与 `worktree prune` + 标题脱敏先于分支派生 + `WorktreeAccessLease` `1` 写 `N` 读并发验证 + 9 态单源原子状态机合法/非法迁移）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `cc-client-wasm --release` `gzip -9` = `355,414 B`（`< 400 KiB`）+ `apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `tsc --noEmit`（0 错误）+ `ts-rs` 零漂移 + `vitest run` `58/58` PASS + 生产包 `ZERO_PROD_LEAK_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，全量 `S-01`–`S-09` `41/41` PASS）：
+  - [x] 零横向溢出、零 `console.error`、生产包零 fixture 泄漏
+  - [x] 任务切换后 `Composer` 文本与滚动位置 100% 独立保留；iOS 选中任务自动收起侧栏抽屉且热区 `>= 44×44px`、任务行 `>= 48px`
+  - [x] 严格校验 DOM 中 0 个未实现的右栏 Diff/PTY、额度条、外部会话、审批卡或 `AGY`/`Codex`/`Droid` 假壳
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`0a9dd0c8952d0740b7db22dc7bf459813f839ff8`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（`fa589075-6679-449d-897c-38cef3dd1588` · Round-3 复审 0 遗留）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（`49607a59-1555-4d85-9b64-0a11ad7073a8` · Round-3 复审 0 硬违规）
+- **视觉截图抽检结论（4 象限）**：`PASS`（全部 8 张 `@2x` 截图人工目视抽检通过：侧栏两级树 `cc/worktree-0001` 零裁切、主视图任务顶栏/无气泡流层次清晰、iOS Bottom Sheet 报错自动滚顶直达 `[改为隔离 Worktree 启动]`、`>= 44×44px` 触控热区、零溢出、零未来控件假壳）

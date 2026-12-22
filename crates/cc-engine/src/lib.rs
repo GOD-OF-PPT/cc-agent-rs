@@ -1,14 +1,18 @@
 //! L4 Host orchestration engine: device pairing (`S-04`), TaskSupervisorActor, Goal 2.0,
 //! quota hot-switch, 5-role team, local rmcp, and Cron.
 
+pub mod lease;
 pub mod offline_guard;
 pub mod pairing;
 pub mod project_manager;
 pub mod qr;
 pub mod settings_service;
 pub mod stream_pump;
+pub mod task_manager;
+pub mod worktree;
 
 pub use cc_adapters::HostDoctorProber;
+pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseManager};
 pub use offline_guard::{
     CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,
     evaluate_stale_causality, process_offline_mailbox_batch,
@@ -31,6 +35,13 @@ pub use settings_service::{
     validate_and_merge_settings_patch,
 };
 pub use stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome};
+pub use task_manager::{
+    TaskCommandOutcome, TaskManager, TaskManagerConfig, can_transition_task_status,
+};
+pub use worktree::{
+    create_isolated_worktree, derive_task_branch_name, ensure_agents_task_layout,
+    remove_isolated_worktree,
+};
 
 use cc_adapters::SUPPORTED_HARNESSES;
 use cc_crypto::sas_domain_tag;

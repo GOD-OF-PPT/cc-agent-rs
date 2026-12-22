@@ -1,0 +1,780 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  AppError,
+  EffectiveSettings,
+  EffortLevel,
+  ExecutorTriple,
+  HostConnectionSnapshot,
+  HostSummary,
+  PermissionLevel,
+  ProjectSummary,
+  TaskDetail,
+  WorkMode,
+} from '../../bridge/generated';
+import {
+  Badge,
+  Button,
+  ErrorBanner,
+  MiddleTruncate,
+  ResponsiveOverlay,
+  TextField,
+} from '../../design-system';
+import {
+  CLAUDE_MODEL_OPTIONS,
+  EFFORT_OPTIONS,
+  PERMISSION_LEVEL_OPTIONS,
+  deriveBranchPreview,
+  findActiveMainDirWriteTask,
+  getPermissionLevelLabel,
+  resolveSupportedClaudeModel,
+  validateTaskBaseBranch,
+  validateTaskTitle,
+} from './taskValidation';
+import './Tasks.css';
+
+export interface CreateTaskSubmitPayload {
+  projectId: string;
+  title: string;
+  workMode: WorkMode;
+  baseBranch: string;
+  triple: ExecutorTriple;
+  permissionLevel: PermissionLevel | null;
+}
+
+export interface CreateTaskOverlayProps {
+  open: boolean;
+  onClose: () => void;
+  host: HostSummary | null;
+  snapshot: HostConnectionSnapshot | null;
+  project: ProjectSummary | null;
+  effectiveSettings: EffectiveSettings | null;
+  existingTasks: readonly TaskDetail[];
+  /** Optional draft text carried over from a cancelled task (`[复制草稿新建任务]`, `S-09` §4.2). */
+  carriedDraftText?: string | null;
+  onCreateTask: (
+    payload: CreateTaskSubmitPayload,
+    options?: { preferOfflineMailbox?: boolean },
+  ) => Promise<{ queuedOffline: boolean }>;
+  onOpenOfflineQueue: () => void;
+}
+
+interface CreateTaskFormDraft {
+  title: string;
+  workMode: WorkMode;
+  baseBranch: string;
+  modelId: string;
+  effort: EffortLevel;
+  /** `null` inherits Host default (`FD-7` §7.1); non-null overrides for this task only. */
+  permissionOverride: PermissionLevel | null;
+}
+
+const MOBILE_MEDIA_QUERY = '(max-width: 767px), (pointer: coarse)';
+const VALIDATION_DEBOUNCE_MS = 200;
+const INLINE_PHASE_DELAY_MS = 150;
+const STALLED_ESCAPE_DELAY_MS = 5_000;
+
+function detectMobileViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+}
+
+function isStructuredAppError(err: unknown): err is AppError {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    'summary' in err &&
+    'recovery' in err
+  );
+}
+
+function makeDefaultDraft(
+  project: ProjectSummary | null,
+  effectiveSettings: EffectiveSettings | null,
+): CreateTaskFormDraft {
+  return {
+    title: '',
+    workMode: 'worktree',
+    baseBranch: project?.defaultBranch || 'main',
+    modelId: resolveSupportedClaudeModel(effectiveSettings?.defaultTriple.modelId),
+    effort: effectiveSettings?.defaultTriple.effort ?? 'high',
+    permissionOverride: null,
+  };
+}
+
+export function CreateTaskOverlay({
+  open,
+  onClose,
+  host,
+  snapshot,
+  project,
+  effectiveSettings,
+  existingTasks,
+  carriedDraftText,
+  onCreateTask,
+  onOpenOfflineQueue,
+}: CreateTaskOverlayProps) {
+  const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
+  const scopeKey = host && project ? `${host.hostId}:${project.projectId}` : null;
+  const draftsByScopeRef = useRef<Record<string, CreateTaskFormDraft>>({});
+  const lastScopeKeyRef = useRef<string | null>(scopeKey);
+  const scopeKeyRef = useRef<string | null>(scopeKey);
+  scopeKeyRef.current = scopeKey;
+
+  const defaultDraft = useMemo(
+    () => makeDefaultDraft(project, effectiveSettings),
+    [project, effectiveSettings],
+  );
+
+  const [draft, setDraft] = useState<CreateTaskFormDraft>(defaultDraft);
+  const [debouncedDraft, setDebouncedDraft] = useState<CreateTaskFormDraft>(defaultDraft);
+  const [submitPhase, setSubmitPhase] = useState<'idle' | 'silent' | 'inline' | 'stalled'>('idle');
+  const [submitError, setSubmitError] = useState<AppError | null>(null);
+  const submitSeqRef = useRef(0);
+  const inlineTimerRef = useRef<number | null>(null);
+  const stalledTimerRef = useRef<number | null>(null);
+  const wasOpenRef = useRef(false);
+
+  const clearSubmitTimers = useCallback(() => {
+    if (inlineTimerRef.current !== null) {
+      window.clearTimeout(inlineTimerRef.current);
+      inlineTimerRef.current = null;
+    }
+    if (stalledTimerRef.current !== null) {
+      window.clearTimeout(stalledTimerRef.current);
+      stalledTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(
+    () => () => {
+      submitSeqRef.current += 1;
+      clearSubmitTimers();
+    },
+    [clearSubmitTimers],
+  );
+
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const baseBranchInputRef = useRef<HTMLInputElement | null>(null);
+  const errorBannerWrapRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!submitError) return;
+    const el = errorBannerWrapRef.current;
+    if (!el) return;
+    const scrollParent = el.closest('.cc-overlay-body');
+    if (scrollParent) {
+      scrollParent.scrollTop = 0;
+    } else if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'start', behavior: 'instant' });
+    }
+  }, [submitError]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia(MOBILE_MEDIA_QUERY);
+    const onChange = () => setIsMobile(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  const isDraftModified = useCallback(
+    (candidate: CreateTaskFormDraft): boolean =>
+      candidate.title.trim().length > 0 ||
+      candidate.workMode !== defaultDraft.workMode ||
+      candidate.baseBranch.trim() !== defaultDraft.baseBranch.trim() ||
+      candidate.modelId !== defaultDraft.modelId ||
+      candidate.effort !== defaultDraft.effort ||
+      candidate.permissionOverride !== null,
+    [defaultDraft],
+  );
+
+  const syncScopeDraft = useCallback(
+    (key: string | null, next: CreateTaskFormDraft) => {
+      if (!key) return;
+      if (isDraftModified(next)) {
+        draftsByScopeRef.current[key] = next;
+      } else {
+        delete draftsByScopeRef.current[key];
+      }
+    },
+    [isDraftModified],
+  );
+
+  // Per-(hostId, projectId) draft isolation when switching host or project (`HV-03`)
+  useEffect(() => {
+    if (lastScopeKeyRef.current === scopeKey) return;
+    lastScopeKeyRef.current = scopeKey;
+    submitSeqRef.current += 1;
+    clearSubmitTimers();
+    setSubmitPhase('idle');
+    setSubmitError(null);
+    const restored = (scopeKey ? draftsByScopeRef.current[scopeKey] : undefined) ?? defaultDraft;
+    setDraft(restored);
+    setDebouncedDraft(restored);
+  }, [scopeKey, defaultDraft, clearSubmitTimers]);
+
+  // Reset transient error/phase strictly on false -> true open transition (never wipe mid-flight on background defaultDraft refresh)
+  useEffect(() => {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (!open) {
+      submitSeqRef.current += 1;
+      clearSubmitTimers();
+      return;
+    }
+    if (justOpened) {
+      submitSeqRef.current += 1;
+      clearSubmitTimers();
+      setSubmitError(null);
+      setSubmitPhase('idle');
+    }
+    const saved = scopeKey ? draftsByScopeRef.current[scopeKey] : undefined;
+    if (!saved) {
+      setDraft(defaultDraft);
+      setDebouncedDraft(defaultDraft);
+    }
+  }, [open, scopeKey, defaultDraft, clearSubmitTimers]);
+
+  // 200 ms debounced inline validation (`Q4` / `S-09` §三)
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedDraft(draft);
+    }, VALIDATION_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [draft]);
+
+  const updateDraft = useCallback(
+    (partial: Partial<CreateTaskFormDraft>) => {
+      setSubmitError(null);
+      setDraft((prev) => {
+        const next = { ...prev, ...partial };
+        syncScopeDraft(scopeKeyRef.current, next);
+        return next;
+      });
+    },
+    [syncScopeDraft],
+  );
+
+  const clearDraftAndClose = useCallback(() => {
+    submitSeqRef.current += 1;
+    clearSubmitTimers();
+    setSubmitPhase('idle');
+    setSubmitError(null);
+    if (scopeKeyRef.current) {
+      delete draftsByScopeRef.current[scopeKeyRef.current];
+    }
+    setDraft(defaultDraft);
+    setDebouncedDraft(defaultDraft);
+    onClose();
+  }, [defaultDraft, onClose, clearSubmitTimers]);
+
+  const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
+  const hostDefaultPerm: PermissionLevel = effectiveSettings?.permissionLevel ?? 'supervised';
+  const effectivePerm: PermissionLevel = draft.permissionOverride ?? hostDefaultPerm;
+
+  const activeMainDirTask = useMemo(
+    () => (project ? findActiveMainDirWriteTask(existingTasks, project.projectId) : null),
+    [existingTasks, project],
+  );
+  const mainDirBlockedLocally = Boolean(
+    draft.workMode === 'main_dir' && effectivePerm !== 'read_only' && activeMainDirTask,
+  );
+
+  const liveTitleError = useMemo(() => validateTaskTitle(draft.title), [draft.title]);
+  const debouncedTitleError = useMemo(
+    () => (debouncedDraft.title.length > 0 ? validateTaskTitle(debouncedDraft.title) : null),
+    [debouncedDraft.title],
+  );
+  const liveBranchError = useMemo(
+    () => validateTaskBaseBranch(draft.baseBranch),
+    [draft.baseBranch],
+  );
+  const debouncedBranchError = useMemo(
+    () => validateTaskBaseBranch(debouncedDraft.baseBranch),
+    [debouncedDraft.baseBranch],
+  );
+
+  const branchPreview = useMemo(
+    () => deriveBranchPreview(draft.title || 'new-task'),
+    [draft.title],
+  );
+
+  const isDirty = useMemo(() => isDraftModified(draft), [draft, isDraftModified]);
+
+  const submitCreateTask = useCallback(
+    async (modeOverride?: WorkMode, preferOfflineMailbox = false) => {
+      if (!host || !project) return;
+      const targetMode = modeOverride ?? draft.workMode;
+      const titleErr = validateTaskTitle(draft.title);
+      if (titleErr) {
+        setDebouncedDraft(draft);
+        titleInputRef.current?.focus();
+        return;
+      }
+      const branchErr = validateTaskBaseBranch(draft.baseBranch);
+      if (branchErr) {
+        setDebouncedDraft(draft);
+        baseBranchInputRef.current?.focus();
+        return;
+      }
+
+      if (modeOverride && modeOverride !== draft.workMode) {
+        updateDraft({ workMode: modeOverride });
+      }
+
+      const seq = ++submitSeqRef.current;
+      clearSubmitTimers();
+      setSubmitError(null);
+      setSubmitPhase('silent');
+
+      inlineTimerRef.current = window.setTimeout(() => {
+        inlineTimerRef.current = null;
+        if (submitSeqRef.current === seq) setSubmitPhase('inline');
+      }, INLINE_PHASE_DELAY_MS);
+      stalledTimerRef.current = window.setTimeout(() => {
+        stalledTimerRef.current = null;
+        if (submitSeqRef.current === seq) setSubmitPhase('stalled');
+      }, STALLED_ESCAPE_DELAY_MS);
+
+      try {
+        await onCreateTask(
+          {
+            projectId: project.projectId,
+            title: draft.title.trim(),
+            workMode: targetMode,
+            baseBranch: draft.baseBranch.trim(),
+            triple: {
+              harness: 'claude',
+              modelId: resolveSupportedClaudeModel(draft.modelId),
+              effort: draft.effort,
+            },
+            permissionLevel: draft.permissionOverride,
+          },
+          { preferOfflineMailbox },
+        );
+        if (submitSeqRef.current !== seq) return;
+        clearDraftAndClose();
+      } catch (err) {
+        if (submitSeqRef.current !== seq) return;
+        setSubmitPhase('idle');
+        setSubmitError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'GIT_WORKTREE_CREATE_FAILED',
+                hostId: host.alias,
+                harness: null,
+                summary: '无法为任务创建隔离 Worktree，请检查基线分支或磁盘空间',
+                recovery: { kind: 'change_base_branch', label: '更换基线分支重试' },
+              },
+        );
+      } finally {
+        if (submitSeqRef.current === seq) {
+          clearSubmitTimers();
+        }
+      }
+    },
+    [host, project, draft, updateDraft, onCreateTask, clearDraftAndClose, clearSubmitTimers],
+  );
+
+  const handleRecoverError = useCallback(() => {
+    if (!submitError) return;
+    if (submitError.code === 'WORKSPACE_MAIN_DIR_BUSY') {
+      // One-click recovery (`S-09` §二 row 6 & §三 row 3): switch to Worktree & reuse form immediately
+      void submitCreateTask('worktree', false);
+      return;
+    }
+    if (submitError.code === 'MAILBOX_QUOTA_EXCEEDED') {
+      onOpenOfflineQueue();
+      return;
+    }
+    if (submitError.code === 'GIT_WORKTREE_CREATE_FAILED') {
+      baseBranchInputRef.current?.focus();
+      return;
+    }
+    titleInputRef.current?.focus();
+  }, [submitError, submitCreateTask, onOpenOfflineQueue]);
+
+  const submitDisabledReason =
+    submitPhase === 'stalled'
+      ? '响应较慢，请选择转入离线信箱或取消等待'
+      : liveTitleError
+        ? liveTitleError
+        : liveBranchError
+          ? liveBranchError
+          : mainDirBlockedLocally && activeMainDirTask
+            ? `主目录正被「${activeMainDirTask.title}」占用，请切换隔离 Worktree`
+            : undefined;
+
+  const isSubmitDisabled = submitPhase !== 'idle' || Boolean(submitDisabledReason);
+
+  return (
+    <ResponsiveOverlay
+      open={open && Boolean(project)}
+      onClose={clearDraftAndClose}
+      title={project ? `新建任务 · ${project.name}` : '新建任务'}
+      altitude="overlay"
+      desktopVariant="modal"
+      desktopSize="wide"
+      isDirty={isDirty}
+      dirtyConfirm={{
+        message: '当前有未提交的新建任务表单内容，确定放弃吗？',
+        keepLabel: '继续编辑',
+        discardLabel: '放弃修改',
+      }}
+      onKeepEditing={() => {
+        if (!isMobile) {
+          titleInputRef.current?.focus();
+        }
+      }}
+      data-testid="create-task-overlay"
+    >
+      <div className="cc-task-form-stack">
+        {carriedDraftText && carriedDraftText.trim().length > 0 ? (
+          <div
+            className="cc-task-draft-carry-notice"
+            role="status"
+            data-testid="create-task-carried-draft-notice"
+          >
+            <Badge tone="accent" dot>
+              已带入原草稿
+            </Badge>
+            <span>创建成功后将自动填充原已取消任务的未发送草稿至输入框。</span>
+          </div>
+        ) : null}
+
+        {submitError ? (
+          <div ref={errorBannerWrapRef}>
+            <ErrorBanner
+              summary={submitError.summary}
+              hostLabel={submitError.hostId ?? host?.alias ?? undefined}
+              recoveryLabel={
+                submitError.code === 'WORKSPACE_MAIN_DIR_BUSY'
+                  ? '改为隔离 Worktree 启动'
+                  : submitError.recovery.label || '重试操作'
+              }
+              onRecover={handleRecoverError}
+              data-testid="create-task-error-banner"
+            />
+          </div>
+        ) : null}
+
+        <TextField
+          label="任务标题"
+          value={draft.title}
+          onChange={(v) => updateDraft({ title: v })}
+          placeholder="例如：修复构建流水线竞态或补齐单测"
+          error={debouncedTitleError ?? undefined}
+          autoFocusDesktop={!isMobile}
+          inputRef={titleInputRef}
+          data-testid="create-task-title-input"
+        />
+
+        <div className="cc-task-section">
+          <div className="cc-task-section-head">
+            <span className="cc-task-section-label">工作模式</span>
+            <span className="cc-task-inherit-hint">
+              默认推荐隔离 Worktree，自动创建独立目录与分支，互不踩踏改动
+            </span>
+          </div>
+
+          <div
+            className="cc-task-mode-grid"
+            role="radiogroup"
+            aria-label="工作模式"
+            data-testid="create-task-workmode-group"
+          >
+            <Button
+              variant="secondary"
+              size="md"
+              role="radio"
+              aria-checked={draft.workMode === 'worktree'}
+              className={`cc-task-choice-card${draft.workMode === 'worktree' ? ' cc-task-choice-card--active' : ''}`}
+              onClick={() => updateDraft({ workMode: 'worktree' })}
+              data-testid="create-task-mode-worktree"
+            >
+              <span className="cc-task-choice-inner">
+                <span className="cc-task-choice-head">
+                  <span className="cc-task-choice-title">隔离 Worktree</span>
+                  <Badge tone="success">推荐</Badge>
+                </span>
+                <span className="cc-task-choice-desc">
+                  独立目录与专属分支，隐藏 <span translate="no">.agents/task/</span> 保持工作树干净
+                </span>
+              </span>
+            </Button>
+
+            <Button
+              variant="secondary"
+              size="md"
+              role="radio"
+              aria-checked={draft.workMode === 'main_dir'}
+              className={`cc-task-choice-card${
+                draft.workMode === 'main_dir'
+                  ? mainDirBlockedLocally
+                    ? ' cc-task-choice-card--busy'
+                    : ' cc-task-choice-card--active'
+                  : ''
+              }`}
+              onClick={() => updateDraft({ workMode: 'main_dir' })}
+              data-testid="create-task-mode-main-dir"
+            >
+              <span className="cc-task-choice-inner">
+                <span className="cc-task-choice-head">
+                  <span className="cc-task-choice-title">
+                    主目录 <span translate="no">main_dir</span>
+                  </span>
+                  {activeMainDirTask ? (
+                    <Badge tone="warning" dot>
+                      写占用中
+                    </Badge>
+                  ) : null}
+                </span>
+                <span className="cc-task-choice-desc">
+                  {activeMainDirTask
+                    ? `正被「${activeMainDirTask.title}」占用（写任务互斥）`
+                    : '直接在仓库主目录修改，仅允许单活跃写任务'}
+                </span>
+              </span>
+            </Button>
+          </div>
+
+          {mainDirBlockedLocally && activeMainDirTask ? (
+            <div
+              className="cc-task-mutex-guard"
+              role="status"
+              data-testid="create-task-main-dir-guard"
+            >
+              <span>主目录正被「{activeMainDirTask.title}」占用，请切换隔离 Worktree</span>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => updateDraft({ workMode: 'worktree' })}
+                data-testid="create-task-inline-switch-worktree"
+              >
+                切换为隔离 Worktree
+              </Button>
+            </div>
+          ) : null}
+
+          {draft.workMode === 'worktree' ? (
+            <div className="cc-task-branch-preview" data-testid="create-task-branch-preview">
+              <span>预计派生分支：</span>
+              <span className="cc-task-branch-preview-code" translate="no">
+                <MiddleTruncate text={branchPreview} />
+              </span>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="cc-task-section">
+          <div className="cc-task-section-head">
+            <span className="cc-task-section-label">基线分支</span>
+            <span className="cc-task-inherit-hint">
+              继承自项目默认：
+              <span className="cc-task-inherit-branch" translate="no">
+                <MiddleTruncate text={project?.defaultBranch ?? 'main'} />
+              </span>
+            </span>
+          </div>
+          <TextField
+            label="基线分支名称"
+            value={draft.baseBranch}
+            onChange={(v) => updateDraft({ baseBranch: v })}
+            placeholder={project?.defaultBranch ?? 'main'}
+            monospace
+            error={debouncedBranchError ?? undefined}
+            inputRef={baseBranchInputRef}
+            data-testid="create-task-base-branch-input"
+          />
+        </div>
+
+        <div className="cc-task-section">
+          <div className="cc-task-section-head">
+            <span className="cc-task-section-label">执行器与思考深度</span>
+            <span className="cc-task-inherit-hint">
+              继承自宿主机默认：
+              <span translate="no">
+                {`Claude · ${resolveSupportedClaudeModel(effectiveSettings?.defaultTriple.modelId)}`}
+              </span>
+            </span>
+          </div>
+
+          <div className="cc-task-pill-group" data-testid="create-task-model-group">
+            <Badge tone="claude" dot>
+              <span translate="no">Claude</span>
+            </Badge>
+            <div
+              className="cc-task-pill-group"
+              role="radiogroup"
+              aria-label="模型"
+              data-testid="create-task-model-radios"
+            >
+              {CLAUDE_MODEL_OPTIONS.map((opt) => (
+                <Button
+                  key={opt.id}
+                  variant="secondary"
+                  size="sm"
+                  role="radio"
+                  aria-checked={draft.modelId === opt.id}
+                  className={draft.modelId === opt.id ? 'cc-task-pill--active' : undefined}
+                  onClick={() => updateDraft({ modelId: opt.id })}
+                  data-testid={`create-task-model-${opt.id}`}
+                >
+                  <span translate="no">{opt.label}</span>
+                </Button>
+              ))}
+            </div>
+          </div>
+
+          <div
+            className="cc-task-pill-group"
+            role="radiogroup"
+            aria-label="思考深度"
+            data-testid="create-task-effort-group"
+          >
+            {EFFORT_OPTIONS.map((opt) => (
+              <Button
+                key={opt.value}
+                variant="secondary"
+                size="sm"
+                role="radio"
+                aria-checked={draft.effort === opt.value}
+                className={draft.effort === opt.value ? 'cc-task-pill--active' : undefined}
+                onClick={() => updateDraft({ effort: opt.value })}
+                data-testid={`create-task-effort-${opt.value}`}
+              >
+                {opt.label}
+              </Button>
+            ))}
+          </div>
+        </div>
+
+        <div className="cc-task-section">
+          <div className="cc-task-section-head">
+            <span className="cc-task-section-label">权限级别</span>
+            <span className="cc-task-inherit-hint" data-testid="create-task-perm-inherit-hint">
+              {draft.permissionOverride === null
+                ? `继承自宿主机默认：${getPermissionLevelLabel(hostDefaultPerm)}（仅作用于本任务，不修改项目或宿主机默认值）`
+                : `本任务独立覆写为：${getPermissionLevelLabel(draft.permissionOverride)}（不影响项目或宿主机默认值）`}
+            </span>
+          </div>
+
+          <div
+            className="cc-task-perm-grid"
+            role="radiogroup"
+            aria-label="权限级别"
+            data-testid="create-task-permission-group"
+          >
+            {PERMISSION_LEVEL_OPTIONS.map((opt) => {
+              const selected = effectivePerm === opt.value;
+              return (
+                <Button
+                  key={opt.value}
+                  variant="secondary"
+                  size="sm"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`cc-task-choice-card${selected ? ' cc-task-choice-card--active' : ''}`}
+                  onClick={() =>
+                    updateDraft({
+                      permissionOverride: opt.value === hostDefaultPerm ? null : opt.value,
+                    })
+                  }
+                  data-testid={`create-task-perm-${opt.value}`}
+                >
+                  <span className="cc-task-choice-inner">
+                    <span className="cc-task-choice-head">
+                      <span className="cc-task-choice-title">{opt.label}</span>
+                      {opt.value === hostDefaultPerm ? <Badge tone="neutral">默认</Badge> : null}
+                    </span>
+                    <span className="cc-task-choice-desc">{opt.desc}</span>
+                  </span>
+                </Button>
+              );
+            })}
+          </div>
+        </div>
+
+        {submitPhase === 'stalled' ? (
+          <div
+            className="cc-task-stalled-banner"
+            role="alert"
+            data-testid="create-task-stalled-escape"
+          >
+            <span>响应较慢（已等待 5 s），可转入离线信箱排队或取消并保留表单</span>
+            <div className="cc-task-stalled-actions">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  submitSeqRef.current += 1;
+                  clearSubmitTimers();
+                  void submitCreateTask(undefined, true);
+                }}
+                data-testid="create-task-stalled-queue-offline"
+              >
+                转入离线密文信箱排队
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  submitSeqRef.current += 1;
+                  clearSubmitTimers();
+                  setSubmitPhase('idle');
+                }}
+                data-testid="create-task-stalled-cancel-restore"
+              >
+                取消并恢复草稿
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="cc-task-footer">
+          <div className="cc-task-footer-row">
+            <span className="cc-task-footer-status" data-testid="create-task-phase-status">
+              {isOffline ? (
+                <>
+                  <Badge tone="warning" dot data-testid="create-task-offline-badge">
+                    宿主机离线
+                  </Badge>
+                  <span>提交后将加密入队，上线后自动建 Worktree</span>
+                </>
+              ) : submitPhase === 'inline' ? (
+                draft.workMode === 'worktree'
+                  ? '正在准备隔离 Worktree 与任务分支…'
+                  : '正在准备主目录工作区…'
+              ) : (
+                '单任务修改权限或模型不会污染宿主机与项目默认设置'
+              )}
+            </span>
+
+            <Button
+              variant="primary"
+              size="md"
+              loading={submitPhase === 'silent' || submitPhase === 'inline'}
+              loadingDelayMs={INLINE_PHASE_DELAY_MS}
+              loadingLabel={
+                draft.workMode === 'worktree'
+                  ? '正在准备隔离 Worktree 与任务分支…'
+                  : '正在准备主目录工作区…'
+              }
+              disabled={isSubmitDisabled}
+              disabledReason={submitDisabledReason}
+              onClick={() => {
+                void submitCreateTask(undefined, false);
+              }}
+              data-testid="create-task-submit-btn"
+            >
+              {isOffline ? '离线排队创建任务' : '创建并开始'}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </ResponsiveOverlay>
+  );
+}

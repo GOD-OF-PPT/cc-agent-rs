@@ -6,6 +6,6 @@ import type { TaskStatus } from "./TaskStatus";
 import type { WorkMode } from "./WorkMode";
 
 /**
- * Task projection summary/detail (`ClientBridge::getTaskDetail`).
+ * Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五).
  */
-export type TaskDetail = { hostId: string, taskId: string, projectId: string, title: string, workMode: WorkMode, status: TaskStatus, lastTurnSeq: number, permissionLevel: PermissionLevel, defaultTriple: ExecutorTriple, disposalPolicy: DisposalPolicy, };
+export type TaskDetail = { hostId: string, taskId: string, projectId: string, title: string, workMode: WorkMode, status: TaskStatus, lastTurnSeq: number, permissionLevel: PermissionLevel, defaultTriple: ExecutorTriple, disposalPolicy: DisposalPolicy, branchName: string | null, baseBranch: string | null, worktreePath: string | null, createdAtMs: number, updatedAtMs: number, };

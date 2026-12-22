@@ -24,6 +24,7 @@ pub enum ErrorCode {
     OfflineCmdAlreadyConsumed,
     CommandBlockedByHostGuard,
     WorkspaceMainDirBusy,
+    GitWorktreeCreateFailed,
     GitAuthFailed,
     DisposalMergeConflict,
     RollbackExternalDrift,
@@ -157,6 +158,11 @@ impl AppError {
                 "当前主目录已有活跃写任务，为防文件踩踏已阻断启动",
                 "switch_to_worktree",
                 "改为隔离 Worktree 启动",
+            ),
+            ErrorCode::GitWorktreeCreateFailed => (
+                "无法为任务创建隔离 Worktree，请检查基线分支或磁盘空间",
+                "change_base_branch",
+                "更换基线分支重试",
             ),
             ErrorCode::GitAuthFailed => (
                 "宿主机 Git / gh 凭据鉴权失败，请检查本机 SSH 或 gh auth status",

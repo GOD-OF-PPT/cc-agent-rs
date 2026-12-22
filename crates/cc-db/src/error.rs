@@ -8,6 +8,8 @@ pub enum DbError {
     MigrationFailed { current: i32, supported: i32 },
     ProjectPathAlreadyExists(String),
     ProjectNotFound(String),
+    TaskNotFound(String),
+    InvalidTaskTransition(String),
     WorkspaceMainDirBusy(String),
     InvalidArgument(String),
     ActorClosed,
@@ -28,6 +30,12 @@ impl std::fmt::Display for DbError {
             Self::ProjectNotFound(project_id) => {
                 write!(f, "project not found: {project_id}")
             }
+            Self::TaskNotFound(task_id) => {
+                write!(f, "task not found: {task_id}")
+            }
+            Self::InvalidTaskTransition(msg) => {
+                write!(f, "invalid task transition: {msg}")
+            }
             Self::WorkspaceMainDirBusy(path) => {
                 write!(f, "main_dir already has an active write task: {path}")
             }
@@ -47,7 +55,8 @@ impl DbError {
             Self::Corrupted(_) => ErrorCode::DbCorrupted,
             Self::MigrationFailed { .. } => ErrorCode::DbMigrationFailed,
             Self::ProjectPathAlreadyExists(_) => ErrorCode::ProjectPathAlreadyExists,
-            Self::ProjectNotFound(_) => ErrorCode::InvalidProjectConfig,
+            Self::ProjectNotFound(_) | Self::TaskNotFound(_) => ErrorCode::InvalidProjectConfig,
+            Self::InvalidTaskTransition(_) => ErrorCode::TaskAlreadyIdle,
             Self::WorkspaceMainDirBusy(_) => ErrorCode::WorkspaceMainDirBusy,
             Self::InvalidArgument(_) => ErrorCode::InternalError,
         };

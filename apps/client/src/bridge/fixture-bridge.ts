@@ -13,6 +13,13 @@ import {
   isValidHhmm,
   isValidRelayUrl,
 } from '../features/settings/settingsValidation';
+import {
+  deriveBranchPreview,
+  findActiveMainDirWriteTask,
+  isCancellableTaskStatus,
+  validateTaskBaseBranch,
+  validateTaskTitle,
+} from '../features/tasks/taskValidation';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AppError,
@@ -88,6 +95,13 @@ export interface PairingFixtureController {
   setCloneScenarioMode(mode: 'auto_complete' | 'pause_at_35' | 'fail_git_auth'): void;
   advancePausedCloneToComplete(cloneJobId?: string): void;
   resetProjectsForHost(hostId?: string): void;
+  // S-09 Task lifecycle, isolated Worktree & main_dir write mutex deterministic scenarios
+  simulateRemoteTaskCancelled(taskId: string, hostId?: string, reason?: string): void;
+  seedUnseenMainDirWriteTask(projectId: string, title: string, hostId?: string): TaskDetail;
+  seedTaskHistory(taskId: string, pairsCount: number, emitLive?: boolean, hostId?: string): void;
+  setTaskCreateLatencyMs(ms: number): void;
+  setTaskCancelLatencyMs(ms: number): void;
+  resetTasksForHost(hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -360,6 +374,7 @@ export function createFixtureBridge(): ClientBridge {
   const doctorByHost = new Map<string, HostDoctorReport>();
   const settingsByHost = new Map<string, EffectiveSettings>();
   const projectsByHost = new Map<string, ProjectSummary[]>();
+  const tasksByHost = new Map<string, TaskDetail[]>();
   const virtualFsByHost = new Map<
     string,
     Map<string, { exists: boolean; isGitRepo: boolean; branch: string }>
@@ -371,6 +386,7 @@ export function createFixtureBridge(): ClientBridge {
   let nextPickedDirectory: string | null = '/Users/gordon/workspace/cc-agent-rs';
   let cloneScenarioMode: 'auto_complete' | 'pause_at_35' | 'fail_git_auth' = 'auto_complete';
   let projectCounter = 1;
+  let taskCounter = 1;
   const consumedOnNextRevoke = new Set<string>();
   const pairingListeners = new Set<(event: PairingHostEvent) => void>();
   const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
@@ -388,6 +404,8 @@ export function createFixtureBridge(): ClientBridge {
   let revokeLatencyMs = 40;
   let doctorCheckLatencyMs = 40;
   let settingsSaveLatencyMs = 40;
+  let taskCreateLatencyMs = 40;
+  let taskCancelLatencyMs = 40;
   let failNextDoctorWithTimeout = false;
   let doctorRecheckResolvesHealthy = true;
   let cmdCounter = 1;
@@ -415,6 +433,47 @@ export function createFixtureBridge(): ClientBridge {
 
   const emitEventBatch = (hostId: string, events: EventEnvelope[]) => {
     if (events.length === 0) return;
+    // Keep fixture task projection synchronized with streaming turn lifecycle events (`S-09`)
+    const hostTasks = tasksByHost.get(hostId);
+    if (hostTasks && hostTasks.length > 0) {
+      let mutated = false;
+      const updatedTasks = hostTasks.map((t) => {
+        let next = t;
+        for (const ev of events) {
+          if (ev.taskId !== next.taskId) continue;
+          if (next.status === 'completed' || next.status === 'cancelled') continue;
+          if (ev.event.kind === 'turn_started') {
+            next = {
+              ...next,
+              status: 'running',
+              lastTurnSeq: Math.max(next.lastTurnSeq, ev.event.turn_seq),
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          } else if (ev.event.kind === 'turn_completed') {
+            next = {
+              ...next,
+              status: next.status === 'running' ? 'paused_standby' : next.status,
+              lastTurnSeq: Math.max(next.lastTurnSeq, ev.event.turn_seq),
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          } else if (ev.event.kind === 'turn_failed') {
+            next = {
+              ...next,
+              status: 'failed',
+              lastTurnSeq: Math.max(next.lastTurnSeq, ev.event.turn_seq),
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          }
+        }
+        return next;
+      });
+      if (mutated) {
+        tasksByHost.set(hostId, updatedTasks);
+      }
+    }
     const prev = bufferedEventsByHost.get(hostId) ?? [];
     bufferedEventsByHost.set(hostId, prev.concat(events));
     const hostSubs = eventSubscribers.get(hostId);
@@ -736,13 +795,23 @@ export function createFixtureBridge(): ClientBridge {
     },
 
     async getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail> {
+      const hit = (tasksByHost.get(hostId) ?? []).find((t) => t.taskId === taskId);
+      if (hit) {
+        return { ...hit, defaultTriple: { ...hit.defaultTriple } };
+      }
       throw makeError(
         'INTERNAL_ERROR',
-        `Task ${taskId} not available in S-08`,
+        `未找到任务 ${taskId}`,
         'retry_operation',
         '重试操作',
         hostId,
       );
+    },
+
+    async listTasks(hostId: string, projectId?: string): Promise<TaskDetail[]> {
+      const list = tasksByHost.get(hostId) ?? [];
+      const filtered = projectId ? list.filter((t) => t.projectId === projectId) : list;
+      return filtered.map((t) => ({ ...t, defaultTriple: { ...t.defaultTriple } }));
     },
 
     async listProjects(hostId: string): Promise<ProjectSummary[]> {
@@ -1715,6 +1784,224 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'create_task') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const titleErr = validateTaskTitle(command.title);
+        if (titleErr) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            titleErr,
+            'retry_operation',
+            '检查任务配置',
+            hostAlias,
+          );
+        }
+        const project = (projectsByHost.get(hostId) ?? []).find(
+          (p) => p.projectId === command.project_id,
+        );
+        if (!project) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '未找到目标项目，请刷新项目列表后重试',
+            'retry_operation',
+            '检查任务配置',
+            hostAlias,
+          );
+        }
+        const resolvedBaseBranch = command.base_branch?.trim() || project.defaultBranch || 'main';
+        const branchErr = validateTaskBaseBranch(resolvedBaseBranch);
+        if (branchErr) {
+          throw makeError(
+            'GIT_WORKTREE_CREATE_FAILED',
+            `无法为任务创建隔离 Worktree：${branchErr}`,
+            'change_base_branch',
+            '更换基线分支重试',
+            hostAlias,
+          );
+        }
+
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = 1024;
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: `新建任务（${project.name}）：${command.title.trim()}`,
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + payloadBytes,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(taskCreateLatencyMs);
+
+        if (
+          resolvedBaseBranch === 'missing-branch' ||
+          resolvedBaseBranch.startsWith('nonexistent')
+        ) {
+          throw makeError(
+            'GIT_WORKTREE_CREATE_FAILED',
+            '无法为任务创建隔离 Worktree，请检查基线分支或磁盘空间',
+            'change_base_branch',
+            '更换基线分支重试',
+            hostAlias,
+          );
+        }
+
+        const effectiveSettings =
+          settingsByHost.get(hostId) ?? makeDefaultEffectiveSettings(hostId);
+        // FD-7 inheritance: single-task permission override NEVER mutates Host/Project defaults
+        const effectivePerm = command.permission_level ?? effectiveSettings.permissionLevel;
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+
+        if (command.work_mode === 'main_dir' && effectivePerm !== 'read_only') {
+          const busy = findActiveMainDirWriteTask(existingTasks, project.projectId);
+          if (busy) {
+            throw makeError(
+              'WORKSPACE_MAIN_DIR_BUSY',
+              `当前主目录已有活跃写任务（${busy.title}），为防文件踩踏已阻断启动`,
+              'switch_to_worktree',
+              '改为隔离 Worktree 启动',
+              hostAlias,
+            );
+          }
+        }
+
+        const now = Date.now();
+        const taskNum = taskCounter++;
+        const taskId = `task-${String(taskNum).padStart(3, '0')}`;
+        const shortId = String(taskNum).padStart(4, '0');
+        const branchName =
+          command.work_mode === 'worktree'
+            ? deriveBranchPreview(command.title, shortId)
+            : resolvedBaseBranch;
+        const worktreePath =
+          command.work_mode === 'worktree'
+            ? `~/.cc-agent-rs/worktrees/${project.projectId}/${taskId}`
+            : project.repoPath;
+
+        const detail: TaskDetail = {
+          hostId,
+          taskId,
+          projectId: project.projectId,
+          title: command.title.trim(),
+          workMode: command.work_mode,
+          status: 'queued',
+          lastTurnSeq: 0,
+          permissionLevel: effectivePerm,
+          defaultTriple: { ...command.triple },
+          disposalPolicy: effectiveSettings.disposalPolicy,
+          branchName,
+          baseBranch: resolvedBaseBranch,
+          worktreePath,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+
+        tasksByHost.set(hostId, [detail, ...existingTasks]);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: project.projectId,
+            taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_created',
+              task: { ...detail, defaultTriple: { ...detail.defaultTriple } },
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'cancel_task') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        await delay(taskCancelLatencyMs);
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const target = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!target) {
+          throw makeError(
+            'INTERNAL_ERROR',
+            '未找到目标任务，请刷新任务列表后重试',
+            'retry_operation',
+            '重试操作',
+            hostAlias,
+          );
+        }
+        if (!isCancellableTaskStatus(target.status)) {
+          throw makeError(
+            'INTERNAL_ERROR',
+            '该任务已处于终态，无法重复取消',
+            'retry_operation',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        const now = Date.now();
+        const nextTasks = existingTasks.map((t) =>
+          t.taskId === target.taskId ? { ...t, status: 'cancelled' as const, updatedAtMs: now } : t,
+        );
+        tasksByHost.set(hostId, nextTasks);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: target.taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_status_changed',
+              status: 'cancelled',
+              reason: '用户手动取消任务',
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       const streamHandled = await streamEngine.handleStreamCommand(hostId, command, options);
       if (streamHandled !== null) {
         return streamHandled;
@@ -1920,11 +2207,13 @@ export function createFixtureBridge(): ClientBridge {
       doctorByHost.clear();
       settingsByHost.clear();
       projectsByHost.clear();
+      tasksByHost.clear();
       virtualFsByHost.clear();
       clearCloneTimers();
       nextPickedDirectory = '/Users/gordon/workspace/cc-agent-rs';
       cloneScenarioMode = 'auto_complete';
       projectCounter = 1;
+      taskCounter = 1;
       consumedSlotIds.clear();
       consumedOnNextRevoke.clear();
       revokedHostIds.clear();
@@ -1939,6 +2228,8 @@ export function createFixtureBridge(): ClientBridge {
       revokeLatencyMs = 40;
       doctorCheckLatencyMs = 40;
       settingsSaveLatencyMs = 40;
+      taskCreateLatencyMs = 40;
+      taskCancelLatencyMs = 40;
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
     },
@@ -2316,6 +2607,88 @@ export function createFixtureBridge(): ClientBridge {
       const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
       clearCloneTimers();
       projectsByHost.set(targetHostId, []);
+      tasksByHost.set(targetHostId, []);
+    },
+
+    simulateRemoteTaskCancelled(taskId: string, hostId?: string, reason = '另一台已授权设备取消了该任务') {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const list = tasksByHost.get(targetHostId) ?? [];
+      const target = list.find((t) => t.taskId === taskId);
+      if (!target) return;
+      const now = Date.now();
+      tasksByHost.set(
+        targetHostId,
+        list.map((t) =>
+          t.taskId === taskId ? { ...t, status: 'cancelled' as const, updatedAtMs: now } : t,
+        ),
+      );
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: target.projectId,
+          taskId,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_status_changed',
+            status: 'cancelled',
+            reason,
+          },
+        },
+      ]);
+    },
+
+    seedUnseenMainDirWriteTask(projectId: string, title: string, hostId?: string): TaskDetail {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const project = (projectsByHost.get(targetHostId) ?? []).find(
+        (p) => p.projectId === projectId,
+      );
+      const now = Date.now();
+      const taskId = `task-${String(taskCounter++).padStart(3, '0')}`;
+      const detail: TaskDetail = {
+        hostId: targetHostId,
+        taskId,
+        projectId,
+        title,
+        workMode: 'main_dir',
+        status: 'running',
+        lastTurnSeq: 1,
+        permissionLevel: 'supervised',
+        defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+        disposalPolicy: 'create_pr',
+        branchName: project?.defaultBranch ?? 'main',
+        baseBranch: project?.defaultBranch ?? 'main',
+        worktreePath: project?.repoPath ?? '/Users/gordon/workspace/cc-agent-rs',
+        createdAtMs: now,
+        updatedAtMs: now,
+      };
+      const prev = tasksByHost.get(targetHostId) ?? [];
+      // Intentionally inserted on host without emitting `task_created` to model exact same-ms race (`S-09` §4.2)
+      tasksByHost.set(targetHostId, [detail, ...prev]);
+      return { ...detail, defaultTriple: { ...detail.defaultTriple } };
+    },
+
+    seedTaskHistory(taskId: string, pairsCount: number, emitLive = true, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const events = streamEngine.seedTaskHistory(targetHostId, taskId, pairsCount);
+      if (emitLive && events.length > 0) {
+        emitEventBatch(targetHostId, events);
+      }
+    },
+
+    setTaskCreateLatencyMs(ms: number) {
+      taskCreateLatencyMs = Math.max(0, ms);
+    },
+
+    setTaskCancelLatencyMs(ms: number) {
+      taskCancelLatencyMs = Math.max(0, ms);
+    },
+
+    resetTasksForHost(hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      tasksByHost.set(targetHostId, []);
     },
   };
 

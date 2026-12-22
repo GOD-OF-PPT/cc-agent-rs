@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
+  DomainEvent,
   HarnessKind,
   HostConnectionSnapshot,
   HostSummary,
   OfflineQueueItem,
+  TaskDetail,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
 import {
@@ -13,6 +15,7 @@ import {
   ComposerInput,
   EmptyState,
   ErrorBanner,
+  Skeleton,
   VirtualList,
   useScopedDraft,
   type ComposerSubmissionPhase,
@@ -36,6 +39,18 @@ import './EngineeringStreamView.css';
 const DEFAULT_TASK_ID = 'task-default';
 const SCROLL_STORAGE_PREFIX = 'cc-agent-scroll:';
 const INTERRUPT_TIMEOUT_MS = 5_000;
+const COLD_LOAD_SKELETON_DELAY_MS = 150;
+
+const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
+  'turn_started',
+  'turn_completed',
+  'turn_failed',
+  'turn_steered',
+  'thinking_delta',
+  'thinking_completed',
+  'message_delta',
+  'message_completed',
+]);
 
 const HARNESS_LABEL: Record<HarnessKind, string> = {
   codex: 'Codex',
@@ -77,9 +92,9 @@ function formatClockTime(tsMs: number): string {
 function readSavedScrollOffset(scopeKey: string): number | undefined {
   try {
     const raw = localStorage.getItem(`${SCROLL_STORAGE_PREFIX}${scopeKey}`);
-    if (!raw) return undefined;
+    if (raw === null) return undefined;
     const parsed = Number(raw);
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
   } catch {
     return undefined;
   }
@@ -87,14 +102,37 @@ function readSavedScrollOffset(scopeKey: string): number | undefined {
 
 function writeSavedScrollOffset(scopeKey: string, offsetPx: number): void {
   try {
-    if (offsetPx <= 0) {
-      localStorage.removeItem(`${SCROLL_STORAGE_PREFIX}${scopeKey}`);
-    } else {
-      localStorage.setItem(`${SCROLL_STORAGE_PREFIX}${scopeKey}`, String(Math.round(offsetPx)));
+    const clamped = Math.max(0, Math.round(offsetPx));
+    localStorage.setItem(`${SCROLL_STORAGE_PREFIX}${scopeKey}`, String(clamped));
+  } catch {
+    // Ignore restricted storage mode
+  }
+}
+
+function writeScopedDraftIfEmpty(scopeKey: string, text: string): void {
+  if (!text) return;
+  try {
+    const key = `cc-agent-draft:${scopeKey}`;
+    if (!localStorage.getItem(key)) {
+      localStorage.setItem(key, text);
     }
   } catch {
     // Ignore restricted storage mode
   }
+}
+
+export interface StreamHostCache {
+  timelines: Map<string, StreamTimelineState>;
+  scrollOffsets: Map<string, number>;
+  hydratedColdScopes: Set<string>;
+}
+
+export function createStreamHostCache(): StreamHostCache {
+  return {
+    timelines: new Map(),
+    scrollOffsets: new Map(),
+    hydratedColdScopes: new Set(),
+  };
 }
 
 export type InlineOfflineRevokeOutcome = 'removed' | 'already_consumed' | 'failed';
@@ -102,6 +140,7 @@ export type InlineOfflineRevokeOutcome = 'removed' | 'already_consumed' | 'faile
 export interface RestoredDraftInjection {
   token: number;
   text: string;
+  targetTaskId?: string;
 }
 
 export interface EngineeringStreamViewProps {
@@ -109,7 +148,10 @@ export interface EngineeringStreamViewProps {
   snapshot: HostConnectionSnapshot | null;
   offlineQueue?: readonly OfflineQueueItem[];
   taskId?: string;
+  task?: TaskDetail | null;
+  hostCache?: StreamHostCache;
   restoredDraftInjection?: RestoredDraftInjection | null;
+  onCopyDraftToNewTask?: (draftText: string) => void;
   onRevokeOfflineCmd?: (clientCmdId: string) => Promise<InlineOfflineRevokeOutcome>;
   onReconnectHost?: () => Promise<void>;
   onOpenOfflineQueue?: () => void;
@@ -127,7 +169,10 @@ export function EngineeringStreamView({
   snapshot,
   offlineQueue = [],
   taskId = DEFAULT_TASK_ID,
+  task = null,
+  hostCache,
   restoredDraftInjection,
+  onCopyDraftToNewTask,
   onRevokeOfflineCmd,
   onReconnectHost,
   onOpenOfflineQueue,
@@ -136,7 +181,36 @@ export function EngineeringStreamView({
   const scopeKey = `${host.hostId}:${taskId}`;
   const [draft, setDraft] = useScopedDraft(scopeKey);
 
-  const [stream, setStream] = useState<StreamTimelineState>(createEmptyStreamState);
+  const fallbackCacheRef = useRef<StreamHostCache | null>(null);
+  if (!fallbackCacheRef.current) {
+    fallbackCacheRef.current = createStreamHostCache();
+  }
+  const activeCache = hostCache ?? fallbackCacheRef.current;
+  const streamCacheRef = useRef<Map<string, StreamTimelineState>>(activeCache.timelines);
+  streamCacheRef.current = activeCache.timelines;
+  const inMemoryScrollOffsetsRef = useRef<Map<string, number>>(activeCache.scrollOffsets);
+  inMemoryScrollOffsetsRef.current = activeCache.scrollOffsets;
+  const hydratedColdScopesRef = useRef<Set<string>>(activeCache.hydratedColdScopes);
+  hydratedColdScopesRef.current = activeCache.hydratedColdScopes;
+
+  const scrollSaveTimersRef = useRef<Map<string, number>>(new Map());
+  const pendingScrollSavesRef = useRef<Map<string, number>>(new Map());
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+
+  const [streamState, setStreamState] = useState<{
+    scopeKey: string;
+    timeline: StreamTimelineState;
+  }>(() => ({
+    scopeKey,
+    timeline: streamCacheRef.current.get(scopeKey) ?? createEmptyStreamState(),
+  }));
+  // Zero-bleed synchronous `< 2 ms` task switch: serve cached target timeline on the very first render frame
+  const stream: StreamTimelineState =
+    streamState.scopeKey === scopeKey
+      ? streamState.timeline
+      : (streamCacheRef.current.get(scopeKey) ?? createEmptyStreamState());
+  const [coldLoading, setColdLoading] = useState(false);
   const [submissionPhase, setSubmissionPhase] = useState<ComposerSubmissionPhase>('idle');
   const [phaseText, setPhaseText] = useState<string | undefined>(undefined);
   const [interrupting, setInterrupting] = useState(false);
@@ -156,7 +230,7 @@ export function EngineeringStreamView({
   const phaseTimerRef = useRef<number | null>(null);
   const escapeTimerRef = useRef<number | null>(null);
   const interruptTimerRef = useRef<number | null>(null);
-  const scrollSaveTimerRef = useRef<number | null>(null);
+  const coldLoadTimerRef = useRef<number | null>(null);
   const loadingOlderRef = useRef(false);
   const hasMoreHistoryRef = useRef(true);
   const earliestSeqRef = useRef<number | null>(null);
@@ -166,7 +240,22 @@ export function EngineeringStreamView({
   earliestSeqRef.current = stream.earliestEventSeq;
   hasMoreHistoryRef.current = hasMoreHistory;
 
-  const initialScrollTop = useMemo(() => readSavedScrollOffset(scopeKey), [scopeKey]);
+  const commitScopeStream = useCallback(
+    (targetScope: string, updater: (prev: StreamTimelineState) => StreamTimelineState) => {
+      const prev = streamCacheRef.current.get(targetScope) ?? createEmptyStreamState();
+      const next = updater(prev);
+      streamCacheRef.current.set(targetScope, next);
+      if (scopeKeyRef.current === targetScope) {
+        setStreamState({ scopeKey: targetScope, timeline: next });
+      }
+    },
+    [],
+  );
+
+  const initialScrollTop = useMemo(
+    () => inMemoryScrollOffsetsRef.current.get(scopeKey) ?? readSavedScrollOffset(scopeKey),
+    [scopeKey],
+  );
 
   const clearSendTimers = useCallback(() => {
     if (phaseTimerRef.current !== null) {
@@ -186,14 +275,29 @@ export function EngineeringStreamView({
     }
   }, []);
 
-  // Reset timeline & invalidate in-flight async calls when switching Host or Task scope
+  const flushAllPendingScrollOffsets = useCallback(() => {
+    for (const timer of scrollSaveTimersRef.current.values()) {
+      window.clearTimeout(timer);
+    }
+    scrollSaveTimersRef.current.clear();
+    for (const [key, offsetPx] of pendingScrollSavesRef.current.entries()) {
+      writeSavedScrollOffset(key, offsetPx);
+    }
+    pendingScrollSavesRef.current.clear();
+  }, []);
+
+  // Switch task stream synchronously (< 2 ms warm cache hit; cold tasks hydrate once via `fetchEventsBefore`)
   useEffect(() => {
+    flushAllPendingScrollOffsets();
     clearSendTimers();
     clearInterruptTimer();
+    if (coldLoadTimerRef.current !== null) {
+      window.clearTimeout(coldLoadTimerRef.current);
+      coldLoadTimerRef.current = null;
+    }
     sendAttemptIdRef.current += 1;
-    scopeGenRef.current += 1;
+    const gen = ++scopeGenRef.current;
     lastFailedActionRef.current = null;
-    setStream(createEmptyStreamState());
     setSubmissionPhase('idle');
     setPhaseText(undefined);
     setInterrupting(false);
@@ -201,18 +305,89 @@ export function EngineeringStreamView({
     loadingOlderRef.current = false;
     setHasMoreHistory(true);
     setStreamActionError(null);
-  }, [scopeKey, clearSendTimers, clearInterruptTimer]);
 
-  // Reconcile offline-queued stream blocks with authoritative host offline queue (external revoke / skip / drain)
+    const cached = streamCacheRef.current.get(scopeKey);
+    if (cached) {
+      setStreamState({ scopeKey, timeline: cached });
+      setColdLoading(false);
+    } else {
+      setStreamState({ scopeKey, timeline: createEmptyStreamState() });
+      setColdLoading(false);
+    }
+
+    if (hydratedColdScopesRef.current.has(scopeKey)) {
+      return;
+    }
+
+    const beforeSeq = cached?.earliestEventSeq ?? Number.MAX_SAFE_INTEGER;
+    if (!cached || cached.blocks.length === 0) {
+      coldLoadTimerRef.current = window.setTimeout(() => {
+        if (scopeGenRef.current === gen) {
+          setColdLoading(true);
+        }
+      }, COLD_LOAD_SKELETON_DELAY_MS);
+    }
+
+    void bridge
+      .fetchEventsBefore(host.hostId, taskId, beforeSeq, 100)
+      .then((older) => {
+        if (scopeGenRef.current !== gen) return;
+        hydratedColdScopesRef.current.add(scopeKey);
+        if (older.length > 0) {
+          commitScopeStream(scopeKey, (prev) =>
+            prependBackfillEvents(prev, older, hostAliasRef.current),
+          );
+        } else {
+          if (!streamCacheRef.current.has(scopeKey)) {
+            streamCacheRef.current.set(scopeKey, createEmptyStreamState());
+          }
+          setHasMoreHistory(false);
+        }
+      })
+      .catch(() => {
+        // Non-fatal cold fetch failure: allow retry on revisit
+      })
+      .finally(() => {
+        if (coldLoadTimerRef.current !== null) {
+          window.clearTimeout(coldLoadTimerRef.current);
+          coldLoadTimerRef.current = null;
+        }
+        if (scopeGenRef.current === gen) {
+          setColdLoading(false);
+        }
+      });
+  }, [
+    scopeKey,
+    host.hostId,
+    taskId,
+    bridge,
+    commitScopeStream,
+    flushAllPendingScrollOffsets,
+    clearSendTimers,
+    clearInterruptTimer,
+  ]);
+
+  // Reconcile offline-queued stream blocks across ALL cached task scopes on this host (`CS-07`)
   useEffect(() => {
     const activeIds = new Set(offlineQueue.map((item) => item.clientCmdId));
-    setStream((prev) => reconcileOfflineQueuedPrompts(prev, activeIds));
+    for (const [cachedScope, cachedTimeline] of streamCacheRef.current.entries()) {
+      const next = reconcileOfflineQueuedPrompts(cachedTimeline, activeIds);
+      if (next !== cachedTimeline) {
+        streamCacheRef.current.set(cachedScope, next);
+        if (cachedScope === scopeKeyRef.current) {
+          setStreamState({ scopeKey: cachedScope, timeline: next });
+        }
+      }
+    }
   }, [offlineQueue]);
 
-  // Apply externally injected restored draft (e.g. `OfflineSkippedBanner` -> `[恢复原草稿至输入框]`)
+  // Apply externally injected restored draft (e.g. `OfflineSkippedBanner` -> `[恢复原草稿至输入框]` or `S-09` copy-draft)
   const lastInjectedTokenRef = useRef<number>(0);
   useEffect(() => {
     if (!restoredDraftInjection) return;
+    if (restoredDraftInjection.targetTaskId && restoredDraftInjection.targetTaskId !== taskId) {
+      return;
+    }
     if (restoredDraftInjection.token === lastInjectedTokenRef.current) return;
     lastInjectedTokenRef.current = restoredDraftInjection.token;
     setDraft(restoredDraftInjection.text);
@@ -221,17 +396,51 @@ export function EngineeringStreamView({
         composerTextareaRef.current?.focus();
       });
     }
-  }, [restoredDraftInjection, setDraft]);
+  }, [restoredDraftInjection, taskId, setDraft]);
 
-  // Subscribe to live Host event stream
+  // Subscribe once per Host so live events hydrate active & background tasks and cancel clears running state
   useEffect(() => {
     const unsubscribe = bridge.subscribeEvents(host.hostId, (batch) => {
-      const relevant = batch.filter((ev) => !ev.taskId || ev.taskId === taskId);
-      if (relevant.length === 0) return;
-      setStream((prev) => applyLiveEventBatch(prev, relevant, hostAliasRef.current));
+      const grouped = new Map<string, typeof batch>();
+      const terminatedTaskIds = new Set<string>();
+      for (const ev of batch) {
+        if (
+          ev.event.kind === 'task_status_changed' &&
+          ev.taskId &&
+          (ev.event.status === 'cancelled' || ev.event.status === 'completed')
+        ) {
+          terminatedTaskIds.add(ev.taskId);
+          continue;
+        }
+        if (!STREAM_EVENT_KINDS.has(ev.event.kind)) continue;
+        const targetTaskId = ev.taskId ?? DEFAULT_TASK_ID;
+        const bucket = grouped.get(targetTaskId);
+        if (bucket) {
+          bucket.push(ev);
+        } else {
+          grouped.set(targetTaskId, [ev]);
+        }
+      }
+      for (const [evTaskId, group] of grouped.entries()) {
+        const targetScope = `${host.hostId}:${evTaskId}`;
+        commitScopeStream(targetScope, (prev) =>
+          applyLiveEventBatch(prev, group, hostAliasRef.current),
+        );
+      }
+      for (const termTaskId of terminatedTaskIds) {
+        const targetScope = `${host.hostId}:${termTaskId}`;
+        const existing = streamCacheRef.current.get(targetScope);
+        if (existing && existing.running) {
+          commitScopeStream(targetScope, (prev) => ({
+            ...prev,
+            running: false,
+            activeTurnSeq: null,
+          }));
+        }
+      }
     });
     return unsubscribe;
-  }, [bridge, host.hostId, taskId]);
+  }, [bridge, host.hostId, commitScopeStream]);
 
   // Clear interrupting state & timeout as soon as host confirms task returned to idle
   useEffect(() => {
@@ -257,23 +466,34 @@ export function EngineeringStreamView({
 
   useEffect(() => {
     return () => {
+      flushAllPendingScrollOffsets();
       clearSendTimers();
       clearInterruptTimer();
-      if (scrollSaveTimerRef.current !== null) {
-        window.clearTimeout(scrollSaveTimerRef.current);
+      if (coldLoadTimerRef.current !== null) {
+        window.clearTimeout(coldLoadTimerRef.current);
+        coldLoadTimerRef.current = null;
       }
     };
-  }, [clearSendTimers, clearInterruptTimer]);
+  }, [flushAllPendingScrollOffsets, clearSendTimers, clearInterruptTimer]);
 
   const handleSaveScrollOffset = useCallback(
     (nextScrollTop: number) => {
-      if (scrollSaveTimerRef.current !== null) {
-        window.clearTimeout(scrollSaveTimerRef.current);
+      const rounded = Math.max(0, Math.round(nextScrollTop));
+      inMemoryScrollOffsetsRef.current.set(scopeKey, rounded);
+      pendingScrollSavesRef.current.set(scopeKey, rounded);
+      const prevTimer = scrollSaveTimersRef.current.get(scopeKey);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
       }
-      scrollSaveTimerRef.current = window.setTimeout(() => {
-        scrollSaveTimerRef.current = null;
-        writeSavedScrollOffset(scopeKey, nextScrollTop);
+      const nextTimer = window.setTimeout(() => {
+        scrollSaveTimersRef.current.delete(scopeKey);
+        const pending = pendingScrollSavesRef.current.get(scopeKey);
+        if (pending !== undefined) {
+          pendingScrollSavesRef.current.delete(scopeKey);
+          writeSavedScrollOffset(scopeKey, pending);
+        }
       }, 150);
+      scrollSaveTimersRef.current.set(scopeKey, nextTimer);
     },
     [scopeKey],
   );
@@ -284,6 +504,7 @@ export function EngineeringStreamView({
       return;
     }
     const gen = scopeGenRef.current;
+    const targetScope = scopeKeyRef.current;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     void bridge
@@ -294,7 +515,9 @@ export function EngineeringStreamView({
           setHasMoreHistory(false);
           return;
         }
-        setStream((prev) => prependBackfillEvents(prev, older, hostAliasRef.current));
+        commitScopeStream(targetScope, (prev) =>
+          prependBackfillEvents(prev, older, hostAliasRef.current),
+        );
       })
       .catch(() => {
         // Non-fatal pagination error: allow user to scroll up again to retry
@@ -305,7 +528,7 @@ export function EngineeringStreamView({
           setLoadingOlder(false);
         }
       });
-  }, [bridge, host.hostId, taskId]);
+  }, [bridge, host.hostId, taskId, commitScopeStream]);
 
   const dispatchTurnPrompt = useCallback(
     async (promptText: string, clearComposerOnAck: boolean) => {
@@ -349,7 +572,7 @@ export function EngineeringStreamView({
         if (clearComposerOnAck) {
           setDraft('');
         }
-        setStream((prev) =>
+        commitScopeStream(scopeKeyRef.current, (prev) =>
           appendOptimisticUserPrompt(prev, {
             clientCmdId: ack.clientCmdId,
             prompt: promptText,
@@ -413,7 +636,7 @@ export function EngineeringStreamView({
         setSubmissionPhase('idle');
         setPhaseText(undefined);
         setDraft('');
-        setStream((prev) =>
+        commitScopeStream(scopeKeyRef.current, (prev) =>
           appendOptimisticSteer(prev, {
             clientCmdId: ack.clientCmdId,
             text: steerText,
@@ -444,15 +667,18 @@ export function EngineeringStreamView({
     [bridge, host.hostId, host.alias, taskId, clearSendTimers, setDraft],
   );
 
+  const isTaskCancelled = task?.status === 'cancelled';
+
   const handleComposerSubmit = useCallback(
     (text: string) => {
+      if (isTaskCancelled) return;
       if (stream.running) {
         void dispatchSteer(text);
       } else {
         void dispatchTurnPrompt(text, true);
       }
     },
-    [stream.running, dispatchSteer, dispatchTurnPrompt],
+    [isTaskCancelled, stream.running, dispatchSteer, dispatchTurnPrompt],
   );
 
   const handleCancelRestoreEscape = useCallback(() => {
@@ -502,7 +728,7 @@ export function EngineeringStreamView({
       setSubmissionPhase('idle');
       setPhaseText(undefined);
       setDraft('');
-      setStream((prev) =>
+      commitScopeStream(scopeKeyRef.current, (prev) =>
         appendOptimisticUserPrompt(prev, {
           clientCmdId: ack.clientCmdId,
           prompt: promptToQueue,
@@ -563,7 +789,11 @@ export function EngineeringStreamView({
       clearInterruptTimer();
       setInterrupting(false);
       if (isStructuredAppError(err) && err.code === 'TASK_ALREADY_IDLE') {
-        setStream((prev) => ({ ...prev, running: false, activeTurnSeq: null }));
+        commitScopeStream(scopeKeyRef.current, (prev) => ({
+          ...prev,
+          running: false,
+          activeTurnSeq: null,
+        }));
       } else {
         setStreamActionError(
           isStructuredAppError(err)
@@ -582,6 +812,8 @@ export function EngineeringStreamView({
 
   const handleRevokeInlineOffline = useCallback(
     async (clientCmdId: string, originalPrompt: string) => {
+      const gen = scopeGenRef.current;
+      const targetScope = scopeKeyRef.current;
       let outcome: InlineOfflineRevokeOutcome = 'failed';
       if (onRevokeOfflineCmd) {
         outcome = await onRevokeOfflineCmd(clientCmdId);
@@ -597,36 +829,41 @@ export function EngineeringStreamView({
             outcome = 'already_consumed';
           } else {
             outcome = 'failed';
-            setStreamActionError(
-              isStructuredAppError(err)
-                ? err
-                : {
-                    code: 'RELAY_UNREACHABLE',
-                    hostId: host.alias,
-                    harness: null,
-                    summary: '撤回离线指令失败，请检查与中继节点的连接后重试',
-                    recovery: { kind: 'reconnect_now', label: '立即重连' },
-                  },
-            );
+            if (scopeGenRef.current === gen) {
+              setStreamActionError(
+                isStructuredAppError(err)
+                  ? err
+                  : {
+                      code: 'RELAY_UNREACHABLE',
+                      hostId: host.alias,
+                      harness: null,
+                      summary: '撤回离线指令失败，请检查与中继节点的连接后重试',
+                      recovery: { kind: 'reconnect_now', label: '立即重连' },
+                    },
+              );
+            }
           }
         }
       }
 
       if (outcome === 'removed') {
-        setStream((prev) => removeOfflineQueuedPrompt(prev, clientCmdId));
-        setDraft(originalPrompt);
-        if (!isCoarseOrMobile()) {
-          window.requestAnimationFrame(() => {
-            composerTextareaRef.current?.focus();
-          });
+        commitScopeStream(targetScope, (prev) => removeOfflineQueuedPrompt(prev, clientCmdId));
+        if (scopeGenRef.current === gen) {
+          setDraft(originalPrompt);
+          if (!isCoarseOrMobile()) {
+            window.requestAnimationFrame(() => {
+              composerTextareaRef.current?.focus();
+            });
+          }
+        } else {
+          // User already switched away: preserve restored draft in originating task's slot without clobbering active Composer
+          writeScopedDraftIfEmpty(targetScope, originalPrompt);
         }
       } else if (outcome === 'already_consumed') {
-        // Host already consumed & executed the queued command: remove stale queued badge without clobbering draft
-        setStream((prev) => removeOfflineQueuedPrompt(prev, clientCmdId));
+        commitScopeStream(targetScope, (prev) => removeOfflineQueuedPrompt(prev, clientCmdId));
       }
-      // On 'failed': keep offline anchor intact since ciphertext remains queued on cc-relay
     },
-    [bridge, host.hostId, host.alias, onRevokeOfflineCmd, setDraft],
+    [bridge, host.hostId, host.alias, onRevokeOfflineCmd, setDraft, commitScopeStream],
   );
 
   const handleRecoverStreamActionError = useCallback(() => {
@@ -671,9 +908,12 @@ export function EngineeringStreamView({
     dispatchTurnPrompt,
   ]);
 
-  const handleToggleThinking = useCallback((blockId: string) => {
-    setStream((prev) => toggleThinkingBlock(prev, blockId));
-  }, []);
+  const handleToggleThinking = useCallback(
+    (blockId: string) => {
+      commitScopeStream(scopeKeyRef.current, (prev) => toggleThinkingBlock(prev, blockId));
+    },
+    [commitScopeStream],
+  );
 
   const renderBlock = useCallback(
     (block: StreamBlock) => {
@@ -780,19 +1020,30 @@ export function EngineeringStreamView({
   );
 
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
-  const composerPlaceholder = stream.running
-    ? '运行中：输入补充引导并按 Enter 实时注入（Esc 不会中断任务）…'
-    : isOffline
-      ? `宿主机 ${host.alias} 离线：输入指令将加密暂存至离线信箱…`
-      : `向 ${host.alias} 发送加密指令（Enter 发送，Shift+Enter 换行）…`;
+  const composerPlaceholder = isTaskCancelled
+    ? '该任务已取消，草稿仍安全保留在此处，可点击上方按钮复制草稿新建任务…'
+    : stream.running
+      ? '运行中：输入补充引导并按 Enter 实时注入（Esc 不会中断任务）…'
+      : isOffline
+        ? `宿主机 ${host.alias} 离线：输入指令将加密暂存至离线信箱…`
+        : `向 ${host.alias} 发送加密指令（Enter 发送，Shift+Enter 换行）…`;
 
   return (
     <section className="cc-stream-workspace" data-testid="engineering-stream-workspace">
       <div className="cc-stream-viewport-shell" ref={viewportHostRef}>
-        {stream.blocks.length === 0 && !loadingOlder ? (
+        {coldLoading && stream.blocks.length === 0 ? (
+          <div className="cc-stream-empty-wrap">
+            <Skeleton
+              rows={3}
+              rowHeight={72}
+              label="正在载入任务历史…"
+              data-testid="stream-cold-skeleton"
+            />
+          </div>
+        ) : stream.blocks.length === 0 && !loadingOlder ? (
           <div className="cc-stream-empty-wrap">
             <EmptyState
-              title={`已连接 ${host.alias}`}
+              title={task ? `任务「${task.title}」已就绪` : `已连接 ${host.alias}`}
               description="在下方输入指令即可验证端到端加密流式对话。"
               data-testid="stream-empty-state"
             />
@@ -830,6 +1081,32 @@ export function EngineeringStreamView({
       </div>
 
       <div className="cc-stream-composer-dock">
+        {isTaskCancelled ? (
+          <div
+            className="cc-task-cancelled-banner"
+            role="status"
+            data-testid="task-cancelled-draft-banner"
+          >
+            <div className="cc-task-cancelled-banner-copy">
+              <Badge tone="neutral">已取消</Badge>
+              <span>
+                该任务已取消，无法继续发送指令
+                {draft.trim().length > 0 ? '；未发草稿已完整保留在输入框中。' : '。'}
+              </span>
+            </div>
+            {onCopyDraftToNewTask ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => onCopyDraftToNewTask(draft)}
+                data-testid="copy-draft-new-task-btn"
+              >
+                复制草稿新建任务
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
         {streamActionError ? (
           <ErrorBanner
             summary={streamActionError.summary}
@@ -845,7 +1122,7 @@ export function EngineeringStreamView({
           value={draft}
           onChange={setDraft}
           onSubmit={handleComposerSubmit}
-          mode={stream.running ? 'running' : 'idle'}
+          mode={stream.running && !isTaskCancelled ? 'running' : 'idle'}
           submissionPhase={submissionPhase}
           phaseText={phaseText}
           onQueueOffline={() => {
@@ -857,6 +1134,9 @@ export function EngineeringStreamView({
           }}
           interrupting={interrupting}
           emptyDisabledReason="请输入指令内容"
+          submitDisabledReason={
+            isTaskCancelled ? '该任务已取消，请复制草稿新建任务' : undefined
+          }
           draftScopeKey={scopeKey}
           placeholder={composerPlaceholder}
           textareaRef={composerTextareaRef}

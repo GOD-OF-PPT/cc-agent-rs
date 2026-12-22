@@ -233,6 +233,27 @@ impl ScriptedMockHarness {
                     *deploy = self.redact(deploy);
                 }
             }
+            DomainEvent::TaskCreated { task } => {
+                task.host_id = self.redact(&task.host_id);
+                task.task_id = self.redact(&task.task_id);
+                task.project_id = self.redact(&task.project_id);
+                task.title = self.redact(&task.title);
+                task.default_triple.model_id = self.redact(&task.default_triple.model_id);
+                if let Some(branch) = &mut task.branch_name {
+                    *branch = self.redact(branch);
+                }
+                if let Some(base) = &mut task.base_branch {
+                    *base = self.redact(base);
+                }
+                if let Some(wt) = &mut task.worktree_path {
+                    *wt = self.redact(wt);
+                }
+            }
+            DomainEvent::TaskStatusChanged { reason, .. } => {
+                if let Some(r) = reason {
+                    *r = self.redact(r);
+                }
+            }
             DomainEvent::ProjectCloneProgress {
                 repo_url,
                 phase,

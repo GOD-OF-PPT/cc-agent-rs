@@ -361,6 +361,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveDoctorReports = new Map<string, HostDoctorReport>();
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
   const liveProjects = new Map<string, ProjectSummary[]>();
+  const liveTasks = new Map<string, TaskDetail[]>();
 
   function emitConnectionEvent(event: ConnectionHostEvent): void {
     for (const listener of connectionListeners) {
@@ -581,6 +582,73 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     ? prevList.map((p, i) => (i === idx ? updated : p))
                     : [...prevList, updated];
                 liveProjects.set(hostId, nextList);
+              } else if (ev.event.kind === 'task_created') {
+                const created = ev.event.task;
+                const prevList = liveTasks.get(hostId) ?? [];
+                const exists = prevList.some((t) => t.taskId === created.taskId);
+                const nextList = exists
+                  ? prevList.map((t) => (t.taskId === created.taskId ? created : t))
+                  : [created, ...prevList];
+                liveTasks.set(hostId, nextList);
+              } else if (ev.event.kind === 'task_status_changed' && ev.taskId) {
+                const nextStatus = ev.event.status;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? { ...t, status: nextStatus, updatedAtMs: ev.tsMs }
+                      : t,
+                  ),
+                );
+              } else if (ev.event.kind === 'turn_started' && ev.taskId) {
+                const turnSeq = ev.event.turn_seq;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId) return t;
+                    if (t.status === 'completed' || t.status === 'cancelled') return t;
+                    return {
+                      ...t,
+                      status: 'running',
+                      lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
+              } else if (ev.event.kind === 'turn_completed' && ev.taskId) {
+                const turnSeq = ev.event.turn_seq;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId) return t;
+                    if (t.status === 'completed' || t.status === 'cancelled') return t;
+                    return {
+                      ...t,
+                      status: t.status === 'running' ? 'paused_standby' : t.status,
+                      lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
+              } else if (ev.event.kind === 'turn_failed' && ev.taskId) {
+                const turnSeq = ev.event.turn_seq;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId) return t;
+                    if (t.status === 'completed' || t.status === 'cancelled') return t;
+                    return {
+                      ...t,
+                      status: 'failed',
+                      lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -642,10 +710,18 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         }
       );
     },
-    async getEffectiveSettings(hostId: string): Promise<EffectiveSettings> {
+    async getEffectiveSettings(
+      hostId: string,
+      projectId?: string,
+      taskId?: string,
+    ): Promise<EffectiveSettings> {
       const invoke = getTauriInvoke();
       if (invoke) {
-        return invoke<EffectiveSettings>('cc_get_effective_settings', { hostId });
+        return invoke<EffectiveSettings>('cc_get_effective_settings', {
+          hostId,
+          projectId: projectId ?? null,
+          taskId: taskId ?? null,
+        });
       }
       const cached = liveEffectiveSettings.get(hostId);
       if (cached) return { ...cached };
@@ -666,6 +742,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       if (invoke) {
         return invoke<TaskDetail>('cc_get_task_detail', { hostId, taskId });
       }
+      const cached = (liveTasks.get(hostId) ?? []).find((t) => t.taskId === taskId);
+      if (cached) {
+        return { ...cached, defaultTriple: { ...cached.defaultTriple } };
+      }
       throw makeAppError(
         'PAIRING_HOST_UNREACHABLE',
         '无法联系目标宿主机，请确认 cc-daemon 正在运行且网络畅通',
@@ -673,6 +753,18 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         '重试连接',
         hostId,
       );
+    },
+    async listTasks(hostId: string, projectId?: string): Promise<TaskDetail[]> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<TaskDetail[]>('cc_list_tasks', {
+          hostId,
+          projectId: projectId ?? null,
+        });
+      }
+      const all = liveTasks.get(hostId) ?? [];
+      const filtered = projectId ? all.filter((t) => t.projectId === projectId) : all;
+      return filtered.map((t) => ({ ...t, defaultTriple: { ...t.defaultTriple } }));
     },
     async listProjects(hostId: string): Promise<ProjectSummary[]> {
       const invoke = getTauriInvoke();
@@ -941,7 +1033,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'send_turn' ||
         command.type === 'update_host_settings' ||
         command.type === 'register_project' ||
-        command.type === 'update_project_settings'
+        command.type === 'update_project_settings' ||
+        command.type === 'create_task' ||
+        command.type === 'cancel_task'
       ) {
         const rec = findStoredHost(hostId);
         if (rec) {
@@ -986,7 +1080,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                   ? '更新宿主机全局设置（Host SSoT）'
                   : command.type === 'register_project'
                     ? `注册项目：${command.name || command.repo_path}`
-                    : `更新项目设置（${command.project_id}）`;
+                    : command.type === 'update_project_settings'
+                      ? `更新项目设置（${command.project_id}）`
+                      : command.type === 'create_task'
+                        ? `新建任务：${command.title}`
+                        : `取消任务（${command.task_id}）`;
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,
@@ -994,7 +1092,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               byteLen,
               createdAtMs: now,
               expiresAtMs: now + 7 * 24 * 60 * 60 * 1000,
-              taskId: command.type === 'send_turn' ? command.task_id : null,
+              taskId:
+                command.type === 'send_turn' || command.type === 'cancel_task'
+                  ? command.task_id
+                  : null,
             };
             const nextQueue = [...existing, item];
             writeStoredQueue(hostId, nextQueue);

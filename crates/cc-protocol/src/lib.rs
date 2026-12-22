@@ -371,4 +371,65 @@ mod tests {
             assert_eq!(decoded, ev);
         }
     }
+
+    #[test]
+    fn task_commands_and_events_roundtrip_json_and_named_msgpack() {
+        let create_cmd = ClientCommand::CreateTask {
+            project_id: "proj-01".into(),
+            title: "修复 Worktree 互斥锁".into(),
+            work_mode: WorkMode::Worktree,
+            base_branch: Some("main".into()),
+            triple: ExecutorTriple {
+                harness: HarnessKind::Claude,
+                model_id: "claude-sonnet-4-6".into(),
+                effort: EffortLevel::High,
+            },
+            permission_level: Some(PermissionLevel::Supervised),
+            team_template_id: None,
+        };
+        let cancel_cmd = ClientCommand::CancelTask {
+            task_id: "task-01".into(),
+        };
+        for cmd in [create_cmd, cancel_cmd] {
+            let json = serde_json::to_string(&cmd).expect("json cmd");
+            let from_json: ClientCommand = serde_json::from_str(&json).expect("parse cmd");
+            assert_eq!(from_json, cmd);
+            let (bytes, comp) = FrameCodec::encode_named(&cmd).expect("rmp cmd");
+            let from_rmp: ClientCommand = FrameCodec::decode_named(&bytes, comp).expect("dec cmd");
+            assert_eq!(from_rmp, cmd);
+        }
+
+        let detail = TaskDetail {
+            host_id: "host-mac-01".into(),
+            task_id: "task-01".into(),
+            project_id: "proj-01".into(),
+            title: "修复 Worktree 互斥锁".into(),
+            work_mode: WorkMode::Worktree,
+            status: TaskStatus::Queued,
+            last_turn_seq: 0,
+            permission_level: PermissionLevel::Supervised,
+            default_triple: ExecutorTriple {
+                harness: HarnessKind::Claude,
+                model_id: "claude-sonnet-4-6".into(),
+                effort: EffortLevel::High,
+            },
+            disposal_policy: DisposalPolicy::CreatePr,
+            branch_name: Some("cc/fix-mutex-a1b2c3".into()),
+            base_branch: Some("main".into()),
+            worktree_path: Some("/Users/gordon/.cc-agent-rs/worktrees/proj-01/task-01".into()),
+            created_at_ms: 1_760_000_000_000,
+            updated_at_ms: 1_760_000_000_000,
+        };
+        for ev in [
+            DomainEvent::TaskCreated { task: detail },
+            DomainEvent::TaskStatusChanged {
+                status: TaskStatus::Cancelled,
+                reason: Some("用户取消任务".into()),
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&ev).expect("rmp ev");
+            let decoded: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("dec ev");
+            assert_eq!(decoded, ev);
+        }
+    }
 }

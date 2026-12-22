@@ -56,6 +56,9 @@ export interface ClientBridge {
   ): Promise<EffectiveSettings>;
   getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail>;
 
+  /** Task list & lifecycle projection (`S-09`). */
+  listTasks(hostId: string, projectId?: string): Promise<TaskDetail[]>;
+
   /** Project registry & `200 ms` local path preflight (`S-08`). */
   listProjects(hostId: string): Promise<ProjectSummary[]>;
   preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight>;

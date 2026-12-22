@@ -1,8 +1,10 @@
 export {
   EngineeringStreamView,
+  createStreamHostCache,
   type EngineeringStreamViewProps,
   type InlineOfflineRevokeOutcome,
   type RestoredDraftInjection,
+  type StreamHostCache,
 } from './EngineeringStreamView';
 export { ThinkingBlock, type ThinkingBlockProps } from './ThinkingBlock';
 export { MarkdownMessage, type MarkdownMessageProps } from './MarkdownMessage';
