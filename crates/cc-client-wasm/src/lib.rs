@@ -128,8 +128,10 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
             redact_in_place(device_alias, redactor);
         }
-        DomainEvent::TurnStarted { .. }
-        | DomainEvent::TurnCompleted { .. }
+        DomainEvent::TurnStarted { prompt, .. } => {
+            redact_in_place(prompt, redactor);
+        }
+        DomainEvent::TurnCompleted { .. }
         | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }

@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认；**`M0` 里程碑收官总签收节点**）
 - **所属里程碑**：`M0`
 - **前置依赖切片**：`S-01`, `S-02`, `S-03`, `S-04`, `S-05`
-- **状态**：`Grilled & Approved（v1.0）`
+- **状态**：`Signed Off & Completed (M0 Finale)`
 - **预计代码增量**：`~850 LoC`（`ScriptedMockHarness`、`PlaywrightFixtureBridge`、`apps/client/src/features/stream/`）
 - **涉及包与目录**：`crates/cc-adapters/src/mock.rs`、`crates/cc-engine/`（最小事件泵）、`apps/client/src/bridge/fixture.ts`、`apps/client/src/features/stream/`、`apps/client/e2e/s06-stream-scenarios.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -88,23 +88,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 六套内置极端剧本（同时驱动 Rust 集成测试与 Playwright 四象限验收）
-- [ ] `scenario-06-happy-stream`：完整思考（5 行渐隐→自动折叠）+ 代码块流式输出 + 实时 TPS + `Steer` 引导 + `Interrupt` 中断；
-- [ ] `scenario-06-slow-5s-escape`：模拟网络半开 `> 5 s` 未确认，验证 `0–150ms` 无转圈、`150ms–5s` 阶段文案、`>5s` 浮现双逃生舱，点 `[取消并恢复草稿]` 逐字无损；
-- [ ] `scenario-06-scroll-lock-and-manual-toggle`：流式期间上滚 `>= 32px` 断言 `scrollTop` 不被拽回、胶囊计数递增；手动展开思考块后完成 Turn 断言**不被自动折叠**；
-- [ ] `scenario-06-ime-and-draft-persistence`：中文 IME 组字期按 `Enter` 0 误发；刷新页面断言按 `hostId + taskId` 持久化的草稿 100% 原地恢复；
-- [ ] `scenario-06-offline-mailbox-and-skip`：离线发送进入信箱队列、撤回恢复草稿，以及上线 `OfflineCommandSkipped` 温和退回草稿；
-- [ ] `scenario-06-long-stream-backfill`：`10,000` 条历史下 `VirtualList` 实际挂载节点 `< 60`，上滚触顶 `fetchEventsBefore` 无跳屏前插历史。
+- [x] `scenario-06-happy-stream`：完整思考（5 行渐隐→自动折叠）+ 代码块流式输出 + 实时 TPS + `Steer` 引导 + `Interrupt` 中断（含 `TurnFailed` 恢复与 5s 中断超时重连）；
+- [x] `scenario-06-slow-5s-escape`：模拟网络半开 `> 5 s` 未确认，验证 `0–150ms` 无转圈、`150ms–5s` 阶段文案、`>5s` 禁用主发送钮并浮现双逃生舱，点 `[取消并恢复草稿]` 逐字无损、点 `[转入离线密文信箱排队]` 经 `ClientBridge` 真实入队；
+- [x] `scenario-06-scroll-lock-and-manual-toggle`：流式期间上滚 `>= 32px` 断言 `scrollTop` 不被拽回、胶囊计数精准递增 `新增 60 条动作`；手动展开思考块后完成 Turn 断言**不被自动折叠**；同步验证多端并发自动切至 `running` 态；
+- [x] `scenario-06-ime-and-draft-persistence`：中文 IME 组字期按 `Enter` 0 误发；刷新页面断言按 `hostId + taskId` 持久化的草稿 100% 原地恢复；
+- [x] `scenario-06-offline-mailbox-and-skip`：离线发送进入信箱队列、撤回恢复草稿，以及上线 `OfflineCommandSkipped` 自动消解陈旧离线锚点并温和退回草稿；
+- [x] `scenario-06-long-stream-backfill`：`10,000` 条历史下 `VirtualList` 实际挂载节点 `< 60`，上滚触顶 `fetchEventsBefore` 零跳屏前插历史。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run --workspace` 100% 全绿
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `npm run check:standards` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）跑通全部 6 套极端剧本，断言零横向溢出、零 `console.error` / `pageerror`、热区 `>= 44×44px`、iOS 输入 `>= 16px`、Zero-Stub 零未闭环假控件
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 全绿（含 `crates/cc-engine/tests/s06_scenario_replay_and_stream.rs` 36B AEAD 断 VPS 直连、`AdapterError` 脱敏与 10,000 条 WAL 翻页），`cc-client-wasm` `--release` `gzip -9 = 338,619 B`（`330.7 KiB < 400 KiB`）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + 零 `cmake`/`git2`/`openssl-sys`/`aws-lc` + `npm run check:standards`（`0` 违规）+ `ts-rs` 零漂移 + Vitest `35/35` + 生产构建 `ZERO_PROD_LEAK_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）`28/28`（含 `S-06` 全部 6 套极端剧本）全绿，断言零横向溢出、零 `console.error` / `pageerror`、热区 `>= 44×44px`、iOS 输入 `>= 16px`、Zero-Stub 零未闭环假控件
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **四象限视觉截图抽检结论**：`Pending`
+- **Fixed-Point Commit**：`3bfe7eb40ef490187095bc2768fb9f56f22bf9b0`（`S-05`）
+- **Spec Reviewer（对照本规格卡）**：**`PASS`**（[S-06 Spec Reviewer](conversation://c3988d26-e774-4c1b-9fed-ff8a60f4c9b3) — Round-2：`Missing/Stubbed: 0`、`Scope Creep: 0`、`Incorrect: 0`；全部 7 态、Zero-Stub 映射、双端竞态与 6 套极端剧本 100% 闭环）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：**`PASS`**（[S-06 Standards Reviewer](conversation://9209667c-9832-481e-97d2-f1e0eaa53b12) — Round-2：`Hard Violations: 0`、`Judgement Calls: 1` 已于发布前随手收敛为 `0`；全量 `SecretRedactor` 穷举脱敏、`Q1` 生产零泄露、`Q2` 0–150ms 无转圈、`Q3`/`Q4` 全部合规）
+- **四象限视觉截图抽检结论**：**`PASS`**（已逐张人工抽检 8 张 `@2x` 截图 `s06-streaming-{desktop,ios}-{dark,light}.png` 与 `s06-completed-{desktop,ios}-{dark,light}.png`，确认 860px/100% 无气泡版式、精准 5 行思考渐隐、折叠胶囊、Rust 代码块内部横滑与复制、TPS 徽标、运行态「中断 + 插入引导」顶边对齐及 `gordonhu2025@gmail.com` 底栏清晰无溢出）

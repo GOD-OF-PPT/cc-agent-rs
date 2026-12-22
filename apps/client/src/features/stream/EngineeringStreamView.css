@@ -1,0 +1,383 @@
+/* ==========================================================================
+   S-06 Bubble-Less Structured Engineering Stream Stylesheet
+   100% Layer-2/3 semantic tokens declared in design-system/tokens.css
+   - Zero hardcoded #hex / rgb / rgba
+   - Zero raw numeric z-index
+   - Zero transition: all
+   - Zero Layer-1 --p-* primitive tokens
+   ========================================================================== */
+
+.cc-stream-workspace {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 860px;
+  min-width: 0;
+  margin: 0 auto;
+  gap: var(--space-3);
+  min-height: 0;
+}
+
+.cc-stream-viewport-shell {
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  min-height: 180px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cc-stream-empty-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6) 0;
+}
+
+.cc-stream-vlist {
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+.cc-stream-backfill-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  color: var(--fg-secondary);
+  font-size: var(--text-caption);
+  box-shadow: var(--shadow-elevated);
+}
+
+.cc-stream-row-pad {
+  padding: var(--space-2) 0;
+  min-width: 0;
+}
+
+/* 1. User Prompt Anchor Block (left 2px accent bar, bubble-less full width) */
+.cc-user-anchor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  border-left: 2px solid var(--accent-primary);
+  background-color: var(--bg-surface);
+  min-width: 0;
+}
+
+.cc-user-anchor--offline {
+  border-color: var(--status-warning-border);
+  border-left-color: var(--status-warning);
+  background-color: var(--status-warning-tint);
+}
+
+.cc-user-anchor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cc-user-anchor-role {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--fg-secondary);
+}
+
+.cc-user-anchor-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-user-anchor-body {
+  font-size: var(--text-body);
+  line-height: 1.6;
+  color: var(--fg-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cc-user-anchor-offline-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--status-warning-border);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+}
+
+/* 2. ThinkingBlock (5-line fade preview while streaming -> auto-collapsed summary pill) */
+.cc-thinking-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-thinking-header {
+  display: flex;
+  align-items: center;
+}
+
+.cc-thinking-toggle-btn {
+  max-width: 100%;
+  justify-content: flex-start;
+  color: var(--fg-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-thinking-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--status-running);
+  margin-right: var(--space-1);
+  flex-shrink: 0;
+  animation: cc-stream-thinking-pulse 1500ms ease-in-out infinite;
+}
+
+@keyframes cc-stream-thinking-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.cc-thinking-summary {
+  font-size: var(--text-label);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-thinking-hint {
+  margin-left: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+}
+
+.cc-thinking-preview-fade {
+  position: relative;
+  font-size: var(--text-body-sm);
+  max-height: 7.75em;
+  overflow: hidden;
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--border-strong);
+  background-color: var(--bg-surface);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+}
+
+.cc-thinking-fade-mask {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5em;
+  background-image: linear-gradient(to bottom, transparent, var(--bg-surface));
+  pointer-events: none;
+}
+
+.cc-thinking-full {
+  padding: var(--space-2) var(--space-3);
+  border-left: 2px solid var(--border-strong);
+  background-color: var(--bg-subtle);
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
+}
+
+.cc-thinking-content {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: var(--text-body-sm);
+  line-height: 1.55;
+  color: var(--fg-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 3. Mid-Turn Steer Lightweight Anchor Row */
+.cc-steer-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-primary-border);
+  background-color: var(--accent-primary-tint);
+  font-size: var(--text-body-sm);
+  color: var(--fg-primary);
+}
+
+.cc-steer-prefix {
+  font-weight: 600;
+  color: var(--accent-primary);
+  white-space: nowrap;
+}
+
+.cc-steer-text {
+  min-width: 0;
+  word-break: break-word;
+}
+
+/* 4. Bubble-less Assistant Markdown & Code Blocks */
+.cc-stream-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-1) 0;
+}
+
+.cc-stream-markdown {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  font-size: var(--text-body);
+  line-height: 1.65;
+  color: var(--fg-primary);
+  min-width: 0;
+}
+
+.cc-stream-h1,
+.cc-stream-h2,
+.cc-stream-h3 {
+  margin: 0;
+  font-weight: 600;
+  color: var(--fg-primary);
+  letter-spacing: -0.01em;
+}
+
+.cc-stream-h1 {
+  font-size: var(--text-title-lg);
+}
+
+.cc-stream-h2 {
+  font-size: var(--text-title-panel);
+}
+
+.cc-stream-h3 {
+  font-size: var(--text-body);
+}
+
+.cc-stream-paragraph {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cc-stream-list {
+  margin: 0;
+  padding-left: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.cc-stream-inline-code {
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  font-variant-ligatures: none;
+}
+
+.cc-stream-code-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-code);
+  overflow: hidden;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.cc-stream-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+}
+
+.cc-stream-code-lang {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  text-transform: lowercase;
+}
+
+.cc-stream-code-pre {
+  margin: 0;
+  padding: var(--space-3);
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.55;
+  font-variant-ligatures: none;
+  color: var(--fg-primary);
+}
+
+.cc-stream-tps-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+}
+
+.cc-stream-meta-caption {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Composer Container */
+.cc-stream-composer-dock {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  padding-top: var(--space-1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-thinking-dot {
+    animation: none;
+  }
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-stream-workspace {
+    max-width: 100%;
+    padding: 0;
+  }
+
+  .cc-user-anchor {
+    padding: var(--space-3);
+  }
+}

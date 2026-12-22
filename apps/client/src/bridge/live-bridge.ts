@@ -759,12 +759,17 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       }
       return [];
     },
-    async sendCommand(hostId: string, command: ClientCommand) {
+    async sendCommand(
+      hostId: string,
+      command: ClientCommand,
+      options?: { preferOfflineMailbox?: boolean },
+    ) {
       const invoke = getTauriInvoke();
       if (invoke) {
         return invoke<{ clientCmdId: string; queuedOffline: boolean }>('cc_send_command', {
           hostId,
           command,
+          preferOfflineMailbox: Boolean(options?.preferOfflineMailbox),
         });
       }
       if (command.type === 'revoke_offline_command') {
@@ -861,6 +866,64 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             hostAlias,
           )
         );
+      }
+
+      if (command.type === 'send_turn') {
+        const rec = findStoredHost(hostId);
+        if (rec) {
+          const prevSnap = liveSnapshots.get(hostId);
+          const isOffline =
+            Boolean(options?.preferOfflineMailbox) ||
+            !prevSnap ||
+            prevSnap.routeTier === 'offline' ||
+            prevSnap.phase === 'offline';
+          if (isOffline) {
+            const existing = readStoredQueue(hostId);
+            const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+            const byteLen = Math.max(
+              512,
+              new TextEncoder().encode(command.prompt).byteLength * 2 + 256,
+            );
+            if (currentUsed + byteLen > MAILBOX_QUOTA_BYTES) {
+              throw makeAppError(
+                'MAILBOX_QUOTA_EXCEEDED',
+                '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+                'manage_offline_queue',
+                '管理离线队列',
+                rec.summary.alias,
+              );
+            }
+            const clientCmdId =
+              typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `offline-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+            const now = Date.now();
+            const item: OfflineQueueItem = {
+              clientCmdId,
+              hostId,
+              summaryLabel: `发送指令：${
+                command.prompt.length > 36 ? `${command.prompt.slice(0, 36)}…` : command.prompt
+              }`,
+              byteLen,
+              createdAtMs: now,
+              expiresAtMs: now + 7 * 24 * 60 * 60 * 1000,
+              taskId: command.task_id,
+            };
+            const nextQueue = [...existing, item];
+            writeStoredQueue(hostId, nextQueue);
+            emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue });
+            const updatedSnap = buildSnapshot(hostId, rec.summary.alias, nextQueue, {
+              online: false,
+              relayReachable: prevSnap?.relayReachable ?? false,
+              rttUs: null,
+              lastEventSeq: prevSnap?.lastEventSeq ?? rec.lastEventSeq,
+              statusError: null,
+            });
+            liveSnapshots.set(hostId, updatedSnap);
+            emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });
+            return { clientCmdId, queuedOffline: true };
+          }
+        }
       }
 
       throw makeAppError(

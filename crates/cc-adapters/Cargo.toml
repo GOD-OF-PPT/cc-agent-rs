@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 cc-protocol.workspace = true
 cc-crypto.workspace = true
+tokio.workspace = true

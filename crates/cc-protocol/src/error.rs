@@ -30,6 +30,9 @@ pub enum ErrorCode {
     HarnessAuthExpired,
     HarnessBootTimeout,
     ExternalSessionLocked,
+    TurnSendTimeout,
+    TurnExecutionFailed,
+    TaskAlreadyIdle,
     InternalError,
 }
 
@@ -178,6 +181,21 @@ impl AppError {
                 "原终端仍在使用该会话，已切换为只读预览以防冲突",
                 "refresh_lock_state",
                 "刷新锁状态",
+            ),
+            ErrorCode::TurnSendTimeout => (
+                "等待宿主机确认指令超时，原草稿已完整保留",
+                "restore_draft",
+                "恢复草稿",
+            ),
+            ErrorCode::TurnExecutionFailed => (
+                "本轮执行异常中断，请检查网络或执行器状态后重试",
+                "retry_turn",
+                "重试本轮",
+            ),
+            ErrorCode::TaskAlreadyIdle => (
+                "当前任务已处于空闲就绪态，无需重复中断",
+                "sync_latest_events",
+                "同步最新状态",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

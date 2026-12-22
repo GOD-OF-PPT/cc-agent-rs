@@ -79,10 +79,11 @@ export interface ClientBridge {
     limit: number,
   ): Promise<EventEnvelope[]>;
 
-  /** Idempotent write command dispatch (UUIDv7 `client_cmd_id`; Sealed Offline Mailbox when offline). */
+  /** Idempotent write command dispatch (UUIDv7 `client_cmd_id`; Sealed Offline Mailbox when offline or requested via escape hatch). */
   sendCommand(
     hostId: string,
     command: ClientCommand,
+    options?: { preferOfflineMailbox?: boolean },
   ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
 
   /** High-throughput event stream subscription (`tauri::ipc::Channel` or WASM Worker `postMessage`). */

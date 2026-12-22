@@ -10,13 +10,11 @@ import type {
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
 import {
-  Badge,
   Button,
   EmptyState,
   ErrorBanner,
   IconButton,
   QuietContactFooter,
-  useScopedDraft,
   useTheme,
 } from '../../design-system';
 import {
@@ -26,10 +24,14 @@ import {
   OfflineMailboxOverlay,
   OfflineQueuedBanner,
   OfflineSkippedBanner,
-  RestoredDraftSlot,
   UpgradeGuideOverlay,
 } from '../connection';
-import { AuthorizedDevicesList, AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
+import {
+  EngineeringStreamView,
+  type InlineOfflineRevokeOutcome,
+  type RestoredDraftInjection,
+} from '../stream';
+import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
 
@@ -43,11 +45,6 @@ function isStructuredAppError(err: unknown): err is AppError {
   );
 }
 
-function isCoarseOrMobile(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  return window.matchMedia('(max-width: 767px), (pointer: coarse)').matches;
-}
-
 export function PairingWorkspaceView() {
   const bridge = useClientBridge();
   const { theme, toggleTheme } = useTheme();
@@ -59,7 +56,6 @@ export function PairingWorkspaceView() {
     {},
   );
   const [queueByHost, setQueueByHost] = useState<Record<string, OfflineQueueItem[]>>({});
-  const [newlyPairedHostId, setNewlyPairedHostId] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
@@ -79,9 +75,11 @@ export function PairingWorkspaceView() {
   const [revokedNotice, setRevokedNotice] = useState<PairingRevokedNotice | null>(null);
   const [consumedNotice, setConsumedNotice] = useState<string | null>(null);
   const [skippedNotice, setSkippedNotice] = useState<OfflineSkippedNotice | null>(null);
+  const [restoredDraftInjection, setRestoredDraftInjection] =
+    useState<RestoredDraftInjection | null>(null);
 
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
-  const restoredDraftInputRef = useRef<HTMLInputElement | null>(null);
+  const draftInjectSeqRef = useRef(0);
   const selectedHostIdRef = useRef<string | null>(null);
   const hostLoadSeqRef = useRef(0);
   const liveSnapshotVerRef = useRef<Record<string, number>>({});
@@ -95,9 +93,6 @@ export function PairingWorkspaceView() {
     ? (snapshotsByHost[activeHost.hostId] ?? null)
     : null;
   const activeQueue: OfflineQueueItem[] = activeHost ? (queueByHost[activeHost.hostId] ?? []) : [];
-
-  const draftScopeKey = activeHost ? `${activeHost.hostId}:default` : 'unpaired:default';
-  const [restoredDraft, setRestoredDraft] = useScopedDraft(draftScopeKey);
 
   const loadHostDetails = useCallback(
     async (hostId: string, seq: number) => {
@@ -167,7 +162,6 @@ export function PairingWorkspaceView() {
         hostLoadSeqRef.current += 1;
         const confirmedHost = event.host;
         setRevokedNotice(null);
-        setNewlyPairedHostId(confirmedHost.hostId);
         setHosts((prev) => [
           confirmedHost,
           ...prev.filter((h) => h.hostId !== confirmedHost.hostId),
@@ -332,8 +326,8 @@ export function PairingWorkspaceView() {
   }, [activeHost, bridge]);
 
   const handleRevokeOfflineItem = useCallback(
-    async (clientCmdId: string) => {
-      if (!activeHost) return;
+    async (clientCmdId: string): Promise<InlineOfflineRevokeOutcome> => {
+      if (!activeHost) return 'failed';
       const targetHostId = activeHost.hostId;
       const targetHostAlias = activeHost.alias;
       setConnectionActionError(null);
@@ -342,16 +336,19 @@ export function PairingWorkspaceView() {
         next.add(clientCmdId);
         return next;
       });
+      let outcome: InlineOfflineRevokeOutcome = 'failed';
       try {
         try {
           await bridge.sendCommand(targetHostId, {
             type: 'revoke_offline_command',
             target_cmd_id: clientCmdId,
           });
+          outcome = 'removed';
         } catch (err) {
           if (isStructuredAppError(err) && err.code === 'OFFLINE_CMD_ALREADY_CONSUMED') {
             // Graceful non-error transition per S-05 §3 & §4.2 (event_seq synced by bridge & refreshed below)
             setConsumedNotice('宿主机已上线接收执行');
+            outcome = 'already_consumed';
           } else if (isStructuredAppError(err) && err.code === 'DEVICE_REVOKED') {
             setMailboxOpen(false);
             setRevokedNotice({
@@ -360,6 +357,7 @@ export function PairingWorkspaceView() {
               reasonCode: 'DEVICE_REVOKED',
             });
             await refreshHostState();
+            outcome = 'failed';
           } else if (selectedHostIdRef.current === targetHostId) {
             setConnectionActionError(
               isStructuredAppError(err)
@@ -372,6 +370,7 @@ export function PairingWorkspaceView() {
                     recovery: { kind: 'reconnect_now', label: '立即重连' },
                   },
             );
+            outcome = 'failed';
           }
         }
 
@@ -393,6 +392,7 @@ export function PairingWorkspaceView() {
         } catch {
           // Do not mask primary outcome or leave button stuck loading if post-revoke refresh fails
         }
+        return outcome;
       } finally {
         setRevokingOfflineIds((prev) => {
           const next = new Set(prev);
@@ -404,18 +404,11 @@ export function PairingWorkspaceView() {
     [activeHost, bridge, refreshHostState],
   );
 
-  const handleRestoreSkippedDraft = useCallback(
-    (draft: string) => {
-      setRestoredDraft(draft);
-      setSkippedNotice(null);
-      if (!isCoarseOrMobile()) {
-        window.requestAnimationFrame(() => {
-          restoredDraftInputRef.current?.focus();
-        });
-      }
-    },
-    [setRestoredDraft],
-  );
+  const handleRestoreSkippedDraft = useCallback((draftText: string) => {
+    draftInjectSeqRef.current += 1;
+    setRestoredDraftInjection({ token: draftInjectSeqRef.current, text: draftText });
+    setSkippedNotice(null);
+  }, []);
 
   const handleRevokeDevice = useCallback(
     async (client: AuthorizedClientSummary) => {
@@ -494,7 +487,10 @@ export function PairingWorkspaceView() {
       : null;
 
   return (
-    <div className="cc-pairing-shell" data-testid="pairing-workspace-shell">
+    <div
+      className={`cc-pairing-shell${activeHost ? ' cc-pairing-shell--ready' : ''}`}
+      data-testid="pairing-workspace-shell"
+    >
       {activeHost ? (
         <header className="cc-pairing-topbar" data-testid="pairing-topbar">
           <div className="cc-pairing-topbar-left" ref={hostSwitcherRef}>
@@ -599,77 +595,20 @@ export function PairingWorkspaceView() {
                 onDismiss={() => setSkippedNotice(null)}
               />
             ) : null}
-
-            {restoredDraft.length > 0 ? (
-              <RestoredDraftSlot
-                hostAlias={activeHost.alias}
-                value={restoredDraft}
-                onChange={setRestoredDraft}
-                onClear={() => setRestoredDraft('')}
-                inputRef={restoredDraftInputRef}
-              />
-            ) : null}
           </div>
         ) : null}
 
         {activeHost ? (
-          <section
-            className={`cc-host-card${
-              newlyPairedHostId === activeHost.hostId ? ' cc-host-card--highlight' : ''
-            }`}
-            data-testid="paired-host-card"
-          >
-            <div className="cc-host-card-head">
-              <div className="cc-host-identity">
-                <div className="cc-host-title-row">
-                  <h1 className="cc-host-name" translate="no">
-                    {activeHost.alias}
-                  </h1>
-                  <Badge tone="success" dot>
-                    E2EE 已配对
-                  </Badge>
-                  <Badge tone="neutral">
-                    <span translate="no">{activeHost.osKind}</span>
-                  </Badge>
-                </div>
-                <div className="cc-host-meta">
-                  <span className="cc-host-id-code" translate="no">
-                    {activeHost.hostId}
-                  </span>
-                  <span>·</span>
-                  <span>Ed25519 / X25519 零知识信任已建立</span>
-                </div>
-              </div>
-
-              <Button
-                variant="secondary"
-                size="md"
-                onClick={() => setDevicesOpen(true)}
-                data-testid="card-manage-devices-btn"
-              >
-                管理已授权设备
-              </Button>
-            </div>
-
-            <div className="cc-section-header">
-              <h2 className="cc-section-title">已授权设备列表</h2>
-              <span className="cc-section-subtitle">
-                任意其他设备均可秒级吊销，当前设备受保护无法自我吊销
-              </span>
-            </div>
-
-            <AuthorizedDevicesList
-              host={activeHost}
-              clients={clients}
-              revokingPubkeys={revokingPubkeys}
-              revokeError={revokeError}
-              onRecoverError={handleRecoverRevokeError}
-              onRevoke={(client) => {
-                void handleRevokeDevice(client);
-              }}
-              testIdPrefix="workspace-device"
-            />
-          </section>
+          <EngineeringStreamView
+            key={activeHost.hostId}
+            host={activeHost}
+            snapshot={activeSnapshot}
+            offlineQueue={activeQueue}
+            restoredDraftInjection={restoredDraftInjection}
+            onRevokeOfflineCmd={handleRevokeOfflineItem}
+            onReconnectHost={handleReconnectNow}
+            onOpenOfflineQueue={() => setMailboxOpen(true)}
+          />
         ) : (
           <EmptyState
             title="尚未配对宿主机"

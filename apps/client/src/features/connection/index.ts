@@ -5,7 +5,6 @@ export {
   HostConnectionPill,
   OfflineQueuedBanner,
   OfflineSkippedBanner,
-  RestoredDraftSlot,
   UpgradeGuideOverlay,
 } from './ConnectionBanners';
 export { ConnectionDiagnosticsOverlay } from './ConnectionDiagnosticsOverlay';

@@ -158,9 +158,9 @@ describe('S-05 Four-Tier Connection Pill, Offline Mailbox Race & Skipped Draft R
     expect(screen.getByTestId('offline-skipped-banner')).toBeTruthy();
     fireEvent.click(screen.getByTestId('restore-skipped-draft-btn'));
 
-    const input = screen.getByTestId('restored-draft-input') as HTMLInputElement;
+    const input = screen.getByTestId('stream-composer-textarea') as HTMLTextAreaElement;
     expect(input.value).toBe('请重构 cc-transport 四级路由重连状态机并验证 20 次切网追平');
-    expect(localStorage.getItem('cc-agent-draft:host-mac-studio-01:default')).toBe(
+    expect(localStorage.getItem('cc-agent-draft:host-mac-studio-01:task-default')).toBe(
       '请重构 cc-transport 四级路由重连状态机并验证 20 次切网追平',
     );
   });

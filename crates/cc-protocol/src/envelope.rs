@@ -210,6 +210,8 @@ pub enum DomainEvent {
         turn_seq: u32,
         role: RoleSlot,
         triple: ExecutorTriple,
+        #[serde(default)]
+        prompt: String,
     },
     TurnCompleted {
         turn_seq: u32,
@@ -414,6 +416,7 @@ impl DomainEvent {
     /// Extracts terminal searchable text for asynchronous FTS5 trigram indexing (`cc-db` `S-03`).
     pub fn searchable_text(&self) -> Option<String> {
         match self {
+            Self::TurnStarted { prompt, .. } if !prompt.is_empty() => Some(prompt.clone()),
             Self::MessageCompleted { full_text, .. } => Some(full_text.clone()),
             Self::ToolCallStarted { title, summary, .. } => Some(format!("{title} {summary}")),
             Self::FileEdited { rel_path, .. } => Some(rel_path.clone()),

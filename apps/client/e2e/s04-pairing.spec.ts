@@ -203,16 +203,20 @@ for (const quad of QUADRANTS) {
         w.__CC_PAIRING_FIXTURE__?.confirmHostSas();
       });
       await expect(wizard).toHaveCount(0);
-      await expect(page.getByTestId('paired-host-card')).toBeVisible();
+      await expect(page.getByTestId('stream-empty-state')).toBeVisible();
       await expect(page.getByTestId('host-switcher-btn')).toContainText('MacBook-Pro-M4');
-      await expect(page.getByTestId('workspace-device-revoke-current')).toBeDisabled();
       await expect(page.locator('a[href="mailto:gordonhu2025@gmail.com"]')).toBeVisible();
       await assertZeroOverflow(page);
+
+      // Open Authorized Devices Overlay drawer to inspect & revoke sibling devices (`S-06` Zero-Stub)
+      await page.getByTestId('open-devices-btn').click();
+      await expect(page.getByTestId('authorized-devices-overlay')).toBeVisible();
+      await expect(page.getByTestId('drawer-device-revoke-current')).toBeDisabled();
 
       if (quad.isMobile) {
         await assertMobileTouchTargets(page);
         const revokeHeight = await page
-          .getByTestId('workspace-device-revoke-4b82e6c0')
+          .getByTestId('drawer-device-revoke-4b82e6c0')
           .evaluate((el) => el.getBoundingClientRect().height);
         expect(revokeHeight).toBeGreaterThanOrEqual(48);
       }
@@ -220,28 +224,24 @@ for (const quad of QUADRANTS) {
       // Capture @2x Paired Host & Authorized Devices screenshot
       await page.screenshot({
         path: path.join(SCREENSHOT_DIR, `s04-devices-${quad.key}.png`),
-        fullPage: true,
+        fullPage: false,
         type: 'png',
       });
 
       // scenario-04-revoke-device: Arm-to-Confirm first click does NOT revoke, Esc resets, double click revokes
-      const revokeBtn = page.getByTestId('workspace-device-revoke-4b82e6c0');
+      const revokeBtn = page.getByTestId('drawer-device-revoke-4b82e6c0');
       await revokeBtn.click();
       await expect(revokeBtn).toHaveAttribute('data-armed', 'true');
       await expect(revokeBtn).toContainText('再次点击确认吊销');
       await page.keyboard.press('Escape');
       await expect(revokeBtn).not.toHaveAttribute('data-armed', 'true');
-      await expect(page.getByTestId('workspace-device-row-4b82e6c0')).toBeVisible();
+      await expect(page.getByTestId('drawer-device-row-4b82e6c0')).toBeVisible();
 
       await revokeBtn.click();
       await revokeBtn.click();
-      await expect(page.getByTestId('workspace-device-row-4b82e6c0')).toHaveCount(0);
+      await expect(page.getByTestId('drawer-device-row-4b82e6c0')).toHaveCount(0);
       await expect(page.getByTestId('open-devices-btn')).toContainText('（2）');
 
-      // Open Authorized Devices Overlay drawer and verify clean close
-      await page.getByTestId('open-devices-btn').click();
-      await expect(page.getByTestId('authorized-devices-overlay')).toBeVisible();
-      await expect(page.getByTestId('drawer-device-revoke-current')).toBeDisabled();
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('authorized-devices-overlay')).toHaveCount(0);
 

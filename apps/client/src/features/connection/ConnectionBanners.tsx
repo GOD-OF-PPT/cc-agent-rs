@@ -6,7 +6,7 @@ import type {
   OfflineQueueItem,
   OfflineSkippedNotice,
 } from '../../bridge/generated';
-import { Badge, Button, ErrorBanner, ResponsiveOverlay, TextField } from '../../design-system';
+import { Badge, Button, ErrorBanner, ResponsiveOverlay } from '../../design-system';
 import {
   badgeToneForConnection,
   formatCompactRouteTierLabel,
@@ -189,73 +189,6 @@ export function OfflineSkippedBanner({
         </Button>
       </div>
     </div>
-  );
-}
-
-export interface RestoredDraftSlotProps {
-  hostAlias: string;
-  value: string;
-  onChange: (next: string) => void;
-  onClear: () => void;
-  inputRef: React.RefObject<HTMLInputElement | null>;
-}
-
-export function RestoredDraftSlot({
-  hostAlias,
-  value,
-  onChange,
-  onClear,
-  inputRef,
-}: RestoredDraftSlotProps) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard?.writeText(value);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      inputRef.current?.select();
-    }
-  };
-
-  return (
-    <section className="cc-restored-draft-card" data-testid="restored-draft-slot">
-      <div className="cc-restored-draft-head">
-        <Badge tone="accent" dot>
-          {`已无损恢复离线草稿 · ${hostAlias}`}
-        </Badge>
-        <span className="cc-skipped-banner-desc">已持久化至本机任务草稿槽，刷新或切回不丢失</span>
-      </div>
-      <TextField
-        inputRef={inputRef}
-        label="已恢复的原始草稿"
-        value={value}
-        onChange={onChange}
-        placeholder="原始离线草稿内容"
-        data-testid="restored-draft-input"
-      />
-      <div className="cc-restored-draft-actions">
-        <Button
-          variant="secondary"
-          size="md"
-          onClick={() => {
-            void handleCopy();
-          }}
-          data-testid="restored-draft-copy-btn"
-        >
-          {copied ? '已复制草稿' : '复制草稿'}
-        </Button>
-        <Button
-          variant="ghost"
-          size="md"
-          onClick={onClear}
-          data-testid="restored-draft-clear-btn"
-        >
-          清空暂存草稿
-        </Button>
-      </div>
-    </section>
   );
 }
 

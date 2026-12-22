@@ -1,4 +1,15 @@
-//! L3 Host adapters: Harness drivers (Codex/Claude/AGY/Droid), PTY/ProcessTreeGuard, CommandSafetyGuard, and Git/Diff inspector.
+//! L3 Host adapters: `HarnessAdapter` seam, `ScriptedMockHarness` (`S-06`),
+//! CLI Harness drivers (`S-11`/`S-17`/`S-18`/`S-19`), PTY/ProcessTreeGuard, CommandSafetyGuard,
+//! and Git/Diff inspector.
+
+pub mod harness;
+pub mod mock;
+
+pub use harness::{
+    AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities,
+    MidTurnSteerSignal, QuotaSample, SteerReceiver, TurnOutcome, TurnSpec,
+};
+pub use mock::{MockScenarioId, MockTurnGate, ScriptedMockHarness};
 
 use cc_crypto::sas_domain_tag;
 use cc_protocol::HarnessKind;

@@ -1,0 +1,601 @@
+import type { AppError, EventEnvelope, HarnessKind, SteerMode } from '../../bridge/generated';
+
+export interface UserPromptBlock {
+  kind: 'user_prompt';
+  id: string;
+  eventSeq: number | null;
+  turnSeq: number | null;
+  causalityCmdId: string | null;
+  clientCmdId: string | null;
+  prompt: string;
+  hostAlias: string;
+  harness: HarnessKind;
+  modelId: string;
+  tsMs: number;
+  offlineQueued: boolean;
+}
+
+export interface ThinkingBlockItem {
+  kind: 'thinking';
+  id: string;
+  eventSeq: number;
+  turnSeq: number | null;
+  text: string;
+  lineCount: number;
+  startedAtMs: number;
+  durationMs: number | null;
+  completed: boolean;
+  expanded: boolean;
+  /** Once user manually clicks toggle (`userToggled = true`), streaming updates NEVER auto-collapse it (`Q3`). */
+  userToggled: boolean;
+}
+
+export interface SteerAnchorItem {
+  kind: 'steer';
+  id: string;
+  eventSeq: number | null;
+  turnSeq: number | null;
+  causalityCmdId: string | null;
+  mode: SteerMode;
+  text: string;
+  tsMs: number;
+  optimistic: boolean;
+}
+
+export interface AssistantMessageBlock {
+  kind: 'assistant_message';
+  id: string;
+  eventSeq: number;
+  turnSeq: number | null;
+  text: string;
+  streaming: boolean;
+  startedAtMs: number;
+  tps: number | null;
+}
+
+export interface TurnErrorBlock {
+  kind: 'turn_error';
+  id: string;
+  eventSeq: number;
+  turnSeq: number;
+  prompt: string;
+  error: AppError;
+  retryable: boolean;
+  tsMs: number;
+}
+
+export type StreamBlock =
+  | UserPromptBlock
+  | ThinkingBlockItem
+  | SteerAnchorItem
+  | AssistantMessageBlock
+  | TurnErrorBlock;
+
+export interface StreamTimelineState {
+  blocks: StreamBlock[];
+  seenSeqs: number[];
+  earliestEventSeq: number | null;
+  latestEventSeq: number;
+  lastTurnSeq: number;
+  running: boolean;
+  activeTurnSeq: number | null;
+  activeTurnPrompt: string;
+  /** Monotonic counter incremented ONLY on live streaming events (not upward backfill) to drive unread pill `N`. */
+  actionSeq: number;
+}
+
+export function createEmptyStreamState(): StreamTimelineState {
+  return {
+    blocks: [],
+    seenSeqs: [],
+    earliestEventSeq: null,
+    latestEventSeq: 0,
+    lastTurnSeq: 0,
+    running: false,
+    activeTurnSeq: null,
+    activeTurnPrompt: '',
+    actionSeq: 0,
+  };
+}
+
+function countNonEmptyLines(text: string): number {
+  if (!text) return 0;
+  return text.split('\n').filter((line) => line.length > 0).length;
+}
+
+function estimateStreamingTps(text: string, startedAtMs: number, nowMs: number): number {
+  const approxTokens = Math.max(1, text.length / 3.2);
+  const elapsedSec = Math.max(0.25, (nowMs - startedAtMs) / 1000);
+  return Math.round((approxTokens / elapsedSec) * 10) / 10;
+}
+
+function applySingleEnvelope(
+  blocks: StreamBlock[],
+  ev: EventEnvelope,
+  hostAlias: string,
+  ctx: {
+    running: boolean;
+    activeTurnSeq: number | null;
+    activeTurnPrompt: string;
+    lastTurnSeq: number;
+    isBackfill: boolean;
+  },
+): void {
+  const domain = ev.event;
+
+  if (domain.kind === 'turn_started') {
+    ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.turn_seq);
+    ctx.activeTurnPrompt = domain.prompt;
+    if (!ctx.isBackfill) {
+      ctx.running = true;
+      ctx.activeTurnSeq = domain.turn_seq;
+    }
+
+    // Reconcile optimistic or previously offline-queued user prompt block seamlessly on execution
+    const matchIdx = blocks.findIndex(
+      (b) =>
+        b.kind === 'user_prompt' &&
+        b.eventSeq === null &&
+        ((ev.causalityCmdId !== null && b.causalityCmdId === ev.causalityCmdId) ||
+          (!b.offlineQueued && b.prompt === domain.prompt)),
+    );
+    if (matchIdx >= 0) {
+      const prev = blocks[matchIdx] as UserPromptBlock;
+      blocks[matchIdx] = {
+        ...prev,
+        eventSeq: ev.eventSeq,
+        turnSeq: domain.turn_seq,
+        causalityCmdId: ev.causalityCmdId,
+        harness: domain.triple.harness,
+        modelId: domain.triple.modelId,
+        prompt: domain.prompt || prev.prompt,
+        offlineQueued: false,
+      };
+      return;
+    }
+
+    blocks.push({
+      kind: 'user_prompt',
+      id: `user-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: domain.turn_seq,
+      causalityCmdId: ev.causalityCmdId,
+      clientCmdId: ev.causalityCmdId,
+      prompt: domain.prompt,
+      hostAlias,
+      harness: domain.triple.harness,
+      modelId: domain.triple.modelId,
+      tsMs: ev.tsMs,
+      offlineQueued: false,
+    });
+    return;
+  }
+
+  if (domain.kind === 'thinking_delta') {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const candidate = blocks[i];
+      if (
+        candidate &&
+        candidate.kind === 'thinking' &&
+        !candidate.completed &&
+        candidate.turnSeq === ctx.activeTurnSeq
+      ) {
+        const nextText = `${candidate.text}${domain.text}`;
+        blocks[i] = {
+          ...candidate,
+          text: nextText,
+          lineCount: countNonEmptyLines(nextText),
+        };
+        return;
+      }
+      if (candidate && candidate.kind === 'user_prompt') {
+        break;
+      }
+    }
+    blocks.push({
+      kind: 'thinking',
+      id: `thinking-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: ctx.activeTurnSeq,
+      text: domain.text,
+      lineCount: countNonEmptyLines(domain.text),
+      startedAtMs: ev.tsMs,
+      durationMs: null,
+      completed: false,
+      expanded: false,
+      userToggled: false,
+    });
+    return;
+  }
+
+  if (domain.kind === 'thinking_completed') {
+    // Locate the most recent open thinking block
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'thinking' && !item.completed) {
+        blocks[i] = {
+          ...item,
+          lineCount: Math.max(domain.summary_lines, item.lineCount),
+          durationMs: domain.duration_ms,
+          completed: true,
+          // Q3 invariant: NEVER auto-collapse if user manually toggled!
+          expanded: item.userToggled ? item.expanded : false,
+        };
+        return;
+      }
+    }
+    blocks.push({
+      kind: 'thinking',
+      id: `thinking-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: ctx.activeTurnSeq,
+      text: '',
+      lineCount: domain.summary_lines,
+      startedAtMs: ev.tsMs - domain.duration_ms,
+      durationMs: domain.duration_ms,
+      completed: true,
+      expanded: false,
+      userToggled: false,
+    });
+    return;
+  }
+
+  if (domain.kind === 'turn_steered') {
+    const optIdx = blocks.findIndex(
+      (b) =>
+        b.kind === 'steer' &&
+        b.optimistic &&
+        ((ev.causalityCmdId !== null && b.causalityCmdId === ev.causalityCmdId) ||
+          b.text === domain.text),
+    );
+    if (optIdx >= 0) {
+      const prev = blocks[optIdx] as SteerAnchorItem;
+      blocks[optIdx] = {
+        ...prev,
+        eventSeq: ev.eventSeq,
+        turnSeq: domain.turn_seq,
+        mode: domain.mode,
+        optimistic: false,
+      };
+      return;
+    }
+    blocks.push({
+      kind: 'steer',
+      id: `steer-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: domain.turn_seq,
+      causalityCmdId: ev.causalityCmdId,
+      mode: domain.mode,
+      text: domain.text,
+      tsMs: ev.tsMs,
+      optimistic: false,
+    });
+    return;
+  }
+
+  if (domain.kind === 'message_delta') {
+    const last = blocks[blocks.length - 1];
+    if (last && last.kind === 'assistant_message' && last.streaming) {
+      const nextText = `${last.text}${domain.text}`;
+      blocks[blocks.length - 1] = {
+        ...last,
+        text: nextText,
+        tps: estimateStreamingTps(nextText, last.startedAtMs, ev.tsMs),
+      };
+      return;
+    }
+    blocks.push({
+      kind: 'assistant_message',
+      id: `msg-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: ctx.activeTurnSeq,
+      text: domain.text,
+      streaming: true,
+      startedAtMs: ev.tsMs,
+      tps: estimateStreamingTps(domain.text, ev.tsMs - 250, ev.tsMs),
+    });
+    return;
+  }
+
+  if (domain.kind === 'message_completed') {
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'assistant_message' && item.streaming) {
+        blocks[i] = {
+          ...item,
+          text: domain.full_text,
+          streaming: false,
+          tps: domain.tps,
+        };
+        return;
+      }
+    }
+    blocks.push({
+      kind: 'assistant_message',
+      id: `msg-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: ctx.activeTurnSeq,
+      text: domain.full_text,
+      streaming: false,
+      startedAtMs: ev.tsMs,
+      tps: domain.tps,
+    });
+    return;
+  }
+
+  if (domain.kind === 'turn_completed') {
+    ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.turn_seq);
+    if (!ctx.isBackfill) {
+      ctx.running = false;
+      ctx.activeTurnSeq = null;
+    }
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'thinking' && !item.completed) {
+        blocks[i] = {
+          ...item,
+          completed: true,
+          durationMs: item.durationMs ?? Math.max(200, ev.tsMs - item.startedAtMs),
+          expanded: item.userToggled ? item.expanded : false,
+        };
+      }
+      if (item && item.kind === 'assistant_message' && item.streaming) {
+        blocks[i] = { ...item, streaming: false };
+      }
+    }
+    return;
+  }
+
+  if (domain.kind === 'turn_failed') {
+    ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.turn_seq);
+    if (!ctx.isBackfill) {
+      ctx.running = false;
+      ctx.activeTurnSeq = null;
+    }
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'thinking' && !item.completed) {
+        blocks[i] = {
+          ...item,
+          completed: true,
+          durationMs: item.durationMs ?? Math.max(200, ev.tsMs - item.startedAtMs),
+          expanded: item.userToggled ? item.expanded : false,
+        };
+      }
+      if (item && item.kind === 'assistant_message' && item.streaming) {
+        blocks[i] = { ...item, streaming: false };
+      }
+    }
+    // Failed turns render <ErrorBanner /> and NEVER auto-collapse (Q3 / S-06 §2 row 6)
+    blocks.push({
+      kind: 'turn_error',
+      id: `err-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: domain.turn_seq,
+      prompt: ctx.activeTurnPrompt,
+      error: domain.error,
+      retryable: domain.retryable,
+      tsMs: ev.tsMs,
+    });
+  }
+}
+
+export function applyLiveEventBatch(
+  state: StreamTimelineState,
+  events: readonly EventEnvelope[],
+  hostAlias: string,
+): StreamTimelineState {
+  if (events.length === 0) return state;
+  const seen = new Set(state.seenSeqs);
+  const fresh = events
+    .filter((ev) => !seen.has(ev.eventSeq))
+    .sort((a, b) => a.eventSeq - b.eventSeq);
+  if (fresh.length === 0) return state;
+
+  const nextBlocks = [...state.blocks];
+  const ctx = {
+    running: state.running,
+    activeTurnSeq: state.activeTurnSeq,
+    activeTurnPrompt: state.activeTurnPrompt,
+    lastTurnSeq: state.lastTurnSeq,
+    isBackfill: false,
+  };
+
+  let earliest = state.earliestEventSeq;
+  let latest = state.latestEventSeq;
+  const nextSeen = [...state.seenSeqs];
+
+  for (const ev of fresh) {
+    seen.add(ev.eventSeq);
+    nextSeen.push(ev.eventSeq);
+    earliest = earliest === null ? ev.eventSeq : Math.min(earliest, ev.eventSeq);
+    latest = Math.max(latest, ev.eventSeq);
+    applySingleEnvelope(nextBlocks, ev, hostAlias, ctx);
+  }
+
+  return {
+    blocks: nextBlocks,
+    seenSeqs: nextSeen,
+    earliestEventSeq: earliest,
+    latestEventSeq: latest,
+    lastTurnSeq: ctx.lastTurnSeq,
+    running: ctx.running,
+    activeTurnSeq: ctx.activeTurnSeq,
+    activeTurnPrompt: ctx.activeTurnPrompt,
+    actionSeq: state.actionSeq + fresh.length,
+  };
+}
+
+/**
+ * Prepends older historical events returned by `fetchEventsBefore` (`FD-1` §1.2)
+ * without incrementing `actionSeq` or disturbing live `running` state.
+ */
+export function prependBackfillEvents(
+  state: StreamTimelineState,
+  olderEvents: readonly EventEnvelope[],
+  hostAlias: string,
+): StreamTimelineState {
+  if (olderEvents.length === 0) return state;
+  const seen = new Set(state.seenSeqs);
+  const fresh = olderEvents
+    .filter((ev) => !seen.has(ev.eventSeq))
+    .sort((a, b) => a.eventSeq - b.eventSeq);
+  if (fresh.length === 0) return state;
+
+  const prependedBlocks: StreamBlock[] = [];
+  const ctx = {
+    running: false,
+    activeTurnSeq: null as number | null,
+    activeTurnPrompt: '',
+    lastTurnSeq: state.lastTurnSeq,
+    isBackfill: true,
+  };
+
+  let earliest = state.earliestEventSeq;
+  const nextSeen = [...state.seenSeqs];
+
+  for (const ev of fresh) {
+    seen.add(ev.eventSeq);
+    nextSeen.push(ev.eventSeq);
+    earliest = earliest === null ? ev.eventSeq : Math.min(earliest, ev.eventSeq);
+    applySingleEnvelope(prependedBlocks, ev, hostAlias, ctx);
+  }
+
+  return {
+    ...state,
+    blocks: [...prependedBlocks, ...state.blocks],
+    seenSeqs: nextSeen,
+    earliestEventSeq: earliest,
+  };
+}
+
+export function appendOptimisticUserPrompt(
+  state: StreamTimelineState,
+  opts: {
+    clientCmdId: string;
+    prompt: string;
+    hostAlias: string;
+    tsMs: number;
+    offlineQueued: boolean;
+  },
+): StreamTimelineState {
+  // Deduplicate if `turn_started` already arrived synchronously before command promise resolved
+  if (
+    !opts.offlineQueued &&
+    state.blocks.some(
+      (b) => b.kind === 'user_prompt' && b.causalityCmdId === opts.clientCmdId,
+    )
+  ) {
+    return state;
+  }
+
+  const block: UserPromptBlock = {
+    kind: 'user_prompt',
+    id: opts.offlineQueued ? `offline-${opts.clientCmdId}` : `opt-user-${opts.clientCmdId}`,
+    eventSeq: null,
+    turnSeq: null,
+    causalityCmdId: opts.clientCmdId,
+    clientCmdId: opts.clientCmdId,
+    prompt: opts.prompt,
+    hostAlias: opts.hostAlias,
+    harness: 'codex',
+    modelId: 'gpt-5.4',
+    tsMs: opts.tsMs,
+    offlineQueued: opts.offlineQueued,
+  };
+
+  return {
+    ...state,
+    blocks: [...state.blocks, block],
+    activeTurnPrompt: opts.offlineQueued ? state.activeTurnPrompt : opts.prompt,
+    actionSeq: state.actionSeq + 1,
+  };
+}
+
+export function appendOptimisticSteer(
+  state: StreamTimelineState,
+  opts: { clientCmdId: string; text: string; tsMs: number },
+): StreamTimelineState {
+  if (
+    state.blocks.some((b) => b.kind === 'steer' && b.causalityCmdId === opts.clientCmdId)
+  ) {
+    return state;
+  }
+  const block: SteerAnchorItem = {
+    kind: 'steer',
+    id: `opt-steer-${opts.clientCmdId}`,
+    eventSeq: null,
+    turnSeq: state.activeTurnSeq,
+    causalityCmdId: opts.clientCmdId,
+    mode: 'native_live',
+    text: opts.text,
+    tsMs: opts.tsMs,
+    optimistic: true,
+  };
+  return {
+    ...state,
+    blocks: [...state.blocks, block],
+    actionSeq: state.actionSeq + 1,
+  };
+}
+
+export function removeOfflineQueuedPrompt(
+  state: StreamTimelineState,
+  clientCmdId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: state.blocks.filter(
+      (b) => !(b.kind === 'user_prompt' && b.offlineQueued && b.clientCmdId === clientCmdId),
+    ),
+  };
+}
+
+/**
+ * Reconciles offline-queued user prompt blocks against the authoritative host offline queue
+ * (handles external revoke from `OfflineMailboxOverlay`/`OfflineQueuedBanner`, `OfflineCommandSkipped`,
+ * or host reconnect drain without leaving stale offline badges in the stream).
+ */
+export function reconcileOfflineQueuedPrompts(
+  state: StreamTimelineState,
+  activeQueueCmdIds: ReadonlySet<string>,
+): StreamTimelineState {
+  const hasStale = state.blocks.some(
+    (b) =>
+      b.kind === 'user_prompt' &&
+      b.offlineQueued &&
+      b.clientCmdId !== null &&
+      !activeQueueCmdIds.has(b.clientCmdId),
+  );
+  if (!hasStale) return state;
+  return {
+    ...state,
+    blocks: state.blocks.filter(
+      (b) =>
+        !(
+          b.kind === 'user_prompt' &&
+          b.offlineQueued &&
+          b.clientCmdId !== null &&
+          !activeQueueCmdIds.has(b.clientCmdId)
+        ),
+    ),
+  };
+}
+
+export function toggleThinkingBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: state.blocks.map((block) => {
+      if (block.kind !== 'thinking' || block.id !== blockId) return block;
+      const currentlyExpanded = block.completed ? block.expanded : block.userToggled ? block.expanded : false;
+      return {
+        ...block,
+        expanded: !currentlyExpanded,
+        userToggled: true,
+      };
+    }),
+  };
+}

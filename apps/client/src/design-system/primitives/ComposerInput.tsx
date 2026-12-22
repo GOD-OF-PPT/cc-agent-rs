@@ -21,11 +21,14 @@ export interface ComposerInputProps {
   onQueueOffline?: () => void;
   onCancelRestore?: () => void;
   onInterrupt?: () => void;
+  interrupting?: boolean;
+  emptyDisabledReason?: string;
   draftScopeKey?: string;
   validationError?: string;
   placeholder: string;
   onPasteFiles?: (files: File[]) => void;
   autoFocusDesktop?: boolean;
+  textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
   'data-testid'?: string;
 }
 
@@ -47,17 +50,27 @@ export function ComposerInput({
   onQueueOffline,
   onCancelRestore,
   onInterrupt,
+  interrupting = false,
+  emptyDisabledReason,
   draftScopeKey,
   validationError,
   placeholder,
   onPasteFiles,
   autoFocusDesktop = false,
+  textareaRef: externalTextareaRef,
   'data-testid': testId,
 }: ComposerInputProps) {
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const validationId = useId();
   const [vvBottomInset, setVvBottomInset] = useState(0);
+
+  const assignTextareaRef = (node: HTMLTextAreaElement | null) => {
+    textareaRef.current = node;
+    if (externalTextareaRef) {
+      externalTextareaRef.current = node;
+    }
+  };
 
   // Desktop-only explicit focus; strictly banned on mobile/coarse (CS-06)
   useEffect(() => {
@@ -130,7 +143,7 @@ export function ComposerInput({
       data-submission-phase={submissionPhase}
     >
       <textarea
-        ref={textareaRef}
+        ref={assignTextareaRef}
         className="cc-composer-textarea"
         value={value}
         placeholder={placeholder}
@@ -204,10 +217,13 @@ export function ComposerInput({
             <Button
               variant="danger"
               size="sm"
+              loading={interrupting}
+              loadingDelayMs={150}
+              loadingLabel="正在中断…"
               data-testid={testId ? `${testId}-interrupt` : 'composer-interrupt'}
               onClick={onInterrupt}
             >
-              中断
+              {interrupting ? '正在中断…' : '中断'}
             </Button>
           ) : null}
 
@@ -217,7 +233,20 @@ export function ComposerInput({
             loading={submissionPhase === 'silent_lock' || submissionPhase === 'phase_progress'}
             loadingDelayMs={submissionPhase === 'phase_progress' ? 0 : 150}
             loadingLabel={phaseText ?? '正在投递…'}
-            disabled={!canSubmit && !isSubmitting}
+            disabled={
+              !canSubmit &&
+              submissionPhase !== 'silent_lock' &&
+              submissionPhase !== 'phase_progress'
+            }
+            disabledReason={
+              submissionPhase === 'stalled_escape'
+                ? (phaseText ?? '响应较慢（已等待 5s）')
+                : emptyDisabledReason !== undefined
+                  ? !isSubmitting && !validationError && value.trim().length === 0
+                    ? emptyDisabledReason
+                    : ''
+                  : undefined
+            }
             data-testid={testId ? `${testId}-submit` : 'composer-submit'}
             onClick={triggerSubmit}
           >

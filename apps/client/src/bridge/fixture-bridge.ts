@@ -1,4 +1,5 @@
 import { validatePairingCodeOrUri } from '../features/pairing/pairingValidation';
+import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AppError,
   AuthorizedClientSummary,
@@ -193,6 +194,8 @@ export function createFixtureBridge(): ClientBridge {
   const consumedOnNextRevoke = new Set<string>();
   const pairingListeners = new Set<(event: PairingHostEvent) => void>();
   const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
+  const eventSubscribers = new Map<string, Set<(events: EventEnvelope[]) => void>>();
+  const bufferedEventsByHost = new Map<string, EventEnvelope[]>();
   const consumedSlotIds = new Set<string>();
   const revokedHostIds = new Set<string>();
 
@@ -216,6 +219,31 @@ export function createFixtureBridge(): ClientBridge {
       listener(event);
     }
   };
+
+  const clearBufferedEvents = (hostId?: string) => {
+    if (hostId) {
+      bufferedEventsByHost.delete(hostId);
+    } else {
+      bufferedEventsByHost.clear();
+    }
+  };
+
+  const emitEventBatch = (hostId: string, events: EventEnvelope[]) => {
+    if (events.length === 0) return;
+    const prev = bufferedEventsByHost.get(hostId) ?? [];
+    bufferedEventsByHost.set(hostId, prev.concat(events));
+    const hostSubs = eventSubscribers.get(hostId);
+    if (hostSubs) {
+      for (const cb of hostSubs) cb(events);
+    }
+    const wildcardSubs = eventSubscribers.get('*');
+    if (wildcardSubs) {
+      for (const cb of wildcardSubs) cb(events);
+    }
+  };
+
+  const nextCmdId = (): string =>
+    `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
 
   const syncHostSummaryFromSnapshot = (snap: HostConnectionSnapshot) => {
     hosts = hosts.map((h) =>
@@ -266,6 +294,137 @@ export function createFixtureBridge(): ClientBridge {
     syncHostSummaryFromSnapshot(snap);
     emitConnectionEvent({ type: 'snapshot_updated', snapshot: { ...snap } });
   };
+
+  const streamEngine = new S06StreamScenarioEngine({
+    defaultHostId: DEFAULT_HOST_ID,
+    defaultHostAlias: DEFAULT_HOST_ALIAS,
+    defaultTaskId: 'task-default',
+    ensureDefaultHostOnline: () => {
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      const base =
+        snapshotsByHost.get(DEFAULT_HOST_ID) ??
+        makeHealthySnapshot(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'tier0_ipc', 100);
+      putSnapshot({
+        ...base,
+        phase: 'ready',
+        routeTier: 'tier0_ipc',
+        rttUs: 100,
+        relayReachable: true,
+        statusError: null,
+      });
+    },
+    setDefaultHostOffline: () => {
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      const base =
+        snapshotsByHost.get(DEFAULT_HOST_ID) ??
+        makeHealthySnapshot(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'offline', null);
+      queueByHost.set(DEFAULT_HOST_ID, []);
+      putSnapshot({
+        ...base,
+        phase: 'offline',
+        routeTier: 'offline',
+        rttUs: null,
+        relayReachable: true,
+        offlineQueuedCount: 0,
+        offlineUsedBytes: 0,
+        statusError: null,
+      });
+      emitConnectionEvent({
+        type: 'queue_updated',
+        hostId: DEFAULT_HOST_ID,
+        items: [],
+      });
+    },
+    getSnapshot: (hostId: string) => snapshotsByHost.get(hostId),
+    enqueueOfflineCommand: (
+      hostId: string,
+      taskId: string,
+      summaryLabel: string,
+      payloadByteLen: number,
+    ) => {
+      const existing = queueByHost.get(hostId) ?? [];
+      const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+      const snap = snapshotsByHost.get(hostId);
+      if (currentUsed + payloadByteLen > MAILBOX_QUOTA_BYTES) {
+        const quotaErr = makeError(
+          'MAILBOX_QUOTA_EXCEEDED',
+          '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+          'manage_offline_queue',
+          '管理离线队列',
+          snap?.hostAlias ?? hostId,
+        );
+        if (snap) {
+          putSnapshot({ ...snap, statusError: quotaErr });
+        }
+        throw quotaErr;
+      }
+      const clientCmdId = nextCmdId();
+      const now = Date.now();
+      const item: OfflineQueueItem = {
+        clientCmdId,
+        hostId,
+        summaryLabel,
+        byteLen: payloadByteLen,
+        createdAtMs: now,
+        expiresAtMs: now + MAILBOX_TTL_MS,
+        taskId,
+      };
+      const nextList = [...existing, item];
+      const nextUsed = currentUsed + payloadByteLen;
+      queueByHost.set(hostId, nextList);
+      if (snap) {
+        putSnapshot({
+          ...snap,
+          phase: 'offline',
+          routeTier: 'offline',
+          rttUs: null,
+          offlineQueuedCount: nextList.length,
+          offlineUsedBytes: nextUsed,
+        });
+      }
+      emitConnectionEvent({
+        type: 'queue_updated',
+        hostId,
+        items: nextList.map((i) => ({ ...i })),
+      });
+      return { clientCmdId, item };
+    },
+    emitOfflineSkippedNotice: (hostId: string, restoredDraft: string) => {
+      const snap = snapshotsByHost.get(hostId);
+      const nextList: OfflineQueueItem[] = [];
+      queueByHost.set(hostId, nextList);
+      if (snap) {
+        putSnapshot({
+          ...snap,
+          phase: 'ready',
+          routeTier: 'tier0_ipc',
+          rttUs: 100,
+          offlineQueuedCount: 0,
+          offlineUsedBytes: 0,
+          statusError: null,
+        });
+      }
+      emitConnectionEvent({
+        type: 'queue_updated',
+        hostId,
+        items: [],
+      });
+      emitConnectionEvent({
+        type: 'offline_command_skipped',
+        notice: {
+          hostId,
+          hostAlias: snap?.hostAlias ?? DEFAULT_HOST_ALIAS,
+          clientCmdId: nextCmdId(),
+          reason: 'turn_seq_stale',
+          restoredDraft,
+          tsMs: Date.now(),
+        },
+      });
+    },
+    clearBufferedEvents,
+    emitEvents: emitEventBatch,
+    nextCmdId,
+  });
 
   const bridge: ClientBridge = {
     mode: detectInitialForm() === 'mobile_pwa' ? 'mobile_pwa' : 'desktop_tauri',
@@ -476,11 +635,20 @@ export function createFixtureBridge(): ClientBridge {
       };
     },
 
-    async fetchEventsBefore(): Promise<EventEnvelope[]> {
-      return [];
+    async fetchEventsBefore(
+      hostId: string,
+      taskId: string,
+      beforeSeq: number,
+      limit: number,
+    ): Promise<EventEnvelope[]> {
+      return streamEngine.fetchEventsBefore(hostId, taskId, beforeSeq, limit);
     },
 
-    async sendCommand(hostId: string, command: ClientCommand) {
+    async sendCommand(
+      hostId: string,
+      command: ClientCommand,
+      options?: { preferOfflineMailbox?: boolean },
+    ) {
       if (revokedHostIds.has(hostId)) {
         throw makeError(
           'DEVICE_REVOKED',
@@ -587,14 +755,46 @@ export function createFixtureBridge(): ClientBridge {
         };
       }
 
+      const streamHandled = await streamEngine.handleStreamCommand(hostId, command, options);
+      if (streamHandled !== null) {
+        return streamHandled;
+      }
+
       return {
-        clientCmdId: `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`,
+        clientCmdId: nextCmdId(),
         queuedOffline: snap?.routeTier === 'offline',
       };
     },
 
-    subscribeEvents(): () => void {
-      return () => {};
+    subscribeEvents(
+      hostId: string | '*',
+      onBatch: (events: EventEnvelope[]) => void,
+    ): () => void {
+      let bucket = eventSubscribers.get(hostId);
+      if (!bucket) {
+        bucket = new Set();
+        eventSubscribers.set(hostId, bucket);
+      }
+      bucket.add(onBatch);
+      // Mirror real HostTransport::subscribe_events replay for events emitted prior to component mount
+      if (hostId === '*') {
+        for (const buffered of bufferedEventsByHost.values()) {
+          if (buffered.length > 0) onBatch(buffered);
+        }
+      } else {
+        const buffered = bufferedEventsByHost.get(hostId);
+        if (buffered && buffered.length > 0) {
+          onBatch(buffered);
+        }
+      }
+      return () => {
+        const set = eventSubscribers.get(hostId);
+        if (!set) return;
+        set.delete(onBatch);
+        if (set.size === 0) {
+          eventSubscribers.delete(hostId);
+        }
+      };
     },
 
     async searchWorkspaceFiles(): Promise<WorkspaceFileMatch[]> {
@@ -760,6 +960,8 @@ export function createFixtureBridge(): ClientBridge {
       consumedSlotIds.clear();
       consumedOnNextRevoke.clear();
       revokedHostIds.clear();
+      bufferedEventsByHost.clear();
+      streamEngine.reset();
       pendingPairing = null;
       wrongCodeStrikes = 0;
       slotBurned = false;
@@ -1003,9 +1205,15 @@ export function createFixtureBridge(): ClientBridge {
     },
   };
 
+  const streamController: StreamFixtureController = streamEngine.createController();
+
   if (typeof window !== 'undefined') {
-    (window as unknown as { __CC_PAIRING_FIXTURE__?: PairingFixtureController }).__CC_PAIRING_FIXTURE__ =
-      controller;
+    const win = window as unknown as {
+      __CC_PAIRING_FIXTURE__?: PairingFixtureController;
+      __CC_STREAM_FIXTURE__?: StreamFixtureController;
+    };
+    win.__CC_PAIRING_FIXTURE__ = controller;
+    win.__CC_STREAM_FIXTURE__ = streamController;
   }
 
   return bridge;

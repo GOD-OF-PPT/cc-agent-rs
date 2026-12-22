@@ -319,6 +319,7 @@ version = "0.1.0"
 dependencies = [
  "cc-crypto",
  "cc-protocol",
+ "tokio",
 ]
 
 [[package]]
@@ -392,6 +393,7 @@ dependencies = [
  "cc-crypto",
  "cc-db",
  "cc-protocol",
+ "cc-transport",
  "getrandom 0.4.4",
  "tokio",
  "uuid",

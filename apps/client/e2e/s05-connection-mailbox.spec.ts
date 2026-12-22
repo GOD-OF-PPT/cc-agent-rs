@@ -292,21 +292,21 @@ for (const quad of QUADRANTS) {
       await expect(page.getByTestId('offline-skipped-banner')).toBeVisible();
       await page.getByTestId('restore-skipped-draft-btn').click();
 
-      const restoredInput = page.getByTestId('restored-draft-input');
-      await expect(restoredInput).toHaveValue(
+      const composerInput = page.getByTestId('stream-composer-textarea');
+      await expect(composerInput).toHaveValue(
         '请重构 cc-transport 四级路由重连状态机并验证 20 次切网追平',
       );
       if (quad.isMobile) {
-        const fontSizePx = await restoredInput.evaluate((el) =>
+        const fontSizePx = await composerInput.evaluate((el) =>
           parseFloat(getComputedStyle(el).fontSize),
         );
         expect(fontSizePx).toBeGreaterThanOrEqual(16);
         await assertMobileTouchTargets(page);
       } else {
-        await expect(restoredInput).toBeFocused();
+        await expect(composerInput).toBeFocused();
       }
-      await page.getByTestId('restored-draft-clear-btn').click();
-      await expect(page.getByTestId('restored-draft-slot')).toHaveCount(0);
+      await composerInput.fill('');
+      await expect(composerInput).toHaveValue('');
 
       // Major version mismatch -> ErrorBanner + [查看升级指引] opens closed-loop upgrade modal
       await page.evaluate(() => {

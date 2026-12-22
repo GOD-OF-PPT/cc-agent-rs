@@ -171,7 +171,7 @@ export function Button({
     </button>
   );
 
-  if (!disabledReason && !armToConfirm) {
+  if (disabledReason === undefined && !armToConfirm) {
     return buttonNode;
   }
 

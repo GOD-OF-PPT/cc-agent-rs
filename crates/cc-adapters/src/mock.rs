@@ -1,0 +1,705 @@
+//! Deterministic `ScriptedMockHarness` driving all 6 `S-06` extreme replay scenarios (`CS-11`).
+//!
+//! Zero network, zero disk, zero child process spawning. All outbound string payloads pass
+//! through `cc_crypto::SecretRedactor` before entering `EventSink` (`CS-10`).
+
+use crate::harness::{
+    AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities,
+    QuotaSample, SteerReceiver, TurnOutcome, TurnSpec,
+};
+use cc_crypto::SecretRedactor;
+use cc_protocol::{
+    AppError, DomainEvent, ErrorCode, HarnessKind, QuotaHealth, RecoveryAction, SteerMode,
+    TurnErrorCategory,
+};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::Notify;
+
+/// Canonical 6 built-in `S-06` extreme scenarios plus deterministic fault injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MockScenarioId {
+    /// `scenario-06-happy-stream`: 5-line thinking fade -> auto-collapse + Markdown/Rust code + TPS + Steer/Interrupt.
+    HappyStream,
+    /// `scenario-06-slow-5s-escape`: simulated slow/stalled turn delivery & timeout recovery.
+    Slow5sEscape,
+    /// `scenario-06-scroll-lock-and-manual-toggle`: mid-thinking gate + 60 rapid `MessageDelta` bursts.
+    ScrollLockAndManualToggle,
+    /// `scenario-06-ime-and-draft-persistence`: clean Chinese prompt echo & dedup verification.
+    ImeAndDraftPersistence,
+    /// `scenario-06-offline-mailbox-and-skip`: offline queue & stale causality skip support.
+    OfflineMailboxAndSkip,
+    /// `scenario-06-long-stream-backfill`: 10,000-event historical pagination dataset.
+    LongStreamBackfill,
+    /// State 6 (`Error-Recoverable`): scripted `TurnFailed` with `TURN_EXECUTION_FAILED`.
+    TurnExecutionFailure,
+}
+
+impl MockScenarioId {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::HappyStream => "scenario-06-happy-stream",
+            Self::Slow5sEscape => "scenario-06-slow-5s-escape",
+            Self::ScrollLockAndManualToggle => "scenario-06-scroll-lock-and-manual-toggle",
+            Self::ImeAndDraftPersistence => "scenario-06-ime-and-draft-persistence",
+            Self::OfflineMailboxAndSkip => "scenario-06-offline-mailbox-and-skip",
+            Self::LongStreamBackfill => "scenario-06-long-stream-backfill",
+            Self::TurnExecutionFailure => "scenario-06-turn-execution-failure",
+        }
+    }
+}
+
+/// Optional deterministic synchronization gate so vertical tests can inject `SteerTurn` or
+/// `InterruptTask` at an exact point mid-thinking without relying on wall-clock sleeps.
+#[derive(Debug, Default)]
+pub struct MockTurnGate {
+    entered: std::sync::atomic::AtomicBool,
+    entered_thinking: Notify,
+    release_thinking: Notify,
+    is_released: std::sync::atomic::AtomicBool,
+}
+
+impl MockTurnGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub async fn wait_entered_thinking(&self) {
+        if self.entered.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.entered_thinking.notified();
+        if self.entered.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+
+    pub fn release(&self) {
+        self.is_released
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.release_thinking.notify_waiters();
+    }
+
+    fn signal_entered_thinking(&self) {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.entered_thinking.notify_waiters();
+    }
+
+    async fn wait_release(&self) {
+        if self.is_released.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let notified = self.release_thinking.notified();
+        if self.is_released.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+/// Deterministic fake `HarnessAdapter` implementing `S-06` §6.1 replay theater.
+#[derive(Clone)]
+pub struct ScriptedMockHarness {
+    harness: HarnessKind,
+    scenario: Arc<Mutex<MockScenarioId>>,
+    step_delay: Duration,
+    thinking_gate: Arc<Mutex<Option<Arc<MockTurnGate>>>>,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl ScriptedMockHarness {
+    pub fn new(harness: HarnessKind, scenario: MockScenarioId) -> Self {
+        Self {
+            harness,
+            scenario: Arc::new(Mutex::new(scenario)),
+            step_delay: Duration::from_millis(0),
+            thinking_gate: Arc::new(Mutex::new(None)),
+            redactor: Arc::new(SecretRedactor::new()),
+        }
+    }
+
+    pub fn with_step_delay(mut self, step_delay: Duration) -> Self {
+        self.step_delay = step_delay;
+        self
+    }
+
+    pub fn set_scenario(&self, scenario: MockScenarioId) {
+        if let Ok(mut guard) = self.scenario.lock() {
+            *guard = scenario;
+        }
+    }
+
+    pub fn set_thinking_gate(&self, gate: Option<Arc<MockTurnGate>>) {
+        if let Ok(mut guard) = self.thinking_gate.lock() {
+            *guard = gate;
+        }
+    }
+
+    pub fn current_scenario(&self) -> MockScenarioId {
+        self.scenario
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(MockScenarioId::HappyStream)
+    }
+
+    fn steer_mode_for(harness: HarnessKind) -> SteerMode {
+        match harness {
+            HarnessKind::Codex | HarnessKind::Claude => SteerMode::NativeLive,
+            HarnessKind::Agy | HarnessKind::Droid => SteerMode::SoftPreempt,
+        }
+    }
+
+    fn redact(&self, input: &str) -> String {
+        self.redactor.redact_cow(input).into_owned()
+    }
+
+    async fn emit_redacted(&self, sink: &EventSink, mut event: DomainEvent) -> bool {
+        match &mut event {
+            DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
+                *device_alias = self.redact(device_alias);
+            }
+            DomainEvent::TurnStarted { prompt, .. } => {
+                *prompt = self.redact(prompt);
+            }
+            DomainEvent::ThinkingDelta { text }
+            | DomainEvent::MessageDelta { text }
+            | DomainEvent::TurnSteered { text, .. } => {
+                *text = self.redact(text);
+            }
+            DomainEvent::MessageCompleted { full_text, .. } => {
+                *full_text = self.redact(full_text);
+            }
+            DomainEvent::TurnFailed { error, .. } => {
+                error.summary = self.redact(&error.summary);
+                if let Some(host) = &mut error.host_id {
+                    *host = self.redact(host);
+                }
+            }
+            DomainEvent::ToolCallStarted { title, summary, .. } => {
+                *title = self.redact(title);
+                *summary = self.redact(summary);
+            }
+            DomainEvent::ToolCallOutputDelta { chunk, .. } => {
+                *chunk = self.redact(chunk);
+            }
+            DomainEvent::ApprovalRequested {
+                tool_name,
+                input_json,
+                session_trust_prefix,
+                ..
+            } => {
+                *tool_name = self.redact(tool_name);
+                *input_json = self.redact(input_json);
+                if let Some(prefix) = session_trust_prefix {
+                    *prefix = self.redact(prefix);
+                }
+            }
+            DomainEvent::PlanSubmitted { steps_json, .. } => {
+                *steps_json = self.redact(steps_json);
+            }
+            DomainEvent::PlanDecided { feedback, .. } => {
+                if let Some(fb) = feedback {
+                    *fb = self.redact(fb);
+                }
+            }
+            DomainEvent::HandoffPrepared { artifact_path, .. } => {
+                *artifact_path = self.redact(artifact_path);
+            }
+            DomainEvent::SupervisorNoted { note, .. } => {
+                *note = self.redact(note);
+            }
+            DomainEvent::OfflineCommandSkipped { restored_draft, .. } => {
+                if let Some(draft) = restored_draft {
+                    *draft = self.redact(draft);
+                }
+            }
+            DomainEvent::ProjectCloneProgress {
+                repo_url,
+                phase,
+                error,
+                ..
+            } => {
+                *repo_url = self.redact(repo_url);
+                *phase = self.redact(phase);
+                if let Some(err) = error {
+                    err.summary = self.redact(&err.summary);
+                }
+            }
+            DomainEvent::HostDoctorUpdated { tools_json, .. } => {
+                *tools_json = self.redact(tools_json);
+            }
+            DomainEvent::TaskDisposed {
+                pr_url,
+                compare_url,
+                conflict_files,
+                ..
+            } => {
+                if let Some(url) = pr_url {
+                    *url = self.redact(url);
+                }
+                if let Some(url) = compare_url {
+                    *url = self.redact(url);
+                }
+                for file in conflict_files {
+                    *file = self.redact(file);
+                }
+            }
+            DomainEvent::TurnCompleted { .. }
+            | DomainEvent::TurnRolledBack { .. }
+            | DomainEvent::ThinkingCompleted { .. }
+            | DomainEvent::ToolCallCompleted { .. }
+            | DomainEvent::FileEdited { .. }
+            | DomainEvent::ApprovalResolved { .. }
+            | DomainEvent::QuotaUpdated { .. }
+            | DomainEvent::ExecutorSwitched { .. }
+            | DomainEvent::GoalIterated { .. }
+            | DomainEvent::AssetProduced { .. }
+            | DomainEvent::ExternalSessionSynced { .. } => {}
+        }
+        sink.send(event).await.is_ok()
+    }
+
+    async fn drain_steer_signals(
+        &self,
+        spec: &TurnSpec,
+        sink: &EventSink,
+        steer_rx: &mut SteerReceiver,
+        steered_notes: &mut Vec<String>,
+    ) {
+        let mode = Self::steer_mode_for(spec.triple.harness);
+        while let Ok(sig) = steer_rx.try_recv() {
+            let clean = self.redact(&sig.text);
+            steered_notes.push(clean.clone());
+            let _ = self
+                .emit_redacted(
+                    sink,
+                    DomainEvent::TurnSteered {
+                        turn_seq: spec.turn_seq,
+                        mode,
+                        text: clean,
+                    },
+                )
+                .await;
+        }
+    }
+
+    async fn sleep_or_control(
+        &self,
+        delay: Duration,
+        spec: &TurnSpec,
+        sink: &EventSink,
+        steer_rx: &mut SteerReceiver,
+        cancel: &AdapterCancelToken,
+        steered_notes: &mut Vec<String>,
+    ) -> bool {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        self.drain_steer_signals(spec, sink, steer_rx, steered_notes)
+            .await;
+        if delay.is_zero() {
+            tokio::task::yield_now().await;
+            self.drain_steer_signals(spec, sink, steer_rx, steered_notes)
+                .await;
+            return cancel.is_cancelled();
+        }
+        let sleep = tokio::time::sleep(delay);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return true,
+                maybe_steer = steer_rx.recv() => {
+                    if let Some(sig) = maybe_steer {
+                        let clean = self.redact(&sig.text);
+                        steered_notes.push(clean.clone());
+                        let _ = self.emit_redacted(sink, DomainEvent::TurnSteered {
+                            turn_seq: spec.turn_seq,
+                            mode: Self::steer_mode_for(spec.triple.harness),
+                            text: clean,
+                        }).await;
+                    }
+                }
+                _ = &mut sleep => return cancel.is_cancelled(),
+            }
+        }
+    }
+
+    /// Deterministically builds `total_events` monotonic domain events (paired `TurnStarted` +
+    /// `MessageCompleted` records) for `scenario-06-long-stream-backfill` (`10,000` history gate).
+    pub fn build_backfill_events(
+        total_events: usize,
+        triple: &cc_protocol::ExecutorTriple,
+    ) -> Vec<DomainEvent> {
+        let mut out = Vec::with_capacity(total_events);
+        let pair_count = total_events / 2;
+        for idx in 0..pair_count {
+            let turn_seq = (idx as u32) + 1;
+            out.push(DomainEvent::TurnStarted {
+                turn_seq,
+                role: cc_protocol::RoleSlot::Implementer,
+                triple: triple.clone(),
+                prompt: format!("历史回放指令 #{turn_seq}：核对单调 event_seq 与虚拟列表窗口"),
+            });
+            out.push(DomainEvent::MessageCompleted {
+                full_text: format!(
+                    "已完成第 #{turn_seq} 轮校验：单写 WAL 与向上翻页 `fetchEventsBefore` 均无跳屏。"
+                ),
+                tps: 71.5,
+            });
+        }
+        if total_events % 2 == 1 {
+            let turn_seq = (pair_count as u32) + 1;
+            out.push(DomainEvent::TurnCompleted {
+                turn_seq,
+                token_in: 120,
+                token_out: 64,
+                context_usage_pct: 18.0,
+                duration_ms: 420,
+            });
+        }
+        out
+    }
+}
+
+impl HarnessAdapter for ScriptedMockHarness {
+    fn kind(&self) -> HarnessKind {
+        self.harness
+    }
+
+    async fn probe_capabilities(&self) -> Result<HarnessCapabilities, AdapterError> {
+        Ok(HarnessCapabilities {
+            harness: self.harness,
+            cli_version: "mock-harness 2.0.0".to_owned(),
+            models: vec!["gpt-5.4".to_owned(), "opus-5.5".to_owned()],
+            steer_mode: Self::steer_mode_for(self.harness),
+            supports_updated_input: true,
+        })
+    }
+
+    async fn run_turn(
+        &self,
+        spec: TurnSpec,
+        sink: EventSink,
+        mut steer_rx: SteerReceiver,
+        cancel: AdapterCancelToken,
+    ) -> Result<TurnOutcome, AdapterError> {
+        let scenario = self.current_scenario();
+        let mut steered_notes: Vec<String> = Vec::new();
+
+        if scenario == MockScenarioId::TurnExecutionFailure
+            || spec.prompt.contains("[MOCK_FAIL]")
+        {
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ThinkingDelta {
+                        text: "检查宿主连接状态与加密帧序列…\n检测到模拟网络波动，尝试恢复流式通道…\n"
+                            .to_owned(),
+                    },
+                )
+                .await;
+            let safe_host = self.redact(&spec.host_id);
+            return Ok(TurnOutcome::Failed {
+                category: TurnErrorCategory::TransientNetwork,
+                error: AppError {
+                    code: ErrorCode::TurnExecutionFailed,
+                    host_id: Some(safe_host.clone()),
+                    harness: Some(spec.triple.harness),
+                    summary: self.redact(&format!("模拟网络波动（{safe_host} · Mock）")),
+                    recovery: RecoveryAction {
+                        kind: "retry_turn".to_owned(),
+                        label: "重试本轮".to_owned(),
+                    },
+                },
+                retryable: true,
+            });
+        }
+
+        let thinking_lines: &[&str] = &[
+            "1. 校验 L0 36B 线缆帧与 ChaCha20-Poly1305 会话密钥…\n",
+            "2. 确认 cc-db 单写 Actor 已分配单调 event_seq 游标…\n",
+            "3. 检查无气泡工程流正文最大行宽 860px 与移动端 100% 满宽适配…\n",
+            "4. 准备 5 行渐隐思考预览与 tabular-nums 实时秒表…\n",
+            "5. 验证 < 32px 粘性追底锁与上滚浮现未读动作胶囊…\n",
+            "6. 验证 userToggled = true 手动展开后永久不被流式合上…\n",
+            "7. 验证中文 IME 双重组字守卫与 hostId + taskId 草稿持久化…\n",
+            "8. 构造 Rust 代码块与实时 TPS 输出段落…\n",
+        ];
+
+        for (idx, line) in thinking_lines.iter().enumerate() {
+            if self
+                .sleep_or_control(
+                    self.step_delay,
+                    &spec,
+                    &sink,
+                    &mut steer_rx,
+                    &cancel,
+                    &mut steered_notes,
+                )
+                .await
+            {
+                return Ok(TurnOutcome::Interrupted { duration_ms: 480 });
+            }
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ThinkingDelta {
+                        text: (*line).to_owned(),
+                    },
+                )
+                .await;
+
+            // Optional deterministic test barrier after emitting first 6 thinking lines (> 5 lines)
+            if idx == 5
+                && let Some(gate) = self.thinking_gate.lock().ok().and_then(|g| g.clone())
+            {
+                gate.signal_entered_thinking();
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            return Ok(TurnOutcome::Interrupted { duration_ms: 620 });
+                        }
+                        maybe_steer = steer_rx.recv() => {
+                            if let Some(sig) = maybe_steer {
+                                let clean = self.redact(&sig.text);
+                                steered_notes.push(clean.clone());
+                                let _ = self.emit_redacted(&sink, DomainEvent::TurnSteered {
+                                    turn_seq: spec.turn_seq,
+                                    mode: Self::steer_mode_for(spec.triple.harness),
+                                    text: clean,
+                                }).await;
+                            }
+                        }
+                        _ = gate.wait_release() => {
+                            self.drain_steer_signals(&spec, &sink, &mut steer_rx, &mut steered_notes).await;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if cancel.is_cancelled() {
+            return Ok(TurnOutcome::Interrupted { duration_ms: 820 });
+        }
+
+        let summary_lines = if scenario == MockScenarioId::ScrollLockAndManualToggle {
+            22
+        } else {
+            18
+        };
+        let thinking_duration_ms = if scenario == MockScenarioId::ScrollLockAndManualToggle {
+            4_100
+        } else {
+            3_200
+        };
+        let _ = self
+            .emit_redacted(
+                &sink,
+                DomainEvent::ThinkingCompleted {
+                    summary_lines,
+                    duration_ms: thinking_duration_ms,
+                },
+            )
+            .await;
+
+        let mut full_text = String::new();
+        if scenario == MockScenarioId::ScrollLockAndManualToggle {
+            for idx in 1..=60 {
+                if self
+                    .sleep_or_control(
+                        self.step_delay,
+                        &spec,
+                        &sink,
+                        &mut steer_rx,
+                        &cancel,
+                        &mut steered_notes,
+                    )
+                    .await
+                {
+                    return Ok(TurnOutcome::Interrupted { duration_ms: 950 });
+                }
+                let chunk = format!(
+                    "流式增量段落 #{idx:02}：校验 `< 32 px` 粘性追底锁在高速输出期间不会拽回阅读位置。\n"
+                );
+                full_text.push_str(&chunk);
+                let _ = self
+                    .emit_redacted(&sink, DomainEvent::MessageDelta { text: chunk })
+                    .await;
+            }
+        } else {
+            let steer_suffix = if steered_notes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n已按实时引导补充说明：{}\n",
+                    steered_notes.join("；")
+                )
+            };
+
+            let chunks = vec![
+                format!(
+                    "已完成指令「{}」的端到端加密流式验证。{}\n",
+                    self.redact(&spec.prompt),
+                    steer_suffix
+                ),
+                "```rust\n".to_owned(),
+                "pub fn verify_sticky_bottom_anchor(scroll_height: f64, scroll_top: f64, client_height: f64) -> bool {\n".to_owned(),
+                "    (scroll_height - scroll_top - client_height) < 32.0\n".to_owned(),
+                "}\n".to_owned(),
+                "```\n".to_owned(),
+                "\n全链路经 36B AEAD 帧直达 `cc-daemon` 并由单写 SQLite WAL 持久化单调 `event_seq`。"
+                    .to_owned(),
+            ];
+
+            for chunk in chunks {
+                if self
+                    .sleep_or_control(
+                        self.step_delay,
+                        &spec,
+                        &sink,
+                        &mut steer_rx,
+                        &cancel,
+                        &mut steered_notes,
+                    )
+                    .await
+                {
+                    return Ok(TurnOutcome::Interrupted { duration_ms: 910 });
+                }
+                full_text.push_str(&chunk);
+                let _ = self
+                    .emit_redacted(&sink, DomainEvent::MessageDelta { text: chunk })
+                    .await;
+            }
+        }
+
+        let _ = self
+            .emit_redacted(
+                &sink,
+                DomainEvent::MessageCompleted {
+                    full_text,
+                    tps: 74.6,
+                },
+            )
+            .await;
+
+        Ok(TurnOutcome::Completed {
+            token_in: 384,
+            token_out: 216,
+            context_usage_pct: 14.2,
+            duration_ms: thinking_duration_ms + 1_150,
+        })
+    }
+
+    async fn extract_authoritative_handoff(
+        &self,
+        _session_anchor: &str,
+        _worktree: &Path,
+    ) -> Result<Option<String>, AdapterError> {
+        Ok(None)
+    }
+
+    async fn probe_quota(&self) -> Result<Vec<QuotaSample>, AdapterError> {
+        Ok(vec![QuotaSample {
+            harness: self.harness,
+            channel_id: "mock-default".to_owned(),
+            usage_pct: 12.0,
+            health: QuotaHealth::Healthy,
+            resets_at_ms: None,
+        }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_protocol::{EffortLevel, ExecutorTriple, PermissionLevel, RoleSlot};
+    use std::path::PathBuf;
+    use tokio::sync::mpsc;
+
+    fn sample_spec(prompt: &str) -> TurnSpec {
+        TurnSpec {
+            host_id: "MacBook-Pro-M4".to_owned(),
+            task_id: "task-default".to_owned(),
+            session_id: "sess-1".to_owned(),
+            turn_seq: 1,
+            role: RoleSlot::Implementer,
+            triple: ExecutorTriple {
+                harness: HarnessKind::Codex,
+                model_id: "gpt-5.4".to_owned(),
+                effort: EffortLevel::High,
+            },
+            permission_level: PermissionLevel::Supervised,
+            worktree_path: PathBuf::from("/tmp/mock"),
+            prompt: prompt.to_owned(),
+            mentions: vec![],
+            asset_hashes: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn happy_stream_redacts_secrets_and_emits_thinking_and_code() {
+        let harness = ScriptedMockHarness::new(HarnessKind::Codex, MockScenarioId::HappyStream);
+        let (tx, mut rx) = mpsc::channel(64);
+        let (_steer_tx, steer_rx) = mpsc::channel(4);
+        let cancel = AdapterCancelToken::new();
+
+        let outcome = harness
+            .run_turn(
+                sample_spec("测试密钥 sk-1234567890abcdef1234567890abcdef 脱敏"),
+                tx,
+                steer_rx,
+                cancel,
+            )
+            .await
+            .expect("run_turn");
+
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, DomainEvent::ThinkingCompleted { summary_lines: 18, duration_ms: 3200 })));
+        let completed = events
+            .iter()
+            .find_map(|e| match e {
+                DomainEvent::MessageCompleted { full_text, tps } => Some((full_text, *tps)),
+                _ => None,
+            })
+            .expect("MessageCompleted");
+        assert!(!completed.0.contains("sk-1234567890abcdef1234567890abcdef"));
+        assert!(completed.0.contains("[REDACTED]"));
+        assert!((completed.1 - 74.6).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn scroll_lock_scenario_emits_60_deltas() {
+        let harness = ScriptedMockHarness::new(
+            HarnessKind::Codex,
+            MockScenarioId::ScrollLockAndManualToggle,
+        );
+        let (tx, mut rx) = mpsc::channel(128);
+        let (_steer_tx, steer_rx) = mpsc::channel(4);
+        let cancel = AdapterCancelToken::new();
+
+        let outcome = harness
+            .run_turn(sample_spec("测试60条高频增量"), tx, steer_rx, cancel)
+            .await
+            .expect("run_turn");
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+        let mut delta_count = 0usize;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, DomainEvent::MessageDelta { .. }) {
+                delta_count += 1;
+            }
+        }
+        assert_eq!(delta_count, 60);
+    }
+}
