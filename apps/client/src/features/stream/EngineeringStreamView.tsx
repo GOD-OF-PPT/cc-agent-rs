@@ -252,6 +252,7 @@ export interface EngineeringStreamViewProps {
   onReconnectHost?: () => Promise<void>;
   onOpenOfflineQueue?: () => void;
   onOpenHostDoctor?: () => void;
+  onOpenDiffFile?: (relPath: string) => void;
 }
 
 /**
@@ -274,6 +275,7 @@ export function EngineeringStreamView({
   onReconnectHost,
   onOpenOfflineQueue,
   onOpenHostDoctor,
+  onOpenDiffFile,
 }: EngineeringStreamViewProps) {
   const bridge = useClientBridge();
   const taskId = explicitTaskId ?? task?.taskId ?? DEFAULT_TASK_ID;
@@ -2029,7 +2031,11 @@ export function EngineeringStreamView({
       if (block.kind === 'file_edit_row') {
         return (
           <div className="cc-stream-row-pad">
-            <FileEditRow block={block} onToggle={handleToggleToolBlock} />
+            <FileEditRow
+              block={block}
+              onToggle={handleToggleToolBlock}
+              onOpenDiff={onOpenDiffFile}
+            />
           </div>
         );
       }

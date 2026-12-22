@@ -78,6 +78,7 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 agent-client-protocol-schema = "1.26.0"
 portable-pty = "0.9.0"
 ignore = "0.4.35"
+notify = "8.2.0"
 imara-diff = { version = "0.2.0", features = ["unified_diff"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
 aho-corasick = "1.1.5"

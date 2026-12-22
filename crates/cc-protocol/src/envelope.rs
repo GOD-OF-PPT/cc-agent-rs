@@ -1,9 +1,9 @@
 use crate::domain::{
-    ApprovalResolution, AssetState, ClientForm, ContextMention, DiffSide, DisposalPolicy,
-    EffectiveSettings, ExecutorTriple, GoalControlAction, HarnessKind, OfflineSkipReason,
-    PermissionLevel, ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy,
-    SessionTrustRule, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory,
-    TurnErrorCategory, WorkMode,
+    ApprovalResolution, AssetState, ChangedFileSummary, ClientForm, ContextMention,
+    DiffCommentItem, DiffSide, DisposalPolicy, EffectiveSettings, ExecutorTriple,
+    GoalControlAction, HarnessKind, OfflineSkipReason, PermissionLevel, ProjectSummary,
+    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SessionTrustRule, SteerMode,
+    SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode,
 };
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -162,6 +162,15 @@ pub enum ClientCommand {
         side: DiffSide,
         body: String,
     },
+    UpdateDiffComment {
+        task_id: String,
+        comment_id: String,
+        body: String,
+    },
+    DeleteDiffComment {
+        task_id: String,
+        comment_id: String,
+    },
     SubmitDiffCommentsBatch {
         task_id: String,
         comment_ids: Vec<String>,
@@ -310,6 +319,12 @@ pub enum DomainEvent {
         additions: u32,
         deletions: u32,
     },
+    WorkspaceDiffUpdated {
+        changed_files: Vec<ChangedFileSummary>,
+    },
+    DiffCommentsUpdated {
+        comments: Vec<DiffCommentItem>,
+    },
     ApprovalRequested {
         approval_id: String,
         risk: RiskLevel,
@@ -457,6 +472,8 @@ impl DomainEvent {
             Self::ToolCallOutputDelta { .. } => "tool_call_output_delta",
             Self::ToolCallCompleted { .. } => "tool_call_completed",
             Self::FileEdited { .. } => "file_edited",
+            Self::WorkspaceDiffUpdated { .. } => "workspace_diff_updated",
+            Self::DiffCommentsUpdated { .. } => "diff_comments_updated",
             Self::ApprovalRequested { .. } => "approval_requested",
             Self::ApprovalResolved { .. } => "approval_resolved",
             Self::ApprovalHibernated { .. } => "approval_hibernated",
@@ -489,6 +506,20 @@ impl DomainEvent {
             Self::MessageCompleted { full_text, .. } => Some(full_text.clone()),
             Self::ToolCallStarted { title, summary, .. } => Some(format!("{title} {summary}")),
             Self::FileEdited { rel_path, .. } => Some(rel_path.clone()),
+            Self::WorkspaceDiffUpdated { changed_files } if !changed_files.is_empty() => Some(
+                changed_files
+                    .iter()
+                    .map(|f| f.rel_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            Self::DiffCommentsUpdated { comments } if !comments.is_empty() => Some(
+                comments
+                    .iter()
+                    .map(|c| format!("{} {}", c.rel_path, c.body))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
             Self::TurnSteered { text, .. } => Some(text.clone()),
             Self::SupervisorNoted { note, .. } => Some(note.clone()),
             Self::TurnFailed { error, .. } => Some(error.summary.clone()),

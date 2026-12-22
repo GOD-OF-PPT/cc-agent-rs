@@ -2,9 +2,11 @@ import { validatePairingCodeOrUri } from '../features/pairing/pairingValidation'
 import type {
   AppError,
   AuthorizedClientSummary,
+  ChangedFileSummary,
   ClientCommand,
   ClientForm,
   ConnectionHostEvent,
+  DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
   EventEnvelope,
@@ -85,6 +87,16 @@ interface DecodedRevokeAck {
   alreadyConsumed: boolean;
   remainingBytes: number;
   error: AppError | null;
+}
+
+function isStructuredAppError(err: unknown): err is AppError {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    'code' in err &&
+    'summary' in err &&
+    'recovery' in err
+  );
 }
 
 function makeAppError(
@@ -1082,7 +1094,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'create_task' ||
         command.type === 'cancel_task' ||
         command.type === 'resolve_approval' ||
-        command.type === 'revoke_session_trust'
+        command.type === 'revoke_session_trust' ||
+        command.type === 'add_diff_comment' ||
+        command.type === 'update_diff_comment' ||
+        command.type === 'delete_diff_comment' ||
+        command.type === 'submit_diff_comments_batch'
       ) {
         const rec = findStoredHost(hostId);
         if (rec) {
@@ -1141,9 +1157,17 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                     ? '本会话信任'
                                     : '允许本次'
                               }（${command.approval_id}）`
-                            : command.rule_id
-                              ? '撤销单条本会话临时信任规则'
-                              : '撤销全部本会话临时信任规则';
+                            : command.type === 'revoke_session_trust'
+                              ? command.rule_id
+                                ? '撤销单条本会话临时信任规则'
+                                : '撤销全部本会话临时信任规则'
+                              : command.type === 'add_diff_comment'
+                                ? `保存 Diff 行内批注（${command.rel_path}:${command.line_no}）`
+                                : command.type === 'update_diff_comment'
+                                  ? '修改 Diff 草稿批注'
+                                  : command.type === 'delete_diff_comment'
+                                    ? '删除 Diff 草稿批注'
+                                    : `打包发送 ${command.comment_ids.length} 条审阅意见返工`;
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,
@@ -1154,7 +1178,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               taskId:
                 command.type === 'send_turn' ||
                 command.type === 'cancel_task' ||
-                command.type === 'revoke_session_trust'
+                command.type === 'revoke_session_trust' ||
+                command.type === 'add_diff_comment' ||
+                command.type === 'update_diff_comment' ||
+                command.type === 'delete_diff_comment' ||
+                command.type === 'submit_diff_comments_batch'
                   ? command.task_id
                   : null,
             };
@@ -1393,13 +1421,83 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         hostAlias,
       );
     },
+    async listChangedFiles(hostId: string, taskId: string): Promise<ChangedFileSummary[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<ChangedFileSummary[]>('cc_list_changed_files', {
+            hostId,
+            taskId,
+          });
+        } catch (err) {
+          if (isStructuredAppError(err)) throw err;
+          const alias = findStoredHost(hostId)?.summary.alias ?? hostId;
+          throw makeAppError(
+            'INTERNAL_ERROR',
+            '加载工作区变更文件清单失败，请重试',
+            'retry_operation',
+            '重试加载差异',
+            alias,
+          );
+        }
+      }
+      return [];
+    },
+    async listDiffComments(hostId: string, taskId: string): Promise<DiffCommentItem[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<DiffCommentItem[]>('cc_list_diff_comments', {
+            hostId,
+            taskId,
+          });
+        } catch (err) {
+          if (isStructuredAppError(err)) throw err;
+          return [];
+        }
+      }
+      return [];
+    },
     async getDiffViewport(
-      _hostId: string,
-      _taskId: string,
+      hostId: string,
+      taskId: string,
       relPath: string,
       startLine: number,
+      count: number,
     ): Promise<DiffViewport> {
-      return { relPath, startLine, totalLines: 0, lines: [] };
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<DiffViewport>('cc_get_diff_viewport', {
+            hostId,
+            taskId,
+            relPath,
+            startLine,
+            count,
+          });
+        } catch (err) {
+          if (isStructuredAppError(err)) throw err;
+          const alias = findStoredHost(hostId)?.summary.alias ?? hostId;
+          throw makeAppError(
+            'INTERNAL_ERROR',
+            `计算 ${relPath} 的差异视口失败，请重试`,
+            'retry_operation',
+            '重试加载差异',
+            alias,
+          );
+        }
+      }
+      return {
+        relPath,
+        startLine,
+        totalLines: 0,
+        lines: [],
+        oldLineNumbers: [],
+        newLineNumbers: [],
+        isBinary: false,
+        collapsedByDefault: false,
+        highlightedTokensJson: null,
+      };
     },
     async resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string> {
       const tauriInvoke = getTauriInvoke();
@@ -1415,7 +1513,30 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
       return { hits: [], offlinePartial: true };
     },
-    async openInExternalIde(): Promise<void> {},
+    async openInExternalIde(
+      hostId: string,
+      worktreePath: string,
+      relPath?: string,
+      lineNo?: number,
+    ): Promise<void> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        await tauriInvoke<void>('cc_open_in_external_ide', {
+          hostId,
+          worktreePath,
+          relPath: relPath ?? null,
+          lineNo: lineNo ?? null,
+        });
+        return;
+      }
+      throw makeAppError(
+        'EXTERNAL_IDE_NOT_FOUND',
+        '未在本机找到已配置的外部编辑器，请检查安装状态或更换偏好',
+        'open_ide_settings',
+        '前往设置更换 IDE',
+        hostId,
+      );
+    },
     async previewWorktreeGc(): Promise<WorktreeGcCandidate[]> {
       return [];
     },

@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`（闭环 **`SR-08` 万行 Diff 首屏 `< 20 ms`**）
 - **前置依赖切片**：`S-07`, `S-09`, `S-11`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`Implemented & Signed Off`（`M1 8/11`，`/goal` 自动签收，双轴 R3 独立审查 `VERDICT: PASS`）
 - **预计代码增量**：`~850 LoC`（`crates/cc-engine/src/workspace_inspector.rs`、`crates/cc-client-core/` `syntect` 预热与高亮、`apps/client/src/features/diff/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-engine/src/workspace_inspector.rs`、`crates/cc-client-core/src/syntax.rs`、`apps/client/src/features/diff/`、`apps/client/src/features/stream/`、`apps/client/e2e/s14-diff-inline-review-ide.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -94,22 +94,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-14-10k-line-diff-and-collapse`：注入含 10,000 行大文件、`Cargo.lock`（默认折叠）与二进制 `.png` 的变更集，验证 Stage 1 首屏渲染 `< 20 ms`、DOM 节点数受 `<VirtualList />` 约束（`< 80` 行）且 60fps 无卡顿；
-- [ ] `scenario-14-inline-comments-batch-rework`：在 2 个不同文件添加 3 条行内评论，切任务再切回验证草稿评论 100% 持久保留，点击 `[打包发给执行器返工]` 触发新一轮 Turn 并清空待提交条；
-- [ ] `scenario-14-external-ide-and-responsive`：验证桌面显示 `在 Zed 中打开`（含 `EXTERNAL_IDE_NOT_FOUND` 错误恢复），`< 1100px` 视口右栏自动滑出抽屉，iOS 分段切换器渲染正常且 0 个外跳 IDE 按钮。
+- [x] `scenario-14-10k-line-diff-and-collapse`：注入含 10,000 行大文件、`Cargo.lock`（默认折叠）与二进制 `.png` 的变更集，验证 Stage 1 首屏渲染 `< 20 ms`、DOM 节点数受 `<VirtualList />` 约束（`< 80` 行）且 60fps 无卡顿；
+- [x] `scenario-14-inline-comments-batch-rework`：在 2 个不同文件添加 3 条行内评论，切任务再切回验证草稿评论 100% 持久保留，点击 `[打包发给执行器返工]` 触发新一轮 Turn 并清空待提交条；
+- [x] `scenario-14-external-ide-and-responsive`：验证桌面显示 `在 Zed 中打开`（含 `EXTERNAL_IDE_NOT_FOUND` 错误恢复），`< 1100px` 视口右栏自动滑出抽屉，iOS 分段切换器渲染正常且 0 个外跳 IDE 按钮。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-engine -p cc-client-core` 100% 通过（验证 `WorkspaceInspector` `notify` 脏缓存命中、`imara-diff 0.2.0` 10,000 行基准 `< 20 ms` 闭环 **`SR-08`**、后台预热 `syntect` `SyntaxSet`、行内评论批量构造与状态迁移）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、移动端分段切换器与行点击热区 `>= 44×44px`
-  - [ ] 10,000 行 Diff 首屏打开至首帧渲染 `< 20 ms`（性能标记断言）；DOM 中 0 个未实现的 `终端 PTY` / `团队与监督` / `设计稿` 假 Tab
+- [x] Rust 垂直 TDD：`cargo test --workspace` + `--release` `s14_sr08_10k_line_imara_diff_and_warmed_syntect_stage1_viewport_fast` 100% 通过（验证 `WorkspaceInspector` `notify` 脏缓存命中、`imara-diff 0.2.0` 10,000 行基准 `< 20 ms` 闭环 **`SR-08`**、后台预热 `syntect` `SyntaxSet`、嵌套 `.gitignore` / 链接 Worktree 过滤、行内评论原子单写批量构造与防并发重复发单）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移 + `ZERO_BANNED_CRATES_PASS` + `WASM_GZIP_BYTES=366936 < 409600` + `ZERO_PROD_LEAK_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、移动端分段切换器与行点击热区 `>= 44×44px`
+  - [x] 10,000 行 Diff 首屏打开至首帧渲染 `< 20 ms`（性能标记断言）；DOM 中 0 个未实现的 `终端 PTY` / `团队与监督` / `设计稿` 假 Tab
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`9d973da`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round-3：[S-14 Spec Reviewer R3](conversation://53ff169f-d87a-412a-9b1d-6e4ec70f0b86)，0 缺口）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round-3：[S-14 Standards Reviewer R3](conversation://138695d5-38d8-4f67-bfc5-7d50e0f5ea1e)，0 违规）
+- **视觉截图抽检结论（4 象限）**：8/8 `@2x` PNG 逐张目视抽检通过（Desktop 贴边 `--bg-surface` 右栏、左对齐 hunk 标题、语义语法着色、`编辑`/`删除` 草稿批注卡与吸顶返工条；iOS `会话流 | Diff 审阅` 分段切换且严格 `0` 外跳 IDE 按钮、零溢出）

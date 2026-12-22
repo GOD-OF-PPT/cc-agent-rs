@@ -45,6 +45,7 @@ pub enum ErrorCode {
     InvalidProjectConfig,
     InvalidApprovalInputJson,
     ApprovalAlreadyResolved,
+    ExternalIdeNotFound,
     InternalError,
 }
 
@@ -268,6 +269,11 @@ impl AppError {
                 "该操作已由其他设备完成裁决，已同步最新状态",
                 "sync_latest_events",
                 "同步最新状态",
+            ),
+            ErrorCode::ExternalIdeNotFound => (
+                "未在本机找到已配置的外部编辑器，请检查安装状态或更换偏好",
+                "open_ide_settings",
+                "前往设置更换 IDE",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

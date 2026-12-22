@@ -3,11 +3,13 @@
 
 pub mod connection;
 pub mod pairing;
+pub mod syntax;
 
 pub use connection::{
     DesktopConnectionController, OfflineRevokeUiOutcome, list_pending_upgrade_capabilities,
 };
 pub use pairing::{ClientPairingError, DesktopPairingController};
+pub use syntax::WarmedSyntaxHighlighter;
 
 use cc_crypto::sas_domain_tag;
 use cc_db::SCHEMA_VERSION;

@@ -572,7 +572,61 @@ pub struct TaskDetail {
     pub updated_at_ms: i64,
 }
 
-/// Stage-1 viewport slice of a unified diff (`ClientBridge::getDiffViewport`).
+/// Semantic syntax highlight token category mapped 1:1 to Design System `--syn-*` tokens (`S-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum SyntaxTokenKind {
+    Plain,
+    Keyword,
+    Function,
+    Type,
+    String,
+    Comment,
+    Number,
+}
+
+/// Typed semantic syntax span serialized inside `DiffViewport.highlighted_tokens_json` (`S-14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffSyntaxSpan {
+    pub text: String,
+    pub token: SyntaxTokenKind,
+}
+
+/// Changed file entry reported by `WorkspaceInspector` (`S-14` §五 / `SR-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedFileSummary {
+    pub rel_path: String,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub collapsed_by_default: bool,
+    pub blake3_hex: String,
+}
+
+/// Inline code review comment anchored to a diff line (`S-14` §五, persisted in `diff_comments`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffCommentItem {
+    pub comment_id: String,
+    pub task_id: String,
+    pub rel_path: String,
+    pub line_no: u32,
+    pub side: DiffSide,
+    pub body: String,
+    pub status: String,
+    pub created_at_ms: i64,
+}
+
+/// Stage-1 viewport slice of a unified diff (`ClientBridge::getDiffViewport`, `S-14` §五 / `SR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -581,6 +635,16 @@ pub struct DiffViewport {
     pub start_line: u32,
     pub total_lines: u32,
     pub lines: Vec<String>,
+    #[serde(default)]
+    pub old_line_numbers: Vec<Option<u32>>,
+    #[serde(default)]
+    pub new_line_numbers: Vec<Option<u32>>,
+    #[serde(default)]
+    pub is_binary: bool,
+    #[serde(default)]
+    pub collapsed_by_default: bool,
+    #[serde(default)]
+    pub highlighted_tokens_json: Option<String>,
 }
 
 /// Scoped `/` slash command descriptor (`FD-2` §2.4).

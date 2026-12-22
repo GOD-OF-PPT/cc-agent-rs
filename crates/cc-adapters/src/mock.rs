@@ -55,6 +55,12 @@ pub enum MockScenarioId {
     DualDeviceRaceAndStickyBanner,
     /// `S-13` #3: 30-min warm hibernation (`hibernated = 1`) wakeup + offline approval mailbox.
     HibernatedAndOfflineApproval,
+    /// `S-14` #1: 10,000-line diff Stage-1 `< 20 ms` + collapsed `Cargo.lock` & `.png` binary.
+    Diff10kAndCollapse,
+    /// `S-14` #2: multi-file inline comments persisted across task switches + batch rework turn.
+    InlineCommentsBatchRework,
+    /// `S-14` #3: Desktop `在 Zed 中打开` (`EXTERNAL_IDE_NOT_FOUND` recovery), `< 1100px` drawer & iOS switcher.
+    ExternalIdeAndResponsive,
 }
 
 impl MockScenarioId {
@@ -76,6 +82,9 @@ impl MockScenarioId {
             Self::ApprovalRewriteAndTrust => "scenario-13-approval-rewrite-and-trust",
             Self::DualDeviceRaceAndStickyBanner => "scenario-13-dual-device-race-and-sticky-banner",
             Self::HibernatedAndOfflineApproval => "scenario-13-hibernated-and-offline-approval",
+            Self::Diff10kAndCollapse => "scenario-14-10k-line-diff-and-collapse",
+            Self::InlineCommentsBatchRework => "scenario-14-inline-comments-batch-rework",
+            Self::ExternalIdeAndResponsive => "scenario-14-external-ide-and-responsive",
         }
     }
 }
@@ -374,6 +383,22 @@ impl ScriptedMockHarness {
                     rule.rule_id = self.redact(&rule.rule_id);
                     rule.kind = self.redact(&rule.kind);
                     rule.pattern = self.redact(&rule.pattern);
+                }
+            }
+            DomainEvent::WorkspaceDiffUpdated { changed_files } => {
+                for file in changed_files {
+                    file.rel_path = self.redact(&file.rel_path);
+                    file.status = self.redact(&file.status);
+                    file.blake3_hex = self.redact(&file.blake3_hex);
+                }
+            }
+            DomainEvent::DiffCommentsUpdated { comments } => {
+                for comment in comments {
+                    comment.comment_id = self.redact(&comment.comment_id);
+                    comment.task_id = self.redact(&comment.task_id);
+                    comment.rel_path = self.redact(&comment.rel_path);
+                    comment.body = self.redact(&comment.body);
+                    comment.status = self.redact(&comment.status);
                 }
             }
             DomainEvent::TurnCompleted { .. }
@@ -961,6 +986,43 @@ impl HarnessAdapter for ScriptedMockHarness {
                 context_usage_pct: 10.5,
                 duration_ms: 280,
                 external_thread_id: Some("claude-mock-thread-s13".to_owned()),
+            });
+        }
+
+        if matches!(
+            scenario,
+            MockScenarioId::Diff10kAndCollapse
+                | MockScenarioId::InlineCommentsBatchRework
+                | MockScenarioId::ExternalIdeAndResponsive
+        ) {
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::FileEdited {
+                        rel_path: "crates/cc-engine/src/workspace_inspector.rs".to_owned(),
+                        additions: 128,
+                        deletions: 34,
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: format!(
+                            "已根据审阅意见完成返工更新（收到指令摘要：{}），请查看右栏最新 Diff 差异。",
+                            spec.prompt.lines().next().unwrap_or("Diff 返工")
+                        ),
+                        tps: 76.4,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 340,
+                token_out: 96,
+                context_usage_pct: 14.2,
+                duration_ms: 260,
+                external_thread_id: Some("claude-mock-thread-s14".to_owned()),
             });
         }
 

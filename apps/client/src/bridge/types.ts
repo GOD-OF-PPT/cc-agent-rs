@@ -1,8 +1,10 @@
 import type {
   AuthorizedClientSummary,
+  ChangedFileSummary,
   ClientCommand,
   ClientForm,
   ConnectionHostEvent,
+  DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
   EventEnvelope,
@@ -118,7 +120,9 @@ export interface ClientBridge {
     signal?: AbortSignal,
   ): Promise<{ blake3Hex: string; relPath: string }>;
 
-  /** Two-stage viewport-first diff query (`SR-08`). */
+  /** Two-stage viewport-first diff query, changed files & inline review comments (`SR-08` / `S-14`). */
+  listChangedFiles(hostId: string, taskId: string): Promise<ChangedFileSummary[]>;
+  listDiffComments(hostId: string, taskId: string): Promise<DiffCommentItem[]>;
   getDiffViewport(
     hostId: string,
     taskId: string,

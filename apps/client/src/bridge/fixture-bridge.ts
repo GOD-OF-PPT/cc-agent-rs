@@ -24,9 +24,11 @@ import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture
 import type {
   AppError,
   AuthorizedClientSummary,
+  ChangedFileSummary,
   ClientCommand,
   ClientForm,
   ConnectionHostEvent,
+  DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
   EventEnvelope,
@@ -2338,13 +2340,22 @@ export function createFixtureBridge(): ClientBridge {
       return { blake3Hex, relPath };
     },
 
+    async listChangedFiles(hostId: string, taskId: string): Promise<ChangedFileSummary[]> {
+      return streamEngine.listChangedFiles(hostId, taskId);
+    },
+
+    async listDiffComments(hostId: string, taskId: string): Promise<DiffCommentItem[]> {
+      return streamEngine.listDiffComments(hostId, taskId);
+    },
+
     async getDiffViewport(
-      _hostId: string,
-      _taskId: string,
+      hostId: string,
+      taskId: string,
       relPath: string,
       startLine: number,
+      count: number,
     ): Promise<DiffViewport> {
-      return { relPath, startLine, totalLines: 0, lines: [] };
+      return streamEngine.getDiffViewport(hostId, taskId, relPath, startLine, count);
     },
 
     async resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string> {
@@ -2360,7 +2371,14 @@ export function createFixtureBridge(): ClientBridge {
       return { hits: [], offlinePartial: false };
     },
 
-    async openInExternalIde(): Promise<void> {},
+    async openInExternalIde(
+      hostId: string,
+      worktreePath: string,
+      relPath?: string,
+      lineNo?: number,
+    ): Promise<void> {
+      streamEngine.openInExternalIde(hostId, worktreePath, relPath, lineNo);
+    },
 
     async previewWorktreeGc(): Promise<WorktreeGcCandidate[]> {
       return [];

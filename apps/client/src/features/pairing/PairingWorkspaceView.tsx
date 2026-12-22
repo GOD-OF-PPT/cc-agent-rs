@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AppError,
   AuthorizedClientSummary,
+  ChangedFileSummary,
+  DiffCommentItem,
   EffectiveSettings,
   HostConnectionSnapshot,
   HostDoctorReport,
@@ -61,11 +63,17 @@ import {
   TaskWorkspaceHeader,
   type CreateTaskSubmitPayload,
 } from '../tasks';
+import {
+  DiffInspectorPanel,
+  readStoredInspectorCollapsed,
+  writeStoredInspectorCollapsed,
+} from '../diff';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
 
 const MOBILE_MEDIA_QUERY = '(max-width: 767px), (pointer: coarse)';
+const NARROW_DESKTOP_QUERY = '(max-width: 1099px)';
 const SIDEBAR_COLLAPSED_KEY = 'cc-agent-left-sidebar-collapsed';
 const PENDING_OFFLINE_TASKS_KEY = 'cc-agent-pending-offline-tasks-v1';
 
@@ -93,6 +101,11 @@ function writeStoredPendingOfflineTasks(next: Record<string, PendingOfflineTaskV
 function detectMobileViewport(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
   return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+}
+
+function detectNarrowDesktopViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return !window.matchMedia(MOBILE_MEDIA_QUERY).matches && window.matchMedia(NARROW_DESKTOP_QUERY).matches;
 }
 
 function readStoredSidebarCollapsed(): boolean {
@@ -143,7 +156,26 @@ export function PairingWorkspaceView() {
   const [settingsLoadError, setSettingsLoadError] = useState<AppError | null>(null);
   const [projectsError, setProjectsError] = useState<AppError | null>(null);
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
+  const [isNarrowDesktop, setIsNarrowDesktop] = useState<boolean>(detectNarrowDesktopViewport);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed);
+  const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(readStoredInspectorCollapsed);
+  const [narrowInspectorDrawerOpen, setNarrowInspectorDrawerOpen] = useState<boolean>(false);
+  const [mobileActivePane, setMobileActivePane] = useState<'stream' | 'diff'>('stream');
+  const [focusedDiffTarget, setFocusedDiffTarget] = useState<{
+    hostId: string;
+    taskId: string;
+    relPath: string;
+    seq: number;
+  } | null>(null);
+  const [activeDiffEditorDirty, setActiveDiffEditorDirty] = useState(false);
+  const [workspaceDiffRevByScope, setWorkspaceDiffRevByScope] = useState<Record<string, number>>(
+    {},
+  );
+  const [diffFilesCountByScope, setDiffFilesCountByScope] = useState<Record<string, number>>({});
+  const [diffDraftCountByScope, setDiffDraftCountByScope] = useState<Record<string, number>>({});
+  const [liveDiffCommentsByScope, setLiveDiffCommentsByScope] = useState<
+    Record<string, DiffCommentItem[]>
+  >({});
   const [mobileProjectsOpen, setMobileProjectsOpen] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [addProjectInit, setAddProjectInit] = useState<{
@@ -220,6 +252,9 @@ export function PairingWorkspaceView() {
   );
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
+  const isNarrowDesktopRef = useRef(isNarrowDesktop);
+  isNarrowDesktopRef.current = isNarrowDesktop;
+  const diffJumpSeqRef = useRef(0);
 
   const getHostStreamCache = useCallback((hostId: string): StreamHostCache => {
     let cache = streamCachesByHostRef.current.get(hostId);
@@ -263,11 +298,20 @@ export function PairingWorkspaceView() {
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia(MOBILE_MEDIA_QUERY);
-    const onChange = () => setIsMobile(mq.matches);
+    const mqMobile = window.matchMedia(MOBILE_MEDIA_QUERY);
+    const mqNarrow = window.matchMedia(NARROW_DESKTOP_QUERY);
+    const onChange = () => {
+      const mobile = mqMobile.matches;
+      setIsMobile(mobile);
+      setIsNarrowDesktop(!mobile && mqNarrow.matches);
+    };
     onChange();
-    mq.addEventListener('change', onChange);
-    return () => mq.removeEventListener('change', onChange);
+    mqMobile.addEventListener('change', onChange);
+    mqNarrow.addEventListener('change', onChange);
+    return () => {
+      mqMobile.removeEventListener('change', onChange);
+      mqNarrow.removeEventListener('change', onChange);
+    };
   }, []);
 
   const activeHost: HostSummary | null =
@@ -803,6 +847,28 @@ export function PairingWorkspaceView() {
               ),
             };
           });
+        } else if (env.event.kind === 'workspace_diff_updated' && env.taskId) {
+          const scopeKey = `${env.hostId}:${env.taskId}`;
+          const fileCount = env.event.changed_files.length;
+          setWorkspaceDiffRevByScope((prev) => ({
+            ...prev,
+            [scopeKey]: (prev[scopeKey] ?? 0) + 1,
+          }));
+          setDiffFilesCountByScope((prev) => ({
+            ...prev,
+            [scopeKey]: fileCount,
+          }));
+        } else if (env.event.kind === 'diff_comments_updated' && env.taskId) {
+          const scopeKey = `${env.hostId}:${env.taskId}`;
+          const nextComments = env.event.comments;
+          setLiveDiffCommentsByScope((prev) => ({
+            ...prev,
+            [scopeKey]: nextComments,
+          }));
+          setDiffDraftCountByScope((prev) => ({
+            ...prev,
+            [scopeKey]: nextComments.filter((c) => c.status === 'draft').length,
+          }));
         }
       }
     });
@@ -940,6 +1006,44 @@ export function PairingWorkspaceView() {
     });
   }, []);
 
+  const handleToggleDiffInspector = useCallback(() => {
+    if (isMobileRef.current) {
+      setMobileActivePane((prev) => (prev === 'diff' ? 'stream' : 'diff'));
+      return;
+    }
+    if (isNarrowDesktopRef.current) {
+      setNarrowInspectorDrawerOpen((prev) => !prev);
+      return;
+    }
+    setInspectorCollapsed((prev) => {
+      const next = !prev;
+      writeStoredInspectorCollapsed(next);
+      return next;
+    });
+  }, []);
+
+  const handleOpenDiffFile = useCallback(
+    (relPath: string) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = hostId ? activeTaskIdByHost[hostId] : null;
+      if (hostId && taskId) {
+        diffJumpSeqRef.current += 1;
+        setFocusedDiffTarget({ hostId, taskId, relPath, seq: diffJumpSeqRef.current });
+      }
+      if (isMobileRef.current) {
+        setMobileActivePane('diff');
+        return;
+      }
+      if (isNarrowDesktopRef.current) {
+        setNarrowInspectorDrawerOpen(true);
+        return;
+      }
+      setInspectorCollapsed(false);
+      writeStoredInspectorCollapsed(false);
+    },
+    [activeTaskIdByHost],
+  );
+
   const handleOpenDoctorSettings = useCallback(
     (tab: SettingsTabKey = 'doctor') => {
       setSettingsInitialTab(tab);
@@ -996,6 +1100,9 @@ export function PairingWorkspaceView() {
       } else if (event.key.toLowerCase() === 'b') {
         event.preventDefault();
         handleToggleSidebar();
+      } else if (event.key === '\\') {
+        event.preventDefault();
+        handleToggleDiffInspector();
       } else if (event.key.toLowerCase() === 'n') {
         const targetProjectId = activeProjectIdRef.current;
         const targetHostId = selectedHostIdRef.current;
@@ -1016,7 +1123,12 @@ export function PairingWorkspaceView() {
       window.removeEventListener('compositionend', onCompEnd, true);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [handleOpenDoctorSettings, handleToggleSidebar, refreshEffectiveSettingsForProject]);
+  }, [
+    handleOpenDoctorSettings,
+    handleToggleDiffInspector,
+    handleToggleSidebar,
+    refreshEffectiveSettingsForProject,
+  ]);
 
   useEffect(() => {
     const triggerForegroundCatchup = () => {
@@ -1697,7 +1809,86 @@ export function PairingWorkspaceView() {
     />
   ) : null;
 
-  const streamWorkspaceColumn = activeHost ? (
+  const activeTaskScopeKey =
+    activeHost && activeTask ? `${activeHost.hostId}:${activeTask.taskId}` : null;
+  const activeDiffFileCount = activeTaskScopeKey
+    ? (diffFilesCountByScope[activeTaskScopeKey] ?? 0)
+    : 0;
+  const activeDiffDraftCount = activeTaskScopeKey
+    ? (diffDraftCountByScope[activeTaskScopeKey] ?? 0)
+    : 0;
+  const activeDiffRev = activeTaskScopeKey
+    ? (workspaceDiffRevByScope[activeTaskScopeKey] ?? 0)
+    : 0;
+  const activeLiveDiffComments = activeTaskScopeKey
+    ? (liveDiffCommentsByScope[activeTaskScopeKey] ?? null)
+    : null;
+
+  const handleActiveDiffFilesLoaded = useCallback(
+    (loadedFiles: ChangedFileSummary[]) => {
+      if (!activeTaskScopeKey) return;
+      setDiffFilesCountByScope((prev) =>
+        prev[activeTaskScopeKey] === loadedFiles.length
+          ? prev
+          : { ...prev, [activeTaskScopeKey]: loadedFiles.length },
+      );
+    },
+    [activeTaskScopeKey],
+  );
+
+  const handleActiveDiffDraftCountChange = useCallback(
+    (draftCount: number) => {
+      if (!activeTaskScopeKey) return;
+      setDiffDraftCountByScope((prev) =>
+        prev[activeTaskScopeKey] === draftCount
+          ? prev
+          : { ...prev, [activeTaskScopeKey]: draftCount },
+      );
+    },
+    [activeTaskScopeKey],
+  );
+
+  const scopedFocusedDiffTarget =
+    focusedDiffTarget &&
+    activeHost &&
+    activeTask &&
+    focusedDiffTarget.hostId === activeHost.hostId &&
+    focusedDiffTarget.taskId === activeTask.taskId
+      ? { relPath: focusedDiffTarget.relPath, seq: focusedDiffTarget.seq }
+      : null;
+
+  const diffInspectorNode =
+    activeHost && activeProject && activeTask ? (
+      <DiffInspectorPanel
+        host={activeHost}
+        snapshot={activeSnapshot}
+        task={activeTask}
+        isMobile={isMobile}
+        focusedTarget={scopedFocusedDiffTarget}
+        workspaceDiffRev={activeDiffRev}
+        liveComments={activeLiveDiffComments}
+        onOpenIdeSettings={() => handleOpenDoctorSettings('settings')}
+        onReworkSubmitted={() => {
+          if (isMobileRef.current) {
+            setMobileActivePane('stream');
+          } else if (isNarrowDesktopRef.current) {
+            setNarrowInspectorDrawerOpen(false);
+          }
+        }}
+        onChangedFilesLoaded={handleActiveDiffFilesLoaded}
+        onCommentsCountChange={handleActiveDiffDraftCountChange}
+        onEditorDirtyChange={setActiveDiffEditorDirty}
+      />
+    ) : null;
+
+  const showDesktopSideBySideInspector = Boolean(
+    activeHost && activeProject && activeTask && !isMobile && !isNarrowDesktop,
+  );
+  const diffInspectorOpenForHeader = isNarrowDesktop
+    ? narrowInspectorDrawerOpen
+    : !inspectorCollapsed;
+
+  const centerTaskColumn = activeHost ? (
     <div className="cc-workspace-stream-col">
       {loadError ? (
         <div className="cc-pairing-revoked-wrap">
@@ -1806,22 +1997,34 @@ export function PairingWorkspaceView() {
                 rule_id: ruleId,
               });
             }}
+            isMobile={isMobile}
+            mobileActivePane={mobileActivePane}
+            onSelectMobilePane={setMobileActivePane}
+            diffInspectorOpen={diffInspectorOpenForHeader}
+            onToggleDiffInspector={handleToggleDiffInspector}
+            diffChangedFileCount={activeDiffFileCount}
+            diffDraftCommentCount={activeDiffDraftCount}
           />
-          <EngineeringStreamView
-            key={activeHost.hostId}
-            host={activeHost}
-            snapshot={activeSnapshot}
-            offlineQueue={activeQueue}
-            taskId={activeTask.taskId}
-            task={activeTask}
-            hostCache={getHostStreamCache(activeHost.hostId)}
-            restoredDraftInjection={restoredDraftInjection}
-            onCopyDraftToNewTask={handleCopyDraftToNewTask}
-            onRevokeOfflineCmd={handleRevokeOfflineItem}
-            onReconnectHost={handleReconnectNow}
-            onOpenOfflineQueue={() => setMailboxOpen(true)}
-            onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
-          />
+          {isMobile && mobileActivePane === 'diff' ? (
+            <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
+          ) : (
+            <EngineeringStreamView
+              key={activeHost.hostId}
+              host={activeHost}
+              snapshot={activeSnapshot}
+              offlineQueue={activeQueue}
+              taskId={activeTask.taskId}
+              task={activeTask}
+              hostCache={getHostStreamCache(activeHost.hostId)}
+              restoredDraftInjection={restoredDraftInjection}
+              onCopyDraftToNewTask={handleCopyDraftToNewTask}
+              onRevokeOfflineCmd={handleRevokeOfflineItem}
+              onReconnectHost={handleReconnectNow}
+              onOpenOfflineQueue={() => setMailboxOpen(true)}
+              onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
+              onOpenDiffFile={handleOpenDiffFile}
+            />
+          )}
         </>
       ) : activeProject ? (
         <div className="cc-project-tasks-empty-wrap">
@@ -1863,6 +2066,23 @@ export function PairingWorkspaceView() {
       ) : null}
     </div>
   ) : null;
+
+  const streamWorkspaceColumn = showDesktopSideBySideInspector && diffInspectorNode ? (
+    <SplitPane
+      storageKey="cc-agent-right-inspector-w"
+      defaultSize={380}
+      minSize={300}
+      maxSize={640}
+      side="right"
+      variant="workspace"
+      collapsed={inspectorCollapsed}
+      primary={diffInspectorNode}
+      secondary={centerTaskColumn}
+      data-testid="workspace-right-split"
+    />
+  ) : (
+    centerTaskColumn
+  );
 
   return (
     <div
@@ -2017,6 +2237,28 @@ export function PairingWorkspaceView() {
           data-testid="mobile-projects-drawer"
         >
           {projectSidebarNode}
+        </ResponsiveOverlay>
+      ) : null}
+
+      {isNarrowDesktop && diffInspectorNode ? (
+        <ResponsiveOverlay
+          open={narrowInspectorDrawerOpen}
+          onClose={() => {
+            setActiveDiffEditorDirty(false);
+            setNarrowInspectorDrawerOpen(false);
+          }}
+          title="Diff 审阅"
+          altitude="overlay"
+          desktopVariant="drawer"
+          isDirty={activeDiffEditorDirty}
+          dirtyConfirm={{
+            message: '当前批注尚未保存，确认放弃？',
+            discardLabel: '放弃批注',
+            keepLabel: '继续编辑',
+          }}
+          data-testid="narrow-diff-inspector-drawer"
+        >
+          <div className="cc-narrow-diff-drawer-body">{diffInspectorNode}</div>
         </ResponsiveOverlay>
       ) : null}
 

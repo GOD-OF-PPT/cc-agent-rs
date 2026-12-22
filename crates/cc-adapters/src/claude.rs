@@ -1287,6 +1287,22 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(&mut rule.pattern, redactor);
             }
         }
+        DomainEvent::WorkspaceDiffUpdated { changed_files } => {
+            for file in changed_files {
+                redact_in_place(&mut file.rel_path, redactor);
+                redact_in_place(&mut file.status, redactor);
+                redact_in_place(&mut file.blake3_hex, redactor);
+            }
+        }
+        DomainEvent::DiffCommentsUpdated { comments } => {
+            for comment in comments {
+                redact_in_place(&mut comment.comment_id, redactor);
+                redact_in_place(&mut comment.task_id, redactor);
+                redact_in_place(&mut comment.rel_path, redactor);
+                redact_in_place(&mut comment.body, redactor);
+                redact_in_place(&mut comment.status, redactor);
+            }
+        }
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }

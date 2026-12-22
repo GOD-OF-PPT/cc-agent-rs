@@ -3,8 +3,12 @@ import { validateApprovalInputJson } from '../features/approvals/approvalValidat
 import type {
   AppError,
   ApprovalResolution,
+  ChangedFileSummary,
   ClientCommand,
   ContextMention,
+  DiffCommentItem,
+  DiffSyntaxSpan,
+  DiffViewport,
   DomainEvent,
   EventEnvelope,
   ExecutorTriple,
@@ -28,7 +32,10 @@ export type S06ScenarioId =
   | 'scenario-12-ime-harmony-and-offline'
   | 'scenario-13-approval-rewrite-and-trust'
   | 'scenario-13-dual-device-race-and-sticky-banner'
-  | 'scenario-13-hibernated-and-offline-approval';
+  | 'scenario-13-hibernated-and-offline-approval'
+  | 'scenario-14-10k-line-diff-and-collapse'
+  | 'scenario-14-inline-comments-batch-rework'
+  | 'scenario-14-external-ide-and-responsive';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -46,6 +53,7 @@ export interface StreamFixtureStats {
   lastPrompt: string | null;
   lastMentions: ContextMention[];
   lastAssetHashes: string[];
+  openedIdeRequests: Array<{ worktreePath: string; relPath?: string; lineNo?: number }>;
 }
 
 export interface StreamFixtureController {
@@ -78,6 +86,8 @@ export interface StreamFixtureController {
     decidedBy?: string,
     restoredDraft?: string | null,
   ): void;
+  simulateWorkspaceDiffUpdated(taskId?: string): void;
+  setExternalIdeMissing(missing: boolean): void;
   setHostOffline(offline: boolean): void;
   getStats(): StreamFixtureStats;
   resetStream(): void;
@@ -204,6 +214,215 @@ export class S06StreamScenarioEngine {
   >();
   private trustRulesByTask = new Map<string, SessionTrustRule[]>();
   private trustRuleCounter = 1;
+
+  /** S-14 per-task changed files, virtualized diff datasets, inline comments & external IDE mock state. */
+  private diffFilesByTask = new Map<string, ChangedFileSummary[]>();
+  private diffCommentsByTask = new Map<string, DiffCommentItem[]>();
+  private diffCustomDocByTaskFile = new Map<
+    string,
+    {
+      lines: string[];
+      oldLineNumbers: Array<number | null>;
+      newLineNumbers: Array<number | null>;
+      spans: DiffSyntaxSpan[][];
+      isBinary: boolean;
+      collapsedByDefault: boolean;
+    }
+  >();
+  private diffCommentCounter = 1;
+  private simulateIdeMissing = false;
+  private openedIdeRequests: Array<{ worktreePath: string; relPath?: string; lineNo?: number }> = [];
+
+  private buildTenThousandLineRustViewport(
+    relPath: string,
+    startLine: number,
+    count: number,
+  ): DiffViewport {
+    const TOTAL = 10_000;
+    const start = Math.max(0, Math.min(TOTAL, startLine));
+    const end = Math.max(start, Math.min(TOTAL, start + Math.max(1, count)));
+    const lines: string[] = [];
+    const oldLineNumbers: Array<number | null> = [];
+    const newLineNumbers: Array<number | null> = [];
+    const spans: DiffSyntaxSpan[][] = [];
+
+    for (let i = start; i < end; i += 1) {
+      if (i % 40 === 0) {
+        const hdr = `@@ -${i + 1},38 +${i + 1},40 @@ pub fn inspect_viewport_chunk_${String(i).padStart(5, '0')}()`;
+        lines.push(hdr);
+        oldLineNumbers.push(null);
+        newLineNumbers.push(null);
+        spans.push([{ text: hdr, token: 'comment' }]);
+      } else if (i % 7 === 1) {
+        const fnName = `process_dirty_path_${String(i).padStart(5, '0')}`;
+        const raw = `+pub fn ${fnName}(seq: u64) -> usize { let hash_len = ${i + 32}; /* SR-08 */ hash_len }`;
+        lines.push(raw);
+        oldLineNumbers.push(null);
+        newLineNumbers.push(i + 1);
+        spans.push([
+          { text: 'pub fn ', token: 'keyword' },
+          { text: fnName, token: 'function' },
+          { text: '(seq: ', token: 'plain' },
+          { text: 'u64', token: 'type' },
+          { text: ') -> ', token: 'plain' },
+          { text: 'usize', token: 'type' },
+          { text: ' { ', token: 'plain' },
+          { text: 'let ', token: 'keyword' },
+          { text: 'hash_len = ', token: 'plain' },
+          { text: String(i + 32), token: 'number' },
+          { text: '; ', token: 'plain' },
+          { text: '/* SR-08 */', token: 'comment' },
+          { text: ' hash_len }', token: 'plain' },
+        ]);
+      } else if (i % 11 === 2) {
+        const raw = `-    let legacy_scan = "slow_full_git_status"; // removed line ${i + 1}`;
+        lines.push(raw);
+        oldLineNumbers.push(i + 1);
+        newLineNumbers.push(null);
+        spans.push([
+          { text: '    ', token: 'plain' },
+          { text: 'let ', token: 'keyword' },
+          { text: 'legacy_scan = ', token: 'plain' },
+          { text: '"slow_full_git_status"', token: 'string' },
+          { text: '; ', token: 'plain' },
+          { text: `// removed line ${i + 1}`, token: 'comment' },
+        ]);
+      } else {
+        const raw = `     let cached_entry = cache.get_or_update(${i + 1});`;
+        lines.push(raw);
+        oldLineNumbers.push(i + 1);
+        newLineNumbers.push(i + 1);
+        spans.push([
+          { text: '    ', token: 'plain' },
+          { text: 'let ', token: 'keyword' },
+          { text: 'cached_entry = cache.', token: 'plain' },
+          { text: 'get_or_update', token: 'function' },
+          { text: '(', token: 'plain' },
+          { text: String(i + 1), token: 'number' },
+          { text: ');', token: 'plain' },
+        ]);
+      }
+    }
+
+    return {
+      relPath,
+      startLine: start,
+      totalLines: TOTAL,
+      lines,
+      oldLineNumbers,
+      newLineNumbers,
+      isBinary: false,
+      collapsedByDefault: false,
+      highlightedTokensJson: JSON.stringify(spans),
+    };
+  }
+
+  public listChangedFiles(_hostId: string, taskId: string): ChangedFileSummary[] {
+    return [...(this.diffFilesByTask.get(taskId) ?? [])];
+  }
+
+  public listDiffComments(_hostId: string, taskId: string): DiffCommentItem[] {
+    return [...(this.diffCommentsByTask.get(taskId) ?? [])];
+  }
+
+  public getDiffViewport(
+    _hostId: string,
+    taskId: string,
+    relPath: string,
+    startLine: number,
+    count: number,
+  ): DiffViewport {
+    const custom = this.diffCustomDocByTaskFile.get(`${taskId}:${relPath}`);
+    if (custom) {
+      const start = Math.max(0, Math.min(custom.lines.length, startLine));
+      const end = Math.max(start, Math.min(custom.lines.length, start + Math.max(1, count)));
+      return {
+        relPath,
+        startLine: start,
+        totalLines: custom.lines.length,
+        lines: custom.lines.slice(start, end),
+        oldLineNumbers: custom.oldLineNumbers.slice(start, end),
+        newLineNumbers: custom.newLineNumbers.slice(start, end),
+        isBinary: custom.isBinary,
+        collapsedByDefault: custom.collapsedByDefault,
+        highlightedTokensJson: custom.isBinary ? null : JSON.stringify(custom.spans.slice(start, end)),
+      };
+    }
+
+    const files = this.diffFilesByTask.get(taskId) ?? [];
+    const file = files.find((f) => f.relPath === relPath);
+    if (!file) {
+      return {
+        relPath,
+        startLine: 0,
+        totalLines: 0,
+        lines: [],
+        oldLineNumbers: [],
+        newLineNumbers: [],
+        isBinary: false,
+        collapsedByDefault: false,
+        highlightedTokensJson: null,
+      };
+    }
+    if (file.isBinary) {
+      return {
+        relPath,
+        startLine: 0,
+        totalLines: 0,
+        lines: [],
+        oldLineNumbers: [],
+        newLineNumbers: [],
+        isBinary: true,
+        collapsedByDefault: true,
+        highlightedTokensJson: null,
+      };
+    }
+    if (relPath === 'Cargo.lock') {
+      const lockLines = [
+        '@@ -120,4 +120,9 @@ [[package]]',
+        ' name = "imara-diff"',
+        '+version = "0.2.0"',
+        '+[[package]]',
+        '+name = "notify"',
+        '+version = "8.2.2"',
+      ];
+      return {
+        relPath,
+        startLine: 0,
+        totalLines: lockLines.length,
+        lines: lockLines,
+        oldLineNumbers: [null, 120, null, null, null, null],
+        newLineNumbers: [null, 120, 121, 122, 123, 124],
+        isBinary: false,
+        collapsedByDefault: true,
+        highlightedTokensJson: JSON.stringify(
+          lockLines.map((l) => [{ text: l.startsWith('@@') ? l : l.slice(1), token: l.startsWith('@@') ? 'comment' : 'plain' }]),
+        ),
+      };
+    }
+    return this.buildTenThousandLineRustViewport(relPath, startLine, count);
+  }
+
+  public openInExternalIde(
+    hostId: string,
+    worktreePath: string,
+    relPath?: string,
+    lineNo?: number,
+  ): void {
+    const isReveal = worktreePath.startsWith('reveal:');
+    if (this.simulateIdeMissing && !isReveal) {
+      throw makeAppError(
+        'EXTERNAL_IDE_NOT_FOUND',
+        '未在本机找到已配置的 Zed，请检查安装路径或更换默认编辑器',
+        'open_ide_settings',
+        '前往设置更换 IDE',
+        this.hooks.defaultHostAlias,
+        null,
+      );
+    }
+    this.openedIdeRequests.push({ worktreePath, relPath, lineNo });
+    void hostId;
+  }
 
   constructor(hooks: StreamTheatreHostHooks) {
     this.hooks = hooks;
@@ -622,6 +841,205 @@ export class S06StreamScenarioEngine {
         },
         clientCmdId,
       );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'add_diff_comment') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      if (isOffline) {
+        const queued = this.hooks.enqueueOfflineCommand(
+          hostId,
+          taskId,
+          `保存 Diff 行内批注（${command.rel_path}:${command.line_no}）`,
+          Math.max(512, command.body.length * 2 + 256),
+        );
+        return { clientCmdId: queued.clientCmdId, queuedOffline: true };
+      }
+      const clientCmdId = this.hooks.nextCmdId();
+      const commentId = `cmt-${clientCmdId || this.diffCommentCounter++}`;
+      const existing = this.diffCommentsByTask.get(taskId) ?? [];
+      const nextItem: DiffCommentItem = {
+        commentId,
+        taskId,
+        relPath: command.rel_path,
+        lineNo: command.line_no,
+        side: command.side,
+        body: command.body.trim(),
+        status: 'draft',
+        createdAtMs: Date.now(),
+      };
+      const nextList = [...existing, nextItem];
+      this.diffCommentsByTask.set(taskId, nextList);
+      this.emitSingle(
+        hostId,
+        taskId,
+        { kind: 'diff_comments_updated', comments: nextList },
+        clientCmdId,
+      );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'update_diff_comment') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      if (isOffline) {
+        const queued = this.hooks.enqueueOfflineCommand(
+          hostId,
+          taskId,
+          '修改 Diff 草稿批注',
+          Math.max(512, command.body.length * 2 + 256),
+        );
+        return { clientCmdId: queued.clientCmdId, queuedOffline: true };
+      }
+      const clientCmdId = this.hooks.nextCmdId();
+      const existing = this.diffCommentsByTask.get(taskId) ?? [];
+      const nextList = existing.map((c) =>
+        c.commentId === command.comment_id && c.status === 'draft'
+          ? { ...c, body: command.body.trim() }
+          : c,
+      );
+      this.diffCommentsByTask.set(taskId, nextList);
+      this.emitSingle(
+        hostId,
+        taskId,
+        { kind: 'diff_comments_updated', comments: nextList },
+        clientCmdId,
+      );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'delete_diff_comment') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      if (isOffline) {
+        const queued = this.hooks.enqueueOfflineCommand(
+          hostId,
+          taskId,
+          '删除 Diff 草稿批注',
+          256,
+        );
+        return { clientCmdId: queued.clientCmdId, queuedOffline: true };
+      }
+      const clientCmdId = this.hooks.nextCmdId();
+      const existing = this.diffCommentsByTask.get(taskId) ?? [];
+      const nextList = existing.filter(
+        (c) => !(c.commentId === command.comment_id && c.status === 'draft'),
+      );
+      this.diffCommentsByTask.set(taskId, nextList);
+      this.emitSingle(
+        hostId,
+        taskId,
+        { kind: 'diff_comments_updated', comments: nextList },
+        clientCmdId,
+      );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'submit_diff_comments_batch') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      if (isOffline) {
+        const queued = this.hooks.enqueueOfflineCommand(
+          hostId,
+          taskId,
+          `打包发送 ${command.comment_ids.length} 条审阅意见返工`,
+          Math.max(512, command.comment_ids.length * 128 + 256),
+        );
+        return { clientCmdId: queued.clientCmdId, queuedOffline: true };
+      }
+
+      const clientCmdId = this.hooks.nextCmdId();
+      const existing = this.diffCommentsByTask.get(taskId) ?? [];
+      const idSet = new Set(command.comment_ids);
+      const selected = existing.filter(
+        (c) => c.status === 'draft' && idSet.has(c.commentId),
+      );
+      if (selected.length === 0) {
+        this.emitSingle(
+          hostId,
+          taskId,
+          { kind: 'diff_comments_updated', comments: existing },
+          clientCmdId,
+        );
+        return { clientCmdId, queuedOffline: false };
+      }
+      const nextList = existing.map((c) =>
+        selected.some((s) => s.commentId === c.commentId) ? { ...c, status: 'submitted' } : c,
+      );
+      this.diffCommentsByTask.set(taskId, nextList);
+
+      this.turnSeq += 1;
+      const reworkTurnSeq = this.turnSeq;
+      const summaryLines = selected
+        .map((c) => `- ${c.relPath}:${c.lineNo} (${c.side}): ${c.body}`)
+        .join('\n');
+      const reworkPrompt = `请根据以下 ${selected.length} 条 Diff 行内审阅意见返工修复：\n${summaryLines}`;
+      this.sentTurnCount += 1;
+      this.lastPrompt = reworkPrompt;
+
+      this.hooks.emitEvents(hostId, [
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          { kind: 'diff_comments_updated', comments: nextList },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'turn_started',
+            turn_seq: reworkTurnSeq,
+            role: 'implementer',
+            triple: CLAUDE_TRIPLE,
+            prompt: reworkPrompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'message_completed',
+            full_text: `已按 ${selected.length} 条行内审阅批注完成定向返工并运行单元测试校验通过。`,
+            tps: 78.2,
+          },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'turn_completed',
+            turn_seq: reworkTurnSeq,
+            token_in: 420,
+            token_out: 136,
+            context_usage_pct: 15.2,
+            duration_ms: 840,
+          },
+          clientCmdId,
+        ),
+      ]);
       return { clientCmdId, queuedOffline: false };
     }
 
@@ -1376,6 +1794,155 @@ export class S06StreamScenarioEngine {
           ]);
           return;
         }
+
+        if (
+          scenarioId === 'scenario-14-10k-line-diff-and-collapse' ||
+          scenarioId === 'scenario-14-inline-comments-batch-rework' ||
+          scenarioId === 'scenario-14-external-ide-and-responsive'
+        ) {
+          const files: ChangedFileSummary[] = [
+            {
+              relPath: 'crates/cc-engine/src/workspace_inspector.rs',
+              status: 'M',
+              additions: 1428,
+              deletions: 909,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: '1'.repeat(64),
+            },
+            {
+              relPath: 'crates/cc-client-core/src/syntax.rs',
+              status: 'A',
+              additions: 248,
+              deletions: 0,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: '2'.repeat(64),
+            },
+            {
+              relPath: 'Cargo.lock',
+              status: 'M',
+              additions: 164,
+              deletions: 12,
+              isBinary: false,
+              collapsedByDefault: true,
+              blake3Hex: '3'.repeat(64),
+            },
+            {
+              relPath: '.agents/preview/diff-architecture.png',
+              status: 'A',
+              additions: 0,
+              deletions: 0,
+              isBinary: true,
+              collapsedByDefault: true,
+              blake3Hex: '4'.repeat(64),
+            },
+          ];
+          this.diffFilesByTask.set(taskId, files);
+          this.diffCommentsByTask.set(taskId, []);
+
+          // Custom concise 18-line diff for `syntax.rs` so multi-file inline comment review is crisp
+          const syntaxLines = [
+            '@@ -0,0 +1,12 @@ crates/cc-client-core/src/syntax.rs',
+            '+pub struct WarmedSyntaxHighlighter {',
+            '+    syntax_set: Arc<OnceLock<SyntaxSet>>,',
+            '+}',
+            '+impl WarmedSyntaxHighlighter {',
+            '+    pub fn spawn_background_warmup() -> Self {',
+            '+        let cell = Arc::new(OnceLock::new()); // zero first-open spike',
+            '+        Self { syntax_set: cell }',
+            '+    }',
+            '+}',
+          ];
+          this.diffCustomDocByTaskFile.set(`${taskId}:crates/cc-client-core/src/syntax.rs`, {
+            lines: syntaxLines,
+            oldLineNumbers: syntaxLines.map(() => null),
+            newLineNumbers: syntaxLines.map((_, idx) => (idx === 0 ? null : idx)),
+            spans: syntaxLines.map((line) =>
+              line.startsWith('@@')
+                ? [{ text: line, token: 'comment' }]
+                : [{ text: line.slice(1), token: line.includes('pub ') ? 'keyword' : 'plain' }],
+            ),
+            isBinary: false,
+            collapsedByDefault: false,
+          });
+
+          this.turnSeq = 1;
+          this.activeTurnSeq = null;
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: 1,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '实现两阶段视口万行 Diff、行内批注返工与外部 IDE 跳转',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's14-edit-inspector',
+              category: 'file_edit',
+              title: 'Edit',
+              summary: 'crates/cc-engine/src/workspace_inspector.rs',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'file_edited',
+              rel_path: 'crates/cc-engine/src/workspace_inspector.rs',
+              additions: 1428,
+              deletions: 909,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's14-edit-inspector',
+              ok: true,
+              duration_ms: 310,
+              exit_code: null,
+              output_truncated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's14-edit-syntax',
+              category: 'file_edit',
+              title: 'Write',
+              summary: 'crates/cc-client-core/src/syntax.rs',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'file_edited',
+              rel_path: 'crates/cc-client-core/src/syntax.rs',
+              additions: 248,
+              deletions: 0,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's14-edit-syntax',
+              ok: true,
+              duration_ms: 210,
+              exit_code: null,
+              output_truncated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'workspace_diff_updated',
+              changed_files: files,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text:
+                '已完成 `WorkspaceInspector` 与后台预热 `syntect` 实现，请点击右侧检查器或文件行审阅 10,000 行 Diff 差异并添加行内批注。',
+              tps: 82.4,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: 1,
+              token_in: 680,
+              token_out: 214,
+              context_usage_pct: 13.8,
+              duration_ms: 1480,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -1527,6 +2094,25 @@ export class S06StreamScenarioEngine {
         );
       },
 
+      simulateWorkspaceDiffUpdated: (taskId?: string) => {
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        const files = this.diffFilesByTask.get(targetTask) ?? [];
+        const bumped = files.map((f, idx) =>
+          idx === 0
+            ? { ...f, additions: f.additions + 1, blake3Hex: 'f'.repeat(64) }
+            : f,
+        );
+        this.diffFilesByTask.set(targetTask, bumped);
+        this.emitSingle(this.hooks.defaultHostId, targetTask, {
+          kind: 'workspace_diff_updated',
+          changed_files: bumped,
+        });
+      },
+
+      setExternalIdeMissing: (missing: boolean) => {
+        this.simulateIdeMissing = missing;
+      },
+
       setHostOffline: (offline: boolean) => {
         if (offline) {
           this.hooks.setDefaultHostOffline();
@@ -1544,6 +2130,7 @@ export class S06StreamScenarioEngine {
         lastPrompt: this.lastPrompt,
         lastMentions: [...this.lastMentions],
         lastAssetHashes: [...this.lastAssetHashes],
+        openedIdeRequests: [...this.openedIdeRequests],
       }),
 
       resetStream: () => {
@@ -1710,5 +2297,11 @@ export class S06StreamScenarioEngine {
     this.approvalsById.clear();
     this.trustRulesByTask.clear();
     this.trustRuleCounter = 1;
+    this.diffFilesByTask.clear();
+    this.diffCommentsByTask.clear();
+    this.diffCustomDocByTaskFile.clear();
+    this.diffCommentCounter = 1;
+    this.simulateIdeMissing = false;
+    this.openedIdeRequests = [];
   }
 }

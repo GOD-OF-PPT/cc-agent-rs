@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import type { AppError, HostDoctorReport, TaskDetail } from '../../bridge/generated';
-import { Badge, Button, ErrorBanner, MiddleTruncate } from '../../design-system';
+import { Badge, Button, ErrorBanner, Kbd, MiddleTruncate } from '../../design-system';
 import { SessionTrustOverlay } from '../approvals';
 import {
   LAB_MOCK_ENABLED,
@@ -23,6 +23,13 @@ export interface TaskWorkspaceHeaderProps {
   onRetryCancelTask: () => void;
   onOpenHostDoctor?: () => void;
   onRevokeSessionTrust?: (ruleId: string | null) => Promise<void>;
+  isMobile?: boolean;
+  mobileActivePane?: 'stream' | 'diff';
+  onSelectMobilePane?: (pane: 'stream' | 'diff') => void;
+  diffInspectorOpen?: boolean;
+  onToggleDiffInspector?: () => void;
+  diffChangedFileCount?: number;
+  diffDraftCommentCount?: number;
 }
 
 export function TaskWorkspaceHeader({
@@ -35,6 +42,13 @@ export function TaskWorkspaceHeader({
   onRetryCancelTask,
   onOpenHostDoctor,
   onRevokeSessionTrust,
+  isMobile = false,
+  mobileActivePane = 'stream',
+  onSelectMobilePane,
+  diffInspectorOpen = false,
+  onToggleDiffInspector,
+  diffChangedFileCount = 0,
+  diffDraftCommentCount = 0,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
   const trustAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -104,6 +118,30 @@ export function TaskWorkspaceHeader({
         </div>
 
         <div className="cc-task-header-actions">
+          {!isMobile && onToggleDiffInspector ? (
+            <Button
+              variant={diffInspectorOpen ? 'secondary' : 'ghost'}
+              size="sm"
+              onClick={onToggleDiffInspector}
+              aria-pressed={diffInspectorOpen}
+              data-testid="task-header-diff-toggle-btn"
+            >
+              <span className="cc-task-diff-toggle-inner">
+                <span>{diffInspectorOpen ? '收起 Diff' : 'Diff 审阅'}</span>
+                {diffChangedFileCount > 0 ? (
+                  <Badge tone="neutral" numeric>
+                    {diffChangedFileCount}
+                  </Badge>
+                ) : null}
+                {diffDraftCommentCount > 0 ? (
+                  <Badge tone="warning" numeric>
+                    {diffDraftCommentCount}
+                  </Badge>
+                ) : null}
+                <Kbd keys={['Mod', '\\']} />
+              </span>
+            </Button>
+          ) : null}
           {showClaudeGuard && onOpenHostDoctor ? (
             <Button
               variant="secondary"
@@ -134,6 +172,52 @@ export function TaskWorkspaceHeader({
           ) : null}
         </div>
       </div>
+
+      {isMobile && onSelectMobilePane ? (
+        <div
+          className="cc-mobile-pane-switcher"
+          role="tablist"
+          aria-label="任务视图切换"
+          data-testid="mobile-pane-switcher"
+        >
+          <Button
+            variant={mobileActivePane === 'stream' ? 'secondary' : 'ghost'}
+            size="sm"
+            className="cc-mobile-pane-tab"
+            aria-selected={mobileActivePane === 'stream'}
+            role="tab"
+            onClick={() => onSelectMobilePane('stream')}
+            data-testid="mobile-pane-tab-stream"
+          >
+            <span className="cc-mobile-pane-tab-inner">
+              <span>会话流</span>
+            </span>
+          </Button>
+          <Button
+            variant={mobileActivePane === 'diff' ? 'secondary' : 'ghost'}
+            size="sm"
+            className="cc-mobile-pane-tab"
+            aria-selected={mobileActivePane === 'diff'}
+            role="tab"
+            onClick={() => onSelectMobilePane('diff')}
+            data-testid="mobile-pane-tab-diff"
+          >
+            <span className="cc-mobile-pane-tab-inner">
+              <span>Diff 审阅</span>
+              {diffChangedFileCount > 0 ? (
+                <Badge tone="neutral" numeric>
+                  {diffChangedFileCount}
+                </Badge>
+              ) : null}
+              {diffDraftCommentCount > 0 ? (
+                <Badge tone="warning" numeric>
+                  {diffDraftCommentCount}
+                </Badge>
+              ) : null}
+            </span>
+          </Button>
+        </div>
+      ) : null}
 
       {cancelError ? (
         <ErrorBanner

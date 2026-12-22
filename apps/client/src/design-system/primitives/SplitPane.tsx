@@ -132,6 +132,7 @@ export function SplitPane({
       data-testid={testId ? `${testId}-primary` : undefined}
       data-pane-size={size}
       data-split-primary="true"
+      data-split-side={side}
     >
       {primary}
     </div>

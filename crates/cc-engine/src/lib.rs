@@ -13,6 +13,7 @@ pub mod settings_service;
 pub mod slash_catalog;
 pub mod stream_pump;
 pub mod task_manager;
+pub mod workspace_inspector;
 pub mod worktree;
 
 pub use approval_manager::{
@@ -57,6 +58,13 @@ pub use settings_service::{
 pub use stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome};
 pub use task_manager::{
     TaskCommandOutcome, TaskManager, TaskManagerConfig, can_transition_task_status,
+};
+pub use workspace_inspector::{
+    ActiveWorktreeWatch, DEFAULT_DIFF_VIEWPORT_LINES, ExternalIdeKind, ExternalIdeLauncher,
+    ExternalIdeOpenRequest, MAX_DIFF_VIEWPORT_LINES, ScriptedExternalIdeLauncher,
+    SystemExternalIdeLauncher, WATCHER_DEBOUNCE_HINT, WorkspaceInspector,
+    external_ide_not_found_error, format_diff_comments_rework_prompt, is_binary_content,
+    is_collapsed_by_default_filename, validate_safe_worktree_rel_path,
 };
 pub use worktree::{
     create_isolated_worktree, derive_task_branch_name, ensure_agents_task_layout,

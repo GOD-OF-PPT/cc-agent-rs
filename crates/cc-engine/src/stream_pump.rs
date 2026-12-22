@@ -10,6 +10,9 @@ use crate::approval_manager::{
 };
 use crate::asset_store::{MAX_ASSETS_PER_TURN, TaskAssetStore};
 use crate::file_index::{MAX_MENTIONS_PER_TURN, expand_context_mentions};
+use crate::workspace_inspector::{
+    format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
+};
 use cc_adapters::{
     AdapterCancelToken, HarnessAdapter, MidTurnSteerSignal, TurnApprovalHandler, TurnOutcome,
     TurnSpec,
@@ -17,9 +20,9 @@ use cc_adapters::{
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore, NewHostEvent, StoredSessionRecord};
 use cc_protocol::{
-    AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, DomainEvent, EffortLevel,
-    ErrorCode, EventEnvelope, ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot,
-    TaskStatus,
+    AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
+    DiffCommentItem, DiffSide, DomainEvent, EffortLevel, ErrorCode, EventEnvelope, ExecutorTriple,
+    OfflineSkipReason, PermissionLevel, RoleSlot, TaskStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -68,6 +71,15 @@ pub enum StreamCommandOutcome {
     },
     SessionTrustRevoked {
         event_seq: u64,
+    },
+    DiffCommentUpdated {
+        comment_id: Option<String>,
+        event_seq: u64,
+    },
+    DiffCommentsBatchSubmitted {
+        submitted_count: usize,
+        event_seq: u64,
+        rework_turn_seq: Option<u32>,
     },
 }
 
@@ -231,6 +243,66 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     &env.client_pubkey_hex,
                     task_id,
                     rule_id,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::AddDiffComment {
+                task_id,
+                rel_path,
+                line_no,
+                side,
+                body,
+            } => {
+                self.handle_add_diff_comment(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    rel_path,
+                    line_no,
+                    side,
+                    body,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::UpdateDiffComment {
+                task_id,
+                comment_id,
+                body,
+            } => {
+                self.handle_update_diff_comment(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    comment_id,
+                    body,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::DeleteDiffComment {
+                task_id,
+                comment_id,
+            } => {
+                self.handle_delete_diff_comment(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    comment_id,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::SubmitDiffCommentsBatch {
+                task_id,
+                comment_ids,
+            } => {
+                self.handle_submit_diff_comments_batch(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    comment_ids,
                     now_ms,
                 )
                 .await
@@ -828,6 +900,283 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_add_diff_comment(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        rel_path: String,
+        line_no: u32,
+        side: DiffSide,
+        body: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let trimmed_body = body.trim();
+        if trimmed_body.is_empty() {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            ));
+        }
+        let safe_rel_path = validate_safe_worktree_rel_path(&rel_path).map_err(|_| {
+            AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+        })?;
+        let redacted_path = self.redactor.redact_cow(&safe_rel_path).into_owned();
+        let redacted_body = self.redactor.redact_cow(trimmed_body).into_owned();
+        let comment_id = self.redactor.redact_cow(&format!("cmt-{cmd_id}")).into_owned();
+        let redacted_task_id = self.redactor.redact_cow(&task_id).into_owned();
+        let project_id = self
+            .store
+            .get_task(&task_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.project_id);
+
+        let commit = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                client_pubkey,
+                HostMutation::AddDiffComment {
+                    project_id,
+                    comment: DiffCommentItem {
+                        comment_id: comment_id.clone(),
+                        task_id: redacted_task_id,
+                        rel_path: redacted_path,
+                        line_no: line_no.max(1),
+                        side,
+                        body: redacted_body,
+                        status: "draft".to_owned(),
+                        created_at_ms: now_ms,
+                    },
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match commit {
+            CommitOutcome::Applied { envelope } => {
+                let seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::DiffCommentUpdated {
+                    comment_id: Some(comment_id),
+                    event_seq: seq,
+                })
+            }
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+        }
+    }
+
+    async fn handle_update_diff_comment(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        comment_id: String,
+        body: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let trimmed_body = body.trim();
+        if trimmed_body.is_empty() {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            ));
+        }
+        let redacted_body = self.redactor.redact_cow(trimmed_body).into_owned();
+        let redacted_comment_id = self.redactor.redact_cow(&comment_id).into_owned();
+        let project_id = self
+            .store
+            .get_task(&task_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.project_id);
+        let commit = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                client_pubkey,
+                HostMutation::UpdateDiffComment {
+                    project_id,
+                    task_id,
+                    comment_id,
+                    body: redacted_body,
+                    updated_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match commit {
+            CommitOutcome::Applied { envelope } => {
+                let seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::DiffCommentUpdated {
+                    comment_id: Some(redacted_comment_id),
+                    event_seq: seq,
+                })
+            }
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+        }
+    }
+
+    async fn handle_delete_diff_comment(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        comment_id: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let redacted_comment_id = self.redactor.redact_cow(&comment_id).into_owned();
+        let project_id = self
+            .store
+            .get_task(&task_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.project_id);
+        let commit = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                client_pubkey,
+                HostMutation::DeleteDiffComment {
+                    project_id,
+                    task_id,
+                    comment_id,
+                    deleted_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match commit {
+            CommitOutcome::Applied { envelope } => {
+                let seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::DiffCommentUpdated {
+                    comment_id: Some(redacted_comment_id),
+                    event_seq: seq,
+                })
+            }
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+        }
+    }
+
+    async fn handle_submit_diff_comments_batch(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        comment_ids: Vec<String>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let project_id = self
+            .store
+            .get_task(&task_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| t.project_id);
+
+        // Atomically select & transition ONLY matching `draft` comments inside the single-writer
+        // SQLite transaction (`S-14` §4.2 zero-duplicate-turn & zero-wildcard guarantee).
+        let (commit, transitioned) = self
+            .store
+            .submit_diff_comments_batch_idempotent(
+                cmd_id,
+                client_pubkey,
+                project_id,
+                task_id.clone(),
+                comment_ids,
+                now_ms,
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        let applied_seq = match commit {
+            CommitOutcome::Applied { envelope } => {
+                let seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                seq
+            }
+            CommitOutcome::Duplicate { result_seq } => {
+                return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+            }
+        };
+
+        if transitioned.is_empty() {
+            return Ok(StreamCommandOutcome::DiffCommentsBatchSubmitted {
+                submitted_count: 0,
+                event_seq: applied_seq,
+                rework_turn_seq: None,
+            });
+        }
+
+        let rework_prompt = format_diff_comments_rework_prompt(&transitioned);
+        let mut mention_paths = std::collections::BTreeSet::new();
+        for c in &transitioned {
+            mention_paths.insert(c.rel_path.clone());
+        }
+        let mentions: Vec<ContextMention> = mention_paths
+            .into_iter()
+            .take(MAX_MENTIONS_PER_TURN)
+            .map(|rel_path| ContextMention {
+                rel_path,
+                is_dir: false,
+                start_line: None,
+                end_line: None,
+            })
+            .collect();
+
+        let rework_turn_seq = if self.is_task_running(&task_id).await {
+            match self.handle_steer_turn(&task_id, rework_prompt, false).await? {
+                StreamCommandOutcome::Steered { turn_seq } => Some(turn_seq),
+                _ => None,
+            }
+        } else {
+            let rework_cmd_id = Uuid::now_v7();
+            match self
+                .handle_send_turn(
+                    rework_cmd_id,
+                    client_pubkey,
+                    task_id,
+                    rework_prompt,
+                    mentions,
+                    Vec::new(),
+                    None,
+                    now_ms + 1,
+                )
+                .await?
+            {
+                StreamCommandOutcome::TurnStarted { turn_seq, .. } => Some(turn_seq),
+                _ => None,
+            }
+        };
+
+        Ok(StreamCommandOutcome::DiffCommentsBatchSubmitted {
+            submitted_count: transitioned.len(),
+            event_seq: applied_seq,
+            rework_turn_seq,
+        })
+    }
+
     async fn handle_steer_turn(
         &self,
         task_id: &str,
@@ -1041,6 +1390,22 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         }
         DomainEvent::FileEdited { rel_path, .. } => {
             redact_in_place(rel_path, redactor);
+        }
+        DomainEvent::WorkspaceDiffUpdated { changed_files } => {
+            for file in changed_files {
+                redact_in_place(&mut file.rel_path, redactor);
+                redact_in_place(&mut file.status, redactor);
+                redact_in_place(&mut file.blake3_hex, redactor);
+            }
+        }
+        DomainEvent::DiffCommentsUpdated { comments } => {
+            for comment in comments {
+                redact_in_place(&mut comment.comment_id, redactor);
+                redact_in_place(&mut comment.task_id, redactor);
+                redact_in_place(&mut comment.rel_path, redactor);
+                redact_in_place(&mut comment.body, redactor);
+                redact_in_place(&mut comment.status, redactor);
+            }
         }
         DomainEvent::TurnFailed { error, .. } => {
             redact_in_place(&mut error.summary, redactor);

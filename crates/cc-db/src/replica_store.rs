@@ -6,9 +6,9 @@ use crate::host_store::{
     parse_task_status, parse_work_mode, permission_level_str, task_status_str, work_mode_str,
 };
 use cc_protocol::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, DomainEvent, EffortLevel,
-    EventEnvelope, ExecutorTriple, HarnessKind, HostSummary, ProjectSummary, QuotaHealth,
-    RiskLevel, SearchHit, TaskDetail,
+    ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
+    EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostSummary, ProjectSummary,
+    QuotaHealth, RiskLevel, SearchHit, TaskDetail,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -90,6 +90,12 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         host_id: &str,
         task_id: &str,
     ) -> impl Future<Output = Result<Option<TaskDetail>, DbError>> + Send;
+
+    fn list_diff_comments(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Vec<DiffCommentItem>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -835,6 +841,38 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         .map_err(|e| DbError::WriteFailed(format!("replica get_task join: {e}")))?
     }
 
+    async fn list_diff_comments(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<DiffCommentItem>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let hid = host_id.to_owned();
+        let tid = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT payload_rmp
+                     FROM replica_events
+                     WHERE host_id = ?1 AND task_id = ?2 AND kind = 'diff_comments_updated'
+                     ORDER BY event_seq DESC
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![hid, tid], |r| r.get::<_, Vec<u8>>(0)) {
+                Ok(blob) => match rmp_serde::from_slice::<DomainEvent>(&blob) {
+                    Ok(DomainEvent::DiffCommentsUpdated { comments }) => Ok(comments),
+                    _ => Ok(Vec::new()),
+                },
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(Vec::new()),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_diff_comments join: {e}")))?
+    }
+
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(ReplicaCmd::RemoveHost {
@@ -1488,7 +1526,10 @@ fn apply_replica_projection(
                 }
             }
         }
-        DomainEvent::ApprovalHibernated { .. } | DomainEvent::SessionTrustUpdated { .. } => {}
+        DomainEvent::ApprovalHibernated { .. }
+        | DomainEvent::SessionTrustUpdated { .. }
+        | DomainEvent::WorkspaceDiffUpdated { .. }
+        | DomainEvent::DiffCommentsUpdated { .. } => {}
         DomainEvent::QuotaUpdated {
             harness,
             channel_id,

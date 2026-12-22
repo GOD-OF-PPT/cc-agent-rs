@@ -9,17 +9,18 @@ pub mod frame;
 pub mod relay;
 
 pub use domain::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ConnectionHostEvent,
-    ConnectionPhase, ContextMention, DiffSide, DiffViewport, DisposalPolicy, EffectiveSettings,
-    EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction, HarnessKind,
-    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
-    HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry,
-    OfflineQueueItem, OfflineSkipReason, OfflineSkippedNotice, PairingChallenge,
-    PairingHandshakeRequest, PairingHostEvent, PairingOfferV2, PairingRevokedNotice,
-    PermissionLevel, PinnedDraft, ProjectPathPreflight, ProjectSummary, QuotaHealth,
-    QuotaUsageSnapshot, RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SearchHit,
-    SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus,
-    ToolCategory, TurnErrorCategory, WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
+    ApprovalResolution, AssetState, AuthorizedClientSummary, ChangedFileSummary, ClientForm,
+    ConnectionHostEvent, ConnectionPhase, ContextMention, DiffCommentItem, DiffSide,
+    DiffSyntaxSpan, DiffViewport, DisposalPolicy, EffectiveSettings, EffortLevel, ExecutorTriple,
+    GeneratedDeviceIdentity, GoalControlAction, HarnessKind, HostCapabilities,
+    HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary, HostToolAuthState,
+    HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
+    OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
+    PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft, ProjectPathPreflight,
+    ProjectSummary, QuotaHealth, QuotaUsageSnapshot, RiskLevel, RoleSlot, RollbackStrategy,
+    RouteTier, SearchHit, SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger,
+    SyntaxTokenKind, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode,
+    WorkspaceFileMatch, WorktreeGcCandidate,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -201,8 +202,11 @@ mod tests {
         AppError::export_all(&cfg).expect("export AppError");
         AssetChunkFrame::export_all(&cfg).expect("export AssetChunkFrame");
         AuthorizedClientSummary::export_all(&cfg).expect("export AuthorizedClientSummary");
+        ChangedFileSummary::export_all(&cfg).expect("export ChangedFileSummary");
         ClientCommandEnvelope::export_all(&cfg).expect("export ClientCommandEnvelope");
         ConnectionHostEvent::export_all(&cfg).expect("export ConnectionHostEvent");
+        DiffCommentItem::export_all(&cfg).expect("export DiffCommentItem");
+        DiffSyntaxSpan::export_all(&cfg).expect("export DiffSyntaxSpan");
         DiffViewport::export_all(&cfg).expect("export DiffViewport");
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
         EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
@@ -232,6 +236,7 @@ mod tests {
         SessionTrustRule::export_all(&cfg).expect("export SessionTrustRule");
         SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
         StreamKind::export_all(&cfg).expect("export StreamKind");
+        SyntaxTokenKind::export_all(&cfg).expect("export SyntaxTokenKind");
         TaskDetail::export_all(&cfg).expect("export TaskDetail");
         WorkspaceFileMatch::export_all(&cfg).expect("export WorkspaceFileMatch");
         WorktreeGcCandidate::export_all(&cfg).expect("export WorktreeGcCandidate");
@@ -486,5 +491,97 @@ mod tests {
         assert_eq!(err_invalid.recovery.label, "还原原参数");
         let err_race = AppError::from_code(ErrorCode::ApprovalAlreadyResolved, None, None);
         assert_eq!(err_race.recovery.label, "同步最新状态");
+    }
+
+    #[test]
+    fn diff_viewport_comments_and_external_ide_error_roundtrip_and_compat() {
+        let changed = ChangedFileSummary {
+            rel_path: "crates/cc-engine/src/workspace_inspector.rs".into(),
+            status: "M".into(),
+            additions: 128,
+            deletions: 34,
+            is_binary: false,
+            collapsed_by_default: false,
+            blake3_hex: "a".repeat(64),
+        };
+        let comment = DiffCommentItem {
+            comment_id: "cmt-01".into(),
+            task_id: "task-01".into(),
+            rel_path: changed.rel_path.clone(),
+            line_no: 42,
+            side: DiffSide::New,
+            body: "请补充路径穿越防线单测".into(),
+            status: "draft".into(),
+            created_at_ms: 1_760_000_000_999,
+        };
+        let spans = vec![vec![
+            DiffSyntaxSpan {
+                text: "pub fn ".into(),
+                token: SyntaxTokenKind::Keyword,
+            },
+            DiffSyntaxSpan {
+                text: "inspect".into(),
+                token: SyntaxTokenKind::Function,
+            },
+        ]];
+        let vp = DiffViewport {
+            rel_path: changed.rel_path.clone(),
+            start_line: 0,
+            total_lines: 10_000,
+            lines: vec!["+pub fn inspect() {}".into()],
+            old_line_numbers: vec![None],
+            new_line_numbers: vec![Some(42)],
+            is_binary: false,
+            collapsed_by_default: false,
+            highlighted_tokens_json: Some(serde_json::to_string(&spans).expect("spans json")),
+        };
+        let (vp_bytes, vp_comp) = FrameCodec::encode_named(&vp).expect("encode vp");
+        let vp_dec: DiffViewport = FrameCodec::decode_named(&vp_bytes, vp_comp).expect("decode vp");
+        assert_eq!(vp_dec, vp);
+
+        // Legacy DiffViewport without S-14 optional fields decodes with clean defaults
+        let legacy_vp: DiffViewport = serde_json::from_str(
+            r#"{"relPath":"src/lib.rs","startLine":0,"totalLines":1,"lines":["+x"]}"#,
+        )
+        .expect("decode legacy DiffViewport");
+        assert!(legacy_vp.highlighted_tokens_json.is_none());
+        assert!(legacy_vp.old_line_numbers.is_empty());
+
+        for cmd in [
+            ClientCommand::UpdateDiffComment {
+                task_id: "task-01".into(),
+                comment_id: "cmt-01".into(),
+                body: "更新后的批注内容".into(),
+            },
+            ClientCommand::DeleteDiffComment {
+                task_id: "task-01".into(),
+                comment_id: "cmt-01".into(),
+            },
+            ClientCommand::SubmitDiffCommentsBatch {
+                task_id: "task-01".into(),
+                comment_ids: vec!["cmt-01".into()],
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&cmd).expect("rmp cmd");
+            let dec: ClientCommand = FrameCodec::decode_named(&bytes, comp).expect("dec cmd");
+            assert_eq!(dec, cmd);
+        }
+
+        for ev in [
+            DomainEvent::WorkspaceDiffUpdated {
+                changed_files: vec![changed],
+            },
+            DomainEvent::DiffCommentsUpdated {
+                comments: vec![comment],
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&ev).expect("rmp ev");
+            let dec: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("dec ev");
+            assert_eq!(dec, ev);
+        }
+
+        let ide_err = AppError::from_code(ErrorCode::ExternalIdeNotFound, None, None);
+        assert_eq!(ide_err.recovery.kind, "open_ide_settings");
+        assert_eq!(ide_err.recovery.label, "前往设置更换 IDE");
     }
 }

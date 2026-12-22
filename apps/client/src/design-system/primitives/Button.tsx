@@ -25,7 +25,9 @@ export interface ButtonProps {
   'aria-selected'?: boolean;
   'aria-checked'?: boolean;
   'aria-expanded'?: boolean;
+  'aria-pressed'?: boolean;
   'aria-current'?: 'page' | 'step' | 'location' | 'date' | 'time' | 'true' | 'false' | boolean;
+  'data-selected'?: 'true' | 'false';
   children: ReactNode;
   'data-testid'?: string;
 }
@@ -52,7 +54,9 @@ export function Button({
   'aria-selected': ariaSelected,
   'aria-checked': ariaChecked,
   'aria-expanded': ariaExpanded,
+  'aria-pressed': ariaPressed,
   'aria-current': ariaCurrent,
+  'data-selected': dataSelected,
   children,
   'data-testid': testId,
 }: ButtonProps) {
@@ -179,12 +183,14 @@ export function Button({
       aria-selected={ariaSelected}
       aria-checked={ariaChecked}
       aria-expanded={ariaExpanded}
+      aria-pressed={ariaPressed}
       aria-current={ariaCurrent}
       aria-busy={loading || undefined}
       aria-disabled={isDisabled || loading || undefined}
       aria-describedby={disabledReason ? reasonId : undefined}
       data-armed={armed ? 'true' : undefined}
       data-loading-phase={loading ? (showSpinner ? 'visible' : 'silent') : undefined}
+      data-selected={dataSelected}
       data-testid={testId}
       onClick={handleClick}
     >

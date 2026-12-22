@@ -1,9 +1,9 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, DisposalPolicy,
-    DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind,
-    HostDoctorReport, PermissionLevel, ProjectSummary, RiskLevel, RoleSlot, SearchHit,
+    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, DiffCommentItem, DiffSide,
+    DisposalPolicy, DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple,
+    HarnessKind, HostDoctorReport, PermissionLevel, ProjectSummary, RiskLevel, RoleSlot, SearchHit,
     SessionTrustRule, TaskDetail, TaskStatus, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
@@ -122,6 +122,29 @@ pub enum HostMutation {
         task_id: String,
         rule_id: Option<String>,
         updated_at_ms: i64,
+    },
+    AddDiffComment {
+        project_id: Option<String>,
+        comment: DiffCommentItem,
+    },
+    UpdateDiffComment {
+        project_id: Option<String>,
+        task_id: String,
+        comment_id: String,
+        body: String,
+        updated_at_ms: i64,
+    },
+    DeleteDiffComment {
+        project_id: Option<String>,
+        task_id: String,
+        comment_id: String,
+        deleted_at_ms: i64,
+    },
+    SubmitDiffCommentsBatch {
+        project_id: Option<String>,
+        task_id: String,
+        comment_ids: Vec<String>,
+        submitted_at_ms: i64,
     },
 }
 
@@ -323,6 +346,21 @@ pub trait HostStore: Send + Sync + 'static {
         &self,
         task_id: Option<&str>,
     ) -> impl Future<Output = Result<Vec<StoredApprovalRecord>, DbError>> + Send;
+
+    fn list_diff_comments(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Vec<DiffCommentItem>, DbError>> + Send;
+
+    fn submit_diff_comments_batch_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        project_id: Option<String>,
+        task_id: String,
+        comment_ids: Vec<String>,
+        submitted_at_ms: i64,
+    ) -> impl Future<Output = Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -359,6 +397,15 @@ enum WriterCommand {
         approval_id: String,
         updated_at_ms: i64,
         reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
+    },
+    SubmitDiffCommentsBatchIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        project_id: Option<String>,
+        task_id: String,
+        comment_ids: Vec<String>,
+        submitted_at_ms: i64,
+        reply: oneshot::Sender<Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>>,
     },
     IndexFtsBatch {
         max_rows: i64,
@@ -398,6 +445,10 @@ enum PendingReply {
         reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
         result: Result<Option<EventEnvelope>, DbError>,
     },
+    SubmitDiffCommentsBatchIdempotent {
+        reply: oneshot::Sender<Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>>,
+        result: Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>,
+    },
 }
 
 impl PendingReply {
@@ -422,6 +473,9 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::HibernatePendingApproval { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::SubmitDiffCommentsBatchIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -472,6 +526,13 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::HibernatePendingApproval { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::SubmitDiffCommentsBatchIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1430,6 +1491,91 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("list_pending_approvals join: {e}")))?
     }
+
+    async fn list_diff_comments(&self, task_id: &str) -> Result<Vec<DiffCommentItem>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let tid = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            load_task_diff_comments_tx(&conn, &tid)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_diff_comments join: {e}")))?
+    }
+
+    async fn submit_diff_comments_batch_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        project_id: Option<String>,
+        task_id: String,
+        comment_ids: Vec<String>,
+        submitted_at_ms: i64,
+    ) -> Result<(CommitOutcome, Vec<DiffCommentItem>), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::SubmitDiffCommentsBatchIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            project_id,
+            task_id,
+            comment_ids,
+            submitted_at_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+}
+
+fn diff_side_str(side: DiffSide) -> &'static str {
+    match side {
+        DiffSide::Old => "old",
+        DiffSide::New => "new",
+    }
+}
+
+fn parse_diff_side(raw: &str) -> DiffSide {
+    match raw {
+        "old" => DiffSide::Old,
+        _ => DiffSide::New,
+    }
+}
+
+fn parse_diff_comment_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DiffCommentItem> {
+    let line_no_i64: i64 = row.get(3)?;
+    let side_s: String = row.get(4)?;
+    Ok(DiffCommentItem {
+        comment_id: row.get(0)?,
+        task_id: row.get(1)?,
+        rel_path: row.get(2)?,
+        line_no: u32::try_from(line_no_i64).unwrap_or(1),
+        side: parse_diff_side(&side_s),
+        body: row.get(5)?,
+        status: row.get(6)?,
+        created_at_ms: row.get(7)?,
+    })
+}
+
+fn load_task_diff_comments_tx(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Vec<DiffCommentItem>, DbError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT comment_id, task_id, rel_path, line_no, side, body, status, created_at_ms
+             FROM diff_comments
+             WHERE task_id = ?1
+             ORDER BY created_at_ms ASC, comment_id ASC",
+        )
+        .map_err(map_rusqlite_error)?;
+    let rows = stmt
+        .query_map(params![task_id], parse_diff_comment_row)
+        .map_err(map_rusqlite_error)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_rusqlite_error)?);
+    }
+    Ok(out)
 }
 
 fn parse_approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredApprovalRecord> {
@@ -1810,6 +1956,33 @@ fn execute_live_write_batch(
                 }
                 pending_replies.push(PendingReply::HibernatePendingApproval { reply, result });
             }
+            WriterCommand::SubmitDiffCommentsBatchIdempotent {
+                cmd_id,
+                client_pubkey,
+                project_id,
+                task_id,
+                comment_ids,
+                submitted_at_ms,
+                reply,
+            } => {
+                let result = execute_submit_diff_comments_batch_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    project_id,
+                    task_id,
+                    comment_ids,
+                    submitted_at_ms,
+                );
+                if matches!(result, Ok((CommitOutcome::Applied { .. }, _))) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::SubmitDiffCommentsBatchIdempotent {
+                    reply,
+                    result,
+                });
+            }
             _ => {}
         }
     }
@@ -1830,6 +2003,118 @@ fn execute_live_write_batch(
             false
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_submit_diff_comments_batch_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    project_id: Option<String>,
+    task_id: String,
+    comment_ids: Vec<String>,
+    submitted_at_ms: i64,
+) -> Result<(CommitOutcome, Vec<DiffCommentItem>), DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        let existing: rusqlite::Result<i64> = stmt.query_row(params![cmd_id_str], |r| r.get(0));
+        match existing {
+            Ok(seq) => {
+                return Ok((
+                    CommitOutcome::Duplicate {
+                        result_seq: seq.max(0) as u64,
+                    },
+                    Vec::new(),
+                ));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let (envelope, transitioned) = apply_submit_diff_comments_batch_inner(
+        &sp,
+        host_id,
+        cmd_id,
+        project_id,
+        task_id,
+        comment_ids,
+        submitted_at_ms,
+    )?;
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, envelope.ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok((
+        CommitOutcome::Applied {
+            envelope: Box::new(envelope),
+        },
+        transitioned,
+    ))
+}
+
+fn apply_submit_diff_comments_batch_inner(
+    conn: &Connection,
+    host_id: &str,
+    cmd_id: Uuid,
+    project_id: Option<String>,
+    task_id: String,
+    comment_ids: Vec<String>,
+    submitted_at_ms: i64,
+) -> Result<(EventEnvelope, Vec<DiffCommentItem>), DbError> {
+    let resolved_project: Option<String> = conn
+        .query_row(
+            "SELECT project_id FROM tasks WHERE task_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let mut transitioned = Vec::new();
+    if !comment_ids.is_empty() {
+        let id_set: std::collections::HashSet<&str> =
+            comment_ids.iter().map(String::as_str).collect();
+        let existing = load_task_diff_comments_tx(conn, &task_id)?;
+        let mut stmt = conn
+            .prepare_cached(
+                "UPDATE diff_comments SET status = 'submitted'
+                 WHERE task_id = ?1 AND comment_id = ?2 AND status = 'draft'",
+            )
+            .map_err(map_rusqlite_error)?;
+        for item in existing {
+            if item.status == "draft" && id_set.contains(item.comment_id.as_str()) {
+                let changed = stmt
+                    .execute(params![task_id, item.comment_id])
+                    .map_err(map_rusqlite_error)?;
+                if changed > 0 {
+                    transitioned.push(item);
+                }
+            }
+        }
+    }
+
+    let comments = load_task_diff_comments_tx(conn, &task_id)?;
+    let envelope = insert_event_row(
+        conn,
+        host_id,
+        project_id.or(resolved_project),
+        Some(task_id),
+        None,
+        submitted_at_ms,
+        Some(cmd_id),
+        DomainEvent::DiffCommentsUpdated { comments },
+    )?;
+    Ok((envelope, transitioned))
 }
 
 fn execute_single_idempotent_tx(
@@ -2493,6 +2778,130 @@ fn apply_mutation_inner(
                 DomainEvent::SessionTrustUpdated { rules },
             )
         }
+        HostMutation::AddDiffComment {
+            project_id,
+            comment,
+        } => {
+            let resolved_project: String = match conn.query_row(
+                "SELECT project_id FROM tasks WHERE task_id = ?1",
+                params![comment.task_id],
+                |r| r.get(0),
+            ) {
+                Ok(pid) => pid,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(DbError::TaskNotFound(comment.task_id));
+                }
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+            conn.execute(
+                "INSERT INTO diff_comments(comment_id, task_id, rel_path, line_no, side, body, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(comment_id) DO UPDATE SET
+                   body = excluded.body,
+                   status = excluded.status",
+                params![
+                    comment.comment_id,
+                    comment.task_id,
+                    comment.rel_path,
+                    i64::from(comment.line_no),
+                    diff_side_str(comment.side),
+                    comment.body,
+                    comment.status,
+                    comment.created_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+            let comments = load_task_diff_comments_tx(conn, &comment.task_id)?;
+            insert_event_row(
+                conn,
+                host_id,
+                project_id.or(Some(resolved_project)),
+                Some(comment.task_id),
+                None,
+                comment.created_at_ms,
+                Some(cmd_id),
+                DomainEvent::DiffCommentsUpdated { comments },
+            )
+        }
+        HostMutation::UpdateDiffComment {
+            project_id,
+            task_id,
+            comment_id,
+            body,
+            updated_at_ms,
+        } => {
+            let resolved_project: Option<String> = conn
+                .query_row(
+                    "SELECT project_id FROM tasks WHERE task_id = ?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            conn.execute(
+                "UPDATE diff_comments SET body = ?1
+                 WHERE comment_id = ?2 AND task_id = ?3 AND status = 'draft'",
+                params![body, comment_id, task_id],
+            )
+            .map_err(map_rusqlite_error)?;
+            let comments = load_task_diff_comments_tx(conn, &task_id)?;
+            insert_event_row(
+                conn,
+                host_id,
+                project_id.or(resolved_project),
+                Some(task_id),
+                None,
+                updated_at_ms,
+                Some(cmd_id),
+                DomainEvent::DiffCommentsUpdated { comments },
+            )
+        }
+        HostMutation::DeleteDiffComment {
+            project_id,
+            task_id,
+            comment_id,
+            deleted_at_ms,
+        } => {
+            let resolved_project: Option<String> = conn
+                .query_row(
+                    "SELECT project_id FROM tasks WHERE task_id = ?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            conn.execute(
+                "DELETE FROM diff_comments WHERE comment_id = ?1 AND task_id = ?2 AND status = 'draft'",
+                params![comment_id, task_id],
+            )
+            .map_err(map_rusqlite_error)?;
+            let comments = load_task_diff_comments_tx(conn, &task_id)?;
+            insert_event_row(
+                conn,
+                host_id,
+                project_id.or(resolved_project),
+                Some(task_id),
+                None,
+                deleted_at_ms,
+                Some(cmd_id),
+                DomainEvent::DiffCommentsUpdated { comments },
+            )
+        }
+        HostMutation::SubmitDiffCommentsBatch {
+            project_id,
+            task_id,
+            comment_ids,
+            submitted_at_ms,
+        } => {
+            let (envelope, _) = apply_submit_diff_comments_batch_inner(
+                conn,
+                host_id,
+                cmd_id,
+                project_id,
+                task_id,
+                comment_ids,
+                submitted_at_ms,
+            )?;
+            Ok(envelope)
+        }
     }
 }
 
@@ -3075,6 +3484,9 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::HibernatePendingApproval { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::SubmitDiffCommentsBatchIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::IndexFtsBatch {

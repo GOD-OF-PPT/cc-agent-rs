@@ -102,6 +102,7 @@
 .cc-workspace-stream-col {
   flex: 1 1 0%;
   min-height: 0;
+  min-width: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -111,6 +112,26 @@
   margin: 0 auto;
   padding: var(--space-3) var(--space-4);
   overflow: hidden;
+}
+
+.cc-mobile-diff-host {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
+}
+
+.cc-narrow-diff-drawer-body {
+  flex: 1 1 0%;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .cc-pairing-revoked-wrap {
