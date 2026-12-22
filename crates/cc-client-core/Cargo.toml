@@ -13,3 +13,7 @@ cc-protocol.workspace = true
 cc-crypto.workspace = true
 cc-db.workspace = true
 cc-transport.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

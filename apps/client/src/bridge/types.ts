@@ -1,0 +1,127 @@
+import type {
+  AuthorizedClientSummary,
+  ClientCommand,
+  ClientForm,
+  DiffViewport,
+  EffectiveSettings,
+  EventEnvelope,
+  HostDoctorReport,
+  HostSummary,
+  PairingChallenge,
+  SearchHit,
+  SlashCommandItem,
+  TaskDetail,
+  WorkspaceFileMatch,
+  WorktreeGcCandidate,
+} from './generated';
+
+export interface PairingRevokedNotice {
+  hostId: string;
+  hostAlias: string;
+  reasonCode: 'DEVICE_REVOKED';
+}
+
+export interface PairingHostEvent {
+  type: 'sas_confirmed' | 'sas_rejected' | 'device_revoked';
+  host?: HostSummary;
+  authorizedClients?: AuthorizedClientSummary[];
+  revokedNotice?: PairingRevokedNotice;
+}
+
+/**
+ * Unified Dual-Mode ClientBridge Seam (`docs/roadmap-rs.md` §2.4 & `CODING_STANDARDS.md#CS-08/CS-09`).
+ *
+ * Every domain DTO is imported exclusively from `./generated` (`ts-rs 12.0.1` single source of truth).
+ * Implemented by Desktop `TauriBridge`, iOS PWA `PwaWasmBridge`, and deterministic `PlaywrightFixtureBridge`.
+ */
+export interface ClientBridge {
+  readonly mode: 'desktop_tauri' | 'mobile_pwa';
+
+  /** Multi-host snapshots, doctor status, resolved settings, and task detail (offline-first). */
+  listHosts(): Promise<HostSummary[]>;
+  getHostDoctor(hostId: string): Promise<HostDoctorReport>;
+  getEffectiveSettings(
+    hostId: string,
+    projectId?: string,
+    taskId?: string,
+  ): Promise<EffectiveSettings>;
+  getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail>;
+
+  /** Pairing & authorized device management (`S-04`). */
+  startPairingHandshake(
+    codeOrUri: string,
+    deviceAlias: string,
+    clientForm: ClientForm,
+  ): Promise<PairingChallenge>;
+  abortPairingHandshake(pairingSessionId: string, reason: 'sas_mismatch' | 'user_cancelled'): Promise<void>;
+  listAuthorizedClients(hostId: string): Promise<AuthorizedClientSummary[]>;
+  subscribePairingEvents(onEvent: (event: PairingHostEvent) => void): () => void;
+
+  /** Upward lazy pagination for older history (`FD-1` §1.2). */
+  fetchEventsBefore(
+    hostId: string,
+    taskId: string,
+    beforeSeq: number,
+    limit: number,
+  ): Promise<EventEnvelope[]>;
+
+  /** Idempotent write command dispatch (UUIDv7 `client_cmd_id`; Sealed Offline Mailbox when offline). */
+  sendCommand(
+    hostId: string,
+    command: ClientCommand,
+  ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+
+  /** High-throughput event stream subscription (`tauri::ipc::Channel` or WASM Worker `postMessage`). */
+  subscribeEvents(hostId: string | '*', onBatch: (events: EventEnvelope[]) => void): () => void;
+
+  /** Context mentions (`@file`/`@dir`), scoped `/` commands, and 256 KiB chunked image upload (`FD-2`). */
+  searchWorkspaceFiles(
+    hostId: string,
+    taskId: string,
+    query: string,
+    limit?: number,
+  ): Promise<WorkspaceFileMatch[]>;
+  listSlashCommands(hostId: string, taskId: string): Promise<SlashCommandItem[]>;
+  uploadAsset(
+    hostId: string,
+    taskId: string,
+    file: Blob,
+    mime: 'image/png' | 'image/jpeg' | 'image/webp',
+    onProgress?: (pct: number) => void,
+  ): Promise<{ blake3Hex: string; relPath: string }>;
+
+  /** Two-stage viewport-first diff query (`SR-08`). */
+  getDiffViewport(
+    hostId: string,
+    taskId: string,
+    path: string,
+    startLine: number,
+    count: number,
+  ): Promise<DiffViewport>;
+
+  /** Zero-copy media asset URL resolver (`cc-asset://<blake3>` or decrypted Blob URL). */
+  resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string>;
+
+  /** Global search (Desktop local FTS5 `<10ms`; iOS online hybrid / offline hot cache, `FD-1` §1.3). */
+  searchGlobal(query: string, hostId?: string): Promise<{ hits: SearchHit[]; offlinePartial: boolean }>;
+
+  /** External IDE handoff & safe Worktree GC preview (`B-01` / `B-07`). */
+  openInExternalIde(
+    hostId: string,
+    worktreePath: string,
+    relPath?: string,
+    lineNo?: number,
+  ): Promise<void>;
+  previewWorktreeGc(hostId: string): Promise<WorktreeGcCandidate[]>;
+
+  /** Bidirectional PTY terminal stream (`S-15`). */
+  openPty(
+    hostId: string,
+    taskId: string,
+    onData: (bytes: Uint8Array) => void,
+  ): Promise<{
+    write(data: Uint8Array): void;
+    resize(cols: number, rows: number): void;
+    close(): void;
+  }>;
+}

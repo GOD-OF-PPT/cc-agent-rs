@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { BridgeProvider } from './bridge/BridgeContext';
 import { OverlayStackProvider, ThemeProvider } from './design-system';
-import { HomeEmptyView } from './features/home/HomeEmptyView';
+import { PairingWorkspaceView } from './features/pairing/PairingWorkspaceView';
 
 // Q1 Zero-Prod-Leak Gate: PrimitivesLab is tree-shaken to 0 bytes in production builds!
 const LAB_ENABLED = import.meta.env.DEV || import.meta.env.VITE_CC_LAB === '1';
@@ -30,15 +31,17 @@ export function App() {
 
   return (
     <ThemeProvider>
-      <OverlayStackProvider>
-        {showLab && LazyPrimitivesLab ? (
-          <Suspense fallback={null}>
-            <LazyPrimitivesLab onBackHome={() => navigate('/')} />
-          </Suspense>
-        ) : (
-          <HomeEmptyView onOpenLab={LAB_ENABLED ? () => navigate('/__lab') : undefined} />
-        )}
-      </OverlayStackProvider>
+      <BridgeProvider>
+        <OverlayStackProvider>
+          {showLab && LazyPrimitivesLab ? (
+            <Suspense fallback={null}>
+              <LazyPrimitivesLab onBackHome={() => navigate('/')} />
+            </Suspense>
+          ) : (
+            <PairingWorkspaceView />
+          )}
+        </OverlayStackProvider>
+      </BridgeProvider>
     </ThemeProvider>
   );
 }

@@ -1,4 +1,9 @@
-//! L5 Desktop native client core: multi-Host pool, replica aggregation, warmed syntect two-stage Diff, and `cc-asset://`.
+//! L5 Desktop native client core: device pairing controller (`S-04`), multi-Host pool,
+//! replica aggregation, warmed syntect two-stage Diff, and `cc-asset://`.
+
+pub mod pairing;
+
+pub use pairing::{ClientPairingError, DesktopPairingController};
 
 use cc_crypto::sas_domain_tag;
 use cc_db::SCHEMA_VERSION;

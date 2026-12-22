@@ -1,4 +1,16 @@
-//! L4 Host orchestration engine: TaskSupervisorActor, Goal 2.0, quota hot-switch, 5-role team, local rmcp, and Cron.
+//! L4 Host orchestration engine: device pairing (`S-04`), TaskSupervisorActor, Goal 2.0,
+//! quota hot-switch, 5-role team, local rmcp, and Cron.
+
+pub mod pairing;
+pub mod qr;
+
+pub use pairing::{
+    CROCKFORD_ALPHABET, HostPairingCoordinator, MAX_WRONG_CODE_ATTEMPTS, PAIRING_TTL_MS,
+    PairingAuditEntry, PairingAuditEvent, PairingError, decode_pairing_uri, encode_pairing_uri,
+    format_cli_pair_banner, format_short_code_grouped, generate_cli_pairing_offer,
+    generate_short_code, normalize_short_code,
+};
+pub use qr::{QrMatrix, encode_qr_matrix, render_terminal_qr};
 
 use cc_adapters::SUPPORTED_HARNESSES;
 use cc_crypto::sas_domain_tag;

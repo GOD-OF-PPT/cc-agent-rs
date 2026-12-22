@@ -12,6 +12,7 @@ import {
   OverlayStackProvider,
   ResponsiveOverlay,
   SplitPane,
+  TextField,
   ThemeProvider,
   VirtualList,
   useScopedDraft,
@@ -492,5 +493,49 @@ describe('S-01 Controlled Primitives (CS-03 ~ CS-07)', () => {
     expect(screen.getByTestId('empty-no-cta').querySelectorAll('button').length).toBe(0);
     fireEvent.click(screen.getByRole('button', { name: '立即重连' }));
     expect(onRecover).toHaveBeenCalledTimes(1);
+  });
+
+  it('TextField guards Chinese IME Enter, sets aria-invalid + role="alert", and suppresses autofocus on mobile', () => {
+    const onChange = vi.fn();
+    const onSubmit = vi.fn();
+    const originalMatchMedia = window.matchMedia;
+
+    // Simulate mobile coarse pointer -> autoFocusDesktop must be suppressed
+    window.matchMedia = vi.fn().mockReturnValue({
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }) as unknown as typeof window.matchMedia;
+
+    render(
+      <TextField
+        label="配对短码"
+        value="4K9M"
+        error="请输入 8 位短配对码"
+        monospace
+        autoFocusDesktop
+        onChange={onChange}
+        onSubmit={onSubmit}
+        data-testid="tf-mobile"
+      />,
+    );
+
+    const input = screen.getByTestId('tf-mobile') as HTMLInputElement;
+    expect(document.activeElement).not.toBe(input);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(input.getAttribute('translate')).toBe('no');
+    expect(screen.getByRole('alert').textContent).toContain('请输入 8 位短配对码');
+
+    // Chinese IME composition Enter must NOT trigger onSubmit
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(onSubmit).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input);
+
+    // Regular Enter triggers onSubmit
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+
+    window.matchMedia = originalMatchMedia;
   });
 });

@@ -53,7 +53,8 @@
   border-color: var(--accent-primary-hover);
 }
 
-.cc-btn--primary:not(:disabled) .cc-kbd {
+.cc-btn--primary:not(:disabled) .cc-kbd,
+.cc-btn--primary:not(:disabled) .cc-badge {
   background-color: var(--kbd-on-primary-bg);
   border-color: var(--kbd-on-primary-border);
   color: var(--fg-on-accent);
@@ -86,10 +87,12 @@
   border-color: var(--status-danger-border);
 }
 
-.cc-btn--danger:hover:not(:disabled) {
-  background-color: var(--status-danger);
-  color: var(--fg-on-danger);
-  border-color: var(--status-danger);
+@media (hover: hover) {
+  .cc-btn--danger:hover:not(:disabled) {
+    background-color: var(--status-danger);
+    color: var(--fg-on-danger);
+    border-color: var(--status-danger);
+  }
 }
 
 .cc-btn--armed {
@@ -819,6 +822,67 @@
 .cc-contact-link:focus-visible {
   outline: none;
   box-shadow: var(--ring-focus);
+}
+
+/* ---------------- 11. TextField ---------------- */
+.cc-textfield {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-textfield-label {
+  font-size: var(--text-label);
+  font-weight: 500;
+  color: var(--fg-secondary);
+}
+
+.cc-textfield-input {
+  width: 100%;
+  min-height: var(--control-h-md);
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-code);
+  color: var(--fg-primary);
+  font-size: var(--text-composer);
+  line-height: 1.4;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+}
+
+.cc-textfield-input--mono {
+  font-family: var(--font-mono);
+  font-variant-ligatures: none;
+  letter-spacing: 0.04em;
+}
+
+.cc-textfield-input--invalid {
+  border-color: var(--status-danger-border);
+}
+
+.cc-textfield-input:disabled {
+  cursor: not-allowed;
+  background-color: var(--bg-subtle);
+  color: var(--fg-disabled);
+}
+
+.cc-textfield-input:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.cc-textfield-error {
+  font-size: var(--text-caption);
+  color: var(--status-danger);
+  line-height: 1.4;
+}
+
+.cc-textfield-helper {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  line-height: 1.4;
 }
 
 /* Coarse-pointer / Mobile >= 44x44px touch target guarantee (CS-06) */

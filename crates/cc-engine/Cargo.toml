@@ -13,3 +13,6 @@ cc-protocol.workspace = true
 cc-crypto.workspace = true
 cc-db.workspace = true
 cc-adapters.workspace = true
+getrandom.workspace = true
+tokio.workspace = true
+uuid.workspace = true

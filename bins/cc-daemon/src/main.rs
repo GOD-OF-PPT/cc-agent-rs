@@ -1,16 +1,289 @@
 //! Host resident daemon binary (`cc-daemon`) for macOS (`launchd`) and Windows 11 (`windows-service`).
 
-use cc_engine::engine_descriptor;
+use cc_engine::{engine_descriptor, generate_cli_pairing_offer};
 use cc_protocol::WIRE_PROTOCOL_MAJOR;
 use cc_transport::transport_signature;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn main() {
-    let (proto, schema, harnesses, tag) = engine_descriptor();
-    let (magic, transport_tag) = transport_signature();
-    debug_assert_eq!(proto, WIRE_PROTOCOL_MAJOR);
-    debug_assert_eq!(tag, transport_tag);
-    println!(
-        "cc-daemon skeleton ready (magic={:?}, protocol=v{}, schema=v{}, harnesses={})",
-        magic, proto, schema, harnesses
-    );
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonCommand {
+    Status,
+    Pair(PairCliArgs),
+    Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PairCliArgs {
+    host_id: String,
+    alias: String,
+    iroh_node_id: Option<String>,
+    relay_url: Option<String>,
+    lan_addrs: Vec<String>,
+    db_path: Option<PathBuf>,
+    print_offer_json: bool,
+}
+
+fn default_host_alias() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("cc-host-{}", std::env::consts::OS))
+}
+
+fn parse_args<I, S>(iter: I) -> Result<DaemonCommand, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let args: Vec<String> = iter.into_iter().map(Into::into).collect();
+    if args.len() <= 1 {
+        return Ok(DaemonCommand::Status);
+    }
+
+    match args[1].as_str() {
+        "pair" => {
+            let mut alias = default_host_alias();
+            let mut host_id: Option<String> = None;
+            let mut iroh_node_id: Option<String> = None;
+            let mut relay_url: Option<String> = None;
+            let mut lan_addrs: Vec<String> = Vec::new();
+            let mut db_path: Option<PathBuf> = None;
+            let mut print_offer_json = false;
+
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--alias" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--alias", args.get(i))?;
+                        alias = val;
+                    }
+                    "--host-id" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--host-id", args.get(i))?;
+                        host_id = Some(val);
+                    }
+                    "--iroh-node-id" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--iroh-node-id", args.get(i))?;
+                        iroh_node_id = Some(val);
+                    }
+                    "--relay" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--relay", args.get(i))?;
+                        relay_url = Some(val);
+                    }
+                    "--lan" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--lan", args.get(i))?;
+                        lan_addrs.push(val);
+                    }
+                    "--db" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--db", args.get(i))?;
+                        db_path = Some(PathBuf::from(val));
+                    }
+                    "--print-offer-json" => {
+                        print_offer_json = true;
+                    }
+                    "-h" | "--help" => return Ok(DaemonCommand::Help),
+                    unknown => {
+                        return Err(format!("unknown flag for `cc-daemon pair`: {unknown}"));
+                    }
+                }
+                i += 1;
+            }
+
+            let resolved_host_id = host_id.unwrap_or_else(|| {
+                let slug: String = alias
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                format!("host-{slug}")
+            });
+
+            Ok(DaemonCommand::Pair(PairCliArgs {
+                host_id: resolved_host_id,
+                alias,
+                iroh_node_id,
+                relay_url,
+                lan_addrs,
+                db_path,
+                print_offer_json,
+            }))
+        }
+        "-h" | "--help" | "help" => Ok(DaemonCommand::Help),
+        other => Err(format!("unknown subcommand `{other}` (expected `pair` or `--help`)")),
+    }
+}
+
+fn require_non_empty_flag(flag: &str, value: Option<&String>) -> Result<String, String> {
+    let raw = value.ok_or_else(|| format!("{flag} requires a value"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{flag} must not be empty"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
+    match cmd {
+        DaemonCommand::Status => {
+            let (proto, schema, harnesses, tag) = engine_descriptor();
+            let (magic, transport_tag) = transport_signature();
+            debug_assert_eq!(proto, WIRE_PROTOCOL_MAJOR);
+            debug_assert_eq!(tag, transport_tag);
+            Ok(format!(
+                "cc-daemon ready (magic={magic:?}, protocol=v{proto}, schema=v{schema}, harnesses={harnesses})\n"
+            ))
+        }
+        DaemonCommand::Help => Ok(concat!(
+            "Usage:\n",
+            "  cc-daemon                     Show daemon protocol/engine status\n",
+            "  cc-daemon pair [OPTIONS]      Generate one-time QR, 8-char code & 05:00 pairing offer\n\n",
+            "Options for `pair`:\n",
+            "  --alias <NAME>                Human-readable host alias\n",
+            "  --host-id <ID>                Explicit host identifier\n",
+            "  --iroh-node-id <NODE_ID>      Host iroh P2P NodeId (optional)\n",
+            "  --relay <URL>                 Zero-knowledge relay WSS URL\n",
+            "  --lan <HOST:PORT>             Direct LAN address (repeatable)\n",
+            "  --db <PATH>                   Host SQLite SSoT path (optional)\n",
+            "  --print-offer-json            Print structured PairingOfferV2 JSON\n",
+        )
+        .to_owned()),
+        DaemonCommand::Pair(args) => {
+            let (offer, banner) = generate_cli_pairing_offer(
+                args.db_path.as_deref(),
+                &args.host_id,
+                &args.alias,
+                now_ms,
+                args.iroh_node_id,
+                args.lan_addrs,
+                args.relay_url,
+            )
+            .map_err(|e| e.to_app_error(Some(args.host_id)).to_string())?;
+
+            if args.print_offer_json {
+                let json = serde_json::to_string_pretty(&offer)
+                    .map_err(|e| format!("serialize PairingOfferV2: {e}"))?;
+                Ok(format!("{json}\n"))
+            } else {
+                Ok(banner)
+            }
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match parse_args(std::env::args()) {
+        Ok(cmd) => match execute_command(cmd, current_epoch_ms()) {
+            Ok(out) => {
+                print!("{out}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("cc-daemon error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(err) => {
+            eprintln!("cc-daemon usage error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_engine::decode_pairing_uri;
+    use cc_protocol::PairingOfferV2;
+
+    #[test]
+    fn pair_cli_prints_unicode_qr_short_code_and_v2_uri() {
+        let cmd = parse_args([
+            "cc-daemon",
+            "pair",
+            "--alias",
+            "MacBook-Pro-M4",
+            "--host-id",
+            "host-mac-01",
+            "--iroh-node-id",
+            "iroh-node-xyz123",
+            "--relay",
+            "wss://relay.example.com/ws",
+            "--lan",
+            "192.168.1.20:7443",
+        ])
+        .expect("parse pair args");
+
+        let output = execute_command(cmd, 1_760_000_000_000).expect("execute pair");
+        assert!(output.contains("MacBook-Pro-M4"));
+        assert!(output.contains("05:00"));
+        assert!(output.contains("cc-agent://pair?v=2&"));
+        assert!(
+            output.contains('█') || output.contains('▀') || output.contains('▄'),
+            "terminal output must include Unicode QR matrix"
+        );
+
+        let uri_line = output
+            .lines()
+            .find(|l| l.starts_with("cc-agent://pair?"))
+            .expect("uri line present");
+        let decoded = decode_pairing_uri(uri_line).expect("decode emitted URI");
+        assert_eq!(decoded.version, 2);
+        assert_eq!(decoded.host_id, "host-mac-01");
+        assert_eq!(decoded.host_alias, "MacBook-Pro-M4");
+        assert_eq!(decoded.iroh_node_id.as_deref(), Some("iroh-node-xyz123"));
+        assert_eq!(
+            decoded.relay_url.as_deref(),
+            Some("wss://relay.example.com/ws")
+        );
+        assert_eq!(decoded.lan_addrs, vec!["192.168.1.20:7443"]);
+        assert_eq!(decoded.expires_at_ms, 1_760_000_300_000);
+    }
+
+    #[test]
+    fn pair_cli_print_offer_json_emits_valid_pairing_offer_v2() {
+        let cmd = parse_args([
+            "cc-daemon",
+            "pair",
+            "--alias",
+            "Win11-Workstation",
+            "--print-offer-json",
+        ])
+        .expect("parse json args");
+
+        let json = execute_command(cmd, 1_760_000_000_000).expect("execute json");
+        let offer: PairingOfferV2 = serde_json::from_str(&json).expect("valid PairingOfferV2 JSON");
+        assert_eq!(offer.version, 2);
+        assert_eq!(offer.host_alias, "Win11-Workstation");
+        assert_eq!(offer.one_time_token.len(), 8);
+        assert_eq!(offer.expires_at_ms, 1_760_000_300_000);
+    }
+
+    #[test]
+    fn unknown_and_empty_flags_return_clean_error() {
+        assert!(parse_args(["cc-daemon", "pair", "--bogus"]).is_err());
+        assert!(parse_args(["cc-daemon", "pair", "--alias", ""]).is_err());
+        assert!(parse_args(["cc-daemon", "pair", "--host-id", "   "]).is_err());
+        assert!(parse_args(["cc-daemon", "pair", "--iroh-node-id", ""]).is_err());
+        assert!(parse_args(["cc-daemon", "nope"]).is_err());
+    }
 }

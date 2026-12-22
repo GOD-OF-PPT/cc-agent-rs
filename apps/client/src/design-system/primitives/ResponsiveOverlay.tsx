@@ -67,6 +67,7 @@ export function ResponsiveOverlay({
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
   const [anchorPos, setAnchorPos] = useState<{ top: number; left: number } | null>(null);
+  const [sheetViewportMaxH, setSheetViewportMaxH] = useState<number | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -110,6 +111,24 @@ export function ResponsiveOverlay({
       window.removeEventListener('scroll', updatePosition, true);
     };
   }, [open, isMobile, desktopVariant, anchorRef]);
+
+  useEffect(() => {
+    if (!open || !isMobile || typeof window === 'undefined' || !window.visualViewport) {
+      setSheetViewportMaxH(null);
+      return;
+    }
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      setSheetViewportMaxH(Math.max(240, Math.round(vv.height * 0.88)));
+    };
+    syncViewport();
+    vv.addEventListener('resize', syncViewport);
+    vv.addEventListener('scroll', syncViewport);
+    return () => {
+      vv.removeEventListener('resize', syncViewport);
+      vv.removeEventListener('scroll', syncViewport);
+    };
+  }, [open, isMobile]);
 
   useEffect(() => {
     if (!open || !isDirty) {
@@ -277,7 +296,13 @@ export function ResponsiveOverlay({
         aria-labelledby={titleId}
         tabIndex={-1}
         className={panelClass}
-        style={isAnchoredPopover ? { top: `${anchorPos.top}px`, left: `${anchorPos.left}px` } : undefined}
+        style={
+          isAnchoredPopover
+            ? { top: `${anchorPos.top}px`, left: `${anchorPos.left}px` }
+            : isMobile && sheetViewportMaxH !== null
+              ? { maxHeight: `${sheetViewportMaxH}px` }
+              : undefined
+        }
         data-overlay-panel="true"
       >
         {isMobile ? (

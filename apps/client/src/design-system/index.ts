@@ -26,3 +26,4 @@ export { useScopedDraft } from './primitives/useScopedDraft';
 export { ErrorBanner, type ErrorBannerProps } from './primitives/ErrorBanner';
 export { EmptyState, type EmptyStateProps } from './primitives/EmptyState';
 export { QuietContactFooter } from './primitives/QuietContactFooter';
+export { TextField, type TextFieldProps } from './primitives/TextField';

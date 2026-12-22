@@ -63,7 +63,7 @@ function attachErrorListeners(page: Page): string[] {
 }
 
 test.describe('S-01 Production Zero-Stub & Zero-Leak Gate (Q1)', () => {
-  test('production build renders only EmptyState + quiet contact footer with 0 buttons and no /__lab route', async ({
+  test('production build renders only S-04 EmptyState CTA + quiet contact footer and no /__lab route', async ({
     browser,
   }) => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -72,7 +72,9 @@ test.describe('S-01 Production Zero-Stub & Zero-Leak Gate (Q1)', () => {
 
     await page.goto('http://127.0.0.1:4176/', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('home-empty-state')).toBeVisible();
-    await expect(page.locator('button')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '配对第一台宿主机' })).toHaveCount(1);
+    await expect(page.locator('button')).toHaveCount(1);
+    await expect(page.getByText('打开原语实验室')).toHaveCount(0);
     await expect(page.locator('a[href="mailto:gordonhu2025@gmail.com"]')).toBeVisible();
 
     const overflow = await page.evaluate(
@@ -84,7 +86,8 @@ test.describe('S-01 Production Zero-Stub & Zero-Leak Gate (Q1)', () => {
     await page.goto('http://127.0.0.1:4176/__lab', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('primitives-lab')).toHaveCount(0);
     await expect(page.getByTestId('home-empty-state')).toBeVisible();
-    await expect(page.locator('button')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '配对第一台宿主机' })).toHaveCount(1);
+    await expect(page.locator('button')).toHaveCount(1);
 
     expect(errors).toEqual([]);
     await context.close();

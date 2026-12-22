@@ -82,22 +82,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `PlaywrightFixtureBridge`）
-- [ ] `scenario-04-pair-happy`：空态 → 输入 8 位短码 → 展示 6 位 SAS `482 917` → 模拟宿主机确认 → 展示已配对主机与设备列表；
-- [ ] `scenario-04-pair-expired-and-sas-reject`：短码 5 分钟过期 / 3 次错误作废 / 宿主机拒绝 SAS 的 `<ErrorBanner />` 与输入保真恢复；
-- [ ] `scenario-04-revoke-device`：二次武装吊销另一台设备成功移出列表；模拟当前设备被远端吊销立即弹 `DEVICE_REVOKED` 并阻断后续指令。
+- [x] `scenario-04-pair-happy`：空态 → 输入 8 位短码（`4K9M7P2X`）→ 展示 6 位 SAS `482 917` → 模拟宿主机确认 → 展示已配对主机与设备列表；
+- [x] `scenario-04-pair-expired-and-sas-reject`：短码 5 分钟过期（`EXPRD008`） / 3 次错误作废 / 宿主机拒绝 SAS 的 `<ErrorBanner />` 与输入保真恢复（含 `S10W5500` `> 5s` 逃生舱）；
+- [x] `scenario-04-revoke-device`：二次武装吊销另一台设备成功移出列表；模拟当前设备被远端吊销立即弹 `DEVICE_REVOKED` 并阻断后续指令。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-crypto -p cc-db -p cc-daemon`（覆盖 3 次错码作废、单次消费、SAS 一致性、吊销后即拒新帧与离线密文验签）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `npm run check:standards` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、`0` `console.error` / `pageerror`、iOS 输入 `>= 16px`、热区 `>= 44×44px`
-  - [ ] SAS 等待态按 `Esc` 触发 `isDirty` 防误关确认；吊销按钮首次点击不触发命令，`Esc` 复位，二次点击触发吊销
+- [x] Rust 垂直 TDD：`cargo test --workspace` **`78/78`** 全绿（含 `cc-engine::s04_pairing` `4/4`、`cc-daemon` `3/3`、`cc-client-core::s04_client_pairing` `1/1`，覆盖 3 次错码作废、单次消费、SAS 一致性、吊销后即拒在线帧与离线密文验签）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（`0` warnings）+ `npm run typecheck`（`0` errors）+ `npm run check:standards`（`0` violations）+ `ts-rs` 49 份绑定零漂移 + 生产构建 `ZERO_PROD_LEAK_PASS` + Vitest `4/4` 文件 `23/23` 全绿
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，全套 `14/14` 通过，终版 `s04-pairing.spec.ts` `9/9` 复跑 `26.8s` 通过）：
+  - [x] 零横向溢出、`0` `console.error` / `pageerror`、iOS 输入 `>= 16px`、热区 `>= 44×44px`（破坏性按钮 `>= 48px`）
+  - [x] SAS 等待态按 `Esc` 触发 `isDirty` 防误关确认；吊销按钮首次点击不触发命令，`Esc` 复位，二次点击触发吊销
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **四象限视觉截图抽检结论**：`Pending`
+- **Fixed-Point Commit**：`181ef85837cbcc2f9d5382be34cd70e0905a1d76`（`181ef85`）
+- **Spec Reviewer（对照本规格卡）**：`PASS (Missing/Stubbed: 0, Scope Creep: 0, Incorrect: 0)` — 独立子 Agent `56c37c2c-3164-4a29-b9ec-61b2b6c175b2`
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS (Hard Violations: 0, Judgement Calls: 1 — 仅含 S-05 传输事件 `ts-rs` 演进备忘)` — 独立子 Agent `8b1add13-00de-4462-97bb-d0545dc136a0`
+- **四象限视觉截图抽检结论**：`PASS（Desktop 1440×900 Dark/Light + iOS 390×844 Dark/Light 8 张 @2x 实机截图已目视复核，零溢出、按钮对齐、iOS >= 48px 热区与 >= 16px 输入字号全达标，附于 s04-pairing-review.md 待用户 Q5 签收）`
