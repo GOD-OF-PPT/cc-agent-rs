@@ -1,6 +1,7 @@
 import type {
   AppError,
   ClientCommand,
+  ContextMention,
   DomainEvent,
   EventEnvelope,
   ExecutorTriple,
@@ -17,7 +18,10 @@ export type S06ScenarioId =
   | 'scenario-06-long-stream-backfill'
   | 'scenario-11-readonly-collapse-and-user-toggle'
   | 'scenario-11-shell-fail-and-truncated-output'
-  | 'scenario-11-native-steer-and-auth-expired';
+  | 'scenario-11-native-steer-and-auth-expired'
+  | 'scenario-12-at-mentions-and-slash-scope'
+  | 'scenario-12-image-chunk-upload-and-preview'
+  | 'scenario-12-ime-harmony-and-offline';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -30,8 +34,11 @@ export interface StreamFixtureStats {
   sentTurnCount: number;
   steeredCount: number;
   interruptCount: number;
+  resetSessionCount: number;
   backfillCallCount: number;
   lastPrompt: string | null;
+  lastMentions: ContextMention[];
+  lastAssetHashes: string[];
 }
 
 export interface StreamFixtureController {
@@ -148,8 +155,11 @@ export class S06StreamScenarioEngine {
   private sentTurnCount = 0;
   private steeredCount = 0;
   private interruptCount = 0;
+  private resetSessionCount = 0;
   private backfillCallCount = 0;
   private lastPrompt: string | null = null;
+  private lastMentions: ContextMention[] = [];
+  private lastAssetHashes: string[] = [];
 
   /** Full archived history for `fetchEventsBefore` (indexed ascending by `eventSeq`). */
   private historyByTask = new Map<string, EventEnvelope[]>();
@@ -243,6 +253,9 @@ export class S06StreamScenarioEngine {
             role: 'implementer',
             triple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
             prompt: `[${taskId}] 轮次 #${i}：校验多任务工作树隔离与独立滚动位`,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
           },
           null,
           baseTs + i * 6_000,
@@ -296,9 +309,22 @@ export class S06StreamScenarioEngine {
       const prompt = command.prompt;
       const taskId = command.task_id || this.hooks.defaultTaskId;
 
+      if (command.mentions.length > 10 || command.asset_hashes.length > 4) {
+        throw makeAppError(
+          'MENTION_LIMIT_EXCEEDED',
+          '单条消息最多附加 10 个文件引用与 4 张图片',
+          'trim_attachments',
+          '精简已选附件',
+          this.hooks.defaultHostAlias,
+          'claude',
+        );
+      }
+
       if (isOffline) {
         this.sentTurnCount += 1;
         this.lastPrompt = prompt;
+        this.lastMentions = [...command.mentions];
+        this.lastAssetHashes = [...command.asset_hashes];
         const summary = `发送指令：${prompt.length > 36 ? `${prompt.slice(0, 36)}…` : prompt}`;
         const byteLen = Math.max(512, new TextEncoder().encode(prompt).byteLength * 2 + 256);
         const queued = this.hooks.enqueueOfflineCommand(hostId, taskId, summary, byteLen);
@@ -314,6 +340,8 @@ export class S06StreamScenarioEngine {
 
       this.sentTurnCount += 1;
       this.lastPrompt = prompt;
+      this.lastMentions = [...command.mentions];
+      this.lastAssetHashes = [...command.asset_hashes];
       const clientCmdId = this.hooks.nextCmdId();
 
       // Fast local IPC (< 150 ms)
@@ -321,7 +349,51 @@ export class S06StreamScenarioEngine {
         window.setTimeout(resolve, 25);
       });
 
-      this.startTurnExecution(hostId, taskId, prompt, clientCmdId);
+      this.startTurnExecution(
+        hostId,
+        taskId,
+        prompt,
+        clientCmdId,
+        command.mentions,
+        command.asset_hashes,
+      );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'reset_task_session') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线时暂无法重置远端会话，请待重连后再试',
+          'reconnect_now',
+          '立即重连',
+          this.hooks.defaultHostAlias,
+        );
+      }
+      if (this.activeTurnSeq !== null) {
+        throw makeAppError(
+          'TURN_EXECUTION_FAILED',
+          '当前任务正在执行中，请先中断当前轮次再开启新会话',
+          'retry_operation',
+          '我知道了',
+          this.hooks.defaultHostAlias,
+          'claude',
+        );
+      }
+      this.resetSessionCount += 1;
+      const clientCmdId = this.hooks.nextCmdId();
+      this.emitSingle(
+        hostId,
+        taskId,
+        {
+          kind: 'task_status_changed',
+          status: 'queued',
+          reason: '已在当前工作区开启新会话',
+        },
+        clientCmdId,
+      );
       return { clientCmdId, queuedOffline: false };
     }
 
@@ -397,6 +469,8 @@ export class S06StreamScenarioEngine {
     taskId: string,
     prompt: string,
     clientCmdId: string | null,
+    mentions: ContextMention[] = [],
+    assetHashes: string[] = [],
   ): void {
     this.clearActiveTimers();
     this.turnSeq += 1;
@@ -405,6 +479,10 @@ export class S06StreamScenarioEngine {
     this.activeTurnThinkingOpen = true;
     this.activeTurnPrompt = prompt;
 
+    const missingMentions = mentions
+      .map((m) => m.relPath)
+      .filter((rel) => rel.includes('ghost.rs') || rel.includes('deleted_'));
+
     this.emitSingle(
       hostId,
       taskId,
@@ -412,8 +490,11 @@ export class S06StreamScenarioEngine {
         kind: 'turn_started',
         turn_seq: turnSeq,
         role: 'implementer',
-        triple: DEFAULT_TRIPLE,
+        triple: mentions.length > 0 || assetHashes.length > 0 ? CLAUDE_TRIPLE : DEFAULT_TRIPLE,
         prompt,
+        mentions,
+        asset_hashes: assetHashes,
+        missing_mentions: missingMentions,
       },
       clientCmdId,
     );
@@ -559,6 +640,9 @@ export class S06StreamScenarioEngine {
           role: 'implementer',
           triple: DEFAULT_TRIPLE,
           prompt: `历史记录 #${i}：检查单调 event_seq 与虚拟列表渲染窗口`,
+          mentions: [],
+          asset_hashes: [],
+          missing_mentions: [],
         },
       });
       seq += 1;
@@ -659,6 +743,9 @@ export class S06StreamScenarioEngine {
               role: 'implementer',
               triple: CLAUDE_TRIPLE,
               prompt: this.activeTurnPrompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
             }),
             this.makeEnvelope(hostId, taskId, {
               kind: 'tool_call_started',
@@ -717,6 +804,9 @@ export class S06StreamScenarioEngine {
               role: 'implementer',
               triple: CLAUDE_TRIPLE,
               prompt: this.activeTurnPrompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
             }),
             this.makeEnvelope(hostId, taskId, {
               kind: 'tool_call_started',
@@ -792,6 +882,9 @@ export class S06StreamScenarioEngine {
               role: 'implementer',
               triple: CLAUDE_TRIPLE,
               prompt: this.activeTurnPrompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
             }),
             this.makeEnvelope(hostId, taskId, {
               kind: 'tool_call_started',
@@ -802,6 +895,22 @@ export class S06StreamScenarioEngine {
             }),
           ];
           this.hooks.emitEvents(hostId, batch);
+          return;
+        }
+
+        if (scenarioId === 'scenario-12-at-mentions-and-slash-scope') {
+          this.hooks.ensureDefaultHostOnline();
+          return;
+        }
+
+        if (scenarioId === 'scenario-12-image-chunk-upload-and-preview') {
+          this.hooks.ensureDefaultHostOnline();
+          return;
+        }
+
+        if (scenarioId === 'scenario-12-ime-harmony-and-offline') {
+          this.hooks.setDefaultHostOffline();
+          return;
         }
       },
 
@@ -833,6 +942,9 @@ export class S06StreamScenarioEngine {
             role: 'implementer',
             triple: CLAUDE_TRIPLE,
             prompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
           }),
           this.makeEnvelope(hostId, targetTask, {
             kind: 'turn_failed',
@@ -911,8 +1023,11 @@ export class S06StreamScenarioEngine {
         sentTurnCount: this.sentTurnCount,
         steeredCount: this.steeredCount,
         interruptCount: this.interruptCount,
+        resetSessionCount: this.resetSessionCount,
         backfillCallCount: this.backfillCallCount,
         lastPrompt: this.lastPrompt,
+        lastMentions: [...this.lastMentions],
+        lastAssetHashes: [...this.lastAssetHashes],
       }),
 
       resetStream: () => {
@@ -1070,8 +1185,11 @@ export class S06StreamScenarioEngine {
     this.sentTurnCount = 0;
     this.steeredCount = 0;
     this.interruptCount = 0;
+    this.resetSessionCount = 0;
     this.backfillCallCount = 0;
     this.lastPrompt = null;
+    this.lastMentions = [];
+    this.lastAssetHashes = [];
     this.historyByTask.clear();
   }
 }

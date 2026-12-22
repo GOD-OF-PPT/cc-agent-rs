@@ -576,6 +576,8 @@ pub struct SlashCommandItem {
     pub name: String,
     pub description: String,
     pub scope: String,
+    #[serde(default)]
+    pub template: Option<String>,
 }
 
 /// Workspace fuzzy `@file`/`@dir` search result (`FD-2` §2.2).
@@ -618,6 +620,8 @@ pub struct GeneratedDeviceIdentity {
 pub struct PinnedDraft {
     pub scope_key: String,
     pub text: String,
+    #[serde(default)]
+    pub mentions_json: Option<String>,
     #[serde(default)]
     pub attachment_hashes: Vec<String>,
     #[serde(default)]

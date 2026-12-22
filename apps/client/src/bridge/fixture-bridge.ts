@@ -102,6 +102,9 @@ export interface PairingFixtureController {
   setTaskCreateLatencyMs(ms: number): void;
   setTaskCancelLatencyMs(ms: number): void;
   resetTasksForHost(hostId?: string): void;
+  // S-12 context mentions, slash commands & 256 KiB chunked image upload controls
+  setAssetUploadChunkDelayMs(ms: number): void;
+  setFailNextAssetUpload(fail: boolean): void;
 }
 
 interface PendingPairingState {
@@ -406,6 +409,9 @@ export function createFixtureBridge(): ClientBridge {
   let settingsSaveLatencyMs = 40;
   let taskCreateLatencyMs = 40;
   let taskCancelLatencyMs = 40;
+  let assetUploadChunkDelayMs = 45;
+  let failNextAssetUpload = false;
+  const fixtureAssetUrls = new Map<string, string>();
   let failNextDoctorWithTimeout = false;
   let doctorRecheckResolvesHealthy = true;
   let cmdCounter = 1;
@@ -2044,16 +2050,261 @@ export function createFixtureBridge(): ClientBridge {
       };
     },
 
-    async searchWorkspaceFiles(): Promise<WorkspaceFileMatch[]> {
-      return [];
+    async searchWorkspaceFiles(
+      _hostId: string,
+      _taskId: string,
+      query: string,
+      limit = 30,
+    ): Promise<WorkspaceFileMatch[]> {
+      const WORKSPACE_ENTRIES: ReadonlyArray<{ relPath: string; isDir: boolean; depth: number }> = [
+        { relPath: 'crates/cc-engine', isDir: true, depth: 2 },
+        { relPath: 'crates/cc-engine/src/task_manager.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-engine/src/stream_pump.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-engine/src/file_index.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-engine/src/asset_store.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-engine/src/slash_catalog.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-engine/src/lib.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-adapters', isDir: true, depth: 2 },
+        { relPath: 'crates/cc-adapters/src/claude.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-adapters/src/safety_guard.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-adapters/src/process_guard.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-adapters/src/doctor.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-adapters/src/harness.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-protocol/src/envelope.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-protocol/src/domain.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-protocol/src/error.rs', isDir: false, depth: 4 },
+        { relPath: 'crates/cc-db/src/host_store.rs', isDir: false, depth: 4 },
+        { relPath: 'apps/client/src/features/composer', isDir: true, depth: 5 },
+        { relPath: 'apps/client/src/features/stream/EngineeringStreamView.tsx', isDir: false, depth: 6 },
+        { relPath: 'apps/client/src/features/stream/streamReducer.ts', isDir: false, depth: 6 },
+        { relPath: 'apps/client/src/design-system/primitives/ComposerInput.tsx', isDir: false, depth: 6 },
+        { relPath: 'docs/specs/S-12-context-mentions-and-attachments.md', isDir: false, depth: 3 },
+      ];
+      const q = query.trim().toLowerCase();
+      const scored: WorkspaceFileMatch[] = [];
+      for (const entry of WORKSPACE_ENTRIES) {
+        const lower = entry.relPath.toLowerCase();
+        const base = lower.split('/').pop() ?? lower;
+        let score = 0;
+        if (!q) {
+          score = 160 - entry.depth * 6;
+        } else if (base === q) {
+          score = 1000;
+        } else if (base.startsWith(q)) {
+          score = 860 - entry.depth * 4;
+        } else if (lower.includes(q)) {
+          score = 700 - entry.depth * 4;
+        } else {
+          let qi = 0;
+          for (let pi = 0; pi < lower.length && qi < q.length; pi += 1) {
+            if (lower[pi] === q[qi]) qi += 1;
+          }
+          if (qi === q.length) {
+            score = 320 - entry.depth * 4;
+          }
+        }
+        if (score > 0) {
+          scored.push({ relPath: entry.relPath, isDir: entry.isDir, score });
+        }
+      }
+      scored.sort((a, b) => b.score - a.score || a.relPath.localeCompare(b.relPath));
+      return scored.slice(0, Math.max(1, limit));
     },
 
-    async listSlashCommands(): Promise<SlashCommandItem[]> {
-      return [];
+    async listSlashCommands(hostId: string, taskId: string): Promise<SlashCommandItem[]> {
+      const task = (tasksByHost.get(hostId) ?? []).find((t) => t.taskId === taskId);
+      const harness =
+        task?.defaultTriple.harness ??
+        (taskId.includes('codex')
+          ? 'codex'
+          : taskId.includes('agy')
+            ? 'agy'
+            : taskId.includes('droid')
+              ? 'droid'
+              : 'claude');
+      // Strictly S-12 closed-loop Group 1 builtins (zero /undo, /handoff, /goal per CS-02)
+      const items: SlashCommandItem[] = [
+        {
+          name: '/doctor',
+          description: '打开宿主机环境体检与统一设置中心',
+          scope: 'builtin',
+          template: null,
+        },
+        {
+          name: '/new',
+          description: '在当前隔离 Worktree 开启干净新会话（保留全部代码改动）',
+          scope: 'builtin',
+          template: null,
+        },
+        {
+          name: '/tdd',
+          description: '仓库技能：按红绿重构顺序驱动垂直切片测试',
+          scope: 'skill',
+          template: '/tdd ',
+        },
+        {
+          name: '/review',
+          description: '仓库技能：对照规格卡与编码规范执行双轴审查',
+          scope: 'skill',
+          template: '/review ',
+        },
+      ];
+      if (harness === 'claude') {
+        items.push({
+          name: '/claude-compact-audit',
+          description: '.claude/commands/claude-compact-audit.md · Claude Code 专属审阅指令',
+          scope: 'harness',
+          template: '/claude-compact-audit ',
+        });
+      } else if (harness === 'codex') {
+        items.push({
+          name: '/codex-patch-check',
+          description: '.codex/commands/codex-patch-check.md · Codex 专属补丁核验指令',
+          scope: 'harness',
+          template: '/codex-patch-check ',
+        });
+      } else if (harness === 'agy') {
+        items.push({
+          name: '/agy-plan-audit',
+          description: '.agy/commands/agy-plan-audit.md · AGY 专属计划审计指令',
+          scope: 'harness',
+          template: '/agy-plan-audit ',
+        });
+      } else if (harness === 'droid') {
+        items.push({
+          name: '/droid-fast-fix',
+          description: '.droid/commands/droid-fast-fix.md · Droid 专属快速修复指令',
+          scope: 'harness',
+          template: '/droid-fast-fix ',
+        });
+      }
+      return items;
     },
 
-    async uploadAsset(): Promise<{ blake3Hex: string; relPath: string }> {
-      return { blake3Hex: '00'.repeat(32), relPath: '' };
+    async uploadAsset(
+      hostId: string,
+      _taskId: string,
+      file: Blob,
+      mime: 'image/png' | 'image/jpeg' | 'image/webp',
+      onProgress?: (pct: number) => void,
+      signal?: AbortSignal,
+    ): Promise<{ blake3Hex: string; relPath: string }> {
+      if (signal?.aborted) {
+        throw new DOMException('Upload aborted', 'AbortError');
+      }
+      const snap = snapshotsByHost.get(hostId);
+      const hostAlias = hosts.find((h) => h.hostId === hostId)?.alias ?? DEFAULT_HOST_ALIAS;
+      if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+        throw makeError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线时暂不支持上传图片附件',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        );
+      }
+      const allowedExt: Record<string, string> = {
+        'image/png': 'png',
+        'image/jpeg': 'jpg',
+        'image/webp': 'webp',
+      };
+      const ext = allowedExt[mime];
+      if (!ext) {
+        throw makeError(
+          'UNSUPPORTED_ASSET_MIME',
+          '当前仅支持 PNG、JPEG 与 WebP 格式图片附件',
+          'reselect_asset',
+          '重新选择图片',
+          hostAlias,
+        );
+      }
+      const MAX_BYTES = 10 * 1024 * 1024;
+      if (file.size > MAX_BYTES) {
+        throw makeError(
+          'ASSET_TOO_LARGE',
+          '单个附件超过 10 MiB 体积上限',
+          'replace_asset',
+          '压缩或更换图片',
+          hostAlias,
+        );
+      }
+
+      const CHUNK_BYTES = 256 * 1024;
+      const totalChunks = Math.max(2, Math.ceil(file.size / CHUNK_BYTES));
+      onProgress?.(0);
+      for (let i = 1; i <= totalChunks; i += 1) {
+        if (signal?.aborted) {
+          throw new DOMException('Upload aborted', 'AbortError');
+        }
+        if (assetUploadChunkDelayMs > 0) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              window.clearTimeout(timer);
+              reject(new DOMException('Upload aborted', 'AbortError'));
+            };
+            const timer = window.setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, assetUploadChunkDelayMs);
+            signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
+        if (signal?.aborted) {
+          throw new DOMException('Upload aborted', 'AbortError');
+        }
+        if (failNextAssetUpload && i === Math.ceil(totalChunks / 2)) {
+          failNextAssetUpload = false;
+          throw makeError(
+            'RELAY_UNREACHABLE',
+            '图片上传中断（网络切换导致分片超时），可一键重试上传',
+            'retry_operation',
+            '重试上传',
+            hostAlias,
+          );
+        }
+        const pct = Math.min(100, Math.round((i / totalChunks) * 100));
+        onProgress?.(pct);
+      }
+      if (signal?.aborted) {
+        throw new DOMException('Upload aborted', 'AbortError');
+      }
+
+      // Deterministic 64-hex digest from payload bytes + length (FileReader fallback for jsdom)
+      const arrayBuf =
+        typeof file.arrayBuffer === 'function'
+          ? await file.arrayBuffer()
+          : await new Promise<ArrayBuffer>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () =>
+                resolve(reader.result instanceof ArrayBuffer ? reader.result : new ArrayBuffer(0));
+              reader.onerror = () => reject(reader.error ?? new Error('Failed to read asset bytes'));
+              reader.readAsArrayBuffer(file);
+            });
+      const buf = new Uint8Array(arrayBuf);
+      let h1 = 0x811c9dc5;
+      let h2 = 0x9e3779b1;
+      for (let i = 0; i < buf.length; i += 1) {
+        const b = buf[i] ?? 0;
+        h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (b + i), 0x85ebca6b) >>> 0;
+      }
+      const seedHex = `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}${buf.length
+        .toString(16)
+        .padStart(8, '0')}`;
+      const blake3Hex = seedHex.repeat(3).slice(0, 64);
+      const relPath = `.agents/task/assets/input-${blake3Hex}.${ext}`;
+
+      // Store preview data URL so `resolveAssetUrl` works across task switches & lightbox
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(file);
+      });
+      if (dataUrl) {
+        fixtureAssetUrls.set(`${hostId}:${blake3Hex}`, dataUrl);
+      }
+      return { blake3Hex, relPath };
     },
 
     async getDiffViewport(
@@ -2065,8 +2316,13 @@ export function createFixtureBridge(): ClientBridge {
       return { relPath, startLine, totalLines: 0, lines: [] };
     },
 
-    async resolveAssetUrl(): Promise<string> {
-      return '';
+    async resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string> {
+      const existing = fixtureAssetUrls.get(`${hostId}:${blake3Hex}`);
+      if (existing) return existing;
+      // Fallback inline deterministic 1x1 SVG data URL for pre-seeded scenario assets
+      return 'data:image/svg+xml;utf8,' + encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" fill="#161920"/><rect x="16" y="16" width="288" height="148" rx="8" fill="#0f1115" stroke="#5e6ad2" stroke-width="2"/><text x="32" y="64" fill="#eceef2" font-family="monospace" font-size="14">error[E0308]: mismatched types</text><text x="32" y="96" fill="#9ba1ae" font-family="monospace" font-size="12">crates/cc-engine/src/asset_store.rs</text></svg>',
+      );
     },
 
     async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
@@ -2230,6 +2486,9 @@ export function createFixtureBridge(): ClientBridge {
       settingsSaveLatencyMs = 40;
       taskCreateLatencyMs = 40;
       taskCancelLatencyMs = 40;
+      assetUploadChunkDelayMs = 45;
+      failNextAssetUpload = false;
+      fixtureAssetUrls.clear();
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
     },
@@ -2689,6 +2948,14 @@ export function createFixtureBridge(): ClientBridge {
     resetTasksForHost(hostId?: string) {
       const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
       tasksByHost.set(targetHostId, []);
+    },
+
+    setAssetUploadChunkDelayMs(ms: number) {
+      assetUploadChunkDelayMs = Math.max(0, ms);
+    },
+
+    setFailNextAssetUpload(fail: boolean) {
+      failNextAssetUpload = fail;
     },
   };
 

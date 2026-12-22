@@ -132,6 +132,10 @@ pub enum ClientCommand {
     InterruptTask {
         task_id: String,
     },
+    /// Starts a fresh session thread in the same Worktree without altering code files (`/new`, `S-12`).
+    ResetTaskSession {
+        task_id: String,
+    },
     RollbackTurn {
         task_id: String,
         target_turn_seq: u32,
@@ -236,6 +240,12 @@ pub enum DomainEvent {
         triple: ExecutorTriple,
         #[serde(default)]
         prompt: String,
+        #[serde(default)]
+        mentions: Vec<ContextMention>,
+        #[serde(default)]
+        asset_hashes: Vec<String>,
+        #[serde(default)]
+        missing_mentions: Vec<String>,
     },
     TurnCompleted {
         turn_seq: u32,

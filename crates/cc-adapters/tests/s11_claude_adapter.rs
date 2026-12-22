@@ -67,6 +67,8 @@ mod unix_claude_adapter_tests {
             prompt: "重构 ClaudeAdapter 并跑通工具流".to_owned(),
             mentions: vec![],
             asset_hashes: vec![],
+            expanded_context: None,
+            image_attachments: vec![],
             external_thread_id: ext_id.map(str::to_owned),
         }
     }

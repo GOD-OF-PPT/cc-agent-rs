@@ -10,6 +10,8 @@ pub enum ErrorCode {
     FrameIntegrityFailed,
     ProtocolMajorMismatch,
     AssetTooLarge,
+    UnsupportedAssetMime,
+    MentionLimitExceeded,
     ClientStorageQuotaExceeded,
     DbWriteFailed,
     DbCorrupted,
@@ -89,6 +91,16 @@ impl AppError {
                 "单个附件超过 10 MiB 体积上限",
                 "replace_asset",
                 "压缩或更换图片",
+            ),
+            ErrorCode::UnsupportedAssetMime => (
+                "当前仅支持 PNG、JPEG 与 WebP 格式图片附件",
+                "reselect_asset",
+                "重新选择图片",
+            ),
+            ErrorCode::MentionLimitExceeded => (
+                "单条消息最多附加 10 个文件引用与 4 张图片",
+                "trim_attachments",
+                "精简已选附件",
             ),
             ErrorCode::ClientStorageQuotaExceeded => (
                 "设备本地缓存空间不足，请清理旧缓存后重试",

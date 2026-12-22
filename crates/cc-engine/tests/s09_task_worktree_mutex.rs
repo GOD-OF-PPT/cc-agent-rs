@@ -736,6 +736,9 @@ async fn s09_atomic_transition_race_failed_revival_mutex_b05_nesting_rollback_an
             role: RoleSlot::Implementer,
             triple: default_claude_triple(),
             prompt: "late event".into(),
+            mentions: Vec::new(),
+            asset_hashes: Vec::new(),
+            missing_mentions: Vec::new(),
         },
     };
     replica

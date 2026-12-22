@@ -53,6 +53,7 @@ export interface PwaWasmCryptoRuntime {
     nowMs: number,
   ): Uint8Array;
   decode_relay_revoke_ack_json(packetBytes: Uint8Array): string;
+  compute_blake3_hex?(bytes: Uint8Array): string;
 }
 
 export interface StoredLiveHostRecord {
@@ -1150,18 +1151,186 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         }
       };
     },
-    async searchWorkspaceFiles(): Promise<WorkspaceFileMatch[]> {
+    async searchWorkspaceFiles(
+      hostId: string,
+      taskId: string,
+      query: string,
+      limit = 30,
+    ): Promise<WorkspaceFileMatch[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<WorkspaceFileMatch[]>('cc_search_workspace_files', {
+            hostId,
+            taskId,
+            query,
+            limit,
+          });
+        } catch {
+          return [];
+        }
+      }
       return [];
     },
-    async listSlashCommands(): Promise<SlashCommandItem[]> {
-      return [];
+    async listSlashCommands(hostId: string, taskId: string): Promise<SlashCommandItem[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<SlashCommandItem[]>('cc_list_slash_commands', {
+            hostId,
+            taskId,
+          });
+        } catch {
+          // Fallback to S-12 safe platform builtins when daemon RPC is unavailable
+        }
+      }
+      return [
+        {
+          name: '/doctor',
+          description: '打开宿主机环境体检与统一设置中心',
+          scope: 'builtin',
+          template: null,
+        },
+        {
+          name: '/new',
+          description: '在当前隔离 Worktree 开启干净新会话（保留全部代码改动）',
+          scope: 'builtin',
+          template: null,
+        },
+      ];
     },
-    async uploadAsset(): Promise<{ blake3Hex: string; relPath: string }> {
+    async uploadAsset(
+      hostId: string,
+      taskId: string,
+      file: Blob,
+      mime: 'image/png' | 'image/jpeg' | 'image/webp',
+      onProgress?: (pct: number) => void,
+      signal?: AbortSignal,
+    ): Promise<{ blake3Hex: string; relPath: string }> {
+      const hostAlias = findStoredHost(hostId)?.summary.alias ?? hostId;
+      if (signal?.aborted) {
+        throw new DOMException('Upload aborted', 'AbortError');
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        throw makeAppError(
+          'ASSET_TOO_LARGE',
+          '单个附件超过 10 MiB 体积上限',
+          'replace_asset',
+          '压缩或更换图片',
+          hostAlias,
+        );
+      }
+      if (mime !== 'image/png' && mime !== 'image/jpeg' && mime !== 'image/webp') {
+        throw makeAppError(
+          'UNSUPPORTED_ASSET_MIME',
+          '当前仅支持 PNG、JPEG 与 WebP 格式图片附件',
+          'reselect_asset',
+          '重新选择图片',
+          hostAlias,
+        );
+      }
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        const arrayBuf =
+          typeof file.arrayBuffer === 'function'
+            ? await file.arrayBuffer()
+            : await new Promise<ArrayBuffer>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () =>
+                  resolve(reader.result instanceof ArrayBuffer ? reader.result : new ArrayBuffer(0));
+                reader.onerror = () =>
+                  reject(reader.error ?? new Error('Failed to read asset bytes'));
+                reader.readAsArrayBuffer(file);
+              });
+        if (signal?.aborted) {
+          throw new DOMException('Upload aborted', 'AbortError');
+        }
+        const bytes = new Uint8Array(arrayBuf);
+        const chunkBytes = 256 * 1024;
+        const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkBytes));
+        const transferId = `tx-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+        const wasmRuntime =
+          injectedWasm ??
+          (typeof window !== 'undefined'
+            ? (window as unknown as TauriInternalsWindow).__CC_WASM_RUNTIME__
+            : undefined);
+
+        try {
+          const blake3Hex = wasmRuntime?.compute_blake3_hex
+            ? wasmRuntime.compute_blake3_hex(bytes)
+            : await tauriInvoke<string>('cc_compute_blake3_hex', {
+                data: Array.from(bytes),
+              });
+          onProgress?.(0);
+          let result: { blake3Hex: string; relPath: string } | null = null;
+          for (let idx = 0; idx < totalChunks; idx += 1) {
+            if (signal?.aborted) {
+              void tauriInvoke('cc_abort_asset_upload', {
+                hostId,
+                taskId,
+                transferId,
+              }).catch(() => {});
+              throw new DOMException('Upload aborted', 'AbortError');
+            }
+            const slice = bytes.subarray(idx * chunkBytes, (idx + 1) * chunkBytes);
+            const resp = await tauriInvoke<{
+              completed: boolean;
+              progressPct: number;
+              blake3Hex?: string;
+              relPath?: string;
+            }>('cc_upload_asset_chunk', {
+              hostId,
+              taskId,
+              transferId,
+              blake3Hex,
+              mime,
+              totalBytes: bytes.length,
+              chunkIndex: idx,
+              totalChunks,
+              data: Array.from(slice),
+            });
+            if (signal?.aborted) {
+              void tauriInvoke('cc_abort_asset_upload', {
+                hostId,
+                taskId,
+                transferId,
+              }).catch(() => {});
+              throw new DOMException('Upload aborted', 'AbortError');
+            }
+            onProgress?.(resp.progressPct);
+            if (resp.completed && resp.blake3Hex && resp.relPath) {
+              result = { blake3Hex: resp.blake3Hex, relPath: resp.relPath };
+            }
+          }
+          if (result) return result;
+        } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') {
+            throw err;
+          }
+          if (
+            typeof err === 'object' &&
+            err !== null &&
+            'code' in err &&
+            'summary' in err &&
+            'recovery' in err
+          ) {
+            throw err;
+          }
+          throw makeAppError(
+            'RELAY_UNREACHABLE',
+            '图片上传中断（分片传输失败），可一键重试上传',
+            'retry_operation',
+            '重试上传',
+            hostAlias,
+          );
+        }
+      }
       throw makeAppError(
         'PAIRING_HOST_UNREACHABLE',
         '无法联系目标宿主机，请确认 cc-daemon 正在运行且网络畅通',
         'retry_pairing_connect',
         '重试连接',
+        hostAlias,
       );
     },
     async getDiffViewport(
@@ -1172,7 +1341,15 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     ): Promise<DiffViewport> {
       return { relPath, startLine, totalLines: 0, lines: [] };
     },
-    async resolveAssetUrl(): Promise<string> {
+    async resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<string>('cc_resolve_asset_url', { hostId, blake3Hex });
+        } catch {
+          return `cc-asset://${blake3Hex}`;
+        }
+      }
       return '';
     },
     async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {

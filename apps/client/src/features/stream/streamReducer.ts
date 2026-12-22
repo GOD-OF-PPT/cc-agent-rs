@@ -1,5 +1,6 @@
 import type {
   AppError,
+  ContextMention,
   EventEnvelope,
   HarnessKind,
   SteerMode,
@@ -14,6 +15,9 @@ export interface UserPromptBlock {
   causalityCmdId: string | null;
   clientCmdId: string | null;
   prompt: string;
+  mentions: ContextMention[];
+  assetHashes: string[];
+  missingMentions: string[];
   hostAlias: string;
   harness: HarnessKind;
   modelId: string;
@@ -65,6 +69,8 @@ export interface TurnErrorBlock {
   eventSeq: number;
   turnSeq: number;
   prompt: string;
+  mentions: ContextMention[];
+  assetHashes: string[];
   error: AppError;
   retryable: boolean;
   tsMs: number;
@@ -224,6 +230,13 @@ function applySingleEnvelope(
         harness: domain.triple.harness,
         modelId: domain.triple.modelId,
         prompt: domain.prompt || prev.prompt,
+        mentions: (domain.mentions?.length ?? 0) > 0 ? domain.mentions : prev.mentions,
+        assetHashes:
+          (domain.asset_hashes?.length ?? 0) > 0 ? domain.asset_hashes : prev.assetHashes,
+        missingMentions:
+          (domain.missing_mentions?.length ?? 0) > 0
+            ? domain.missing_mentions
+            : prev.missingMentions,
         offlineQueued: false,
       };
       return;
@@ -237,6 +250,9 @@ function applySingleEnvelope(
       causalityCmdId: ev.causalityCmdId,
       clientCmdId: ev.causalityCmdId,
       prompt: domain.prompt,
+      mentions: domain.mentions ?? [],
+      assetHashes: domain.asset_hashes ?? [],
+      missingMentions: domain.missing_mentions ?? [],
       hostAlias,
       harness: domain.triple.harness,
       modelId: domain.triple.modelId,
@@ -696,12 +712,22 @@ function applySingleEnvelope(
       }
     }
     // Failed turns render <ErrorBanner /> and NEVER auto-collapse (Q3 / S-06 §2 row 6)
+    let matchedPromptBlock: UserPromptBlock | undefined;
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'user_prompt' && item.turnSeq === domain.turn_seq) {
+        matchedPromptBlock = item;
+        break;
+      }
+    }
     blocks.push({
       kind: 'turn_error',
       id: `err-seq-${ev.eventSeq}`,
       eventSeq: ev.eventSeq,
       turnSeq: domain.turn_seq,
-      prompt: ctx.activeTurnPrompt,
+      prompt: matchedPromptBlock?.prompt || ctx.activeTurnPrompt,
+      mentions: matchedPromptBlock ? [...matchedPromptBlock.mentions] : [],
+      assetHashes: matchedPromptBlock ? [...matchedPromptBlock.assetHashes] : [],
       error: domain.error,
       retryable: domain.retryable,
       tsMs: ev.tsMs,
@@ -803,6 +829,8 @@ export function appendOptimisticUserPrompt(
   opts: {
     clientCmdId: string;
     prompt: string;
+    mentions?: ContextMention[];
+    assetHashes?: string[];
     hostAlias: string;
     tsMs: number;
     offlineQueued: boolean;
@@ -828,6 +856,9 @@ export function appendOptimisticUserPrompt(
     causalityCmdId: opts.clientCmdId,
     clientCmdId: opts.clientCmdId,
     prompt: opts.prompt,
+    mentions: opts.mentions ?? [],
+    assetHashes: opts.assetHashes ?? [],
+    missingMentions: [],
     hostAlias: opts.hostAlias,
     harness: opts.harness ?? 'claude',
     modelId: opts.modelId ?? 'claude-sonnet-4-6',

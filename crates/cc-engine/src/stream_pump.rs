@@ -5,12 +5,14 @@
 //! into `HarnessAdapter::run_turn`, scrubbing all outbound strings via `SecretRedactor`
 //! and broadcasting monotonic `EventEnvelope` batches to every connected client.
 
+use crate::asset_store::{MAX_ASSETS_PER_TURN, TaskAssetStore};
+use crate::file_index::{MAX_MENTIONS_PER_TURN, expand_context_mentions};
 use cc_adapters::{AdapterCancelToken, HarnessAdapter, MidTurnSteerSignal, TurnOutcome, TurnSpec};
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore, NewHostEvent, StoredSessionRecord};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, EffortLevel, ErrorCode,
-    EventEnvelope, ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot,
+    EventEnvelope, ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot, TaskStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -46,6 +48,10 @@ pub enum StreamCommandOutcome {
     },
     Interrupted {
         turn_seq: u32,
+    },
+    SessionReset {
+        session_id: String,
+        event_seq: u64,
     },
 }
 
@@ -154,6 +160,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 force_preempt,
             } => self.handle_steer_turn(&task_id, text, force_preempt).await,
             ClientCommand::InterruptTask { task_id } => self.handle_interrupt_task(&task_id).await,
+            ClientCommand::ResetTaskSession { task_id } => {
+                self.handle_reset_task_session(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -204,6 +219,55 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             {
                 resolved_worktree = expand_tilde_path(proj.repo_path.trim());
             }
+        }
+
+        if mentions.len() > MAX_MENTIONS_PER_TURN || asset_hashes.len() > MAX_ASSETS_PER_TURN {
+            return Err(AppError::from_code(
+                ErrorCode::MentionLimitExceeded,
+                Some(self.host_id.clone()),
+                Some(resolved_triple.harness),
+            ));
+        }
+
+        // Expand budgeted `@file`/`@dir` context & resolve dual-track image attachments (`FD-2` §2.2–§2.3)
+        let expanded_mentions = expand_context_mentions(
+            &resolved_worktree,
+            &mentions,
+            &self.redactor,
+            Some(&self.host_id),
+            Some(resolved_triple.harness),
+        )?;
+        let (image_attachments, image_notes_block) = TaskAssetStore::resolve_turn_attachments(
+            self.store.as_ref(),
+            &task_id,
+            &resolved_worktree,
+            &asset_hashes,
+            Some(&self.host_id),
+            Some(resolved_triple.harness),
+        )
+        .await?;
+
+        let mut context_sections = Vec::new();
+        let redacted_missing_mentions = expanded_mentions.missing_paths;
+        if !expanded_mentions.context_block.is_empty() {
+            context_sections.push(expanded_mentions.context_block);
+        }
+        if !image_notes_block.is_empty() {
+            context_sections.push(image_notes_block);
+        }
+        let expanded_context = if context_sections.is_empty() {
+            None
+        } else {
+            Some(context_sections.join("\n\n"))
+        };
+
+        let mut redacted_mentions = mentions.clone();
+        for m in &mut redacted_mentions {
+            redact_in_place(&mut m.rel_path, &self.redactor);
+        }
+        let mut redacted_asset_hashes = asset_hashes.clone();
+        for h in &mut redacted_asset_hashes {
+            redact_in_place(h, &self.redactor);
         }
 
         // Atomically check stale causality (`FD-6` §6.2), prevent concurrent active-turn clobbering,
@@ -312,6 +376,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         role: RoleSlot::Implementer,
                         triple: triple.clone(),
                         prompt: redacted_prompt.clone(),
+                        mentions: redacted_mentions,
+                        asset_hashes: redacted_asset_hashes,
+                        missing_mentions: redacted_missing_mentions,
                     },
                 },
             )
@@ -384,6 +451,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             prompt: redacted_prompt,
             mentions,
             asset_hashes,
+            expanded_context,
+            image_attachments,
             external_thread_id,
         };
 
@@ -616,6 +685,93 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         cancel.cancel();
         Ok(StreamCommandOutcome::Interrupted { turn_seq })
     }
+
+    async fn handle_reset_task_session(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let task_detail = self.store.get_task(&task_id).await.ok().flatten();
+        let project_id = task_detail.as_ref().map(|t| t.project_id.clone());
+        let harness = task_detail
+            .as_ref()
+            .map(|t| t.default_triple.harness)
+            .unwrap_or(self.default_triple.harness);
+
+        // Terminal tasks (`Cancelled` / `Completed`) cannot be resurrected via `/new`
+        if let Some(ref task) = task_detail
+            && matches!(task.status, TaskStatus::Cancelled | TaskStatus::Completed)
+        {
+            let mut err = AppError::from_code(
+                ErrorCode::TurnExecutionFailed,
+                Some(self.host_id.clone()),
+                Some(harness),
+            );
+            err.summary = "当前任务已处于终态，无法开启新会话".to_owned();
+            return Err(err);
+        }
+
+        let new_session_id = format!("sess-{task_id}-implementer-{}", Uuid::now_v7());
+        {
+            let guard = self.tasks.lock().await;
+            if guard.get(&task_id).is_some_and(|e| e.active.is_some()) {
+                let mut err = AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    Some(harness),
+                );
+                err.summary = "当前任务正在执行中，请先中断当前轮次再开启新会话".to_owned();
+                return Err(err);
+            }
+        }
+
+        // Check `cmd_dedup_log` idempotency BEFORE mutating active session or clearing `external_thread_id`
+        let commit = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                client_pubkey,
+                HostMutation::AppendEvent {
+                    project_id,
+                    task_id: Some(task_id.clone()),
+                    session_id: Some(new_session_id.clone()),
+                    ts_ms: now_ms,
+                    event: DomainEvent::TaskStatusChanged {
+                        status: TaskStatus::Queued,
+                        reason: Some("已在当前工作区开启新会话".to_owned()),
+                    },
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match commit {
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            CommitOutcome::Applied { envelope } => {
+                {
+                    let mut guard = self.tasks.lock().await;
+                    let entry = guard.entry(task_id.clone()).or_default();
+                    entry.external_thread_id = None;
+                    entry.session_id = Some(new_session_id.clone());
+                }
+                let _ = self
+                    .store
+                    .reset_active_session(&task_id, RoleSlot::Implementer, now_ms)
+                    .await;
+
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::SessionReset {
+                    session_id: new_session_id,
+                    event_seq,
+                })
+            }
+        }
+    }
 }
 
 fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
@@ -631,8 +787,23 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
             redact_in_place(device_alias, redactor);
         }
-        DomainEvent::TurnStarted { prompt, .. } => {
+        DomainEvent::TurnStarted {
+            prompt,
+            mentions,
+            asset_hashes,
+            missing_mentions,
+            ..
+        } => {
             redact_in_place(prompt, redactor);
+            for m in mentions {
+                redact_in_place(&mut m.rel_path, redactor);
+            }
+            for h in asset_hashes {
+                redact_in_place(h, redactor);
+            }
+            for missing in missing_mentions {
+                redact_in_place(missing, redactor);
+            }
         }
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::TurnRolledBack { .. }

@@ -128,8 +128,23 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
             redact_in_place(device_alias, redactor);
         }
-        DomainEvent::TurnStarted { prompt, .. } => {
+        DomainEvent::TurnStarted {
+            prompt,
+            mentions,
+            asset_hashes,
+            missing_mentions,
+            ..
+        } => {
             redact_in_place(prompt, redactor);
+            for m in mentions {
+                redact_in_place(&mut m.rel_path, redactor);
+            }
+            for h in asset_hashes {
+                redact_in_place(h, redactor);
+            }
+            for missing in missing_mentions {
+                redact_in_place(missing, redactor);
+            }
         }
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::TurnRolledBack { .. }
@@ -659,6 +674,7 @@ mod tests {
         store.put_pinned_draft(PinnedDraft {
             scope_key: "host-mac:task-active".into(),
             text: "重要未发送草稿，严禁淘汰".into(),
+            mentions_json: Some("[{\"relPath\":\"src/lib.rs\",\"isDir\":false}]".into()),
             attachment_hashes: vec!["b3hash-1".into()],
             inline_comments_json: Some("[{\"line\":12}]".into()),
             scroll_offset_px: 420,

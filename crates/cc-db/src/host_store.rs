@@ -1,9 +1,9 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
-    AuthorizedClientSummary, ClientForm, DisposalPolicy, DomainEvent, EffectiveSettings,
-    EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel,
-    ProjectSummary, RoleSlot, SearchHit, TaskDetail, TaskStatus, WorkMode,
+    AssetState, AuthorizedClientSummary, ClientForm, DisposalPolicy, DomainEvent,
+    EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport,
+    PermissionLevel, ProjectSummary, RoleSlot, SearchHit, TaskDetail, TaskStatus, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -122,6 +122,21 @@ pub struct NewHostEvent {
     pub event: DomainEvent,
 }
 
+/// Durable task image/multimodal asset record stored in existing `task_assets` (`S-12`, zero migration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTaskAssetRecord {
+    pub task_id: String,
+    pub blake3_hex: String,
+    pub kind: String,
+    pub mime: String,
+    pub rel_path: String,
+    pub byte_len: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub state: AssetState,
+    pub created_at_ms: i64,
+}
+
 /// Durable session anchor record stored in the existing `sessions` table (`S-11`, zero schema migration).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSessionRecord {
@@ -235,6 +250,24 @@ pub trait HostStore: Send + Sync + 'static {
         &self,
         session: StoredSessionRecord,
     ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    fn reset_active_session(
+        &self,
+        task_id: &str,
+        role_slot: RoleSlot,
+        updated_at_ms: i64,
+    ) -> impl Future<Output = Result<usize, DbError>> + Send;
+
+    fn upsert_task_asset(
+        &self,
+        asset: StoredTaskAssetRecord,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    fn get_task_asset(
+        &self,
+        task_id: &str,
+        blake3_hex: &str,
+    ) -> impl Future<Output = Result<Option<StoredTaskAssetRecord>, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -250,6 +283,16 @@ enum WriterCommand {
     },
     UpsertSession {
         session: Box<StoredSessionRecord>,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    ResetActiveSession {
+        task_id: String,
+        role_slot: RoleSlot,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<usize, DbError>>,
+    },
+    UpsertTaskAsset {
+        asset: Box<StoredTaskAssetRecord>,
         reply: oneshot::Sender<Result<bool, DbError>>,
     },
     IndexFtsBatch {
@@ -274,6 +317,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<bool, DbError>>,
         result: Result<bool, DbError>,
     },
+    ResetActiveSession {
+        reply: oneshot::Sender<Result<usize, DbError>>,
+        result: Result<usize, DbError>,
+    },
+    UpsertTaskAsset {
+        reply: oneshot::Sender<Result<bool, DbError>>,
+        result: Result<bool, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -286,6 +337,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::UpsertSession { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::ResetActiveSession { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertTaskAsset { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -308,6 +365,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::UpsertSession { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::ResetActiveSession { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpsertTaskAsset { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1103,6 +1174,80 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn reset_active_session(
+        &self,
+        task_id: &str,
+        role_slot: RoleSlot,
+        updated_at_ms: i64,
+    ) -> Result<usize, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::ResetActiveSession {
+            task_id: task_id.to_owned(),
+            role_slot,
+            updated_at_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn upsert_task_asset(&self, asset: StoredTaskAssetRecord) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertTaskAsset {
+            asset: Box::new(asset),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn get_task_asset(
+        &self,
+        task_id: &str,
+        blake3_hex: &str,
+    ) -> Result<Option<StoredTaskAssetRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        let blake3_hex = blake3_hex.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, blake3_hex, kind, mime, rel_path, byte_len, width, height, state, created_at_ms
+                     FROM task_assets
+                     WHERE task_id = ?1 AND blake3_hex = ?2
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![task_id, blake3_hex], parse_task_asset_row) {
+                Ok(asset) => Ok(Some(asset)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_task_asset join: {e}")))?
+    }
+}
+
+fn parse_task_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredTaskAssetRecord> {
+    let byte_len_i64: i64 = row.get(5)?;
+    let width_opt: Option<i64> = row.get(6)?;
+    let height_opt: Option<i64> = row.get(7)?;
+    let state_s: String = row.get(8)?;
+    Ok(StoredTaskAssetRecord {
+        task_id: row.get(0)?,
+        blake3_hex: row.get(1)?,
+        kind: row.get(2)?,
+        mime: row.get(3)?,
+        rel_path: row.get(4)?,
+        byte_len: byte_len_i64.max(0) as u64,
+        width: width_opt.map(|v| v.max(0) as u32),
+        height: height_opt.map(|v| v.max(0) as u32),
+        state: parse_asset_state(&state_s),
+        created_at_ms: row.get(9)?,
+    })
 }
 
 fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSessionRecord> {
@@ -1399,6 +1544,19 @@ fn execute_live_write_batch(
             WriterCommand::UpsertSession { session, reply } => {
                 let result = upsert_session_tx(&mut tx, &session);
                 pending_replies.push(PendingReply::UpsertSession { reply, result });
+            }
+            WriterCommand::ResetActiveSession {
+                task_id,
+                role_slot,
+                updated_at_ms,
+                reply,
+            } => {
+                let result = reset_active_session_tx(&mut tx, &task_id, &role_slot, updated_at_ms);
+                pending_replies.push(PendingReply::ResetActiveSession { reply, result });
+            }
+            WriterCommand::UpsertTaskAsset { asset, reply } => {
+                let result = upsert_task_asset_tx(&mut tx, &asset);
+                pending_replies.push(PendingReply::UpsertTaskAsset { reply, result });
             }
             _ => {}
         }
@@ -2055,6 +2213,72 @@ fn upsert_session_tx(
     Ok(true)
 }
 
+fn reset_active_session_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    task_id: &str,
+    role_slot: &RoleSlot,
+    updated_at_ms: i64,
+) -> Result<usize, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let changed = sp
+        .execute(
+            "UPDATE sessions
+             SET status = 'switched_out', updated_at_ms = ?1
+             WHERE task_id = ?2 AND role_slot = ?3 AND status != 'switched_out'",
+            params![updated_at_ms, task_id, role_slot_str(role_slot).as_ref()],
+        )
+        .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(changed)
+}
+
+fn upsert_task_asset_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    asset: &StoredTaskAssetRecord,
+) -> Result<bool, DbError> {
+    let task_exists: bool = match tx.query_row(
+        "SELECT 1 FROM tasks WHERE task_id = ?1",
+        params![asset.task_id],
+        |_| Ok(true),
+    ) {
+        Ok(exists) => exists,
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    if !task_exists {
+        return Ok(false);
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    sp.execute(
+        "INSERT INTO task_assets(
+            task_id, blake3_hex, kind, mime, rel_path, byte_len, width, height, state, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(task_id, blake3_hex) DO UPDATE SET
+            mime = excluded.mime,
+            rel_path = excluded.rel_path,
+            byte_len = excluded.byte_len,
+            width = COALESCE(excluded.width, task_assets.width),
+            height = COALESCE(excluded.height, task_assets.height),
+            state = excluded.state",
+        params![
+            asset.task_id,
+            asset.blake3_hex,
+            asset.kind,
+            asset.mime,
+            asset.rel_path,
+            i64::try_from(asset.byte_len).unwrap_or(i64::MAX),
+            asset.width.map(i64::from),
+            asset.height.map(i64::from),
+            asset_state_str(asset.state),
+            asset.created_at_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_event_row(
     conn: &Connection,
@@ -2273,6 +2497,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
         WriterCommand::UpsertSession { reply, .. } => {
             let _ = reply.send(Err(err));
         }
+        WriterCommand::ResetActiveSession { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpsertTaskAsset { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
         WriterCommand::IndexFtsBatch {
             reply: Some(reply), ..
         }
@@ -2443,5 +2673,23 @@ pub(crate) fn parse_effort_level(s: &str) -> EffortLevel {
         "xhigh" => EffortLevel::Xhigh,
         "max" => EffortLevel::Max,
         _ => EffortLevel::High,
+    }
+}
+
+pub(crate) fn asset_state_str(state: AssetState) -> &'static str {
+    match state {
+        AssetState::Ready => "ready",
+        AssetState::Pending => "pending",
+        AssetState::Adopted => "adopted",
+        AssetState::Rejected => "rejected",
+    }
+}
+
+pub(crate) fn parse_asset_state(s: &str) -> AssetState {
+    match s {
+        "pending" => AssetState::Pending,
+        "adopted" => AssetState::Adopted,
+        "rejected" => AssetState::Rejected,
+        _ => AssetState::Ready,
     }
 }

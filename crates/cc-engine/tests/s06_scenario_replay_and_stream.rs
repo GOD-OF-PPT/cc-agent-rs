@@ -80,7 +80,8 @@ async fn scenario_06_happy_stream_steer_interrupt_over_36b_aead_with_vps_stopped
             });
             match res {
                 Ok(StreamCommandOutcome::TurnStarted { event_seq, .. })
-                | Ok(StreamCommandOutcome::SkippedStale { event_seq, .. }) => Ok((
+                | Ok(StreamCommandOutcome::SkippedStale { event_seq, .. })
+                | Ok(StreamCommandOutcome::SessionReset { event_seq, .. }) => Ok((
                     CommandAck {
                         client_cmd_id: cmd_id,
                         queued_offline: false,

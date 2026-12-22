@@ -15,8 +15,9 @@
 use crate::doctor::{DoctorProbeConfig, extract_semantic_version, resolve_binary_in_paths};
 use crate::harness::{
     AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities, QuotaSample,
-    SteerReceiver, TurnOutcome, TurnSpec,
+    SteerReceiver, TurnImageAttachment, TurnOutcome, TurnSpec,
 };
+use base64::Engine as _;
 use crate::process_guard::{
     configure_tokio_command_process_group, create_native_process_tree_guard,
 };
@@ -296,14 +297,26 @@ struct ClaudeStdinUserFrame<'a> {
 #[derive(Serialize)]
 struct ClaudeStdinUserMessage<'a> {
     role: &'static str,
-    content: [ClaudeStdinTextPart<'a>; 1],
+    content: Vec<ClaudeStdinContentPart<'a>>,
 }
 
 #[derive(Serialize)]
-struct ClaudeStdinTextPart<'a> {
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ClaudeStdinContentPart<'a> {
+    Text {
+        text: &'a str,
+    },
+    Image {
+        source: ClaudeStdinImageSource<'a>,
+    },
+}
+
+#[derive(Serialize)]
+struct ClaudeStdinImageSource<'a> {
     #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
+    source_type: &'static str,
+    media_type: &'a str,
+    data: String,
 }
 
 #[derive(Serialize)]
@@ -989,11 +1002,61 @@ fn classify_claude_error(
 }
 
 async fn write_stdin_user_frame(stdin: &mut ChildStdin, text: &str) -> std::io::Result<()> {
+    write_stdin_multimodal_user_frame(stdin, text, None, &[]).await
+}
+
+async fn write_stdin_multimodal_user_frame(
+    stdin: &mut ChildStdin,
+    prompt_text: &str,
+    expanded_context: Option<&str>,
+    attachments: &[TurnImageAttachment],
+) -> std::io::Result<()> {
+    let mut parts: Vec<ClaudeStdinContentPart<'_>> = Vec::with_capacity(attachments.len() + 1);
+    for att in attachments {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&att.bytes);
+        parts.push(ClaudeStdinContentPart::Image {
+            source: ClaudeStdinImageSource {
+                source_type: "base64",
+                media_type: &att.mime,
+                data: b64,
+            },
+        });
+    }
+
+    let mut text_sections: Vec<String> = Vec::new();
+    if let Some(ctx) = expanded_context.map(str::trim).filter(|s| !s.is_empty()) {
+        text_sections.push(ctx.to_owned());
+    }
+    // Dual-track self-sufficiency (`FD-2` §2.3): always ensure every attached workspace relative path
+    // is visible in the text track even if `ClaudeAdapter::run_turn` is invoked without `expanded_context`.
+    let existing_ctx = text_sections.first().map(String::as_str).unwrap_or("");
+    let fallback_paths: Vec<String> = attachments
+        .iter()
+        .filter(|att| !existing_ctx.contains(&att.rel_path))
+        .map(|att| format!("- 附件图片工作区路径：{}（{}）", att.rel_path, att.mime))
+        .collect();
+    if !fallback_paths.is_empty() {
+        text_sections.push(format!(
+            "<attached_image_assets>\n{}\n</attached_image_assets>",
+            fallback_paths.join("\n")
+        ));
+    }
+    if !prompt_text.trim().is_empty() {
+        text_sections.push(prompt_text.to_owned());
+    }
+    let combined_owned = text_sections.join("\n\n");
+    let final_text: &str = if combined_owned.is_empty() {
+        prompt_text
+    } else {
+        &combined_owned
+    };
+    parts.push(ClaudeStdinContentPart::Text { text: final_text });
+
     let frame = ClaudeStdinUserFrame {
         kind: "user",
         message: ClaudeStdinUserMessage {
             role: "user",
-            content: [ClaudeStdinTextPart { kind: "text", text }],
+            content: parts,
         },
     };
     let mut encoded = serde_json::to_vec(&frame)
@@ -1041,7 +1104,24 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
             redact_in_place(device_alias, redactor);
         }
-        DomainEvent::TurnStarted { prompt, .. } => redact_in_place(prompt, redactor),
+        DomainEvent::TurnStarted {
+            prompt,
+            mentions,
+            asset_hashes,
+            missing_mentions,
+            ..
+        } => {
+            redact_in_place(prompt, redactor);
+            for m in mentions {
+                redact_in_place(&mut m.rel_path, redactor);
+            }
+            for h in asset_hashes {
+                redact_in_place(h, redactor);
+            }
+            for missing in missing_mentions {
+                redact_in_place(missing, redactor);
+            }
+        }
         DomainEvent::ThinkingDelta { text }
         | DomainEvent::MessageDelta { text }
         | DomainEvent::TurnSteered { text, .. } => redact_in_place(text, redactor),
@@ -1993,9 +2073,16 @@ impl HarnessAdapter for ClaudeAdapter {
 
         let mut rt = TurnStreamRuntime::new(spec.external_thread_id.clone());
 
-        // Write initial user prompt as `stream-json` frame on `stdin`
+        // Write initial user prompt (plus budgeted `@file`/`@dir` context & native base64 image blocks)
+        // as a `stream-json` frame on `stdin` (`FD-2` §2.2–§2.3).
         if let Some(child_stdin) = stdin.as_mut()
-            && let Err(write_err) = write_stdin_user_frame(child_stdin, &spec.prompt).await
+            && let Err(write_err) = write_stdin_multimodal_user_frame(
+                child_stdin,
+                &spec.prompt,
+                spec.expanded_context.as_deref(),
+                &spec.image_attachments,
+            )
+            .await
         {
             drop(stdin.take());
             terminate_guard_async(Arc::clone(&guard)).await;

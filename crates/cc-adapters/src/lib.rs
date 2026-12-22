@@ -22,7 +22,7 @@ pub use doctor::{
 };
 pub use harness::{
     AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities,
-    MidTurnSteerSignal, QuotaSample, SteerReceiver, TurnOutcome, TurnSpec,
+    MidTurnSteerSignal, QuotaSample, SteerReceiver, TurnImageAttachment, TurnOutcome, TurnSpec,
 };
 pub use mock::{MockScenarioId, MockTurnGate, ScriptedMockHarness};
 #[cfg(unix)]

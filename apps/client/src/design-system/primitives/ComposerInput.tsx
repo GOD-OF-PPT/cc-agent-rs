@@ -3,8 +3,11 @@ import {
   useId,
   useRef,
   useState,
+  type ChangeEvent as ReactChangeEvent,
   type ClipboardEvent as ReactClipboardEvent,
+  type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
 } from 'react';
 import { Button } from './Button';
 import { Kbd } from './Kbd';
@@ -28,8 +31,22 @@ export interface ComposerInputProps {
   validationError?: string;
   placeholder: string;
   onPasteFiles?: (files: File[]) => void;
+  /** Enables left-side image attach trigger (`aria-label="添加截图或图片"`) + drag-and-drop (`S-12`). */
+  onPickImages?: (files: File[]) => void;
+  attachDisabledReason?: string;
+  /** Allows submitting when ready `@` mentions or uploaded images exist even if prompt text is empty. */
+  canSubmitEmptyText?: boolean;
+  /** Anchored `@`/`/` completion popover rendered above `.cc-composer` (`z-index: var(--z-popover)`). */
+  overlaySlot?: ReactNode;
+  /** Compact `@` mention & image attachment chips rendered above `<textarea>`. */
+  topSlot?: ReactNode;
+  /** Called strictly AFTER the Dual Chinese IME Guard passes; return `true` when menu consumed key. */
+  onMenuKeyDown?: (event: ReactKeyboardEvent<HTMLTextAreaElement>) => boolean;
+  onCaretOrTextChange?: (text: string, caret: number, composing: boolean) => void;
+  onCompositionChange?: (composing: boolean) => void;
   autoFocusDesktop?: boolean;
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
+  fileInputRef?: React.RefObject<HTMLInputElement | null>;
   'data-testid'?: string;
 }
 
@@ -58,19 +75,37 @@ export function ComposerInput({
   validationError,
   placeholder,
   onPasteFiles,
+  onPickImages,
+  attachDisabledReason,
+  canSubmitEmptyText = false,
+  overlaySlot,
+  topSlot,
+  onMenuKeyDown,
+  onCaretOrTextChange,
+  onCompositionChange,
   autoFocusDesktop = false,
   textareaRef: externalTextareaRef,
+  fileInputRef: externalFileInputRef,
   'data-testid': testId,
 }: ComposerInputProps) {
   const isComposingRef = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const validationId = useId();
   const [vvBottomInset, setVvBottomInset] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
 
   const assignTextareaRef = (node: HTMLTextAreaElement | null) => {
     textareaRef.current = node;
     if (externalTextareaRef) {
       externalTextareaRef.current = node;
+    }
+  };
+
+  const assignFileInputRef = (node: HTMLInputElement | null) => {
+    fileInputRef.current = node;
+    if (externalFileInputRef) {
+      externalFileInputRef.current = node;
     }
   };
 
@@ -97,8 +132,8 @@ export function ComposerInput({
   }, []);
 
   const isSubmitting = submissionPhase !== 'idle';
-  const canSubmit =
-    value.trim().length > 0 && !validationError && !submitDisabledReason && !isSubmitting;
+  const hasPayload = value.trim().length > 0 || canSubmitEmptyText;
+  const canSubmit = hasPayload && !validationError && !submitDisabledReason && !isSubmitting;
 
   const triggerSubmit = () => {
     if (!canSubmit) return;
@@ -107,10 +142,14 @@ export function ComposerInput({
   };
 
   const handleKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    // Dual Chinese IME composition guard (CS-05): never submit during composition
+    // Dual Chinese IME composition guard (CS-05 / S-12): never trigger menu navigation or submit during composition
     const nativeComposing = event.nativeEvent.isComposing;
     const imeKeyCode = event.keyCode === 229;
     if (isComposingRef.current || nativeComposing || imeKeyCode) {
+      return;
+    }
+
+    if (onMenuKeyDown && onMenuKeyDown(event)) {
       return;
     }
 
@@ -120,18 +159,60 @@ export function ComposerInput({
     }
   };
 
+  const forwardFiles = (files: File[]) => {
+    if (files.length === 0) return;
+    if (onPickImages) {
+      onPickImages(files);
+    } else if (onPasteFiles) {
+      onPasteFiles(files);
+    }
+  };
+
   const handlePaste = (event: ReactClipboardEvent<HTMLTextAreaElement>) => {
     // Never preventDefault on text paste (CS-05)
-    if (!onPasteFiles || !event.clipboardData) return;
-    const imageFiles: File[] = [];
+    if ((!onPasteFiles && !onPickImages) || !event.clipboardData) return;
+    const files: File[] = [];
     for (const item of Array.from(event.clipboardData.items)) {
-      if (item.kind === 'file' && item.type.startsWith('image/')) {
+      if (item.kind === 'file') {
         const file = item.getAsFile();
-        if (file) imageFiles.push(file);
+        if (file) files.push(file);
       }
     }
-    if (imageFiles.length > 0) {
-      onPasteFiles(imageFiles);
+    if (files.length > 0) {
+      forwardFiles(files);
+    }
+  };
+
+  const handleFileInputChange = (event: ReactChangeEvent<HTMLInputElement>) => {
+    const files = event.target.files ? Array.from(event.target.files) : [];
+    event.target.value = '';
+    if (files.length > 0) {
+      forwardFiles(files);
+    }
+  };
+
+  const handleDragOver = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!onPickImages) return;
+    if (event.dataTransfer?.types?.includes('Files')) {
+      event.preventDefault();
+      setDragActive(true);
+    }
+  };
+
+  const handleDragLeave = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!onPickImages) return;
+    if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+      setDragActive(false);
+    }
+  };
+
+  const handleDrop = (event: ReactDragEvent<HTMLDivElement>) => {
+    if (!onPickImages) return;
+    event.preventDefault();
+    setDragActive(false);
+    const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+    if (files.length > 0) {
+      forwardFiles(files);
     }
   };
 
@@ -139,12 +220,33 @@ export function ComposerInput({
 
   return (
     <div
-      className={`cc-composer${validationError ? ' cc-composer--invalid' : ''}`}
+      className={`cc-composer${validationError ? ' cc-composer--invalid' : ''}${dragActive ? ' cc-composer--drag-over' : ''}`}
       style={vvBottomInset > 0 ? { marginBottom: `${vvBottomInset}px` } : undefined}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
       data-testid={testId}
       data-draft-scope={draftScopeKey}
       data-submission-phase={submissionPhase}
     >
+      {overlaySlot ? <div className="cc-composer-overlay-anchor">{overlaySlot}</div> : null}
+
+      {topSlot ? <div className="cc-composer-top-slot">{topSlot}</div> : null}
+
+      {onPickImages ? (
+        <input
+          ref={assignFileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp"
+          multiple
+          tabIndex={-1}
+          aria-hidden="true"
+          className="cc-composer-file-input"
+          data-testid="composer-file-input"
+          onChange={handleFileInputChange}
+        />
+      ) : null}
+
       <textarea
         ref={assignTextareaRef}
         className="cc-composer-textarea"
@@ -156,12 +258,29 @@ export function ComposerInput({
         aria-invalid={Boolean(validationError) || undefined}
         aria-describedby={validationError ? validationId : undefined}
         data-testid={testId ? `${testId}-textarea` : 'composer-textarea'}
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => {
+          const nextVal = e.target.value;
+          const caret = e.target.selectionStart ?? nextVal.length;
+          onChange(nextVal);
+          onCaretOrTextChange?.(nextVal, caret, isComposingRef.current);
+        }}
+        onSelect={(e) => {
+          const target = e.currentTarget;
+          onCaretOrTextChange?.(
+            target.value,
+            target.selectionStart ?? target.value.length,
+            isComposingRef.current,
+          );
+        }}
         onCompositionStart={() => {
           isComposingRef.current = true;
+          onCompositionChange?.(true);
         }}
-        onCompositionEnd={() => {
+        onCompositionEnd={(e) => {
           isComposingRef.current = false;
+          onCompositionChange?.(false);
+          const target = e.currentTarget;
+          onCaretOrTextChange?.(target.value, target.selectionStart ?? target.value.length, false);
         }}
         onKeyDown={handleKeyDown}
         onPaste={handlePaste}
@@ -207,12 +326,57 @@ export function ComposerInput({
 
       <div className="cc-composer-footer">
         <div className="cc-composer-meta">
+          {onPickImages ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="cc-composer-attach-btn"
+              aria-label="添加截图或图片"
+              disabled={Boolean(attachDisabledReason)}
+              disabledReason={attachDisabledReason}
+              data-testid="composer-attach-image-btn"
+              onClick={() => {
+                fileInputRef.current?.click();
+              }}
+            >
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+                fill="none"
+                aria-hidden="true"
+              >
+                <rect
+                  x="1.75"
+                  y="2.75"
+                  width="12.5"
+                  height="10.5"
+                  rx="1.75"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                />
+                <circle cx="5.5" cy="6.25" r="1.15" fill="currentColor" />
+                <path
+                  d="M2.5 11.5L6.25 8L9 10.5L11 8.75L13.5 11.5"
+                  stroke="currentColor"
+                  strokeWidth="1.25"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>图片</span>
+            </Button>
+          ) : null}
           {draftScopeKey ? (
             <span className="cc-mono" translate="no">
               {draftScopeKey}
             </span>
           ) : null}
-          {submissionPhase === 'phase_progress' && phaseText ? <span>{phaseText}</span> : null}
+          {(submissionPhase === 'phase_progress' || submissionPhase === 'idle') && phaseText ? (
+            <span role="status" data-testid="composer-phase-status">
+              {phaseText}
+            </span>
+          ) : null}
         </div>
 
         <div className="cc-composer-actions">
@@ -247,7 +411,7 @@ export function ComposerInput({
                 : submitDisabledReason
                   ? submitDisabledReason
                   : emptyDisabledReason !== undefined
-                    ? !isSubmitting && !validationError && value.trim().length === 0
+                    ? !isSubmitting && !validationError && !hasPayload
                       ? emptyDisabledReason
                       : ''
                     : undefined

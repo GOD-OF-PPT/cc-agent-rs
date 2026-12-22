@@ -3,4 +3,4 @@
 /**
  * Non-evictable per-`(hostId, taskId)` state persisted in iOS PWA `pinned_vault` (`FD-1` §1.2).
  */
-export type PinnedDraft = { scopeKey: string, text: string, attachmentHashes: Array<string>, inlineCommentsJson: string | null, scrollOffsetPx: number, updatedAtMs: number, };
+export type PinnedDraft = { scopeKey: string, text: string, mentionsJson: string | null, attachmentHashes: Array<string>, inlineCommentsJson: string | null, scrollOffsetPx: number, updatedAtMs: number, };

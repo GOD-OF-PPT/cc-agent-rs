@@ -54,6 +54,15 @@ pub struct MidTurnSteerSignal {
     pub force_preempt: bool,
 }
 
+/// Resolved dual-track image attachment passed to `HarnessAdapter::run_turn` (`FD-2` §2.3 / `S-12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnImageAttachment {
+    pub blake3_hex: String,
+    pub mime: String,
+    pub rel_path: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Immutable specification for executing one normalized turn inside a Harness adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnSpec {
@@ -68,6 +77,10 @@ pub struct TurnSpec {
     pub prompt: String,
     pub mentions: Vec<ContextMention>,
     pub asset_hashes: Vec<String>,
+    /// Optional budgeted `@file`/`@dir` + image path context block assembled by `cc-engine` (`S-12`).
+    pub expanded_context: Option<String>,
+    /// Resolved binary image attachments for native multimodal protocol blocks (`FD-2` §2.3 / `S-12`).
+    pub image_attachments: Vec<TurnImageAttachment>,
     /// Optional external CLI thread anchor (`--resume <external_thread_id>` for Claude/Codex, `S-11`).
     pub external_thread_id: Option<String>,
 }

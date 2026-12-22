@@ -19,7 +19,9 @@ export interface ButtonProps {
   armToConfirm?: ArmToConfirmConfig;
   onClick?: () => void;
   className?: string;
-  role?: 'tab' | 'radio';
+  role?: 'tab' | 'radio' | 'option' | 'menuitem';
+  'aria-label'?: string;
+  'aria-haspopup'?: 'listbox' | 'menu' | 'dialog' | boolean;
   'aria-selected'?: boolean;
   'aria-checked'?: boolean;
   'aria-expanded'?: boolean;
@@ -45,6 +47,8 @@ export function Button({
   onClick,
   className,
   role,
+  'aria-label': ariaLabel,
+  'aria-haspopup': ariaHasPopup,
   'aria-selected': ariaSelected,
   'aria-checked': ariaChecked,
   'aria-expanded': ariaExpanded,
@@ -112,6 +116,7 @@ export function Button({
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -169,6 +174,8 @@ export function Button({
       className={classes}
       role={role}
       disabled={isDisabled}
+      aria-label={ariaLabel}
+      aria-haspopup={ariaHasPopup}
       aria-selected={ariaSelected}
       aria-checked={ariaChecked}
       aria-expanded={ariaExpanded}

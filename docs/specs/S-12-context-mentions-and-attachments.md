@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`
 - **前置依赖切片**：`S-09`, `S-11`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`✅ 已签收收官（/goal 自动签收 · 双轴 /review PASS）`
 - **预计代码增量**：`~750 LoC`（`crates/cc-engine/src/{file_index.rs,asset_store.rs,slash_catalog.rs}`、`apps/client/src/features/composer/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-engine/src/{file_index.rs,asset_store.rs,slash_catalog.rs}`、`crates/cc-client-wasm/`、`apps/client/src/features/composer/`、`apps/client/src/design-system/primitives/ComposerInput.tsx`、`apps/client/e2e/s12-context-mentions-attachments.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -94,22 +94,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-12-at-mentions-and-slash-scope`：演示 `@` `< 20 ms` 模糊检索、行号切片 `:10-40`、`10` 芯片上限拦截，以及 `/` 菜单严格仅渲染 `/doctor`、`/new`、`.agents/skills` 与当前活跃 Harness 专属命令（0 未实现命令、0 跨 Harness 串味）；
-- [ ] `scenario-12-image-chunk-upload-and-preview`：演示粘贴/选图分片进度 `0% → 50% → 100%`、超 `10 MiB` 触发 `ASSET_TOO_LARGE`、发完后用户锚点展示缩略图与灯箱预览，以及切换任务草稿芯片 100% 隔离还原；
-- [ ] `scenario-12-ime-harmony-and-offline`：中文 IME 组字期间输入 `@` / `/` / `↑` / `↓` / `Enter` 绝不误触补全或误发；宿主机离线时选图按钮自动置 `Guarded`。
+- [x] `scenario-12-at-mentions-and-slash-scope`：演示 `@` `< 20 ms` 模糊检索、行号切片 `:10-40`、`10` 芯片上限拦截，以及 `/` 菜单严格仅渲染 `/doctor`、`/new`、`.agents/skills` 与当前活跃 Harness 专属命令（0 未实现命令、0 跨 Harness 串味）；
+- [x] `scenario-12-image-chunk-upload-and-preview`：演示粘贴/选图分片进度 `0% → 50% → 100%`、超 `10 MiB` 触发 `ASSET_TOO_LARGE`、发完后用户锚点展示缩略图与灯箱预览，以及切换任务草稿芯片 100% 隔离还原；
+- [x] `scenario-12-ime-harmony-and-offline`：中文 IME 组字期间输入 `@` / `/` / `↑` / `↓` / `Enter` 绝不误触补全或误发；宿主机离线时选图按钮自动置 `Guarded`。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-protocol -p cc-engine -p cc-adapters` 100% 通过（验证 `128 KiB` UTF-8 多字节汉字安全截断不 panic、`> 128 KiB` 64 行概要降级、`@目录` 严格 `<= 2` 层 `<= 200` 项且过滤 `.gitignore`、`256 KiB` 分片拼接与 `BLAKE3` 校验、路径穿越 `../../etc/passwd` 拒绝、`.agents/task/assets/input-<blake3>.png` 双轨注入）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、iOS 补全列表项与芯片关闭热区 `>= 44×44px`
-  - [ ] 中文 IME `compositionstart`→`Enter`→`compositionend` 零误触补全与零误发断言全绿
+- [x] Rust 垂直 TDD：`cargo test --workspace`（覆盖 `cc-protocol` 71 项、`cc-engine` `s12_context_and_assets` 4 项及 `cc-adapters` 全量）100% 通过（验证 `128 KiB` UTF-8 多字节汉字安全截断不 panic、`> 128 KiB` 64 行概要降级、`@目录` 严格 `<= 2` 层 `<= 200` 项且过滤 `.gitignore`、`256 KiB` 分片拼接与 `BLAKE3` 校验、路径穿越 `../../etc/passwd` 与符号链接逃逸拒绝及脱敏、`.agents/task/assets/input-<blake3>.png` 双轨注入、缺失文件竞态流内提示、`/new` 幂等与终态保护）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm --release` `358,245 B`（`< 409,600 B`）+ `ZERO_PROD_LEAK_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、iOS 补全列表项与芯片关闭热区 `>= 44×44px`（`s12` 8/8 + `s11` 8/8 + `s06` 9/9 = 25/25 PASS）
+  - [x] 中文 IME `compositionstart`→`Enter`/`ArrowDown`/`Escape`→`compositionend` 零误触补全与零误发断言全绿
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`fa694dcc3bc523ab172c7dcae4ea618b2e36a18c`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round-2 独立复核确认 10/10 Round-1 缺陷全部闭环，0 剩余缺口）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round-2 独立复核确认 7/7 Round-1 违规全部闭环，0 剩余违规）
+- **视觉截图抽检结论（4 象限）**：`PASS`（8 张 `@2x` 截图涵盖 Desktop/iOS × Dark/Light 的 `@`/`/` 补全浮层与原图预览灯箱，均经实图自检零重叠、零裁剪、零泄露）

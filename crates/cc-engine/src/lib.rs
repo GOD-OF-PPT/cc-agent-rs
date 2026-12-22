@@ -1,20 +1,32 @@
 //! L4 Host orchestration engine: device pairing (`S-04`), TaskSupervisorActor, Goal 2.0,
 //! quota hot-switch, 5-role team, local rmcp, and Cron.
 
+pub mod asset_store;
+pub mod file_index;
 pub mod lease;
 pub mod offline_guard;
 pub mod pairing;
 pub mod project_manager;
 pub mod qr;
 pub mod settings_service;
+pub mod slash_catalog;
 pub mod stream_pump;
 pub mod task_manager;
 pub mod worktree;
 
-pub use cc_adapters::{
-    ClaudeAdapter, ClaudeAdapterConfig, HostDoctorProber, default_daemon_pids_dir,
-    reap_orphan_process_groups,
+pub use asset_store::{
+    AssetChunkIngestOutcome, MAX_ASSETS_PER_TURN, TaskAssetStore, is_valid_blake3_hex, mime_to_ext,
 };
+pub use cc_adapters::{
+    ClaudeAdapter, ClaudeAdapterConfig, HostDoctorProber, TurnImageAttachment,
+    default_daemon_pids_dir, reap_orphan_process_groups,
+};
+pub use file_index::{
+    ExpandedMentions, MAX_DIR_TREE_DEPTH, MAX_DIR_TREE_ENTRIES, MAX_INLINE_FILE_BYTES,
+    MAX_MENTIONS_PER_TURN, OVERSIZED_PREVIEW_LINES, WorkspaceFileIndex, expand_context_mentions,
+    parse_mention_query, truncate_utf8_at_char_boundary, validate_safe_relative_path,
+};
+pub use slash_catalog::list_scoped_slash_commands;
 pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseManager};
 pub use offline_guard::{
     CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,

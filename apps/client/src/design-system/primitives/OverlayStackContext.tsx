@@ -107,6 +107,8 @@ export function OverlayStackProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      // Dual Chinese IME guard (CS-06 / S-12): never intercept Esc during Pinyin composition
+      if (event.isComposing || event.keyCode === 229) return;
       if (event.key !== 'Escape') return;
       const top = pickTopEntry(stackRef.current);
       if (!top) return;

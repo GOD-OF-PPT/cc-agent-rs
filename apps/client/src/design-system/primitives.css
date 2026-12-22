@@ -673,18 +673,51 @@
 
 /* ---------------- 9. ComposerInput ---------------- */
 .cc-composer {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
+  min-width: 0;
   padding: var(--space-3);
   border-radius: var(--radius-md);
   border: 1px solid var(--composer-border);
   background-color: var(--composer-bg);
-  transition: border-color 120ms ease-out;
+  transition: border-color 120ms ease-out, background-color 120ms ease-out;
 }
 
 .cc-composer--invalid {
   border-color: var(--status-danger-border);
+}
+
+.cc-composer--drag-over {
+  border-color: var(--accent-primary);
+  background-color: var(--accent-primary-tint);
+}
+
+.cc-composer-overlay-anchor {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + var(--space-2));
+  z-index: var(--z-popover);
+}
+
+.cc-composer-top-slot {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cc-composer-attach-btn > span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.cc-composer-file-input {
+  display: none;
+  font-size: var(--text-composer);
 }
 
 .cc-composer-textarea {
@@ -740,11 +773,21 @@
 
 .cc-composer-meta {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
   font-size: var(--text-caption);
   color: var(--fg-muted);
   min-width: 0;
+  max-width: 100%;
+}
+
+.cc-composer-meta > .cc-mono {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .cc-composer-actions {

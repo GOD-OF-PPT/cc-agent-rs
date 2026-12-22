@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
+  ContextMention,
   DomainEvent,
   HarnessKind,
   HostConnectionSnapshot,
   HostSummary,
   OfflineQueueItem,
+  SlashCommandItem,
   TaskDetail,
+  WorkspaceFileMatch,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
 import {
@@ -15,11 +18,31 @@ import {
   ComposerInput,
   EmptyState,
   ErrorBanner,
+  MiddleTruncate,
   Skeleton,
   VirtualList,
   useScopedDraft,
   type ComposerSubmissionPhase,
 } from '../../design-system';
+import {
+  AssetPreviewLightbox,
+  ComposerAttachmentBar,
+  ContextMentionPopover,
+  MAX_IMAGE_ATTACHMENTS,
+  MAX_IMAGE_BYTES,
+  MAX_MENTIONS,
+  SlashCommandPopover,
+  formatMentionRangeLabel,
+  isAllowedImageMime,
+  mentionIdentityKey,
+  parseComposerTrigger,
+  replaceComposerTriggerRange,
+  useScopedComposerAttachments,
+  type AssetPreviewTarget,
+  type ComposerTrigger,
+  type DraftImageAttachment,
+} from '../composer';
+import '../composer/ComposerContext.css';
 import { FileEditRow } from './FileEditRow';
 import { MarkdownMessage } from './MarkdownMessage';
 import { ReadOnlyToolGroupCapsule } from './ReadOnlyToolGroupCapsule';
@@ -45,6 +68,7 @@ import './EngineeringStreamView.css';
 
 const DEFAULT_TASK_ID = 'task-default';
 const SCROLL_STORAGE_PREFIX = 'cc-agent-scroll:';
+const FILE_CACHE_STORAGE_PREFIX = 'cc-agent-file-cache:';
 const INTERRUPT_TIMEOUT_MS = 5_000;
 const COLD_LOAD_SKELETON_DELAY_MS = 150;
 
@@ -132,6 +156,53 @@ function writeScopedDraftIfEmpty(scopeKey: string, text: string): void {
   }
 }
 
+function readCachedWorkspaceFiles(scopeKey: string): WorkspaceFileMatch[] | null {
+  try {
+    const raw = localStorage.getItem(`${FILE_CACHE_STORAGE_PREFIX}${scopeKey}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return null;
+    const valid = parsed.filter(
+      (item): item is WorkspaceFileMatch =>
+        typeof item === 'object' &&
+        item !== null &&
+        typeof (item as WorkspaceFileMatch).relPath === 'string' &&
+        typeof (item as WorkspaceFileMatch).isDir === 'boolean' &&
+        typeof (item as WorkspaceFileMatch).score === 'number',
+    );
+    return valid.length > 0 ? valid : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedWorkspaceFiles(scopeKey: string, items: WorkspaceFileMatch[]): void {
+  if (items.length === 0) return;
+  try {
+    localStorage.setItem(`${FILE_CACHE_STORAGE_PREFIX}${scopeKey}`, JSON.stringify(items.slice(0, 60)));
+  } catch {
+    // Ignore restricted storage mode
+  }
+}
+
+function reconstructReadyAttachments(
+  assetHashes: readonly string[],
+  thumbMap: Readonly<Record<string, string>>,
+): DraftImageAttachment[] {
+  return assetHashes.map((blake3Hex, idx) => ({
+    id: `restored-${blake3Hex.slice(0, 12)}-${idx}`,
+    name: `附件图片 ${idx + 1}.png`,
+    mime: 'image/png',
+    byteLen: 0,
+    status: 'ready',
+    progressPct: 100,
+    blake3Hex,
+    relPath: `.agents/task/assets/input-${blake3Hex}.png`,
+    previewUrl: thumbMap[blake3Hex] ?? null,
+    errorMessage: null,
+  }));
+}
+
 export interface StreamHostCache {
   timelines: Map<string, StreamTimelineState>;
   scrollOffsets: Map<string, number>;
@@ -183,7 +254,7 @@ export function EngineeringStreamView({
   host,
   snapshot,
   offlineQueue = [],
-  taskId = DEFAULT_TASK_ID,
+  taskId: explicitTaskId,
   task = null,
   hostCache,
   restoredDraftInjection,
@@ -194,8 +265,34 @@ export function EngineeringStreamView({
   onOpenHostDoctor,
 }: EngineeringStreamViewProps) {
   const bridge = useClientBridge();
+  const taskId = explicitTaskId ?? task?.taskId ?? DEFAULT_TASK_ID;
   const scopeKey = `${host.hostId}:${taskId}`;
   const [draft, setDraft] = useScopedDraft(scopeKey);
+  const { mentions, attachments, setMentions, setAttachments } = useScopedComposerAttachments(
+    scopeKey,
+    host.hostId,
+    bridge,
+  );
+  const [activeTrigger, setActiveTrigger] = useState<ComposerTrigger | null>(null);
+  const [mentionItems, setMentionItems] = useState<WorkspaceFileMatch[]>([]);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const [slashItems, setSlashItems] = useState<SlashCommandItem[]>([]);
+  const [menuActiveIndex, setMenuActiveIndex] = useState(0);
+  const [previewTarget, setPreviewTarget] = useState<AssetPreviewTarget | null>(null);
+  const [sessionResetNotice, setSessionResetNotice] = useState<string | null>(null);
+  const [resolvedThumbUrls, setResolvedThumbUrls] = useState<Record<string, string>>({});
+
+  const imeComposingRef = useRef(false);
+  const mentionsRef = useRef<ContextMention[]>(mentions);
+  mentionsRef.current = mentions;
+  const attachmentsRef = useRef<DraftImageAttachment[]>(attachments);
+  attachmentsRef.current = attachments;
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const cachedWorkspaceFilesRef = useRef<Map<string, WorkspaceFileMatch[]>>(new Map());
+  const resolvedThumbUrlsRef = useRef<Record<string, string>>(resolvedThumbUrls);
+  resolvedThumbUrlsRef.current = resolvedThumbUrls;
+  const inFlightMentionsRef = useRef<ContextMention[]>([]);
+  const inFlightAttachmentsRef = useRef<DraftImageAttachment[]>([]);
 
   const fallbackCacheRef = useRef<StreamHostCache | null>(null);
   if (!fallbackCacheRef.current) {
@@ -239,12 +336,15 @@ export function EngineeringStreamView({
 
   const viewportHostRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const composerFileInputRef = useRef<HTMLInputElement | null>(null);
   const sendAttemptIdRef = useRef(0);
   const scopeGenRef = useRef(0);
   const inFlightDraftRef = useRef('');
-  const lastFailedActionRef = useRef<{ kind: 'send_turn' | 'steer_turn'; text: string } | null>(
-    null,
-  );
+  const lastFailedActionRef = useRef<
+    | { kind: 'send_turn' | 'steer_turn'; text: string }
+    | { kind: 'reset_task_session' }
+    | null
+  >(null);
   const phaseTimerRef = useRef<number | null>(null);
   const escapeTimerRef = useRef<number | null>(null);
   const interruptTimerRef = useRef<number | null>(null);
@@ -321,6 +421,9 @@ export function EngineeringStreamView({
     sendAttemptIdRef.current += 1;
     const gen = ++scopeGenRef.current;
     lastFailedActionRef.current = null;
+    inFlightDraftRef.current = '';
+    inFlightMentionsRef.current = [];
+    inFlightAttachmentsRef.current = [];
     setSubmissionPhase('idle');
     setPhaseText(undefined);
     setInterrupting(false);
@@ -328,6 +431,12 @@ export function EngineeringStreamView({
     loadingOlderRef.current = false;
     setHasMoreHistory(true);
     setStreamActionError(null);
+    setActiveTrigger(null);
+    setMentionItems([]);
+    setSlashItems([]);
+    setMenuActiveIndex(0);
+    setPreviewTarget(null);
+    setSessionResetNotice(null);
 
     const cached = streamCacheRef.current.get(scopeKey);
     if (cached) {
@@ -496,7 +605,12 @@ export function EngineeringStreamView({
   }, []);
 
   useEffect(() => {
+    const controllers = uploadControllersRef.current;
     return () => {
+      for (const ctrl of controllers.values()) {
+        ctrl.abort();
+      }
+      controllers.clear();
       flushAllPendingScrollOffsets();
       clearSendTimers();
       clearInterruptTimer();
@@ -561,21 +675,562 @@ export function EngineeringStreamView({
       });
   }, [bridge, host.hostId, taskId, commitScopeStream]);
 
+  const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
+  const isTaskCancelled = task?.status === 'cancelled';
+  const activeHarness = task?.defaultTriple.harness ?? 'claude';
+  const activeHarnessLabel = HARNESS_LABEL[activeHarness];
+
+  // Hydrate thumbnail URLs for sent user prompt image hashes (`S-12` §15)
+  useEffect(() => {
+    const hashesToLoad: string[] = [];
+    for (const block of stream.blocks) {
+      if (block.kind !== 'user_prompt') continue;
+      for (const h of block.assetHashes) {
+        if (h && !resolvedThumbUrlsRef.current[h] && !hashesToLoad.includes(h)) {
+          hashesToLoad.push(h);
+        }
+      }
+    }
+    if (hashesToLoad.length === 0) return;
+
+    let cancelled = false;
+    void Promise.all(
+      hashesToLoad.map(async (blake3Hex) => {
+        try {
+          const url = await bridge.resolveAssetUrl(host.hostId, blake3Hex);
+          return { blake3Hex, url };
+        } catch {
+          return { blake3Hex, url: '' };
+        }
+      }),
+    ).then((pairs) => {
+      if (cancelled) return;
+      const additions: Record<string, string> = {};
+      for (const { blake3Hex, url } of pairs) {
+        if (url) additions[blake3Hex] = url;
+      }
+      if (Object.keys(additions).length > 0) {
+        setResolvedThumbUrls((prev) => ({ ...prev, ...additions }));
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [stream.blocks, bridge, host.hostId]);
+
+  // Query `@file`/`@dir` fuzzy workspace index (`< 20 ms`, persistent offline cache fallback per State 5)
+  const mentionQueryKey = activeTrigger?.kind === 'mention' ? activeTrigger.pathQuery : null;
+  useEffect(() => {
+    if (mentionQueryKey === null) {
+      setMentionLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const memCached = cachedWorkspaceFilesRef.current.get(scopeKey);
+    const cached = memCached ?? readCachedWorkspaceFiles(scopeKey);
+    if (cached && !memCached) {
+      cachedWorkspaceFilesRef.current.set(scopeKey, cached);
+    }
+    if (isOffline) {
+      const q = mentionQueryKey.trim().toLowerCase();
+      const filtered =
+        cached && cached.length > 0
+          ? q
+            ? cached.filter((item) => item.relPath.toLowerCase().includes(q))
+            : cached
+          : [];
+      setMentionItems(filtered.slice(0, 30));
+      setMentionLoading(false);
+      setMenuActiveIndex(0);
+      return;
+    }
+
+    const skeletonTimer = window.setTimeout(() => {
+      if (!cancelled) setMentionLoading(true);
+    }, 150);
+
+    void bridge
+      .searchWorkspaceFiles(host.hostId, taskId, mentionQueryKey, 30)
+      .then((matches) => {
+        if (cancelled) return;
+        window.clearTimeout(skeletonTimer);
+        setMentionLoading(false);
+        setMentionItems(matches);
+        setMenuActiveIndex(0);
+        // Only persist full unfiltered workspace listings so single-file queries never starve offline cache
+        if (mentionQueryKey.trim() === '' && matches.length > 0) {
+          cachedWorkspaceFilesRef.current.set(scopeKey, matches);
+          writeCachedWorkspaceFiles(scopeKey, matches);
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        window.clearTimeout(skeletonTimer);
+        setMentionLoading(false);
+        setMentionItems([]);
+      });
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(skeletonTimer);
+    };
+  }, [mentionQueryKey, isOffline, scopeKey, bridge, host.hostId, taskId]);
+
+  // Query two-group strictly scoped `/` slash commands (`S-12` §14 & `FD-2` §2.4)
+  const slashQueryKey = activeTrigger?.kind === 'slash' ? activeTrigger.query : null;
+  useEffect(() => {
+    if (slashQueryKey === null) return;
+    let cancelled = false;
+    void bridge
+      .listSlashCommands(host.hostId, taskId)
+      .then((all) => {
+        if (cancelled) return;
+        const q = slashQueryKey.trim().toLowerCase();
+        const filtered = q
+          ? all.filter(
+              (item) =>
+                item.name.replace(/^\//, '').toLowerCase().includes(q) ||
+                item.description.toLowerCase().includes(q),
+            )
+          : all;
+        const ordered = [
+          ...filtered.filter((item) => item.scope === 'builtin'),
+          ...filtered.filter((item) => item.scope !== 'builtin'),
+        ];
+        setSlashItems(ordered);
+        setMenuActiveIndex(0);
+      })
+      .catch(() => {
+        if (!cancelled) setSlashItems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slashQueryKey, bridge, host.hostId, taskId]);
+
+  const startSingleImageUpload = useCallback(
+    (attId: string, file: File, mime: 'image/png' | 'image/jpeg' | 'image/webp', targetScope: string) => {
+      const prevController = uploadControllersRef.current.get(attId);
+      if (prevController) {
+        prevController.abort();
+      }
+      const controller = new AbortController();
+      uploadControllersRef.current.set(attId, controller);
+
+      setAttachments(
+        (prev) =>
+          prev.map((item) =>
+            item.id === attId
+              ? { ...item, status: 'uploading', progressPct: 0, errorMessage: null }
+              : item,
+          ),
+        targetScope,
+      );
+
+      void bridge
+        .uploadAsset(
+          host.hostId,
+          taskId,
+          file,
+          mime,
+          (pct) => {
+            if (controller.signal.aborted) return;
+            setAttachments(
+              (prev) =>
+                prev.map((item) =>
+                  item.id === attId && item.status === 'uploading'
+                    ? { ...item, progressPct: pct }
+                    : item,
+                ),
+              targetScope,
+            );
+          },
+          controller.signal,
+        )
+        .then((res) => {
+          if (uploadControllersRef.current.get(attId) === controller) {
+            uploadControllersRef.current.delete(attId);
+          }
+          if (controller.signal.aborted) return;
+          setAttachments(
+            (prev) =>
+              prev.map((item) =>
+                item.id === attId
+                  ? {
+                      ...item,
+                      status: 'ready',
+                      progressPct: 100,
+                      blake3Hex: res.blake3Hex,
+                      relPath: res.relPath,
+                      errorMessage: null,
+                    }
+                  : item,
+              ),
+            targetScope,
+          );
+        })
+        .catch((err) => {
+          if (uploadControllersRef.current.get(attId) === controller) {
+            uploadControllersRef.current.delete(attId);
+          }
+          if (
+            controller.signal.aborted ||
+            (err instanceof DOMException && err.name === 'AbortError')
+          ) {
+            return;
+          }
+          const summary = isStructuredAppError(err) ? err.summary : '图片上传中断';
+          setAttachments(
+            (prev) =>
+              prev.map((item) =>
+                item.id === attId
+                  ? { ...item, status: 'error', errorMessage: summary }
+                  : item,
+              ),
+            targetScope,
+          );
+          if (isStructuredAppError(err) && scopeKeyRef.current === targetScope) {
+            setStreamActionError(err);
+          }
+        });
+    },
+    [bridge, host.hostId, taskId, setAttachments],
+  );
+
+  const handlePickImages = useCallback(
+    (files: File[]) => {
+      if (files.length === 0) return;
+      if (isOffline) {
+        setStreamActionError({
+          code: 'PAIRING_HOST_UNREACHABLE',
+          hostId: host.alias,
+          harness: null,
+          summary: '宿主机离线，暂无法上传新图片；文字与 @ 引用可先入离线信箱',
+          recovery: { kind: 'reconnect_now', label: '立即重连' },
+        });
+        return;
+      }
+
+      const targetScope = scopeKeyRef.current;
+      let currentCount = attachmentsRef.current.length;
+      let batchError: AppError | null = null;
+      const toUpload: Array<{
+        att: DraftImageAttachment;
+        file: File;
+        mime: 'image/png' | 'image/jpeg' | 'image/webp';
+      }> = [];
+
+      for (const file of files) {
+        if (!isAllowedImageMime(file.type)) {
+          batchError = {
+            code: 'UNSUPPORTED_ASSET_MIME',
+            hostId: host.alias,
+            harness: null,
+            summary: '当前仅支持 PNG、JPEG 与 WebP 格式图片附件',
+            recovery: { kind: 'reselect_asset', label: '重新选择图片' },
+          };
+          continue;
+        }
+        if (file.size > MAX_IMAGE_BYTES) {
+          batchError = {
+            code: 'ASSET_TOO_LARGE',
+            hostId: host.alias,
+            harness: null,
+            summary: '单个附件超过 10 MiB 体积上限',
+            recovery: { kind: 'replace_asset', label: '压缩或更换图片' },
+          };
+          continue;
+        }
+        if (currentCount >= MAX_IMAGE_ATTACHMENTS) {
+          batchError = {
+            code: 'MENTION_LIMIT_EXCEEDED',
+            hostId: host.alias,
+            harness: null,
+            summary: '单条消息最多附加 4 张图片',
+            recovery: { kind: 'trim_attachments', label: '精简已选附件' },
+          };
+          break;
+        }
+
+        const id = `img-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+        const previewUrl =
+          typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(file)
+            : null;
+        const att: DraftImageAttachment = {
+          id,
+          name: file.name || `screenshot-${currentCount + 1}.png`,
+          mime: file.type,
+          byteLen: file.size,
+          status: 'uploading',
+          progressPct: 0,
+          blake3Hex: null,
+          relPath: null,
+          previewUrl,
+          errorMessage: null,
+          file,
+        };
+        currentCount += 1;
+        toUpload.push({ att, file, mime: file.type });
+      }
+
+      setStreamActionError(batchError);
+      if (toUpload.length === 0) return;
+      setAttachments((prev) => [...prev, ...toUpload.map((t) => t.att)], targetScope);
+      for (const item of toUpload) {
+        startSingleImageUpload(item.att.id, item.file, item.mime, targetScope);
+      }
+    },
+    [isOffline, host.alias, setAttachments, startSingleImageUpload],
+  );
+
+  const handleRemoveAttachment = useCallback(
+    (id: string) => {
+      const controller = uploadControllersRef.current.get(id);
+      if (controller) {
+        controller.abort();
+        uploadControllersRef.current.delete(id);
+      }
+      const existing = attachmentsRef.current.find((a) => a.id === id);
+      if (
+        existing?.previewUrl?.startsWith('blob:') &&
+        typeof URL !== 'undefined' &&
+        typeof URL.revokeObjectURL === 'function'
+      ) {
+        URL.revokeObjectURL(existing.previewUrl);
+      }
+      setAttachments((prev) => prev.filter((a) => a.id !== id));
+    },
+    [setAttachments],
+  );
+
+  const handleRetryAttachment = useCallback(
+    (id: string) => {
+      const target = attachmentsRef.current.find((a) => a.id === id);
+      if (!target?.file) return;
+      setStreamActionError(null);
+      startSingleImageUpload(id, target.file, target.mime, scopeKeyRef.current);
+    },
+    [startSingleImageUpload],
+  );
+
+  const handleRemoveMention = useCallback(
+    (index: number) => {
+      setMentions((prev) => prev.filter((_, idx) => idx !== index));
+    },
+    [setMentions],
+  );
+
+  const handleSelectMention = useCallback(
+    (match: WorkspaceFileMatch) => {
+      if (!activeTrigger || activeTrigger.kind !== 'mention') return;
+      const current = mentionsRef.current;
+      const nextMention: ContextMention = {
+        relPath: match.relPath,
+        isDir: match.isDir,
+        startLine: match.isDir ? null : activeTrigger.startLine,
+        endLine: match.isDir ? null : activeTrigger.endLine,
+      };
+      const key = mentionIdentityKey(nextMention);
+      const alreadyAdded = current.some((m) => mentionIdentityKey(m) === key);
+      if (!alreadyAdded && current.length >= MAX_MENTIONS) {
+        setStreamActionError({
+          code: 'MENTION_LIMIT_EXCEEDED',
+          hostId: host.alias,
+          harness: null,
+          summary: '单条消息最多附加 10 个文件引用与 4 张图片',
+          recovery: { kind: 'trim_attachments', label: '精简已选附件' },
+        });
+        setActiveTrigger(null);
+        return;
+      }
+
+      if (!alreadyAdded) {
+        setMentions((prev) => [...prev, nextMention]);
+      }
+      const { nextText, nextCaret } = replaceComposerTriggerRange(draft, activeTrigger, '');
+      setDraft(nextText);
+      setActiveTrigger(null);
+      setStreamActionError(null);
+      if (!isCoarseOrMobile()) {
+        window.requestAnimationFrame(() => {
+          const el = composerTextareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      }
+    },
+    [activeTrigger, draft, host.alias, setDraft, setMentions],
+  );
+
+  const executeResetTaskSession = useCallback(() => {
+    if (isTaskCancelled) return;
+    const gen = scopeGenRef.current;
+    setStreamActionError(null);
+    lastFailedActionRef.current = null;
+    void bridge
+      .sendCommand(host.hostId, {
+        type: 'reset_task_session',
+        task_id: taskId,
+      })
+      .then(() => {
+        if (scopeGenRef.current !== gen) return;
+        setSessionResetNotice('已在当前隔离 Worktree 开启新会话（代码改动均完整保留）');
+      })
+      .catch((err) => {
+        if (scopeGenRef.current !== gen) return;
+        lastFailedActionRef.current = { kind: 'reset_task_session' };
+        setStreamActionError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'TURN_EXECUTION_FAILED',
+                hostId: host.alias,
+                harness: activeHarness,
+                summary: '开启新会话失败，请稍后重试',
+                recovery: { kind: 'retry_operation', label: '重试操作' },
+              },
+        );
+      });
+  }, [isTaskCancelled, bridge, host.hostId, host.alias, taskId, activeHarness]);
+
+  const handleSelectSlashCommand = useCallback(
+    (item: SlashCommandItem) => {
+      if (!activeTrigger || activeTrigger.kind !== 'slash') return;
+      setActiveTrigger(null);
+
+      if (item.name === '/doctor') {
+        const { nextText } = replaceComposerTriggerRange(draft, activeTrigger, '');
+        setDraft(nextText);
+        onOpenHostDoctor?.();
+        return;
+      }
+
+      if (item.name === '/new') {
+        if (isTaskCancelled) return;
+        const { nextText } = replaceComposerTriggerRange(draft, activeTrigger, '');
+        setDraft(nextText);
+        executeResetTaskSession();
+        return;
+      }
+
+      const replacement = item.template ?? `${item.name} `;
+      const { nextText, nextCaret } = replaceComposerTriggerRange(draft, activeTrigger, replacement);
+      setDraft(nextText);
+      if (!isCoarseOrMobile()) {
+        window.requestAnimationFrame(() => {
+          const el = composerTextareaRef.current;
+          if (el) {
+            el.focus();
+            el.setSelectionRange(nextCaret, nextCaret);
+          }
+        });
+      }
+    },
+    [activeTrigger, draft, setDraft, onOpenHostDoctor, isTaskCancelled, executeResetTaskSession],
+  );
+
+  const handleClosePopover = useCallback(() => {
+    setActiveTrigger(null);
+  }, []);
+
+  const handleCaretOrTextChange = useCallback(
+    (nextText: string, caret: number, composing: boolean) => {
+      if (isTaskCancelled || composing || imeComposingRef.current) {
+        setActiveTrigger(null);
+        return;
+      }
+      const parsed = parseComposerTrigger(nextText, caret, false);
+      setActiveTrigger(parsed);
+    },
+    [isTaskCancelled],
+  );
+
+  const handleCompositionChange = useCallback((composing: boolean) => {
+    imeComposingRef.current = composing;
+    if (composing) {
+      setActiveTrigger(null);
+    }
+  }, []);
+
+  const handleMenuKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+      if (!activeTrigger) return false;
+      const visibleCount =
+        activeTrigger.kind === 'mention'
+          ? Math.min(8, mentionItems.length)
+          : slashItems.length;
+
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setActiveTrigger(null);
+        return true;
+      }
+      if (visibleCount === 0) return false;
+
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        setMenuActiveIndex((prev) => (prev + 1) % visibleCount);
+        return true;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        setMenuActiveIndex((prev) => (prev - 1 + visibleCount) % visibleCount);
+        return true;
+      }
+      if (event.key === 'Enter' || event.key === 'Tab') {
+        event.preventDefault();
+        if (activeTrigger.kind === 'mention') {
+          const picked = mentionItems[menuActiveIndex];
+          if (picked) handleSelectMention(picked);
+        } else {
+          const picked = slashItems[menuActiveIndex];
+          if (picked) handleSelectSlashCommand(picked);
+        }
+        return true;
+      }
+      return false;
+    },
+    [activeTrigger, mentionItems, slashItems, menuActiveIndex, handleSelectMention, handleSelectSlashCommand],
+  );
+
   const dispatchTurnPrompt = useCallback(
-    async (promptText: string, clearComposerOnAck: boolean) => {
+    async (
+      promptText: string,
+      clearComposerOnAck: boolean,
+      overrideMentions?: ContextMention[],
+      overrideAttachments?: DraftImageAttachment[],
+    ) => {
+      const outgoingMentions = overrideMentions ?? (clearComposerOnAck ? mentionsRef.current : []);
+      const outgoingAttachments =
+        overrideAttachments ?? (clearComposerOnAck ? attachmentsRef.current : []);
+      const readyAssetHashes = outgoingAttachments
+        .filter((a) => a.status === 'ready' && a.blake3Hex)
+        .map((a) => a.blake3Hex as string);
       const trimmed = promptText.trim();
-      if (trimmed.length === 0) return;
+      if (trimmed.length === 0 && outgoingMentions.length === 0 && readyAssetHashes.length === 0) {
+        return;
+      }
+      const effectivePrompt =
+        trimmed.length > 0 ? promptText : '请结合所附上下文与截图进行分析。';
 
       const attemptId = ++sendAttemptIdRef.current;
       inFlightDraftRef.current = promptText;
+      inFlightMentionsRef.current = [...outgoingMentions];
+      inFlightAttachmentsRef.current = [...outgoingAttachments];
       lastFailedActionRef.current = null;
       setStreamActionError(null);
+      setSessionResetNotice(null);
+      setActiveTrigger(null);
       setSubmissionPhase('silent_lock');
       setPhaseText(undefined);
       clearSendTimers();
 
       // Q2 3-tier envelope: 0–150 ms silent lock -> 150 ms–5 s phase copy -> > 5 s dual escape hatch
-      const activeHarness = task?.defaultTriple.harness ?? 'claude';
+      const resolvedHarness = task?.defaultTriple.harness ?? 'claude';
       const activeModelId = task?.defaultTriple.modelId ?? 'claude-sonnet-4-6';
       const isDevMockModel =
         LAB_MOCK_ENABLED && task?.defaultTriple.modelId === MOCK_DEV_MODEL_ID;
@@ -600,9 +1255,9 @@ export function EngineeringStreamView({
         const ack = await bridge.sendCommand(host.hostId, {
           type: 'send_turn',
           task_id: taskId,
-          prompt: promptText,
-          mentions: [],
-          asset_hashes: [],
+          prompt: effectivePrompt,
+          mentions: outgoingMentions,
+          asset_hashes: readyAssetHashes,
           expected_last_turn_seq: stream.lastTurnSeq,
         });
         if (sendAttemptIdRef.current !== attemptId) return;
@@ -611,15 +1266,19 @@ export function EngineeringStreamView({
         setPhaseText(undefined);
         if (clearComposerOnAck) {
           setDraft('');
+          setMentions([]);
+          setAttachments([]);
         }
         commitScopeStream(scopeKeyRef.current, (prev) =>
           appendOptimisticUserPrompt(prev, {
             clientCmdId: ack.clientCmdId,
-            prompt: promptText,
+            prompt: effectivePrompt,
+            mentions: outgoingMentions,
+            assetHashes: readyAssetHashes,
             hostAlias: host.alias,
             tsMs: Date.now(),
             offlineQueued: ack.queuedOffline,
-            harness: activeHarness,
+            harness: resolvedHarness,
             modelId: activeModelId,
           }),
         );
@@ -628,8 +1287,10 @@ export function EngineeringStreamView({
         clearSendTimers();
         setSubmissionPhase('idle');
         setPhaseText(undefined);
-        // Zero-loss draft restoration on any failure (Q2)
+        // Zero-loss draft + `@` chips + uploaded images restoration on any failure (Q2 / S-12 §三 row 5)
         setDraft(promptText);
+        if (outgoingMentions.length > 0) setMentions(outgoingMentions);
+        if (outgoingAttachments.length > 0) setAttachments(outgoingAttachments);
         lastFailedActionRef.current = { kind: 'send_turn', text: promptText };
         setStreamActionError(
           isStructuredAppError(err)
@@ -638,7 +1299,7 @@ export function EngineeringStreamView({
                 code: 'TURN_SEND_TIMEOUT',
                 hostId: host.alias,
                 harness: task?.defaultTriple.harness ?? 'claude',
-                summary: '指令投递失败，原草稿已完整保留在输入框中',
+                summary: '指令投递失败，原草稿与已选附件已完整保留在输入框中',
                 recovery: { kind: 'restore_draft', label: '恢复草稿' },
               },
         );
@@ -649,11 +1310,12 @@ export function EngineeringStreamView({
       host.hostId,
       host.alias,
       taskId,
-      task?.defaultTriple.harness,
-      task?.defaultTriple.modelId,
+      task,
       stream.lastTurnSeq,
       clearSendTimers,
       setDraft,
+      setMentions,
+      setAttachments,
       commitScopeStream,
     ],
   );
@@ -729,8 +1391,6 @@ export function EngineeringStreamView({
     ],
   );
 
-  const isTaskCancelled = task?.status === 'cancelled';
-
   const handleComposerSubmit = useCallback(
     (text: string) => {
       if (isTaskCancelled) return;
@@ -751,12 +1411,18 @@ export function EngineeringStreamView({
     if (inFlightDraftRef.current.length > 0) {
       setDraft(inFlightDraftRef.current);
     }
+    if (inFlightMentionsRef.current.length > 0) {
+      setMentions(inFlightMentionsRef.current);
+    }
+    if (inFlightAttachmentsRef.current.length > 0) {
+      setAttachments(inFlightAttachmentsRef.current);
+    }
     if (!isCoarseOrMobile()) {
       window.requestAnimationFrame(() => {
         composerTextareaRef.current?.focus();
       });
     }
-  }, [clearSendTimers, setDraft]);
+  }, [clearSendTimers, setDraft, setMentions, setAttachments]);
 
   /**
    * Routes stalled `> 5 s` send escape genuinely through `ClientBridge.sendCommand(..., { preferOfflineMailbox: true })`
@@ -765,7 +1431,20 @@ export function EngineeringStreamView({
    */
   const handleQueueStalledOffline = useCallback(async () => {
     const promptToQueue = inFlightDraftRef.current || draft;
-    if (promptToQueue.trim().length === 0) return;
+    const queuedMentions =
+      inFlightMentionsRef.current.length > 0 ? inFlightMentionsRef.current : mentionsRef.current;
+    const queuedAttachments =
+      inFlightAttachmentsRef.current.length > 0
+        ? inFlightAttachmentsRef.current
+        : attachmentsRef.current;
+    const readyHashes = queuedAttachments
+      .filter((a) => a.status === 'ready' && a.blake3Hex)
+      .map((a) => a.blake3Hex as string);
+    if (promptToQueue.trim().length === 0 && queuedMentions.length === 0 && readyHashes.length === 0) {
+      return;
+    }
+    const effectivePrompt =
+      promptToQueue.trim().length > 0 ? promptToQueue : '请结合所附上下文与截图进行分析。';
 
     const attemptId = ++sendAttemptIdRef.current;
     clearSendTimers();
@@ -779,9 +1458,9 @@ export function EngineeringStreamView({
         {
           type: 'send_turn',
           task_id: taskId,
-          prompt: promptToQueue,
-          mentions: [],
-          asset_hashes: [],
+          prompt: effectivePrompt,
+          mentions: queuedMentions,
+          asset_hashes: readyHashes,
           expected_last_turn_seq: stream.lastTurnSeq,
         },
         { preferOfflineMailbox: true },
@@ -790,10 +1469,14 @@ export function EngineeringStreamView({
       setSubmissionPhase('idle');
       setPhaseText(undefined);
       setDraft('');
+      setMentions([]);
+      setAttachments([]);
       commitScopeStream(scopeKeyRef.current, (prev) =>
         appendOptimisticUserPrompt(prev, {
           clientCmdId: ack.clientCmdId,
-          prompt: promptToQueue,
+          prompt: effectivePrompt,
+          mentions: queuedMentions,
+          assetHashes: readyHashes,
           hostAlias: host.alias,
           tsMs: Date.now(),
           offlineQueued: ack.queuedOffline,
@@ -820,7 +1503,21 @@ export function EngineeringStreamView({
             },
       );
     }
-  }, [bridge, host.hostId, host.alias, taskId, stream.lastTurnSeq, draft, clearSendTimers, setDraft]);
+  }, [
+    bridge,
+    host.hostId,
+    host.alias,
+    taskId,
+    task?.defaultTriple.harness,
+    task?.defaultTriple.modelId,
+    stream.lastTurnSeq,
+    draft,
+    clearSendTimers,
+    setDraft,
+    setMentions,
+    setAttachments,
+    commitScopeStream,
+  ]);
 
   const handleInterrupt = useCallback(async () => {
     if (!stream.running || interrupting) return;
@@ -885,7 +1582,12 @@ export function EngineeringStreamView({
   ]);
 
   const handleRevokeInlineOffline = useCallback(
-    async (clientCmdId: string, originalPrompt: string) => {
+    async (
+      clientCmdId: string,
+      originalPrompt: string,
+      originalMentions: ContextMention[] = [],
+      originalAssetHashes: string[] = [],
+    ) => {
       const gen = scopeGenRef.current;
       const targetScope = scopeKeyRef.current;
       let outcome: InlineOfflineRevokeOutcome = 'failed';
@@ -922,6 +1624,22 @@ export function EngineeringStreamView({
 
       if (outcome === 'removed') {
         commitScopeStream(targetScope, (prev) => removeOfflineQueuedPrompt(prev, clientCmdId));
+        if (originalMentions.length > 0) {
+          setMentions(
+            (prev) => (prev.length > 0 ? prev : originalMentions),
+            targetScope,
+          );
+        }
+        if (originalAssetHashes.length > 0) {
+          const restoredAssets = reconstructReadyAttachments(
+            originalAssetHashes,
+            resolvedThumbUrlsRef.current,
+          );
+          setAttachments(
+            (prev) => (prev.length > 0 ? prev : restoredAssets),
+            targetScope,
+          );
+        }
         if (scopeGenRef.current === gen) {
           setDraft(originalPrompt);
           if (!isCoarseOrMobile()) {
@@ -937,7 +1655,16 @@ export function EngineeringStreamView({
         commitScopeStream(targetScope, (prev) => removeOfflineQueuedPrompt(prev, clientCmdId));
       }
     },
-    [bridge, host.hostId, host.alias, onRevokeOfflineCmd, setDraft, commitScopeStream],
+    [
+      bridge,
+      host.hostId,
+      host.alias,
+      onRevokeOfflineCmd,
+      setDraft,
+      setMentions,
+      setAttachments,
+      commitScopeStream,
+    ],
   );
 
   const handleRecoverStreamActionError = useCallback(() => {
@@ -964,11 +1691,38 @@ export function EngineeringStreamView({
       return;
     }
 
+    if (err.recovery.kind === 'reselect_asset' || err.recovery.kind === 'replace_asset') {
+      composerFileInputRef.current?.click();
+      return;
+    }
+
+    if (err.recovery.kind === 'trim_attachments') {
+      const firstRemoveBtn = document.querySelector<HTMLButtonElement>(
+        '[data-testid="composer-attachment-bar"] [data-testid="composer-mention-remove-btn"], [data-testid="composer-attachment-bar"] [data-testid="composer-image-remove-btn"]',
+      );
+      firstRemoveBtn?.focus();
+      return;
+    }
+
+    if (err.recovery.kind === 'retry_operation') {
+      if (lastFailedActionRef.current?.kind === 'reset_task_session') {
+        executeResetTaskSession();
+        return;
+      }
+      const failedImages = attachmentsRef.current.filter((a) => a.status === 'error' && a.file);
+      if (failedImages.length > 0) {
+        for (const failedImg of failedImages) {
+          handleRetryAttachment(failedImg.id);
+        }
+        return;
+      }
+    }
+
     if (err.recovery.kind === 'retry_turn' && lastFailedActionRef.current) {
       const pending = lastFailedActionRef.current;
       if (pending.kind === 'steer_turn') {
         void dispatchSteer(pending.text);
-      } else {
+      } else if (pending.kind === 'send_turn') {
         void dispatchTurnPrompt(pending.text, true);
       }
       return;
@@ -984,6 +1738,8 @@ export function EngineeringStreamView({
     onOpenHostDoctor,
     bridge,
     host.hostId,
+    executeResetTaskSession,
+    handleRetryAttachment,
     dispatchSteer,
     dispatchTurnPrompt,
   ]);
@@ -1056,6 +1812,67 @@ export function EngineeringStreamView({
                 </div>
               </div>
               <div className="cc-user-anchor-body">{block.prompt}</div>
+              {block.mentions.length > 0 || block.assetHashes.length > 0 ? (
+                <div
+                  className="cc-user-anchor-attachments"
+                  data-testid="stream-user-anchor-attachments"
+                >
+                  {block.mentions.map((mention) => {
+                    const rangeLabel = formatMentionRangeLabel(mention);
+                    return (
+                      <span
+                        key={mentionIdentityKey(mention)}
+                        className="cc-user-anchor-mention-pill"
+                        data-testid="stream-user-mention-pill"
+                      >
+                        <Badge tone={mention.isDir ? 'accent' : 'neutral'}>
+                          {mention.isDir ? '目录' : '文件'}
+                        </Badge>
+                        <MiddleTruncate text={`@${mention.relPath}${rangeLabel}`} />
+                      </span>
+                    );
+                  })}
+                  {block.assetHashes.map((blake3Hex, idx) => {
+                    const thumbUrl = resolvedThumbUrls[blake3Hex];
+                    return (
+                      <Button
+                        key={`${blake3Hex}-${idx}`}
+                        variant="ghost"
+                        size="sm"
+                        className="cc-user-anchor-thumb-btn"
+                        aria-label={`预览已发送图片附件 ${idx + 1}`}
+                        data-testid="stream-user-asset-thumb"
+                        onClick={() =>
+                          setPreviewTarget({
+                            blake3Hex,
+                            label: `附件图片 ${idx + 1}`,
+                            initialUrl: thumbUrl ?? null,
+                          })
+                        }
+                      >
+                        {thumbUrl ? (
+                          <img
+                            src={thumbUrl}
+                            alt={`附件图片 ${idx + 1}`}
+                            className="cc-user-anchor-thumb-img"
+                          />
+                        ) : (
+                          <Badge tone="neutral">{`图片 ${idx + 1}`}</Badge>
+                        )}
+                      </Button>
+                    );
+                  })}
+                </div>
+              ) : null}
+              {block.missingMentions.length > 0 ? (
+                <div
+                  className="cc-user-anchor-missing-note"
+                  role="status"
+                  data-testid="stream-missing-mentions-notice"
+                >
+                  {`注：引用的 ${block.missingMentions.join('、')} 当前在磁盘不存在，已向模型明确说明`}
+                </div>
+              ) : null}
               {block.offlineQueued && block.clientCmdId ? (
                 <div className="cc-user-anchor-offline-bar">
                   <span>宿主机离线，指令已加密暂存至离线信箱</span>
@@ -1063,7 +1880,12 @@ export function EngineeringStreamView({
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      void handleRevokeInlineOffline(block.clientCmdId as string, block.prompt);
+                      void handleRevokeInlineOffline(
+                        block.clientCmdId as string,
+                        block.prompt,
+                        block.mentions,
+                        block.assetHashes,
+                      );
                     }}
                     data-testid="stream-offline-revoke-btn"
                   >
@@ -1130,7 +1952,32 @@ export function EngineeringStreamView({
 
       // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06 & S-11 §2 row 6)
       const isDoctorRecovery = block.error.recovery.kind === 'open_host_doctor';
-      const canRetryPrompt = block.retryable && block.prompt.trim().length > 0;
+      const canRetryPrompt =
+        block.retryable &&
+        (block.prompt.trim().length > 0 ||
+          block.mentions.length > 0 ||
+          block.assetHashes.length > 0);
+      const restoreBlockContextToComposer = () => {
+        setDraft(block.prompt);
+        if (block.mentions.length > 0) {
+          setMentions(block.mentions);
+        }
+        if (block.assetHashes.length > 0) {
+          setAttachments(reconstructReadyAttachments(block.assetHashes, resolvedThumbUrls));
+        }
+      };
+      const retryBlockTurn = () => {
+        const restoredAssets =
+          block.assetHashes.length > 0
+            ? reconstructReadyAttachments(block.assetHashes, resolvedThumbUrls)
+            : undefined;
+        void dispatchTurnPrompt(
+          block.prompt,
+          false,
+          block.mentions.length > 0 ? block.mentions : undefined,
+          restoredAssets,
+        );
+      };
       const primaryLabel = isDoctorRecovery
         ? block.error.recovery.label || '打开环境体检'
         : canRetryPrompt
@@ -1142,10 +1989,10 @@ export function EngineeringStreamView({
           return;
         }
         if (canRetryPrompt) {
-          void dispatchTurnPrompt(block.prompt, false);
+          retryBlockTurn();
           return;
         }
-        setDraft(block.prompt);
+        restoreBlockContextToComposer();
       };
       const secondaryLabel = isDoctorRecovery
         ? canRetryPrompt
@@ -1156,10 +2003,10 @@ export function EngineeringStreamView({
           : undefined;
       const handleSecondaryRecover = () => {
         if (isDoctorRecovery && canRetryPrompt) {
-          void dispatchTurnPrompt(block.prompt, false);
+          retryBlockTurn();
           return;
         }
-        setDraft(block.prompt);
+        restoreBlockContextToComposer();
         if (!isCoarseOrMobile()) {
           window.requestAnimationFrame(() => {
             composerTextareaRef.current?.focus();
@@ -1187,23 +2034,86 @@ export function EngineeringStreamView({
     [
       host.alias,
       task?.defaultTriple.harness,
+      resolvedThumbUrls,
       handleRevokeInlineOffline,
       handleToggleThinking,
       handleToggleToolBlock,
       onOpenHostDoctor,
       dispatchTurnPrompt,
       setDraft,
+      setMentions,
+      setAttachments,
     ],
   );
 
-  const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
+  const hasUploadingImages = attachments.some((a) => a.status === 'uploading');
+  const hasFailedImages = attachments.some((a) => a.status === 'error');
+  const readyImageCount = attachments.filter((a) => a.status === 'ready').length;
+  const canSubmitEmptyText =
+    !stream.running && (mentions.length > 0 || readyImageCount > 0);
+  const computedSubmitDisabledReason = isTaskCancelled
+    ? '该任务已取消，请复制草稿新建任务'
+    : hasUploadingImages
+      ? '有图片正在上传，完成后即可发送'
+      : hasFailedImages
+        ? '存在上传失败的图片，请重试上传或移除后再发送'
+        : undefined;
   const composerPlaceholder = isTaskCancelled
     ? '该任务已取消，草稿仍安全保留在此处，可点击上方按钮复制草稿新建任务…'
     : stream.running
       ? '运行中：输入补充引导并按 Enter 实时注入（Esc 不会中断任务）…'
       : isOffline
-        ? `宿主机 ${host.alias} 离线：输入指令将加密暂存至离线信箱…`
-        : `向 ${host.alias} 发送加密指令（Enter 发送，Shift+Enter 换行）…`;
+        ? `宿主机 ${host.alias} 离线：输入指令或 @ 引用将加密暂存至离线信箱…`
+        : `向 ${host.alias} 发送加密指令（输入 @ 引用文件，/ 唤起命令，Enter 发送）…`;
+
+  const activeLineRangeLabel =
+    activeTrigger?.kind === 'mention' && activeTrigger.startLine !== null
+      ? activeTrigger.endLine !== null && activeTrigger.endLine !== activeTrigger.startLine
+        ? `:L${activeTrigger.startLine}-${activeTrigger.endLine}`
+        : `:L${activeTrigger.startLine}`
+      : null;
+
+  const composerOverlaySlot =
+    activeTrigger?.kind === 'mention' ? (
+      <ContextMentionPopover
+        open
+        loading={mentionLoading}
+        isOffline={isOffline}
+        items={mentionItems}
+        activeIndex={menuActiveIndex}
+        lineRangeSuffix={activeLineRangeLabel}
+        onSelect={handleSelectMention}
+        onClose={handleClosePopover}
+      />
+    ) : activeTrigger?.kind === 'slash' ? (
+      <SlashCommandPopover
+        open
+        items={slashItems}
+        activeIndex={menuActiveIndex}
+        activeHarnessLabel={activeHarnessLabel}
+        onSelect={handleSelectSlashCommand}
+        onClose={handleClosePopover}
+      />
+    ) : null;
+
+  const composerTopSlot =
+    mentions.length > 0 || attachments.length > 0 ? (
+      <ComposerAttachmentBar
+        mentions={mentions}
+        attachments={attachments}
+        onRemoveMention={handleRemoveMention}
+        onRemoveAttachment={handleRemoveAttachment}
+        onRetryAttachment={handleRetryAttachment}
+        onPreviewAttachment={(att) => {
+          if (!att.blake3Hex) return;
+          setPreviewTarget({
+            blake3Hex: att.blake3Hex,
+            label: att.name,
+            initialUrl: att.previewUrl,
+          });
+        }}
+      />
+    ) : null;
 
   return (
     <section className="cc-stream-workspace" data-testid="engineering-stream-workspace">
@@ -1284,6 +2194,27 @@ export function EngineeringStreamView({
           </div>
         ) : null}
 
+        {sessionResetNotice ? (
+          <div
+            className="cc-task-cancelled-banner"
+            role="status"
+            data-testid="session-reset-banner"
+          >
+            <div className="cc-task-cancelled-banner-copy">
+              <Badge tone="success">新会话就绪</Badge>
+              <span>{sessionResetNotice}</span>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setSessionResetNotice(null)}
+              data-testid="session-reset-dismiss-btn"
+            >
+              知道了
+            </Button>
+          </div>
+        ) : null}
+
         {streamActionError ? (
           <ErrorBanner
             summary={streamActionError.summary}
@@ -1301,7 +2232,7 @@ export function EngineeringStreamView({
           onSubmit={handleComposerSubmit}
           mode={stream.running && !isTaskCancelled ? 'running' : 'idle'}
           submissionPhase={submissionPhase}
-          phaseText={phaseText}
+          phaseText={hasUploadingImages ? '正在等待图片上传完成…' : phaseText}
           onQueueOffline={() => {
             void handleQueueStalledOffline();
           }}
@@ -1311,15 +2242,34 @@ export function EngineeringStreamView({
           }}
           interrupting={interrupting}
           emptyDisabledReason="请输入指令内容"
-          submitDisabledReason={
-            isTaskCancelled ? '该任务已取消，请复制草稿新建任务' : undefined
+          submitDisabledReason={computedSubmitDisabledReason}
+          canSubmitEmptyText={canSubmitEmptyText}
+          onPickImages={isTaskCancelled ? undefined : handlePickImages}
+          onPasteFiles={isTaskCancelled ? undefined : handlePickImages}
+          attachDisabledReason={
+            isOffline ? '宿主机离线时暂不支持上传图片附件' : undefined
           }
+          overlaySlot={composerOverlaySlot}
+          topSlot={composerTopSlot}
+          onMenuKeyDown={handleMenuKeyDown}
+          onCaretOrTextChange={handleCaretOrTextChange}
+          onCompositionChange={handleCompositionChange}
           draftScopeKey={scopeKey}
           placeholder={composerPlaceholder}
           textareaRef={composerTextareaRef}
+          fileInputRef={composerFileInputRef}
           data-testid="stream-composer"
         />
       </div>
+
+      <AssetPreviewLightbox
+        open={previewTarget !== null}
+        hostId={host.hostId}
+        hostAlias={host.alias}
+        bridge={bridge}
+        target={previewTarget}
+        onClose={() => setPreviewTarget(null)}
+      />
     </section>
   );
 }

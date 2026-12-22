@@ -115,6 +115,7 @@ export interface ClientBridge {
     file: Blob,
     mime: 'image/png' | 'image/jpeg' | 'image/webp',
     onProgress?: (pct: number) => void,
+    signal?: AbortSignal,
   ): Promise<{ blake3Hex: string; relPath: string }>;
 
   /** Two-stage viewport-first diff query (`SR-08`). */

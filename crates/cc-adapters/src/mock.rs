@@ -41,6 +41,12 @@ pub enum MockScenarioId {
     ShellFailAndTruncatedOutput,
     /// `S-11` #3: `NativeLive` mid-turn steer + `AuthExpired` (`HARNESS_AUTH_EXPIRED`) classification.
     NativeSteerAndAuthExpired,
+    /// `S-12` #1: `@file`/`@dir` fuzzy search, `:Lstart-Lend` line slicing, and scoped `/` commands.
+    AtMentionsAndSlashScope,
+    /// `S-12` #2: `256 KiB` chunked image upload, dual-track `.agents/task/assets/` injection & preview.
+    ImageChunkUploadAndPreview,
+    /// `S-12` #3: Chinese IME guard harmony & offline guarded image upload.
+    ImeHarmonyAndOffline,
 }
 
 impl MockScenarioId {
@@ -56,6 +62,9 @@ impl MockScenarioId {
             Self::ReadonlyCollapseAndUserToggle => "scenario-11-readonly-collapse-and-user-toggle",
             Self::ShellFailAndTruncatedOutput => "scenario-11-shell-fail-and-truncated-output",
             Self::NativeSteerAndAuthExpired => "scenario-11-native-steer-and-auth-expired",
+            Self::AtMentionsAndSlashScope => "scenario-12-at-mentions-and-slash-scope",
+            Self::ImageChunkUploadAndPreview => "scenario-12-image-chunk-upload-and-preview",
+            Self::ImeHarmonyAndOffline => "scenario-12-ime-harmony-and-offline",
         }
     }
 }
@@ -171,8 +180,23 @@ impl ScriptedMockHarness {
             DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
                 *device_alias = self.redact(device_alias);
             }
-            DomainEvent::TurnStarted { prompt, .. } => {
+            DomainEvent::TurnStarted {
+                prompt,
+                mentions,
+                asset_hashes,
+                missing_mentions,
+                ..
+            } => {
                 *prompt = self.redact(prompt);
+                for m in mentions {
+                    m.rel_path = self.redact(&m.rel_path);
+                }
+                for h in asset_hashes {
+                    *h = self.redact(h);
+                }
+                for missing in missing_mentions {
+                    *missing = self.redact(missing);
+                }
             }
             DomainEvent::ThinkingDelta { text }
             | DomainEvent::MessageDelta { text }
@@ -408,6 +432,9 @@ impl ScriptedMockHarness {
                 role: cc_protocol::RoleSlot::Implementer,
                 triple: triple.clone(),
                 prompt: format!("历史回放指令 #{turn_seq}：核对单调 event_seq 与虚拟列表窗口"),
+                mentions: Vec::new(),
+                asset_hashes: Vec::new(),
+                missing_mentions: Vec::new(),
             });
             out.push(DomainEvent::MessageCompleted {
                 full_text: format!(
@@ -734,6 +761,34 @@ impl HarnessAdapter for ScriptedMockHarness {
             });
         }
 
+        if matches!(
+            scenario,
+            MockScenarioId::AtMentionsAndSlashScope
+                | MockScenarioId::ImageChunkUploadAndPreview
+                | MockScenarioId::ImeHarmonyAndOffline
+        ) {
+            let mention_count = spec.mentions.len();
+            let image_count = spec.asset_hashes.len();
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: format!(
+                            "已收到精准上下文投喂：{mention_count} 个 `@` 引用、{image_count} 张图片附件（双轨落盘 `.agents/task/assets/` 已就绪）。"
+                        ),
+                        tps: 68.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 320,
+                token_out: 96,
+                context_usage_pct: 11.4,
+                duration_ms: 620,
+                external_thread_id: Some("claude-mock-thread-s12".to_owned()),
+            });
+        }
+
         let thinking_lines: &[&str] = &[
             "1. 校验 L0 36B 线缆帧与 ChaCha20-Poly1305 会话密钥…\n",
             "2. 确认 cc-db 单写 Actor 已分配单调 event_seq 游标…\n",
@@ -954,6 +1009,8 @@ mod tests {
             prompt: prompt.to_owned(),
             mentions: vec![],
             asset_hashes: vec![],
+            expanded_context: None,
+            image_attachments: vec![],
             external_thread_id: None,
         }
     }

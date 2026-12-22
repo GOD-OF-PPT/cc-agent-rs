@@ -3,4 +3,4 @@
 /**
  * Scoped `/` slash command descriptor (`FD-2` §2.4).
  */
-export type SlashCommandItem = { name: string, description: string, scope: string, };
+export type SlashCommandItem = { name: string, description: string, scope: string, template: string | null, };
