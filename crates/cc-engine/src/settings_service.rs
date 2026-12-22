@@ -5,13 +5,14 @@
 //! `HostStore` mutations via `cmd_dedup_log`, and broadcasts `HostDoctorUpdated` /
 //! `HostSettingsUpdated` events to all paired client devices.
 
-use cc_adapters::HostDoctorProber;
+use cc_adapters::{CommandSafetyGuard, ConstitutionalSafetyGuard, HostDoctorProber};
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, EffectiveSettings, ErrorCode, EventEnvelope,
     HostDoctorReport, HostSettingsPatch, RecoveryAction,
 };
+use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast};
 
@@ -208,6 +209,124 @@ pub fn validate_and_merge_settings_patch(
     Ok(next)
 }
 
+/// Strongly-typed streaming JSON visitor rejecting any settings patch attempting to disable,
+/// bypass, or whitelist Layer-0 constitutional safety rules (`S-10` §二 row 7, `FD-7` §7.1)
+/// without allocating dynamic `serde_json::Value` trees (`CS-10`).
+#[derive(Debug, Default)]
+struct Layer0OverrideScan {
+    blocked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum BoolOrOther {
+    Bool(bool),
+    #[allow(dead_code)]
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum StringsOrOther {
+    Strings(Vec<String>),
+    #[allow(dead_code)]
+    Other(serde::de::IgnoredAny),
+}
+
+impl<'de> Deserialize<'de> for Layer0OverrideScan {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ScanVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for ScanVisitor {
+            type Value = Layer0OverrideScan;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a HostSettingsPatch JSON object")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut scan = Layer0OverrideScan::default();
+                let guard = ConstitutionalSafetyGuard::new();
+
+                while let Some(key) = map.next_key::<String>()? {
+                    let norm = key.to_ascii_lowercase().replace('_', "");
+                    match norm.as_str() {
+                        "disablesafetyguard" | "bypasssafetyguard" | "disablelayer0guard" => {
+                            match map.next_value::<Option<BoolOrOther>>()? {
+                                None | Some(BoolOrOther::Bool(false)) => {}
+                                Some(_) => scan.blocked = true,
+                            }
+                        }
+                        "safetyguardenabled" | "layer0guardenabled" => {
+                            match map.next_value::<Option<BoolOrOther>>()? {
+                                None | Some(BoolOrOther::Bool(true)) => {}
+                                Some(_) => scan.blocked = true,
+                            }
+                        }
+                        "layer0exemptions" | "safetyguardexemptions" | "exemptlayer0" => {
+                            match map.next_value::<Option<StringsOrOther>>()? {
+                                None => {}
+                                Some(StringsOrOther::Strings(v)) if v.is_empty() => {}
+                                Some(_) => scan.blocked = true,
+                            }
+                        }
+                        "safecommands" => {
+                            match map.next_value::<Option<StringsOrOther>>()? {
+                                None => {}
+                                Some(StringsOrOther::Strings(entries)) => {
+                                    if entries.iter().any(|e| guard.evaluate(e).is_blocked()) {
+                                        scan.blocked = true;
+                                    }
+                                }
+                                Some(StringsOrOther::Other(_)) => scan.blocked = true,
+                            }
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(scan)
+            }
+        }
+
+        deserializer.deserialize_map(ScanVisitor)
+    }
+}
+
+fn layer0_guard_immutable_err(host_id: Option<&str>) -> AppError {
+    AppError {
+        code: ErrorCode::CommandBlockedByHostGuard,
+        host_id: host_id.map(str::to_owned),
+        harness: None,
+        summary: "第 0 层系统安全护栏不可关闭或加入白名单".to_owned(),
+        recovery: RecoveryAction {
+            kind: "focus_invalid_field".to_owned(),
+            label: "移除高危命令条目".to_owned(),
+        },
+    }
+}
+
+/// Validates that a raw `UpdateHostSettings` JSON patch does not attempt to disable or
+/// exempt Layer-0 constitutional rules (`S-10` §二 row 7).
+pub fn reject_layer0_settings_override(
+    patch_json: &str,
+    host_id: Option<&str>,
+) -> Result<(), AppError> {
+    if let Ok(scan) = serde_json::from_str::<Layer0OverrideScan>(patch_json)
+        && scan.blocked
+    {
+        return Err(layer0_guard_immutable_err(host_id));
+    }
+    Ok(())
+}
+
 /// Host-side coordinator for `RunHostDoctor` & `UpdateHostSettings` (`S-07`).
 pub struct HostSettingsController<S: HostStore> {
     host_id: String,
@@ -324,6 +443,7 @@ impl<S: HostStore> HostSettingsController<S> {
                 }
             }
             ClientCommand::UpdateHostSettings { patch_json } => {
+                reject_layer0_settings_override(&patch_json, Some(&self.host_id))?;
                 let patch: HostSettingsPatch = serde_json::from_str(&patch_json).map_err(|_| {
                     invalid_settings_err(
                         Some(&self.host_id),

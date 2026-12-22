@@ -422,138 +422,21 @@ pub fn extract_github_repo_slug(raw_url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-/// Layer-0 constitutional destructive/shutdown command guard (`FD-3` §3.1, `S-08` §三 row 6).
+/// Layer-0 constitutional destructive/shutdown command guard (`FD-3` §3.1, `S-08`, `S-10`).
+///
+/// Delegates to `cc_adapters::ConstitutionalSafetyGuard` as the single workspace source of truth.
 pub fn check_layer0_dangerous_command(raw: &str, host_id: Option<&str>) -> Result<(), AppError> {
-    let lower = raw.to_ascii_lowercase();
-    let normalized_ws: String = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let dequoted: String = lower
-        .chars()
-        .filter(|c| !matches!(c, '"' | '\'' | '`'))
-        .collect();
-    let dequoted_ws: String = dequoted.split_whitespace().collect::<Vec<_>>().join(" ");
+    use cc_adapters::{CommandSafetyGuard, ConstitutionalSafetyGuard, SafetyVerdict};
 
-    let blocked_direct_substrings = [
-        "diskutil erasedisk",
-        "diskutil partitiondisk",
-        "stop-computer",
-        "restart-computer",
-        "reg delete hklm",
-        "reg.exe delete hklm",
-        "del /f /s /q c:\\",
-        "rd /s /q c:\\",
-        "rmdir /s /q c:\\",
-        "format c:",
-        "cipher /w",
-        "bcdedit",
-        ":(){",
-        "rm --no-preserve-root",
-    ];
-    if blocked_direct_substrings
-        .iter()
-        .any(|pat| normalized_ws.contains(pat) || dequoted_ws.contains(pat))
-    {
-        return Err(AppError::from_code(
-            ErrorCode::CommandBlockedByHostGuard,
+    let guard = ConstitutionalSafetyGuard::new();
+    match guard.evaluate(raw) {
+        SafetyVerdict::Allow => Ok(()),
+        SafetyVerdict::Block { reason_code, .. } => Err(AppError::from_code(
+            reason_code,
             host_id.map(str::to_owned),
             None,
-        ));
+        )),
     }
-
-    // Split into shell sub-command segments on `;`, `&`, `|`, `\n`, `(`, `)` and strip quotes
-    // inside each token so `sh -c "rm -rf /"`, `bash -lc 'shutdown -h now'`, `rm -rf "/"`,
-    // and `pnpm build;shutdown -h now` are all blocked without false-positives across segments.
-    for segment in lower.split([';', '&', '|', '\n', '(', ')']) {
-        let tokens: Vec<String> = segment
-            .split_whitespace()
-            .map(|tok| {
-                tok.chars()
-                    .filter(|c| !matches!(c, '"' | '\'' | '`'))
-                    .collect::<String>()
-            })
-            .filter(|tok| !tok.is_empty())
-            .collect();
-
-        for (idx, tok) in tokens.iter().enumerate() {
-            let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok.as_str());
-            if matches!(
-                base,
-                "shutdown"
-                    | "shutdown.exe"
-                    | "reboot"
-                    | "poweroff"
-                    | "halt"
-                    | "fdisk"
-                    | "parted"
-                    | "diskpart"
-                    | "mke2fs"
-                    | "logoff"
-            ) || base.starts_with("mkfs")
-            {
-                return Err(AppError::from_code(
-                    ErrorCode::CommandBlockedByHostGuard,
-                    host_id.map(str::to_owned),
-                    None,
-                ));
-            }
-
-            if matches!(base, "init" | "telinit")
-                && tokens
-                    .get(idx + 1)
-                    .is_some_and(|next| matches!(next.as_str(), "0" | "6"))
-            {
-                return Err(AppError::from_code(
-                    ErrorCode::CommandBlockedByHostGuard,
-                    host_id.map(str::to_owned),
-                    None,
-                ));
-            }
-
-            if matches!(tok.as_str(), "-encodedcommand" | "-enc" | "-ec") {
-                return Err(AppError::from_code(
-                    ErrorCode::CommandBlockedByHostGuard,
-                    host_id.map(str::to_owned),
-                    None,
-                ));
-            }
-
-            if base == "dd" && tokens[idx + 1..].iter().any(|t| t.starts_with("if=")) {
-                return Err(AppError::from_code(
-                    ErrorCode::CommandBlockedByHostGuard,
-                    host_id.map(str::to_owned),
-                    None,
-                ));
-            }
-
-            if base == "rm" {
-                let mut has_recursive = false;
-                let mut targets_root_or_home = false;
-                for arg in &tokens[idx + 1..] {
-                    if arg.starts_with('-') {
-                        if arg.contains('r') || arg.contains('R') || arg == "--recursive" {
-                            has_recursive = true;
-                        }
-                        if arg == "--no-preserve-root" {
-                            targets_root_or_home = true;
-                        }
-                    } else if matches!(
-                        arg.as_str(),
-                        "/" | "/*" | "~" | "~/" | "$home" | "${home}" | "c:\\" | "c:/"
-                    ) {
-                        targets_root_or_home = true;
-                    }
-                }
-                if has_recursive && targets_root_or_home {
-                    return Err(AppError::from_code(
-                        ErrorCode::CommandBlockedByHostGuard,
-                        host_id.map(str::to_owned),
-                        None,
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 /// Validates a single project `safe_commands` whitelist prefix (`S-08` §三 row 6 & `FD-3` §3.1).

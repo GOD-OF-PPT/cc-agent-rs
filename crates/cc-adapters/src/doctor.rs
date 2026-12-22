@@ -210,19 +210,69 @@ impl HostDoctorProber {
         }
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = Command::new("sc.exe");
-            cmd.args(["query", "CCAgentRsDaemon"])
+            let mut sc = Command::new("sc.exe");
+            sc.args(["query", "CCAgentRsDaemon"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .kill_on_drop(true);
-            tokio::time::timeout(Duration::from_secs(1), cmd.output())
+            let scm_active = tokio::time::timeout(Duration::from_secs(1), sc.output())
                 .await
                 .ok()
                 .and_then(Result::ok)
                 .is_some_and(|o| {
                     o.status.success()
                         && String::from_utf8_lossy(&o.stdout).contains("RUNNING")
+                });
+            if scm_active {
+                return true;
+            }
+            let mut pwsh = Command::new("powershell.exe");
+            pwsh.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(Get-ScheduledTask -TaskName 'CCAgentRsDaemon' -ErrorAction SilentlyContinue).State",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+            let pwsh_running = tokio::time::timeout(Duration::from_secs(1), pwsh.output())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|o| {
+                    o.status.success()
+                        && String::from_utf8_lossy(&o.stdout)
+                            .trim()
+                            .eq_ignore_ascii_case("Running")
+                });
+            if pwsh_running {
+                return true;
+            }
+            let mut schtasks = Command::new("schtasks.exe");
+            schtasks
+                .args(["/Query", "/TN", "CCAgentRsDaemon", "/FO", "CSV", "/NH"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            tokio::time::timeout(Duration::from_secs(1), schtasks.output())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|o| {
+                    if !o.status.success() {
+                        return false;
+                    }
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    let lower = text.to_ascii_lowercase();
+                    lower.contains("running")
+                        || text.contains("正在运行")
+                        || text.contains("実行中")
+                        || lower.contains("wird ausgeführt")
+                        || lower.contains("en cours")
                 })
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]

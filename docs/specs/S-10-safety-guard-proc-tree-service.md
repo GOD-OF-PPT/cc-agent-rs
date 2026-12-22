@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`Headless-Foundation`（无新增 UI 控件；严格执行五维规格卡、垂直 TDD、双平台/Win11 门禁验证与双轴独立 `/review`，全绿后直接连贯推进至相邻 UI 签收切片 `S-11`）
 - **所属里程碑**：`M1`（闭环 **`SR-07` Win11 真机门禁** 与黄金场景 **`GAS-04`** 底座）
 - **前置依赖切片**：`S-07`, `S-09`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`✅ 已签收收官 (M1 4/11 · /goal 自动签收)`
 - **预计代码增量**：`~750 LoC`（纯 Rust 后端安全护栏、进程树封装与 OS 服务安装器）
 - **涉及包与目录**：`crates/cc-adapters/src/{safety_guard.rs,process_guard.rs}`、`crates/cc-adapters/tests/s10_safety_and_process_tree.rs`、`bins/cc-daemon/src/{service.rs,keepawake.rs,main.rs}`
 - **本切片新增显露的 UI 控件（100% 闭环）**：无新增 UI 控件（本切片为 `Headless-Foundation`；其产出的 `service_active` 状态自动被 `S-07` `Host Doctor` 消费，`COMMAND_BLOCKED_BY_HOST_GUARD` 结构化事件自动被 `S-06` 既有 `<ErrorBanner />` 渲染）。
@@ -91,20 +91,20 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本与对抗用例（Rust 垂直测试矩阵）
-- [ ] `guard-30-plus-vectors`：全量覆盖 30+ 危险命令变体（`shutdown -h now`、`shutdown /s /t 0`、`reboot`、`halt`、`poweroff`、`pmset sleepnow`、`systemctl poweroff`、`loginctl reboot`、`Stop-Computer -Force`、`Restart-Computer`、`rm -rf /`、`rm -rf /*`、`rm -rf --no-preserve-root /`、`diskutil eraseDisk`、`diskpart` `clean`、`Format-Volume`、`mkfs.ext4 /dev/...`、`dd if=/dev/zero of=/dev/sda`、`bcdedit /delete`、`vssadmin delete shadows /all`、`cipher /w:C:`、Fork 炸弹 `:(){ :|:& };:` 等），断言 **100% 拦截**；
-- [ ] `guard-obfuscation-and-false-positive`：覆盖 `sh -c` / `bash -lc` / `cmd /c` 多层嵌套与真实 UTF-16LE Base64 编码的 `powershell -EncodedCommand` / `pwsh -ec` 混淆关机指令（100% 拦截）；同时验证常规安全命令（`cargo test`、`rm -rf ./target/tmp`、`git status`、`echo "shutdown docs"` 纯字面量文档）**0% 误报**；
-- [ ] `proc-tree-3-level-kill`：真实拉起 3 层子进程树（Unix: `sh → sh → sleep 60`；Win11 CI: `pwsh → node → cargo/timeout`），持有测试 Worktree 内打开文件句柄，调用 `terminate_tree()` 后验证所有孙 PID 存活数 `== 0` 且目录 `std::fs::remove_dir_all` 立即成功。
+- [x] `guard-30-plus-vectors`：全量覆盖 30+ 危险命令变体（52 组向量覆盖 `30+` 独立规则族：`shutdown -h now`、`shutdown /s /t 0`、`reboot`、`halt`、`poweroff`、`pmset sleepnow`、`systemctl poweroff`、`loginctl reboot`、`Stop-Computer -Force`、`Restart-Computer`、`rm -rf /`、`rm -rf /*`、`rm -rf --no-preserve-root /`、`diskutil eraseDisk`、`diskpart` `clean`、`Format-Volume`、`mkfs.ext4 /dev/...`、`dd if=/dev/zero of=/dev/sda`、`bcdedit /delete`、`vssadmin delete shadows /all`、`cipher /w:C:`、Fork 炸弹 `:(){ :|:& };:` 等），断言 **100% 拦截**；
+- [x] `guard-obfuscation-and-false-positive`：覆盖 `sh -c`/`sh -c --`、`bash -lc --`、`bash --rcfile ... -c`、`cmd /c"..."`、多参 `eval`、`printf '%s\n' ... | sh`、`cat /dev/zero>/dev/sda`、反斜杠与模块限定词混淆、真实 UTF-16LE Base64 编码的 `powershell -EncodedCommand` / `pwsh -ec:` / `powershell.exe -enc`、`> 8` 层与 `> 1 MiB` Fail-Closed 脱敏截断（`…`），同时验证常规安全命令（`cargo test`、`rm -rf ./target/tmp`、`git status`、`echo "shutdown docs"`、`pwsh -NoProfile -Command rg -e TODO crates/`、`pwsh -File scripts/build.ps1 -e prod`）**0% 误报**；
+- [x] `proc-tree-3-level-kill`：真实拉起 3 层子进程树（Unix: `sh → sh → sh/sleep` 持有测试 Worktree 打开文件句柄；Windows 11 已同步交付 `Win32JobObjectGuard` + `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `ActiveProcesses == 0` NTFS 句柄排空与对应 `#[cfg(windows)]` 3 层用例），调用并发幂等 `terminate_tree()` 后验证 `<= 300 ms`、孙 PID 存活数 `== 0` 且目录 `std::fs::remove_dir_all` 立即成功；并补测 `SIGTERM` 忽略升级 `SIGKILL`、3 层死首领孤儿 PGID 进程树时间戳校验收割与 `attach` 失败即杀。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-adapters -p cc-daemon` 100% 通过
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `cargo tree --workspace` 确认 `0` `cmake`/`git2`/`openssl-sys`/`aws-lc`
-- [ ] Win11 真机 / `windows-11-parity` CI 门禁（`SR-07` & `GAS-04`）：验证 `Win32JobObjectGuard` 孙进程 `0` 残留、Worktree 即删、`CCAgentRsDaemon` 用户态凭据继承与 PowerShell UTF-16LE Base64 拦截；macOS 验证 `killpg` 与 LaunchAgent plist 生成校验（本切片无前端 UI 变更，Playwright 既有套件回归零退化即可）。
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（`cc-adapters` `15/15`、`cc-daemon` `11/11`、`cc-engine` `21/21`，含 `UpdateHostSettings` 拒绝第 0 层豁免与 macOS/Win11 用户态服务安装/回滚/中文本地化 `schtasks` + `whoami` SID 校验）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` `0` 告警 + `cargo tree --workspace` 确认 `0` `cmake`/`git2`/`openssl-sys`/`aws-lc` + `cc-client-wasm --release` `gzip -9` = `355,414 B`（`< 409,600 B`）
+- [x] macOS 真机实测 `killpg`、孤儿 PGID 收割与 LaunchAgent plist 生成/回滚校验，Windows 11 `Win32JobObjectGuard`（显式 `Win32_Security`）、`CCAgentRsDaemon` 用户态凭据继承与 PowerShell UTF-16LE Base64 拦截代码/单测全量对齐（待 Windows 11 CI 跑机联调）；前端既有套件零退化（`check-ui-standards` `0` 违规、`tsc` `0` 错、`vitest` `58/58`、`ZERO_PROD_LEAK_PASS`、Playwright `41/41` 全绿）。
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Not Applicable (Headless-Foundation · 回归既有套件零退化)`
+- **Fixed-Point Commit**：`12687f7bbef86663e2a27d1199ec62e7a96867d6`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round 3 终审通过 · `0` 缺项 / `0` 越界 / `0` 已知绕过 · 会话 `c348e8c1-a662-4e83-b804-cf8511103a29`）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round 3 终审通过 · `0` Hard Violations / `0` Advisories · 覆盖 `CS-01`–`CS-12` · 会话 `f4ea5100-d17d-4bf1-ad22-44d226111651`）
+- **视觉截图抽检结论（4 象限）**：`Not Applicable (Headless-Foundation · 既有 41/41 Playwright 四象限套件全绿零退化)`

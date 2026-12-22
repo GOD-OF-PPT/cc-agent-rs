@@ -351,6 +351,34 @@ async fn s07_settings_patch_validates_partial_merges_and_rejects_invalid_inputs(
     assert!(!persisted_json.contains("FakeSecretValue999999999999"));
     assert!(!persisted_json.contains("FakeModelSecret888888"));
 
+    // 8. S-10 §二 row 7: UpdateHostSettings MUST reject any attempt to disable or whitelist Layer-0 rules
+    for forbidden_patch in [
+        r#"{"disableSafetyGuard":true}"#,
+        r#"{"safetyGuardEnabled":false}"#,
+        r#"{"layer0Exemptions":["shutdown -h now"]}"#,
+        r#"{"layer0Exemptions":"shutdown"}"#,
+        r#"{"safeCommands":["cargo test","rm -rf /"]}"#,
+        r#"{"safe_commands":["pwsh -ec UwB0AG8AcAAtAEMAbwBtAHAAdQB0AGUAcgAgAC0ARgBvAHIAYwBlAA=="]}"#,
+    ] {
+        let cmd = make_cmd(
+            "host-mac-s07",
+            "client-desktop",
+            ClientCommand::UpdateHostSettings {
+                patch_json: forbidden_patch.to_owned(),
+            },
+        );
+        let err = controller
+            .handle_command(cmd, 1_760_000_000_700)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::CommandBlockedByHostGuard,
+            "expected Layer-0 block for patch: {forbidden_patch}"
+        );
+        assert_eq!(err.summary, "第 0 层系统安全护栏不可关闭或加入白名单");
+    }
+
     drop(controller);
     drop(store);
     let _ = std::fs::remove_dir_all(&tmp);

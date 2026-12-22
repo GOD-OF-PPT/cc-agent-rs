@@ -11,7 +11,7 @@ pub mod stream_pump;
 pub mod task_manager;
 pub mod worktree;
 
-pub use cc_adapters::HostDoctorProber;
+pub use cc_adapters::{HostDoctorProber, default_daemon_pids_dir, reap_orphan_process_groups};
 pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseManager};
 pub use offline_guard::{
     CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,
@@ -32,7 +32,7 @@ pub use project_manager::{
 pub use qr::{QrMatrix, encode_qr_matrix, render_terminal_qr};
 pub use settings_service::{
     HostSettingsController, SettingsCommandOutcome, is_valid_hhmm, is_valid_relay_url,
-    validate_and_merge_settings_patch,
+    reject_layer0_settings_override, validate_and_merge_settings_patch,
 };
 pub use stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome};
 pub use task_manager::{

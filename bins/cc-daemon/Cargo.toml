@@ -12,5 +12,10 @@ workspace = true
 cc-protocol.workspace = true
 cc-engine.workspace = true
 cc-transport.workspace = true
+keepawake.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true

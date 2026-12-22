@@ -1,17 +1,34 @@
-//! Host resident daemon binary (`cc-daemon`) for macOS (`launchd`) and Windows 11 (`windows-service`).
+//! Host resident daemon binary (`cc-daemon`) for macOS (`launchd`) and Windows 11 (`CCAgentRsDaemon`).
 
-use cc_engine::{HostDoctorProber, engine_descriptor, generate_cli_pairing_offer};
+mod keepawake;
+mod service;
+
+use cc_engine::{
+    HostDoctorProber, default_daemon_pids_dir, engine_descriptor, generate_cli_pairing_offer,
+    reap_orphan_process_groups,
+};
 use cc_protocol::{HostToolAuthState, HostToolProbeItem, WIRE_PROTOCOL_MAJOR};
 use cc_transport::transport_signature;
+use keepawake::KeepAwakeCoordinator;
+use service::{ServiceManager, ServiceStatusReport};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceAction {
+    Install,
+    Uninstall,
+    Status { json: bool },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DaemonCommand {
     Status,
+    Run { pids_dir: Option<PathBuf> },
     Pair(PairCliArgs),
     Doctor { json: bool },
+    Service(ServiceAction),
     Help,
 }
 
@@ -135,9 +152,79 @@ where
             }
             Ok(DaemonCommand::Doctor { json })
         }
+        "service" => {
+            let Some(sub) = args.get(2).map(String::as_str) else {
+                return Err(
+                    "missing action for `cc-daemon service` (expected `install`, `uninstall`, or `status`)"
+                        .to_owned(),
+                );
+            };
+            match sub {
+                "install" => {
+                    if let Some(extra) = args.get(3) {
+                        if matches!(extra.as_str(), "-h" | "--help") {
+                            return Ok(DaemonCommand::Help);
+                        }
+                        return Err(format!(
+                            "unexpected argument for `cc-daemon service install`: {extra}"
+                        ));
+                    }
+                    Ok(DaemonCommand::Service(ServiceAction::Install))
+                }
+                "uninstall" => {
+                    if let Some(extra) = args.get(3) {
+                        if matches!(extra.as_str(), "-h" | "--help") {
+                            return Ok(DaemonCommand::Help);
+                        }
+                        return Err(format!(
+                            "unexpected argument for `cc-daemon service uninstall`: {extra}"
+                        ));
+                    }
+                    Ok(DaemonCommand::Service(ServiceAction::Uninstall))
+                }
+                "status" => {
+                    let mut json = false;
+                    for flag in &args[3..] {
+                        match flag.as_str() {
+                            "--json" => json = true,
+                            "-h" | "--help" => return Ok(DaemonCommand::Help),
+                            unknown => {
+                                return Err(format!(
+                                    "unknown flag for `cc-daemon service status`: {unknown}"
+                                ));
+                            }
+                        }
+                    }
+                    Ok(DaemonCommand::Service(ServiceAction::Status { json }))
+                }
+                "-h" | "--help" => Ok(DaemonCommand::Help),
+                other => Err(format!(
+                    "unknown action `{other}` for `cc-daemon service` (expected `install`, `uninstall`, or `status`)"
+                )),
+            }
+        }
+        "run" => {
+            let mut pids_dir: Option<PathBuf> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pids-dir" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--pids-dir", args.get(i))?;
+                        pids_dir = Some(PathBuf::from(val));
+                    }
+                    "-h" | "--help" => return Ok(DaemonCommand::Help),
+                    unknown => {
+                        return Err(format!("unknown flag for `cc-daemon run`: {unknown}"));
+                    }
+                }
+                i += 1;
+            }
+            Ok(DaemonCommand::Run { pids_dir })
+        }
         "-h" | "--help" | "help" => Ok(DaemonCommand::Help),
         other => Err(format!(
-            "unknown subcommand `{other}` (expected `pair`, `doctor`, or `--help`)"
+            "unknown subcommand `{other}` (expected `run`, `pair`, `doctor`, `service`, or `--help`)"
         )),
     }
 }
@@ -171,9 +258,12 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
         }
         DaemonCommand::Help => Ok(concat!(
             "Usage:\n",
-            "  cc-daemon                     Show daemon protocol/engine status\n",
-            "  cc-daemon doctor [--json]     Probe local CLI versions, login readiness & service state\n",
-            "  cc-daemon pair [OPTIONS]      Generate one-time QR, 8-char code & 05:00 pairing offer\n\n",
+            "  cc-daemon                              Show daemon protocol/engine status\n",
+            "  cc-daemon run [--pids-dir <PATH>]      Run resident Host daemon (reaps orphan PGIDs)\n",
+            "  cc-daemon doctor [--json]              Probe local CLI versions, login readiness & service state\n",
+            "  cc-daemon service <install|uninstall|status [--json]>\n",
+            "                                         Manage logged-in user-mode daemon service (never root/LocalSystem)\n",
+            "  cc-daemon pair [OPTIONS]               Generate one-time QR, 8-char code & 05:00 pairing offer\n\n",
             "Options for `pair`:\n",
             "  --alias <NAME>                Human-readable host alias\n",
             "  --host-id <ID>                Explicit host identifier\n",
@@ -184,6 +274,46 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
             "  --print-offer-json            Print structured PairingOfferV2 JSON\n",
         )
         .to_owned()),
+        DaemonCommand::Run { pids_dir } => {
+            let resolved_pids = pids_dir.unwrap_or_else(default_daemon_pids_dir);
+            let reap_report = reap_orphan_process_groups(&resolved_pids)
+                .map_err(|e| format!("startup orphan process-group reap failed: {e}"))?;
+            let keepawake = KeepAwakeCoordinator::system_default();
+
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("init runtime for cc-daemon run: {e}"))?;
+
+            rt.block_on(async move {
+                eprintln!(
+                    "cc-daemon running (reaped_orphans={}, stale_cleaned={}, active_tasks={})",
+                    reap_report.reaped_pgids.len(),
+                    reap_report.stale_cleaned,
+                    keepawake.active_task_count(),
+                );
+                wait_for_shutdown_signal().await;
+                drop(keepawake);
+            });
+            Ok("cc-daemon stopped cleanly\n".to_owned())
+        }
+        DaemonCommand::Service(action) => {
+            let mgr = ServiceManager::from_system().map_err(|e| e.to_string())?;
+            match action {
+                ServiceAction::Install => {
+                    let report = mgr.install().map_err(|e| e.to_string())?;
+                    Ok(format_service_report(&report, false)?)
+                }
+                ServiceAction::Uninstall => {
+                    let report = mgr.uninstall().map_err(|e| e.to_string())?;
+                    Ok(format_service_report(&report, false)?)
+                }
+                ServiceAction::Status { json } => {
+                    let report = mgr.status().map_err(|e| e.to_string())?;
+                    Ok(format_service_report(&report, json)?)
+                }
+            }
+        }
         DaemonCommand::Pair(args) => {
             let (offer, banner) = generate_cli_pairing_offer(
                 args.db_path.as_deref(),
@@ -245,6 +375,41 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
                 Ok(out)
             }
         }
+    }
+}
+
+fn format_service_report(report: &ServiceStatusReport, json: bool) -> Result<String, String> {
+    if json {
+        let encoded = serde_json::to_string_pretty(report)
+            .map_err(|e| format!("serialize ServiceStatusReport: {e}"))?;
+        Ok(format!("{encoded}\n"))
+    } else {
+        Ok(format!(
+            "{}\n  service_id: {}\n  installed: {}\n  active: {}\n  config: {}\n",
+            report.summary, report.service_id, report.installed, report.active, report.config_path
+        ))
+    }
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 
@@ -356,5 +521,33 @@ mod tests {
             parse_args(["cc-daemon", "doctor", "--json"]).expect("parse doctor json"),
             DaemonCommand::Doctor { json: true }
         );
+    }
+
+    #[test]
+    fn service_and_run_cli_subcommands_parse_cleanly() {
+        assert_eq!(
+            parse_args(["cc-daemon", "service", "install"]).expect("parse service install"),
+            DaemonCommand::Service(ServiceAction::Install)
+        );
+        assert_eq!(
+            parse_args(["cc-daemon", "service", "uninstall"]).expect("parse service uninstall"),
+            DaemonCommand::Service(ServiceAction::Uninstall)
+        );
+        assert_eq!(
+            parse_args(["cc-daemon", "service", "status"]).expect("parse service status"),
+            DaemonCommand::Service(ServiceAction::Status { json: false })
+        );
+        assert_eq!(
+            parse_args(["cc-daemon", "service", "status", "--json"])
+                .expect("parse service status json"),
+            DaemonCommand::Service(ServiceAction::Status { json: true })
+        );
+        assert_eq!(
+            parse_args(["cc-daemon", "run"]).expect("parse run"),
+            DaemonCommand::Run { pids_dir: None }
+        );
+        assert!(parse_args(["cc-daemon", "service"]).is_err());
+        assert!(parse_args(["cc-daemon", "service", "bogus"]).is_err());
+        assert!(parse_args(["cc-daemon", "service", "status", "--bad"]).is_err());
     }
 }

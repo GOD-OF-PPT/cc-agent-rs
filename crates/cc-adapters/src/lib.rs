@@ -2,9 +2,13 @@
 //! CLI Harness drivers (`S-11`/`S-17`/`S-18`/`S-19`), PTY/ProcessTreeGuard, CommandSafetyGuard,
 //! and Git/Diff inspector.
 
+#![cfg_attr(not(windows), forbid(unsafe_code))]
+
 pub mod doctor;
 pub mod harness;
 pub mod mock;
+pub mod process_guard;
+pub mod safety_guard;
 
 pub use doctor::{
     DEFAULT_OVERALL_TIMEOUT, DEFAULT_PER_TOOL_TIMEOUT, DOCTOR_TOOL_ORDER, DoctorProbeConfig,
@@ -16,6 +20,20 @@ pub use harness::{
     MidTurnSteerSignal, QuotaSample, SteerReceiver, TurnOutcome, TurnSpec,
 };
 pub use mock::{MockScenarioId, MockTurnGate, ScriptedMockHarness};
+#[cfg(unix)]
+pub use process_guard::{UnixProcessGroupGuard, query_process_start_signature};
+#[cfg(windows)]
+pub use process_guard::Win32JobObjectGuard;
+pub use process_guard::{
+    DEFAULT_SIGTERM_GRACE, FakeProcessTreeGuard, GuardError, NativeProcessTreeGuard,
+    OrphanPgidRecord, OrphanReapReport, ProcessTreeGuard, configure_std_command_process_group,
+    configure_tokio_command_process_group, create_native_process_tree_guard,
+    default_daemon_pids_dir, is_pid_alive, reap_orphan_process_groups,
+};
+pub use safety_guard::{
+    CommandSafetyGuard, ConstitutionalSafetyGuard, MAX_GUARD_COMMAND_BYTES, MAX_PREVIEW_CHARS,
+    MAX_UNWRAP_DEPTH, SafetyVerdict, ScriptedSafetyGuard, encode_powershell_utf16le_base64,
+};
 
 use cc_crypto::sas_domain_tag;
 use cc_protocol::HarnessKind;
