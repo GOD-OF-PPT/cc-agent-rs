@@ -3,15 +3,15 @@
 - **文档版本**：v1.1（`/grill-me` `Q1`–`Q5` 终审锁版）
 - **适用范围**：`cc-agent-rs` 全仓 Rust Workspace（`crates/`、`bins/`）与双态前端（`apps/client/`）
 - **执法主体**：CI 自动化脚本 + `/review` 并行双轴子 Agent 中的 **Standards Reviewer**（审查报告必须直接引用下方规则编号，如 `CODING_STANDARDS.md#CS-02`）
-- **上游基线**：[CONTEXT.md](CONTEXT.md) ｜ [docs/ui-design-spec.md](docs/ui-design-spec.md) ｜ [docs/adr-v2.md](docs/adr-v2.md) ｜ [docs/roadmap-rs.md](docs/roadmap-rs.md)
+- **上游基线**：[CONTEXT.md](CONTEXT.md) ｜ [docs/scenarios-and-boundaries.md](docs/scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/ui-design-spec.md](docs/ui-design-spec.md) ｜ [docs/adr-v2.md](docs/adr-v2.md) ｜ [docs/roadmap-rs.md](docs/roadmap-rs.md)
 
 ---
 
 ## 一、 反缝合与切片完整性红线（`CS-01` ~ `CS-03`）
 
-### `CS-01` 无微规格卡不写代码（No Micro-Spec, No Code）
-- 任何业务功能与 UI 改动必须锚定一张已审核的原子微切片规格卡（[docs/specs/INDEX.md](docs/specs/INDEX.md) 登记的 `docs/specs/S-xx-*.md`）。
-- 严禁在未登记的新字段、新页面或未批准的额外需求上“顺手多写一点”（Scope Creep）；凡发现规格卡遗漏的边界，必须先回写微规格卡再修改代码。
+### `CS-01` 无微规格卡不写代码与边界红线守卫（No Micro-Spec, No Code & Strict Boundaries）
+- 任何业务功能与 UI 改动必须锚定一张已审核的原子微切片规格卡（[docs/specs/INDEX.md](docs/specs/INDEX.md) 登记的 `docs/specs/S-xx-*.md`），并在规格卡头部显式声明承接的 [主流场景 `UC-xx` 与边界红线 `B-xx`](docs/scenarios-and-boundaries.md)。
+- 严禁在未登记的新字段、新页面或未批准的额外需求上“顺手多写一点”（Scope Creep），尤其严禁违背 `B-01`–`B-07` 明确不做清单（如自造残缺代码编辑器、三路冲突合并器、SSH/OAuth 鉴权弹窗或脱离统一设置中心的零碎设置孤岛）；凡发现规格卡遗漏的边界，必须先回写微规格卡再修改代码。
 
 ### `CS-02` 零假控件铁律（Zero-Stub Iron Law）
 - **严禁在生产视图 DOM 中渲染任何尚未 100% 端到端闭环的按钮、Tab、开关、右键菜单项、链接或快捷键提示**。

@@ -3,6 +3,8 @@
 > **使用铁律（`CODING_STANDARDS.md#CS-01`）**：每个原子微切片在动工写第一行代码前，必须复制本模板至 `docs/specs/S-XX-<slug>.md` 并完整填满 7 个章节（无适用项须显式写明“不适用及原因”，禁止留空）。
 
 - **切片编号**：`S-XX`
+- **覆盖主流场景（`UC`）**：`UC-XX（见 docs/scenarios-and-boundaries.md）`
+- **受控功能边界（Non-Goals 红线）**：`B-XX（明确本切片严格不越界做的事）`
 - **切片类型（`Q5` 门禁）**：`UI-Visible（需呈交四象限截图待用户签收） | Headless-Foundation（双轴 /review 全绿连贯推进）`
 - **所属里程碑**：`M0 / M1 / M2 / M3 / M4 / M5`
 - **前置依赖切片**：`S-XX, ...`

@@ -23,8 +23,9 @@
 | **交互与视觉设计系统** | [docs/ui-design-spec.md](docs/ui-design-spec.md) | `D2-11` 三层设计 Token、中英代码混排排版、无气泡工程流与桌面/iOS 交互规范（含 [design/](design/index.html) 6 张 `@2x` 高保真画板） |
 | **Phase 2 技术预研报告** | [docs/spike-report-rs.md](docs/spike-report-rs.md) | `SR-01`–`SR-11` 本机 `--release` 真实压测数据、6 大关键工程发现与冻结的 2026 `[workspace.dependencies]` 基线 |
 | **Workspace 蓝图与路线图** | [docs/roadmap-rs.md](docs/roadmap-rs.md) | 11 包 DAG、深模块接缝矩阵、36B 线缆帧、SQLite DDL、五大 Rust Trait、`ClientBridge` 及 `M0`–`M5` 垂直切片验收门禁 |
-| **防缝合工程规范红线** | [CODING_STANDARDS.md](CODING_STANDARDS.md) | `CS-01`–`CS-12` 硬性红线（Zero-Stub 零假控件、Primitives-Only、七态完备、结构化错误码与 `/review` 双轴门禁） |
-| **28 切片微规格总索引** | [docs/specs/INDEX.md](docs/specs/INDEX.md) | 将 `M0`–`M5` 细化为 28 张原子垂直微切片（`S-01`–`S-28`）、渐进 UI 显露表、[_TEMPLATE.md](docs/specs/_TEMPLATE.md) 与标杆卡 [S-01](docs/specs/S-01-design-system-primitives.md) |
+| **防缝合工程规范红线** | [CODING_STANDARDS.md](CODING_STANDARDS.md) | `CS-01`–`CS-12` 硬性红线（Zero-Stub 零假控件、Primitives-Only、七态完备、三段反馈包络、结构化错误码与 `/review` 双轴门禁） |
+| **主流场景与功能边界契约** | [docs/scenarios-and-boundaries.md](docs/scenarios-and-boundaries.md) | 16 类全生命周期主流场景（`UC-01`–`UC-16`）、7 条明确不做边界（`B-01`–`B-07`）及 `UC ↔ S` 100% 双向追溯矩阵 |
+| **34 切片微规格总索引** | [docs/specs/INDEX.md](docs/specs/INDEX.md) | 基于主流场景拆解的 34 张原子垂直微切片（`S-01`–`S-34`）、渐进 UI 显露表、[_TEMPLATE.md](docs/specs/_TEMPLATE.md) 与标杆卡 [S-01](docs/specs/S-01-design-system-primitives.md) |
 | **总调研方案（v1.5）** | [docs/research-plan.md](docs/research-plan.md) | 7 层（`L0`–`L6`）分层调研总览与三阶段收官验收清单 |
 | **可复现预研沙盒** | [spikes/Cargo.toml](spikes/Cargo.toml) | 独立 Workspace（`sr-wasm` + `sr-runner`），一键复现 `SR-01`–`SR-11` 全套实测 |
 

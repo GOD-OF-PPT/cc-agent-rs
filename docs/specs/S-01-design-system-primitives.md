@@ -1,6 +1,8 @@
 # 微切片规格卡：`S-01 · 11 包工程骨架与 10 大受控设计系统原语实验室`
 
 - **切片编号**：`S-01`（全项目质量标杆样板卡）
+- **覆盖主流场景（`UC`）**：`UC-01 ~ UC-16（全场景公共受控原语与构建门禁底座，见 docs/scenarios-and-boundaries.md）`
+- **受控功能边界（Non-Goals 红线）**：`B-01, B-04（仅提供受控基础交互原语，不引入通用代码编辑器、多租户或假业务壳）`
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M0`（骨架贯通、设计系统原语与四级 E2EE 通信底座）
 - **前置依赖切片**：无（Phase 1–3 基线已冻结）
@@ -22,7 +24,7 @@
 
 1. **工程底座闭环**：执行 `cargo check --workspace` 与 `cargo build -p cc-client-wasm --target wasm32-unknown-unknown --release` 均在无 `cmake` 环境零告警通过，`cargo deny check` 通过，多 Worktree 共享 `sccache` 缓存配置生效。
 2. **设计系统唯一出口闭环**：将 [design/tokens.css](../../design/tokens.css) 晋升为 `apps/client/src/design-system/tokens.css`，交付全部 **10 个受控原语**（8 个基础原语 + `ComposerInput` + `ErrorBanner`/`EmptyState`），并在 `/__lab` 交互实验室中可独立触发、验证每一种状态与交互细节。
-3. **自动化守门员闭环**：`scripts/check-ui-standards.mjs` 静态门禁与 Playwright 四象限回归套件（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）全绿，确保后续 `S-02` ~ `S-28` 任何破窗样式或假按钮都会在提交前被立即阻断。
+3. **自动化守门员闭环**：`scripts/check-ui-standards.mjs` 静态门禁与 Playwright 四象限回归套件（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）全绿，确保后续 `S-02` ~ `S-34` 任何破窗样式或假按钮都会在提交前被立即阻断。
 
 ---
 
