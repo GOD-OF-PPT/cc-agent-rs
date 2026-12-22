@@ -10,3 +10,8 @@ workspace = true
 
 [dependencies]
 cc-protocol.workspace = true
+rmp-serde.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true

@@ -90,21 +90,21 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性集成测试集（全部穿透 `HostStore` / `ClientReplicaStore` 公开 Seam）
-- [ ] `test-03-idempotent-concurrency`：8 个并发 Tokio Task 疯狂写入 `5,000` 条事件 + 重复 `client_cmd_id` 压测，断言 `SQLITE_BUSY == 0`、事件序号严格连续 `1..=N`、重复指令仅生效 1 次；
-- [ ] `test-03-async-fts5-and-short-query`：灌入 `100,000` 条中英代码混合事件，验证 `FtsIndexerWorker` 异步追平后中文/英文/标识符 `>= 3` 字符检索 `P95 < 10 ms`，`< 3` 字符（如 `"rs"`、`"缓存"`）平滑降级 `LIKE` 命中且特殊符号（`"foo:bar*"`）不报错；
-- [ ] `test-03-before-seq-pagination`：验证 `fetch_events_before(task_id, before_seq, 100)` 严密倒序分页无漏无重；
-- [ ] `test-03-multi-host-replica-isolation`：向 `SqliteClientReplicaStore` 同时灌入 `host-mac` 与 `host-win11` 含相同 `task_id` / `event_seq` 的数据，断言零主键冲突、独立游标追平且全局检索同时命中两台主机。
+- [x] `test-03-idempotent-concurrency`：8 个并发 Tokio Task 疯狂写入 `5,000` 条事件 + 重复 `client_cmd_id` 压测，断言 `SQLITE_BUSY == 0`、事件序号严格连续 `1..=N`、重复指令仅生效 1 次；
+- [x] `test-03-async-fts5-and-short-query`：灌入 `100,000` 条中英代码混合事件，验证 `FtsIndexerWorker` 异步追平后中文/英文/标识符 `>= 3` 字符检索 `P95 < 10 ms`，`< 3` 字符（如 `"rs"`、`"缓存"`）平滑降级 `LIKE` 命中且特殊符号（`"foo:bar*"`）不报错；
+- [x] `test-03-before-seq-pagination`：验证 `fetch_events_before(task_id, before_seq, 100)` 严密倒序分页无漏无重；
+- [x] `test-03-multi-host-replica-isolation`：向 `SqliteClientReplicaStore` 同时灌入 `host-mac` 与 `host-win11` 含相同 `task_id` / `event_seq` 的数据，断言零主键冲突、独立游标追平且全局检索同时命中两台主机。
 
 ### 6.2 自动化验收命令与断言
-- [ ] `cargo nextest run -p cc-db`（或 `cargo test -p cc-db`）100% 通过
-- [ ] 静态检查 `migrations/*.sql` 确认 **0 个 `CREATE TRIGGER`** 挂载于 `event_log`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` 零警告
+- [x] `cargo test -p cc-db`（debug `6/6`）与 `cargo test -p cc-db --release`（release `6/6`，`1.78s`，100k FTS5 `P95 < 10 ms`）100% 通过
+- [x] 静态检查 `migrations/*.sql` 确认 **0 个 `CREATE TRIGGER`** 挂载于 `event_log` / `replica_events`
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` 零警告
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/roadmap-rs.md` v2.0）**：`Pending`
-- **视觉截图抽检结论**：`N/A（Headless-Foundation，将在 S-04 联合呈交）`
+- **Fixed-Point Commit**：`181ef85837cbcc2f9d5382be34cd70e0905a1d76`（`181ef85`）
+- **Spec Reviewer（对照本规格卡）**：`PASS (0 Missing/Stubbed, 0 Scope Creep, 0 Incorrect)` — 独立子 Agent `d2563fcb-51b8-46b3-a9f7-0a4ff1fc2340`
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/roadmap-rs.md` v2.0）**：`PASS (0 Hard Violations, 0 Judgement Calls)` — 独立子 Agent `8edd4198-7ae4-4fd5-b751-12daef3259af`
+- **视觉截图抽检结论**：`N/A（Headless-Foundation，与 S-04 联合呈交 Q5 签收）`

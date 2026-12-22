@@ -1,0 +1,71 @@
+use cc_protocol::{AppError, ErrorCode};
+
+/// Structured L2 database error categories (`S-03` §2 & §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbError {
+    WriteFailed(String),
+    Corrupted(String),
+    MigrationFailed { current: i32, supported: i32 },
+    ProjectPathAlreadyExists(String),
+    WorkspaceMainDirBusy(String),
+    InvalidArgument(String),
+    ActorClosed,
+}
+
+impl std::fmt::Display for DbError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WriteFailed(msg) => write!(f, "database write failed: {msg}"),
+            Self::Corrupted(msg) => write!(f, "database integrity error: {msg}"),
+            Self::MigrationFailed { current, supported } => write!(
+                f,
+                "database schema user_version {current} is newer than supported v{supported}"
+            ),
+            Self::ProjectPathAlreadyExists(path) => {
+                write!(f, "project repo_path already registered: {path}")
+            }
+            Self::WorkspaceMainDirBusy(path) => {
+                write!(f, "main_dir already has an active write task: {path}")
+            }
+            Self::InvalidArgument(msg) => write!(f, "invalid database argument: {msg}"),
+            Self::ActorClosed => write!(f, "database writer actor shut down"),
+        }
+    }
+}
+
+impl std::error::Error for DbError {}
+
+impl DbError {
+    /// Maps a `DbError` into the canonical structured `AppError` (`CS-09`).
+    pub fn to_app_error(&self, host_id: Option<String>) -> AppError {
+        let code = match self {
+            Self::WriteFailed(_) | Self::ActorClosed => ErrorCode::DbWriteFailed,
+            Self::Corrupted(_) => ErrorCode::DbCorrupted,
+            Self::MigrationFailed { .. } => ErrorCode::DbMigrationFailed,
+            Self::ProjectPathAlreadyExists(_) => ErrorCode::ProjectPathAlreadyExists,
+            Self::WorkspaceMainDirBusy(_) => ErrorCode::WorkspaceMainDirBusy,
+            Self::InvalidArgument(_) => ErrorCode::InternalError,
+        };
+        AppError::from_code(code, host_id, None)
+    }
+}
+
+pub(crate) fn map_rusqlite_error(err: rusqlite::Error) -> DbError {
+    if matches!(err, rusqlite::Error::FromSqlConversionFailure(..)) {
+        return DbError::Corrupted(err.to_string());
+    }
+    if let rusqlite::Error::SqliteFailure(code, ref detail) = err {
+        if code.code == rusqlite::ErrorCode::DatabaseCorrupt
+            || code.code == rusqlite::ErrorCode::NotADatabase
+        {
+            return DbError::Corrupted(err.to_string());
+        }
+        if code.code == rusqlite::ErrorCode::ConstraintViolation
+            && let Some(msg) = detail
+            && msg.contains("projects.repo_path")
+        {
+            return DbError::ProjectPathAlreadyExists(msg.clone());
+        }
+    }
+    DbError::WriteFailed(err.to_string())
+}

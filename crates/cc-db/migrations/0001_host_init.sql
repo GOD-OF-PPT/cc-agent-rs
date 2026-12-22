@@ -1,0 +1,212 @@
+-- ============================================================================
+-- Host SSoT Schema v2.0 (bins/cc-daemon ~/.cc-agent-rs/host.db)
+-- Connection PRAGMAs set in Rust before migration:
+--   PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+--   PRAGMA foreign_keys=ON;  PRAGMA busy_timeout=5000;
+-- STRICT INVARIANT (CS-10 / SR-04): ZERO synchronous FTS5 triggers on event_log!
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS host_meta (
+    host_id             TEXT PRIMARY KEY,
+    alias               TEXT NOT NULL,
+    os_kind             TEXT NOT NULL,
+    managed_clone_root  TEXT NOT NULL,
+    last_event_seq      INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS authorized_clients (
+    client_pubkey_hex   TEXT PRIMARY KEY,
+    x25519_pubkey_hex   TEXT NOT NULL,
+    device_alias        TEXT NOT NULL,
+    client_form         TEXT NOT NULL,
+    paired_at_ms        INTEGER NOT NULL,
+    revoked_at_ms       INTEGER,
+    vapid_sub_json      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS host_settings (
+    key                 TEXT PRIMARY KEY,
+    value_json          TEXT NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS team_templates (
+    template_id         TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    bindings_json       TEXT NOT NULL,
+    is_builtin          INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+    project_id          TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    repo_path           TEXT NOT NULL UNIQUE,
+    github_repo         TEXT,
+    default_branch      TEXT NOT NULL DEFAULT 'main',
+    safe_commands_json  TEXT NOT NULL DEFAULT '[]',
+    deploy_command      TEXT,
+    max_concurrent      INTEGER NOT NULL DEFAULT 3,
+    fallback_chain_json TEXT NOT NULL DEFAULT '[]',
+    created_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id                  TEXT PRIMARY KEY,
+    project_id               TEXT NOT NULL REFERENCES projects(project_id),
+    title                    TEXT NOT NULL,
+    work_mode                TEXT NOT NULL,
+    branch_name              TEXT,
+    base_branch              TEXT,
+    worktree_path            TEXT,
+    status                   TEXT NOT NULL,
+    last_turn_seq            INTEGER NOT NULL DEFAULT 0,
+    permission_level         TEXT NOT NULL DEFAULT 'supervised',
+    session_trust_rules_json TEXT NOT NULL DEFAULT '[]',
+    team_template_json       TEXT,
+    default_triple_json      TEXT NOT NULL,
+    goal_contract_json       TEXT,
+    disposal_policy          TEXT NOT NULL DEFAULT 'create_pr',
+    muted_until_ms           INTEGER,
+    archived_at_ms           INTEGER,
+    created_at_ms            INTEGER NOT NULL,
+    updated_at_ms            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_project_status ON tasks(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived_at_ms, updated_at_ms);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id          TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(task_id),
+    role_slot           TEXT NOT NULL,
+    session_kind        TEXT NOT NULL,
+    harness             TEXT NOT NULL,
+    model_id            TEXT NOT NULL,
+    effort_level        TEXT NOT NULL,
+    channel_id          TEXT NOT NULL DEFAULT 'default',
+    permission_level    TEXT NOT NULL,
+    external_thread_id  TEXT,
+    context_usage_pct   REAL NOT NULL DEFAULT 0.0,
+    lineage_bridge_json TEXT NOT NULL DEFAULT '{}',
+    switched_from_id    TEXT REFERENCES sessions(session_id),
+    switched_to_id      TEXT REFERENCES sessions(session_id),
+    status              TEXT NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_task_role ON sessions(task_id, role_slot);
+
+CREATE TABLE IF NOT EXISTS approvals (
+    approval_id          TEXT PRIMARY KEY,
+    task_id              TEXT NOT NULL REFERENCES tasks(task_id),
+    session_id           TEXT NOT NULL REFERENCES sessions(session_id),
+    risk_level           TEXT NOT NULL,
+    tool_name            TEXT NOT NULL,
+    input_json           TEXT NOT NULL,
+    supports_rewrite     INTEGER NOT NULL DEFAULT 0,
+    session_trust_prefix TEXT,
+    hibernated           INTEGER NOT NULL DEFAULT 0,
+    status               TEXT NOT NULL,
+    updated_input_json   TEXT,
+    decided_by_client    TEXT,
+    created_at_ms        INTEGER NOT NULL,
+    resolved_at_ms       INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_pending ON approvals(status, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS turn_checkpoints (
+    task_id                  TEXT NOT NULL REFERENCES tasks(task_id),
+    turn_seq                 INTEGER NOT NULL,
+    pre_tree_oid             TEXT NOT NULL,
+    post_tree_oid            TEXT,
+    post_files_blake3_json   TEXT NOT NULL DEFAULT '{}',
+    oversized_untracked_json TEXT NOT NULL DEFAULT '[]',
+    user_prompt              TEXT NOT NULL,
+    attachments_json         TEXT NOT NULL DEFAULT '[]',
+    created_at_ms            INTEGER NOT NULL,
+    PRIMARY KEY (task_id, turn_seq)
+);
+
+CREATE TABLE IF NOT EXISTS task_assets (
+    task_id             TEXT NOT NULL REFERENCES tasks(task_id),
+    blake3_hex          TEXT NOT NULL,
+    kind                TEXT NOT NULL,
+    mime                TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    byte_len            INTEGER NOT NULL,
+    width               INTEGER,
+    height              INTEGER,
+    state               TEXT NOT NULL DEFAULT 'ready',
+    created_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (task_id, blake3_hex)
+);
+
+CREATE TABLE IF NOT EXISTS diff_comments (
+    comment_id          TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(task_id),
+    rel_path            TEXT NOT NULL,
+    line_no             INTEGER NOT NULL,
+    side                TEXT NOT NULL,
+    body                TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'draft',
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_diff_comments_task ON diff_comments(task_id, status);
+
+CREATE TABLE IF NOT EXISTS quota_snapshots (
+    harness             TEXT NOT NULL,
+    channel_id          TEXT NOT NULL,
+    usage_pct           REAL NOT NULL,
+    health              TEXT NOT NULL,
+    resets_at_ms        INTEGER,
+    raw_meta_json       TEXT NOT NULL DEFAULT '{}',
+    updated_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (harness, channel_id)
+);
+
+CREATE TABLE IF NOT EXISTS cron_jobs (
+    cron_id             TEXT PRIMARY KEY,
+    project_id          TEXT NOT NULL REFERENCES projects(project_id),
+    schedule_expr       TEXT,
+    run_at_ms           INTEGER,
+    missed_policy       TEXT NOT NULL DEFAULT 'queue',
+    max_runs            INTEGER,
+    run_count           INTEGER NOT NULL DEFAULT 0,
+    enabled             INTEGER NOT NULL DEFAULT 1,
+    payload_json        TEXT NOT NULL,
+    last_fired_at_ms    INTEGER,
+    next_fire_at_ms     INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS cmd_dedup_log (
+    client_cmd_id       TEXT PRIMARY KEY,
+    client_pubkey_hex   TEXT NOT NULL,
+    result_seq          INTEGER NOT NULL,
+    applied_at_ms       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS event_log (
+    event_seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+    project_id          TEXT,
+    task_id             TEXT,
+    session_id          TEXT,
+    ts_ms               INTEGER NOT NULL,
+    kind                TEXT NOT NULL,
+    causality_cmd_id    TEXT,
+    payload_rmp         BLOB NOT NULL,
+    searchable_text     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_event_log_task_seq ON event_log(task_id, event_seq);
+
+CREATE TABLE IF NOT EXISTS fts_index_state (
+    id                  INTEGER PRIMARY KEY CHECK (id = 1),
+    last_indexed_seq    INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO fts_index_state(id, last_indexed_seq) VALUES (1, 0);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    searchable_text,
+    content='event_log',
+    content_rowid='event_seq',
+    tokenize='trigram'
+);

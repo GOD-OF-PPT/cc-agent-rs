@@ -1,0 +1,1491 @@
+use crate::error::{DbError, map_rusqlite_error};
+use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
+use cc_protocol::{
+    AuthorizedClientSummary, ClientForm, DomainEvent, EventEnvelope, ExecutorTriple,
+    PermissionLevel, SearchHit, TaskStatus, WorkMode,
+};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use tokio::sync::{mpsc, oneshot};
+use uuid::{Uuid, Version};
+
+pub const HOST_SCHEMA_SQL: &str = include_str!("../migrations/0001_host_init.sql");
+pub const SUPPORTED_USER_VERSION: i32 = 2;
+pub const MAX_REPLAY_LIMIT: u32 = 2000;
+pub const MAX_BEFORE_LIMIT: u32 = 200;
+pub const SHORT_QUERY_SCAN_LIMIT: i64 = 5000;
+const WRITER_CHANNEL_CAPACITY: usize = 4096;
+const WRITER_MAX_BATCH: usize = 256;
+/// Small background FTS chunk size so live writes stay < 1 ms during burst ingestion (`S-03` §4.2).
+const FTS_INDEX_BATCH_SIZE: i64 = 256;
+/// Larger chunk size used only during explicit deterministic `flush_fts()` calls.
+const FTS_FLUSH_BATCH_SIZE: i64 = 4096;
+
+/// Outcome of an atomic idempotent command commit (`HostStore::commit_idempotent`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommitOutcome {
+    Applied { envelope: Box<EventEnvelope> },
+    Duplicate { result_seq: u64 },
+}
+
+/// Typed state mutation paired with a monotonic `event_log` record inside one SQLite transaction.
+#[derive(Debug, Clone)]
+pub enum HostMutation {
+    UpsertHostMeta {
+        host_id: String,
+        alias: String,
+        os_kind: String,
+        managed_clone_root: String,
+        ts_ms: i64,
+        event: DomainEvent,
+    },
+    PairAuthorizedClient {
+        client_pubkey_hex: String,
+        x25519_pubkey_hex: String,
+        device_alias: String,
+        client_form: ClientForm,
+        paired_at_ms: i64,
+        vapid_sub_json: Option<String>,
+    },
+    RevokeAuthorizedClient {
+        client_pubkey_hex: String,
+        revoked_at_ms: i64,
+    },
+    RegisterProject {
+        project_id: String,
+        name: String,
+        repo_path: String,
+        github_repo: Option<String>,
+        default_branch: String,
+        created_at_ms: i64,
+        event: DomainEvent,
+    },
+    CreateTask {
+        task_id: String,
+        project_id: String,
+        title: String,
+        work_mode: WorkMode,
+        branch_name: Option<String>,
+        base_branch: Option<String>,
+        worktree_path: Option<String>,
+        status: TaskStatus,
+        permission_level: PermissionLevel,
+        default_triple: ExecutorTriple,
+        created_at_ms: i64,
+        event: DomainEvent,
+    },
+    AppendEvent {
+        project_id: Option<String>,
+        task_id: Option<String>,
+        session_id: Option<String>,
+        ts_ms: i64,
+        event: DomainEvent,
+    },
+}
+
+/// System/streaming event appended by Host Engine without a client idempotency key.
+#[derive(Debug, Clone)]
+pub struct NewHostEvent {
+    pub project_id: Option<String>,
+    pub task_id: Option<String>,
+    pub session_id: Option<String>,
+    pub ts_ms: i64,
+    pub causality_cmd_id: Option<Uuid>,
+    pub event: DomainEvent,
+}
+
+/// L2 Host SSoT Seam (`docs/roadmap-rs.md` §2.3 & `S-03` §3).
+pub trait HostStore: Send + Sync + 'static {
+    fn commit_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        mutation: HostMutation,
+    ) -> impl Future<Output = Result<CommitOutcome, DbError>> + Send;
+
+    fn append_system_events(
+        &self,
+        events: Vec<NewHostEvent>,
+    ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
+
+    fn replay_since(
+        &self,
+        since_seq: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
+
+    fn fetch_events_before(
+        &self,
+        task_id: &str,
+        before_seq: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
+
+    fn search_events(
+        &self,
+        query: &str,
+        task_id: Option<&str>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SearchHit>, DbError>> + Send;
+
+    fn fts_lag_count(&self) -> impl Future<Output = Result<u64, DbError>> + Send;
+
+    fn list_authorized_clients(
+        &self,
+    ) -> impl Future<Output = Result<Vec<AuthorizedClientSummary>, DbError>> + Send;
+
+    fn is_client_authorized(
+        &self,
+        client_pubkey_hex: &str,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
+}
+
+enum WriterCommand {
+    CommitIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        mutation: Box<HostMutation>,
+        reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
+    },
+    AppendSystemEvents {
+        events: Vec<NewHostEvent>,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+    },
+    IndexFtsBatch {
+        max_rows: i64,
+        reply: Option<oneshot::Sender<Result<u64, DbError>>>,
+    },
+    FlushAllFts {
+        reply: oneshot::Sender<Result<u64, DbError>>,
+    },
+}
+
+enum PendingReply {
+    CommitIdempotent {
+        reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
+        result: Result<CommitOutcome, DbError>,
+    },
+    AppendSystemEvents {
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+        result: Result<Vec<EventEnvelope>, DbError>,
+    },
+}
+
+impl PendingReply {
+    fn deliver_committed(self) {
+        match self {
+            Self::CommitIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::AppendSystemEvents { reply, result } => {
+                let _ = reply.send(result);
+            }
+        }
+    }
+
+    fn deliver_commit_failed(self, commit_err: &DbError) {
+        match self {
+            Self::CommitIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::AppendSystemEvents { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+}
+
+enum DbLocation {
+    File(PathBuf),
+    SharedMemoryUri(String),
+}
+
+struct HostStoreInner {
+    host_id: String,
+    tx: Mutex<Option<mpsc::Sender<WriterCommand>>>,
+    readers: Vec<Mutex<Connection>>,
+    reader_rr: AtomicUsize,
+    busy_count: Arc<AtomicUsize>,
+    fts_notify: Arc<(Mutex<bool>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    fts_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for HostStoreInner {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.fts_notify;
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *pending = true;
+            cvar.notify_all();
+        }
+        // Drop external sender first; FtsIndexerWorker holds its own clone until it exits,
+        // so writer stays alive to answer any in-flight FTS chunk and then exits cleanly.
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut h) = self.fts_handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
+        }
+        if let Ok(mut h) = self.writer_handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Production SQLite WAL Host SSoT Store backed by a single-writer Actor thread and an
+/// asynchronous `FtsIndexerWorker` (zero `AFTER INSERT` triggers, `SQLITE_BUSY == 0`).
+#[derive(Clone)]
+pub struct SqliteHostStore {
+    inner: Arc<HostStoreInner>,
+}
+
+impl SqliteHostStore {
+    /// Opens or creates a file-backed WAL SQLite Host SSoT database.
+    pub fn open_file(path: impl AsRef<Path>, host_id: impl Into<String>) -> Result<Self, DbError> {
+        Self::open_internal(DbLocation::File(path.as_ref().to_path_buf()), host_id.into())
+    }
+
+    /// Opens an isolated in-memory shared-cache SQLite Host SSoT database (`CS-08` test adapter).
+    pub fn open_in_memory(host_id: impl Into<String>) -> Result<Self, DbError> {
+        let uri = format!(
+            "file:cc_host_mem_{}?mode=memory&cache=shared",
+            Uuid::now_v7().simple()
+        );
+        Self::open_internal(DbLocation::SharedMemoryUri(uri), host_id.into())
+    }
+
+    fn open_internal(location: DbLocation, host_id: String) -> Result<Self, DbError> {
+        let mut writer_conn = open_writer_connection(&location)?;
+        run_host_migration(&mut writer_conn, &host_id)?;
+
+        let reader_count = 4usize;
+        let mut readers = Vec::with_capacity(reader_count);
+        for _ in 0..reader_count {
+            readers.push(Mutex::new(open_reader_connection(&location)?));
+        }
+
+        let (tx, rx) = mpsc::channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+        let busy_count = Arc::new(AtomicUsize::new(0));
+        let fts_notify = Arc::new((Mutex::new(true), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let writer_busy = Arc::clone(&busy_count);
+        let writer_notify = Arc::clone(&fts_notify);
+        let writer_host_id = host_id.clone();
+        let writer_handle = thread::Builder::new()
+            .name("cc-db-host-writer".into())
+            .spawn(move || {
+                run_writer_actor(
+                    writer_conn,
+                    writer_host_id,
+                    rx,
+                    writer_busy,
+                    writer_notify,
+                );
+            })
+            .map_err(|e| DbError::WriteFailed(format!("spawn writer thread: {e}")))?;
+
+        let fts_tx = tx.clone();
+        let fts_notify_worker = Arc::clone(&fts_notify);
+        let fts_shutdown = Arc::clone(&shutdown);
+        let fts_handle = match thread::Builder::new()
+            .name("cc-db-host-fts".into())
+            .spawn(move || {
+                run_fts_worker(fts_tx, fts_notify_worker, fts_shutdown);
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                drop(tx);
+                let _ = writer_handle.join();
+                return Err(DbError::WriteFailed(format!("spawn fts worker thread: {e}")));
+            }
+        };
+
+        Ok(Self {
+            inner: Arc::new(HostStoreInner {
+                host_id,
+                tx: Mutex::new(Some(tx)),
+                readers,
+                reader_rr: AtomicUsize::new(0),
+                busy_count,
+                fts_notify,
+                shutdown,
+                writer_handle: Mutex::new(Some(writer_handle)),
+                fts_handle: Mutex::new(Some(fts_handle)),
+            }),
+        })
+    }
+
+    pub fn host_id(&self) -> &str {
+        &self.inner.host_id
+    }
+
+    /// Returns total `SQLITE_BUSY` / `SQLITE_LOCKED` occurrences observed by `DbWriterActor`.
+    pub fn busy_count(&self) -> usize {
+        self.inner.busy_count.load(Ordering::Relaxed)
+    }
+
+    /// Deterministically flushes all unindexed `event_log` rows into `events_fts` and returns the
+    /// number of rows indexed.
+    pub async fn flush_fts(&self) -> Result<u64, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::FlushAllFts { reply: reply_tx })
+            .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn send_writer(&self, cmd: WriterCommand) -> Result<(), DbError> {
+        let sender = {
+            let guard = self.inner.tx.lock().map_err(|_| DbError::ActorClosed)?;
+            guard.clone().ok_or(DbError::ActorClosed)?
+        };
+        sender.send(cmd).await.map_err(|_| DbError::ActorClosed)
+    }
+}
+
+impl HostStoreInner {
+    fn acquire_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+        let idx = self.reader_rr.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[idx]
+            .lock()
+            .map_err(|_| DbError::WriteFailed("reader lock poisoned".into()))
+    }
+}
+
+impl HostStore for SqliteHostStore {
+    async fn commit_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        mutation: HostMutation,
+    ) -> Result<CommitOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            mutation: Box::new(mutation),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn append_system_events(
+        &self,
+        events: Vec<NewHostEvent>,
+    ) -> Result<Vec<EventEnvelope>, DbError> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::AppendSystemEvents {
+            events,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn replay_since(&self, since_seq: u64, limit: u32) -> Result<Vec<EventEnvelope>, DbError> {
+        if limit == 0 || limit > MAX_REPLAY_LIMIT {
+            return Err(DbError::InvalidArgument(format!(
+                "replay_since limit must be in 1..={MAX_REPLAY_LIMIT}, got {limit}"
+            )));
+        }
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_seq, project_id, task_id, session_id, ts_ms, causality_cmd_id, payload_rmp
+                     FROM event_log
+                     WHERE event_seq > ?1
+                     ORDER BY event_seq ASC
+                     LIMIT ?2",
+                )
+                .map_err(map_rusqlite_error)?;
+            let since_i64 = since_seq.min(i64::MAX as u64) as i64;
+            let rows = stmt
+                .query_map(params![since_i64, limit as i64], |row| {
+                    parse_event_row(&inner.host_id, row)
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replay_since join: {e}")))?
+    }
+
+    async fn fetch_events_before(
+        &self,
+        task_id: &str,
+        before_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, DbError> {
+        if limit == 0 || limit > MAX_BEFORE_LIMIT {
+            return Err(DbError::InvalidArgument(format!(
+                "fetch_events_before limit must be in 1..={MAX_BEFORE_LIMIT}, got {limit}"
+            )));
+        }
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_seq, project_id, task_id, session_id, ts_ms, causality_cmd_id, payload_rmp
+                     FROM event_log
+                     WHERE task_id = ?1 AND event_seq < ?2
+                     ORDER BY event_seq DESC
+                     LIMIT ?3",
+                )
+                .map_err(map_rusqlite_error)?;
+            let before_i64 = before_seq.min(i64::MAX as u64) as i64;
+            let rows = stmt
+                .query_map(params![task_id, before_i64, limit as i64], |row| {
+                    parse_event_row(&inner.host_id, row)
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("fetch_events_before join: {e}")))?
+    }
+
+    async fn search_events(
+        &self,
+        query: &str,
+        task_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, DbError> {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let use_fts = trimmed.chars().count() >= 3;
+            let mut hits = Vec::new();
+
+            if use_fts {
+                let phrase = escape_fts5_phrase(&trimmed);
+                if let Some(tid) = task_id {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT e.event_seq, e.project_id, e.task_id, e.kind, e.ts_ms, e.searchable_text
+                             FROM events_fts f
+                             JOIN event_log e ON e.event_seq = f.rowid
+                             WHERE events_fts MATCH ?1 AND e.task_id = ?2
+                             ORDER BY f.rowid DESC
+                             LIMIT ?3",
+                        )
+                        .map_err(map_rusqlite_error)?;
+                    let rows = stmt
+                        .query_map(params![phrase, tid, limit as i64], |row| {
+                            parse_host_search_hit(&inner.host_id, row)
+                        })
+                        .map_err(map_rusqlite_error)?;
+                    for row in rows {
+                        hits.push(row.map_err(map_rusqlite_error)?);
+                    }
+                } else {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT e.event_seq, e.project_id, e.task_id, e.kind, e.ts_ms, e.searchable_text
+                             FROM events_fts f
+                             JOIN event_log e ON e.event_seq = f.rowid
+                             WHERE events_fts MATCH ?1
+                             ORDER BY f.rowid DESC
+                             LIMIT ?2",
+                        )
+                        .map_err(map_rusqlite_error)?;
+                    let rows = stmt
+                        .query_map(params![phrase, limit as i64], |row| {
+                            parse_host_search_hit(&inner.host_id, row)
+                        })
+                        .map_err(map_rusqlite_error)?;
+                    for row in rows {
+                        hits.push(row.map_err(map_rusqlite_error)?);
+                    }
+                }
+            } else {
+                let pattern = escape_like_contains(&trimmed);
+                if let Some(tid) = task_id {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                             FROM (
+                               SELECT event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                               FROM event_log
+                               WHERE task_id = ?2
+                               ORDER BY event_seq DESC
+                               LIMIT ?3
+                             )
+                             WHERE searchable_text IS NOT NULL
+                               AND searchable_text LIKE ?1 ESCAPE '\\'
+                             ORDER BY event_seq DESC
+                             LIMIT ?4",
+                        )
+                        .map_err(map_rusqlite_error)?;
+                    let rows = stmt
+                        .query_map(
+                            params![pattern, tid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
+                            |row| parse_host_search_hit(&inner.host_id, row),
+                        )
+                        .map_err(map_rusqlite_error)?;
+                    for row in rows {
+                        hits.push(row.map_err(map_rusqlite_error)?);
+                    }
+                } else {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                             FROM (
+                               SELECT event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                               FROM event_log
+                               ORDER BY event_seq DESC
+                               LIMIT ?2
+                             )
+                             WHERE searchable_text IS NOT NULL
+                               AND searchable_text LIKE ?1 ESCAPE '\\'
+                             ORDER BY event_seq DESC
+                             LIMIT ?3",
+                        )
+                        .map_err(map_rusqlite_error)?;
+                    let rows = stmt
+                        .query_map(
+                            params![pattern, SHORT_QUERY_SCAN_LIMIT, limit as i64],
+                            |row| parse_host_search_hit(&inner.host_id, row),
+                        )
+                        .map_err(map_rusqlite_error)?;
+                    for row in rows {
+                        hits.push(row.map_err(map_rusqlite_error)?);
+                    }
+                }
+            }
+            Ok(hits)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("search_events join: {e}")))?
+    }
+
+    async fn fts_lag_count(&self) -> Result<u64, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let max_seq: i64 = conn
+                .query_row("SELECT COALESCE(MAX(event_seq), 0) FROM event_log", [], |r| {
+                    r.get(0)
+                })
+                .map_err(map_rusqlite_error)?;
+            let indexed: i64 = conn
+                .query_row(
+                    "SELECT last_indexed_seq FROM fts_index_state WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(map_rusqlite_error)?;
+            Ok(max_seq.saturating_sub(indexed).max(0) as u64)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("fts_lag_count join: {e}")))?
+    }
+
+    async fn list_authorized_clients(&self) -> Result<Vec<AuthorizedClientSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT client_pubkey_hex, x25519_pubkey_hex, device_alias, client_form, paired_at_ms, revoked_at_ms
+                     FROM authorized_clients
+                     ORDER BY paired_at_ms ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let form_str: String = row.get(3)?;
+                    let client_form = parse_client_form(&form_str);
+                    Ok(AuthorizedClientSummary {
+                        client_pubkey_hex: row.get(0)?,
+                        x25519_pubkey_hex: row.get(1)?,
+                        device_alias: row.get(2)?,
+                        client_form,
+                        paired_at_ms: row.get(4)?,
+                        revoked_at_ms: row.get(5)?,
+                        is_current_device: false,
+                    })
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_authorized_clients join: {e}")))?
+    }
+
+    async fn is_client_authorized(&self, client_pubkey_hex: &str) -> Result<bool, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let pubkey = client_pubkey_hex.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT revoked_at_ms FROM authorized_clients WHERE client_pubkey_hex = ?1",
+                )
+                .map_err(map_rusqlite_error)?;
+            let found: rusqlite::Result<Option<i64>> = stmt.query_row(params![pubkey], |r| r.get(0));
+            match found {
+                Ok(None) => Ok(true),
+                Ok(Some(_)) => Ok(false),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("is_client_authorized join: {e}")))?
+    }
+}
+
+fn parse_host_search_hit(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    let seq: i64 = row.get(0)?;
+    let text: String = row.get::<_, Option<String>>(5)?.unwrap_or_default();
+    Ok(SearchHit {
+        host_id: host_id.to_owned(),
+        event_seq: seq.max(0) as u64,
+        project_id: row.get(1)?,
+        task_id: row.get(2)?,
+        kind: row.get(3)?,
+        ts_ms: row.get(4)?,
+        snippet: build_snippet(&text, 140),
+    })
+}
+
+fn open_writer_connection(location: &DbLocation) -> Result<Connection, DbError> {
+    let conn = match location {
+        DbLocation::File(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| DbError::WriteFailed(format!("create db dir: {e}")))?;
+            }
+            Connection::open(path).map_err(map_rusqlite_error)?
+        }
+        DbLocation::SharedMemoryUri(uri) => Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(map_rusqlite_error)?,
+    };
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -32000;",
+    )
+    .map_err(map_rusqlite_error)?;
+    Ok(conn)
+}
+
+fn open_reader_connection(location: &DbLocation) -> Result<Connection, DbError> {
+    let conn = match location {
+        DbLocation::File(path) => Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_rusqlite_error)?,
+        DbLocation::SharedMemoryUri(uri) => Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_rusqlite_error)?,
+    };
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )
+    .map_err(map_rusqlite_error)?;
+    Ok(conn)
+}
+
+fn run_host_migration(conn: &mut Connection, host_id: &str) -> Result<(), DbError> {
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(map_rusqlite_error)?;
+    if version > SUPPORTED_USER_VERSION {
+        return Err(DbError::MigrationFailed {
+            current: version,
+            supported: SUPPORTED_USER_VERSION,
+        });
+    }
+    conn.execute_batch(HOST_SCHEMA_SQL)
+        .map_err(map_rusqlite_error)?;
+    conn.execute(
+        "INSERT OR IGNORE INTO host_meta(host_id, alias, os_kind, managed_clone_root, last_event_seq, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, 0, 0)",
+        params![host_id, host_id, std::env::consts::OS, "~/.cc-agent-rs/repos"],
+    )
+    .map_err(map_rusqlite_error)?;
+    if version < SUPPORTED_USER_VERSION {
+        conn.pragma_update(None, "user_version", SUPPORTED_USER_VERSION)
+            .map_err(map_rusqlite_error)?;
+    }
+    Ok(())
+}
+
+fn run_writer_actor(
+    mut conn: Connection,
+    host_id: String,
+    mut rx: mpsc::Receiver<WriterCommand>,
+    busy_count: Arc<AtomicUsize>,
+    fts_notify: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let mut batch: Vec<WriterCommand> = Vec::with_capacity(WRITER_MAX_BATCH);
+
+    while let Some(first) = rx.blocking_recv() {
+        batch.clear();
+        batch.push(first);
+        while batch.len() < WRITER_MAX_BATCH {
+            match rx.try_recv() {
+                Ok(next) => batch.push(next),
+                Err(_) => break,
+            }
+        }
+
+        // Execute live write micro-batches BEFORE background FTS indexing chunks so live writes stay < 1 ms.
+        let mut live_writes = Vec::new();
+        let mut fts_ops = Vec::new();
+        for cmd in batch.drain(..) {
+            match cmd {
+                WriterCommand::IndexFtsBatch { .. } | WriterCommand::FlushAllFts { .. } => {
+                    fts_ops.push(cmd);
+                }
+                other => live_writes.push(other),
+            }
+        }
+
+        if !live_writes.is_empty() {
+            let had_events =
+                execute_live_write_batch(&mut conn, &host_id, live_writes, &busy_count);
+            if had_events {
+                let (lock, cvar) = &*fts_notify;
+                let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *pending = true;
+                cvar.notify_one();
+            }
+        }
+
+        for fts_cmd in fts_ops {
+            match fts_cmd {
+                WriterCommand::IndexFtsBatch { max_rows, reply } => {
+                    let res = index_fts_batch(&mut conn, max_rows, &busy_count);
+                    if let Some(ch) = reply {
+                        let _ = ch.send(res);
+                    }
+                }
+                WriterCommand::FlushAllFts { reply } => {
+                    let mut total = 0u64;
+                    let mut err = None;
+                    loop {
+                        match index_fts_batch(&mut conn, FTS_FLUSH_BATCH_SIZE, &busy_count) {
+                            Ok(0) => break,
+                            Ok(n) => total += n,
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    let _ = reply.send(match err {
+                        Some(e) => Err(e),
+                        None => Ok(total),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn execute_live_write_batch(
+    conn: &mut Connection,
+    host_id: &str,
+    cmds: Vec<WriterCommand>,
+    busy_count: &AtomicUsize,
+) -> bool {
+    let mut tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(e) => {
+            record_if_busy(&e, busy_count);
+            let mapped = map_rusqlite_error(e);
+            for cmd in cmds {
+                fail_writer_cmd(cmd, mapped.clone());
+            }
+            return false;
+        }
+    };
+
+    let mut pending_replies: Vec<PendingReply> = Vec::with_capacity(cmds.len());
+    let mut appended_any = false;
+
+    for cmd in cmds {
+        match cmd {
+            WriterCommand::CommitIdempotent {
+                cmd_id,
+                client_pubkey,
+                mutation,
+                reply,
+            } => {
+                let result = execute_single_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *mutation,
+                );
+                if matches!(result, Ok(CommitOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitIdempotent { reply, result });
+            }
+            WriterCommand::AppendSystemEvents { events, reply } => {
+                let result = append_system_events_tx(&mut tx, host_id, events);
+                if result.as_ref().is_ok_and(|v| !v.is_empty()) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::AppendSystemEvents { reply, result });
+            }
+            _ => {}
+        }
+    }
+
+    match tx.commit() {
+        Ok(()) => {
+            for pending in pending_replies {
+                pending.deliver_committed();
+            }
+            appended_any
+        }
+        Err(e) => {
+            record_if_busy(&e, busy_count);
+            let mapped = map_rusqlite_error(e);
+            for pending in pending_replies {
+                pending.deliver_commit_failed(&mapped);
+            }
+            false
+        }
+    }
+}
+
+fn execute_single_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    mutation: HostMutation,
+) -> Result<CommitOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+
+    // 1. Check cmd_dedup_log first (Exactly-Once idempotency)
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        let existing: rusqlite::Result<i64> = stmt.query_row(params![cmd_id_str], |r| r.get(0));
+        match existing {
+            Ok(seq) => {
+                return Ok(CommitOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    // 2. RAII Savepoint isolates BOTH mutation + cmd_dedup_log insert cleanly.
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let envelope = apply_mutation_inner(&sp, host_id, cmd_id, client_pubkey, mutation)?;
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, envelope.ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(CommitOutcome::Applied {
+        envelope: Box::new(envelope),
+    })
+}
+
+fn apply_mutation_inner(
+    conn: &Connection,
+    host_id: &str,
+    cmd_id: Uuid,
+    _client_pubkey: &str,
+    mutation: HostMutation,
+) -> Result<EventEnvelope, DbError> {
+    match mutation {
+        HostMutation::UpsertHostMeta {
+            host_id: meta_host_id,
+            alias,
+            os_kind,
+            managed_clone_root,
+            ts_ms,
+            event,
+        } => {
+            conn.execute(
+                "INSERT INTO host_meta(host_id, alias, os_kind, managed_clone_root, last_event_seq, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, 0, ?5)
+                 ON CONFLICT(host_id) DO UPDATE SET
+                   alias = excluded.alias,
+                   os_kind = excluded.os_kind,
+                   managed_clone_root = excluded.managed_clone_root,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![meta_host_id, alias, os_kind, managed_clone_root, ts_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+            insert_event_row(conn, host_id, None, None, None, ts_ms, Some(cmd_id), event)
+        }
+        HostMutation::PairAuthorizedClient {
+            client_pubkey_hex,
+            x25519_pubkey_hex,
+            device_alias,
+            client_form,
+            paired_at_ms,
+            vapid_sub_json,
+        } => {
+            conn.execute(
+                "INSERT INTO authorized_clients(client_pubkey_hex, x25519_pubkey_hex, device_alias, client_form, paired_at_ms, revoked_at_ms, vapid_sub_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
+                 ON CONFLICT(client_pubkey_hex) DO UPDATE SET
+                   x25519_pubkey_hex = excluded.x25519_pubkey_hex,
+                   device_alias = excluded.device_alias,
+                   client_form = excluded.client_form,
+                   paired_at_ms = excluded.paired_at_ms,
+                   revoked_at_ms = NULL,
+                   vapid_sub_json = excluded.vapid_sub_json",
+                params![
+                    client_pubkey_hex,
+                    x25519_pubkey_hex,
+                    device_alias,
+                    client_form_str(client_form),
+                    paired_at_ms,
+                    vapid_sub_json
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+            let event = DomainEvent::AuthorizedClientUpdated {
+                client_pubkey_hex,
+                device_alias,
+                client_form,
+                revoked: false,
+            };
+            insert_event_row(
+                conn,
+                host_id,
+                None,
+                None,
+                None,
+                paired_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
+        HostMutation::RevokeAuthorizedClient {
+            client_pubkey_hex,
+            revoked_at_ms,
+        } => {
+            let (device_alias, form_str): (String, String) = match conn.query_row(
+                "SELECT device_alias, client_form FROM authorized_clients WHERE client_pubkey_hex = ?1",
+                params![client_pubkey_hex],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ) {
+                Ok(pair) => pair,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(DbError::InvalidArgument(format!(
+                        "authorized client not found: {client_pubkey_hex}"
+                    )));
+                }
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+            conn.execute(
+                "UPDATE authorized_clients SET revoked_at_ms = ?2 WHERE client_pubkey_hex = ?1",
+                params![client_pubkey_hex, revoked_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+            let event = DomainEvent::AuthorizedClientUpdated {
+                client_pubkey_hex,
+                device_alias,
+                client_form: parse_client_form(&form_str),
+                revoked: true,
+            };
+            insert_event_row(
+                conn,
+                host_id,
+                None,
+                None,
+                None,
+                revoked_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
+        HostMutation::RegisterProject {
+            project_id,
+            name,
+            repo_path,
+            github_repo,
+            default_branch,
+            created_at_ms,
+            event,
+        } => {
+            conn.execute(
+                "INSERT INTO projects(project_id, name, repo_path, github_repo, default_branch, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    project_id,
+                    name,
+                    repo_path,
+                    github_repo,
+                    default_branch,
+                    created_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+            insert_event_row(
+                conn,
+                host_id,
+                Some(project_id),
+                None,
+                None,
+                created_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
+        HostMutation::CreateTask {
+            task_id,
+            project_id,
+            title,
+            work_mode,
+            branch_name,
+            base_branch,
+            worktree_path,
+            status,
+            permission_level,
+            default_triple,
+            created_at_ms,
+            event,
+        } => {
+            // Main-dir concurrent write mutex guard (S-03 §2 row 7 / domain-spec.md §1.2)
+            if work_mode == WorkMode::MainDir {
+                let active_count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM tasks
+                         WHERE project_id = ?1 AND work_mode = 'main_dir'
+                           AND status IN ('queued', 'planning', 'running', 'awaiting_approval', 'paused_standby')",
+                        params![project_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_rusqlite_error)?;
+                if active_count > 0 {
+                    return Err(DbError::WorkspaceMainDirBusy(project_id));
+                }
+            }
+            let triple_json = serde_json::to_string(&default_triple)
+                .map_err(|e| DbError::WriteFailed(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO tasks(task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, permission_level, default_triple_json, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                params![
+                    task_id,
+                    project_id,
+                    title,
+                    work_mode_str(work_mode),
+                    branch_name,
+                    base_branch,
+                    worktree_path,
+                    task_status_str(status),
+                    permission_level_str(permission_level),
+                    triple_json,
+                    created_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+            insert_event_row(
+                conn,
+                host_id,
+                Some(project_id),
+                Some(task_id),
+                None,
+                created_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
+        HostMutation::AppendEvent {
+            project_id,
+            task_id,
+            session_id,
+            ts_ms,
+            event,
+        } => insert_event_row(
+            conn,
+            host_id,
+            project_id,
+            task_id,
+            session_id,
+            ts_ms,
+            Some(cmd_id),
+            event,
+        ),
+    }
+}
+
+fn append_system_events_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    events: Vec<NewHostEvent>,
+) -> Result<Vec<EventEnvelope>, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        out.push(insert_event_row(
+            &sp,
+            host_id,
+            ev.project_id,
+            ev.task_id,
+            ev.session_id,
+            ev.ts_ms,
+            ev.causality_cmd_id,
+            ev.event,
+        )?);
+    }
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_event_row(
+    conn: &Connection,
+    host_id: &str,
+    project_id: Option<String>,
+    task_id: Option<String>,
+    session_id: Option<String>,
+    ts_ms: i64,
+    causality_cmd_id: Option<Uuid>,
+    event: DomainEvent,
+) -> Result<EventEnvelope, DbError> {
+    let kind = event.kind_name();
+    let searchable = event.searchable_text();
+    let payload_rmp = rmp_serde::to_vec_named(&event)
+        .map_err(|e| DbError::WriteFailed(format!("encode event payload: {e}")))?;
+    let causality_str = causality_cmd_id.map(|id| id.to_string());
+
+    {
+        let mut stmt = conn
+            .prepare_cached(
+                "INSERT INTO event_log(project_id, task_id, session_id, ts_ms, kind, causality_cmd_id, payload_rmp, searchable_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )
+            .map_err(map_rusqlite_error)?;
+        stmt.execute(params![
+            project_id,
+            task_id,
+            session_id,
+            ts_ms,
+            kind,
+            causality_str,
+            payload_rmp,
+            searchable
+        ])
+        .map_err(map_rusqlite_error)?;
+    }
+
+    let event_seq_i64 = conn.last_insert_rowid();
+    let event_seq = u64::try_from(event_seq_i64)
+        .map_err(|_| DbError::Corrupted("negative event_seq rowid".into()))?;
+    {
+        let mut meta_stmt = conn
+            .prepare_cached(
+                "UPDATE host_meta SET last_event_seq = ?1, updated_at_ms = ?2 WHERE host_id = ?3",
+            )
+            .map_err(map_rusqlite_error)?;
+        meta_stmt
+            .execute(params![event_seq_i64, ts_ms, host_id])
+            .map_err(map_rusqlite_error)?;
+    }
+
+    Ok(EventEnvelope {
+        host_id: host_id.to_owned(),
+        event_seq,
+        project_id,
+        task_id,
+        session_id,
+        ts_ms,
+        causality_cmd_id,
+        event,
+    })
+}
+
+fn index_fts_batch(
+    conn: &mut Connection,
+    max_rows: i64,
+    busy_count: &AtomicUsize,
+) -> Result<u64, DbError> {
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
+        Ok(tx) => tx,
+        Err(e) => {
+            record_if_busy(&e, busy_count);
+            return Err(map_rusqlite_error(e));
+        }
+    };
+
+    let last_indexed: i64 = tx
+        .query_row(
+            "SELECT last_indexed_seq FROM fts_index_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_rusqlite_error)?;
+
+    let mut rows_to_index: Vec<(i64, Option<String>)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT event_seq, searchable_text
+                 FROM event_log
+                 WHERE event_seq > ?1
+                 ORDER BY event_seq ASC
+                 LIMIT ?2",
+            )
+            .map_err(map_rusqlite_error)?;
+        let iter = stmt
+            .query_map(params![last_indexed, max_rows], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(map_rusqlite_error)?;
+        for item in iter {
+            rows_to_index.push(item.map_err(map_rusqlite_error)?);
+        }
+    }
+
+    if rows_to_index.is_empty() {
+        tx.commit().map_err(map_rusqlite_error)?;
+        return Ok(0);
+    }
+
+    let mut new_watermark = last_indexed;
+    {
+        let mut ins = tx
+            .prepare_cached("INSERT INTO events_fts(rowid, searchable_text) VALUES (?1, ?2)")
+            .map_err(map_rusqlite_error)?;
+        for (seq, text_opt) in &rows_to_index {
+            if let Some(text) = text_opt
+                && !text.is_empty()
+            {
+                ins.execute(params![seq, text])
+                    .map_err(map_rusqlite_error)?;
+            }
+            new_watermark = *seq;
+        }
+    }
+
+    tx.execute(
+        "UPDATE fts_index_state SET last_indexed_seq = ?1 WHERE id = 1",
+        params![new_watermark],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    tx.commit().map_err(|e| {
+        record_if_busy(&e, busy_count);
+        map_rusqlite_error(e)
+    })?;
+    Ok(rows_to_index.len() as u64)
+}
+
+fn run_fts_worker(
+    tx: mpsc::Sender<WriterCommand>,
+    fts_notify: Arc<(Mutex<bool>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+) {
+    loop {
+        {
+            let (lock, cvar) = &*fts_notify;
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*pending && !shutdown.load(Ordering::Acquire) {
+                pending = cvar.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+            *pending = false;
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        // Catch up continuously in small chunks (256 rows) until drained, then sleep cleanly
+        // with zero idle polling.
+        loop {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .blocking_send(WriterCommand::IndexFtsBatch {
+                    max_rows: FTS_INDEX_BATCH_SIZE,
+                    reply: Some(reply_tx),
+                })
+                .is_err()
+            {
+                return;
+            }
+            match reply_rx.blocking_recv() {
+                Ok(Ok(indexed)) if indexed >= FTS_INDEX_BATCH_SIZE as u64 => continue,
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+}
+
+fn parse_event_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<EventEnvelope> {
+    let seq: i64 = row.get(0)?;
+    let project_id: Option<String> = row.get(1)?;
+    let task_id: Option<String> = row.get(2)?;
+    let session_id: Option<String> = row.get(3)?;
+    let ts_ms: i64 = row.get(4)?;
+    let causality_str: Option<String> = row.get(5)?;
+    let payload_rmp: Vec<u8> = row.get(6)?;
+
+    let causality_cmd_id = causality_str.and_then(|s| Uuid::parse_str(&s).ok());
+    let event: DomainEvent = rmp_serde::from_slice(&payload_rmp).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Blob, Box::new(e))
+    })?;
+
+    Ok(EventEnvelope {
+        host_id: host_id.to_owned(),
+        event_seq: seq.max(0) as u64,
+        project_id,
+        task_id,
+        session_id,
+        ts_ms,
+        causality_cmd_id,
+        event,
+    })
+}
+
+fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
+    match cmd {
+        WriterCommand::CommitIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::AppendSystemEvents { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::IndexFtsBatch {
+            reply: Some(reply), ..
+        }
+        | WriterCommand::FlushAllFts { reply } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::IndexFtsBatch { reply: None, .. } => {}
+    }
+}
+
+fn record_if_busy(err: &rusqlite::Error, busy_count: &AtomicUsize) {
+    if let rusqlite::Error::SqliteFailure(code, _) = err
+        && (code.code == rusqlite::ErrorCode::DatabaseBusy
+            || code.code == rusqlite::ErrorCode::DatabaseLocked)
+    {
+        busy_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn client_form_str(form: ClientForm) -> &'static str {
+    match form {
+        ClientForm::DesktopNative => "desktop_native",
+        ClientForm::MobilePwa => "mobile_pwa",
+    }
+}
+
+pub(crate) fn parse_client_form(s: &str) -> ClientForm {
+    match s {
+        "mobile_pwa" => ClientForm::MobilePwa,
+        _ => ClientForm::DesktopNative,
+    }
+}
+
+fn work_mode_str(mode: WorkMode) -> &'static str {
+    match mode {
+        WorkMode::Worktree => "worktree",
+        WorkMode::MainDir => "main_dir",
+    }
+}
+
+fn task_status_str(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Queued => "queued",
+        TaskStatus::Planning => "planning",
+        TaskStatus::Running => "running",
+        TaskStatus::AwaitingApproval => "awaiting_approval",
+        TaskStatus::PausedStandby => "paused_standby",
+        TaskStatus::UnderReview => "under_review",
+        TaskStatus::Completed => "completed",
+        TaskStatus::Failed => "failed",
+        TaskStatus::Cancelled => "cancelled",
+    }
+}
+
+fn permission_level_str(level: PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::ReadOnly => "read_only",
+        PermissionLevel::Supervised => "supervised",
+        PermissionLevel::FullAuto => "full_auto",
+    }
+}

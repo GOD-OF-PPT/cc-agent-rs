@@ -1,16 +1,21 @@
-//! L2 local SQLite WAL single-writer Actor, Host SSoT, Client replica, and async FTS5 indexer.
+//! L2 local SQLite WAL single-writer Actor, Host SSoT, Desktop Client multi-host replica,
+//! and asynchronous FTS5 `trigram` indexer (`S-03` / `SR-04`).
+
+pub mod error;
+pub mod fts;
+pub mod host_store;
+pub mod replica_store;
+
+pub use error::DbError;
+pub use host_store::{
+    CommitOutcome, HOST_SCHEMA_SQL, HostMutation, HostStore, MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT,
+    NewHostEvent, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, SqliteHostStore,
+};
+pub use replica_store::{
+    CLIENT_REPLICA_SCHEMA_SQL, ClientReplicaStore, SqliteClientReplicaStore,
+};
 
 use cc_protocol::WIRE_PROTOCOL_MAJOR;
 
 /// Schema revision anchored to the v2.0 Host SSoT & Client Replica contract.
 pub const SCHEMA_VERSION: u8 = WIRE_PROTOCOL_MAJOR;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn schema_version_tracks_protocol_major() {
-        assert_eq!(SCHEMA_VERSION, 2);
-    }
-}

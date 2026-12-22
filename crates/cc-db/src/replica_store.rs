@@ -1,0 +1,1412 @@
+use crate::error::{DbError, map_rusqlite_error};
+use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
+use crate::host_store::{
+    MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, client_form_str,
+    parse_client_form,
+};
+use cc_protocol::{
+    ApprovalResolution, AssetState, AuthorizedClientSummary, DomainEvent, EventEnvelope,
+    HarnessKind, HostSummary, QuotaHealth, RiskLevel, SearchHit,
+};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+pub const CLIENT_REPLICA_SCHEMA_SQL: &str =
+    include_str!("../migrations/0001_client_replica_init.sql");
+const REPLICA_CHANNEL_CAPACITY: usize = 2048;
+/// Small background FTS chunk size so replica ingestion stays smooth (`S-03` §4.2).
+const REPLICA_FTS_BATCH_SIZE: i64 = 256;
+/// Larger chunk size used only during explicit deterministic `flush_fts()` calls.
+const REPLICA_FTS_FLUSH_BATCH_SIZE: i64 = 4096;
+
+/// L2 Desktop Client Multi-Host Replica Seam (`S-03` §3 & §4.1).
+pub trait ClientReplicaStore: Send + Sync + 'static {
+    fn apply_replica_batch(
+        &self,
+        host_id: &str,
+        events: Vec<EventEnvelope>,
+    ) -> impl Future<Output = Result<u64, DbError>> + Send;
+
+    fn get_sync_cursor(&self, host_id: &str) -> impl Future<Output = Result<u64, DbError>> + Send;
+
+    fn fetch_events_before(
+        &self,
+        host_id: &str,
+        task_id: &str,
+        before_seq: u64,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
+
+    fn search_events(
+        &self,
+        query: &str,
+        host_id: Option<&str>,
+        task_id: Option<&str>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<SearchHit>, DbError>> + Send;
+
+    fn fts_lag_count(&self) -> impl Future<Output = Result<u64, DbError>> + Send;
+
+    fn upsert_host_summary(
+        &self,
+        summary: HostSummary,
+        updated_at_ms: i64,
+    ) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    fn list_hosts(&self) -> impl Future<Output = Result<Vec<HostSummary>, DbError>> + Send;
+
+    fn upsert_authorized_clients(
+        &self,
+        host_id: &str,
+        clients: Vec<AuthorizedClientSummary>,
+    ) -> impl Future<Output = Result<(), DbError>> + Send;
+
+    fn list_authorized_clients(
+        &self,
+        host_id: &str,
+    ) -> impl Future<Output = Result<Vec<AuthorizedClientSummary>, DbError>> + Send;
+
+    fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
+}
+
+enum ReplicaCmd {
+    ApplyBatch {
+        host_id: String,
+        events: Vec<EventEnvelope>,
+        reply: oneshot::Sender<Result<u64, DbError>>,
+    },
+    UpsertHost {
+        summary: HostSummary,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    UpsertAuthorizedClients {
+        host_id: String,
+        clients: Vec<AuthorizedClientSummary>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    RemoveHost {
+        host_id: String,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    IndexFtsBatch {
+        max_rows: i64,
+        reply: Option<oneshot::Sender<Result<u64, DbError>>>,
+    },
+    FlushAllFts {
+        reply: oneshot::Sender<Result<u64, DbError>>,
+    },
+}
+
+enum ReplicaLocation {
+    File(PathBuf),
+    SharedMemoryUri(String),
+}
+
+struct ReplicaInner {
+    tx: Mutex<Option<mpsc::Sender<ReplicaCmd>>>,
+    readers: Vec<Mutex<Connection>>,
+    reader_rr: AtomicUsize,
+    fts_notify: Arc<(Mutex<bool>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+    writer_handle: Mutex<Option<JoinHandle<()>>>,
+    fts_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Drop for ReplicaInner {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        {
+            let (lock, cvar) = &*self.fts_notify;
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *pending = true;
+            cvar.notify_all();
+        }
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+        if let Ok(mut h) = self.fts_handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
+        }
+        if let Ok(mut h) = self.writer_handle.lock()
+            && let Some(handle) = h.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Production Desktop Multi-Host SQLite WAL Projection Replica (`~/.cc-agent-rs/client-replica.db`).
+#[derive(Clone)]
+pub struct SqliteClientReplicaStore {
+    inner: Arc<ReplicaInner>,
+}
+
+impl SqliteClientReplicaStore {
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        Self::open_internal(ReplicaLocation::File(path.as_ref().to_path_buf()))
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let uri = format!(
+            "file:cc_replica_mem_{}?mode=memory&cache=shared",
+            Uuid::now_v7().simple()
+        );
+        Self::open_internal(ReplicaLocation::SharedMemoryUri(uri))
+    }
+
+    fn open_internal(location: ReplicaLocation) -> Result<Self, DbError> {
+        let mut writer_conn = open_replica_writer(&location)?;
+        migrate_replica(&mut writer_conn)?;
+
+        let mut readers = Vec::with_capacity(4);
+        for _ in 0..4 {
+            readers.push(Mutex::new(open_replica_reader(&location)?));
+        }
+
+        let (tx, rx) = mpsc::channel::<ReplicaCmd>(REPLICA_CHANNEL_CAPACITY);
+        let fts_notify = Arc::new((Mutex::new(true), Condvar::new()));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let w_notify = Arc::clone(&fts_notify);
+        let writer_handle = thread::Builder::new()
+            .name("cc-db-replica-writer".into())
+            .spawn(move || run_replica_writer(writer_conn, rx, w_notify))
+            .map_err(|e| DbError::WriteFailed(format!("spawn replica writer: {e}")))?;
+
+        let f_tx = tx.clone();
+        let f_notify = Arc::clone(&fts_notify);
+        let f_shutdown = Arc::clone(&shutdown);
+        let fts_handle = match thread::Builder::new()
+            .name("cc-db-replica-fts".into())
+            .spawn(move || run_replica_fts_worker(f_tx, f_notify, f_shutdown))
+        {
+            Ok(h) => h,
+            Err(e) => {
+                drop(tx);
+                let _ = writer_handle.join();
+                return Err(DbError::WriteFailed(format!("spawn replica fts: {e}")));
+            }
+        };
+
+        Ok(Self {
+            inner: Arc::new(ReplicaInner {
+                tx: Mutex::new(Some(tx)),
+                readers,
+                reader_rr: AtomicUsize::new(0),
+                fts_notify,
+                shutdown,
+                writer_handle: Mutex::new(Some(writer_handle)),
+                fts_handle: Mutex::new(Some(fts_handle)),
+            }),
+        })
+    }
+
+    pub async fn flush_fts(&self) -> Result<u64, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(ReplicaCmd::FlushAllFts { reply: tx }).await?;
+        rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn send_cmd(&self, cmd: ReplicaCmd) -> Result<(), DbError> {
+        let sender = {
+            let guard = self.inner.tx.lock().map_err(|_| DbError::ActorClosed)?;
+            guard.clone().ok_or(DbError::ActorClosed)?
+        };
+        sender.send(cmd).await.map_err(|_| DbError::ActorClosed)
+    }
+}
+
+impl ReplicaInner {
+    fn acquire_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+        let idx = self.reader_rr.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[idx]
+            .lock()
+            .map_err(|_| DbError::WriteFailed("replica reader lock poisoned".into()))
+    }
+}
+
+impl ClientReplicaStore for SqliteClientReplicaStore {
+    async fn apply_replica_batch(
+        &self,
+        host_id: &str,
+        events: Vec<EventEnvelope>,
+    ) -> Result<u64, DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(ReplicaCmd::ApplyBatch {
+            host_id: host_id.to_owned(),
+            events,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn get_sync_cursor(&self, host_id: &str) -> Result<u64, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let host_id = host_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let res: rusqlite::Result<i64> = conn.query_row(
+                "SELECT last_event_seq FROM sync_cursors WHERE host_id = ?1",
+                params![host_id],
+                |r| r.get(0),
+            );
+            match res {
+                Ok(v) => u64::try_from(v)
+                    .map_err(|_| DbError::Corrupted(format!("negative sync_cursor {v}"))),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(0),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_sync_cursor join: {e}")))?
+    }
+
+    async fn fetch_events_before(
+        &self,
+        host_id: &str,
+        task_id: &str,
+        before_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, DbError> {
+        if limit == 0 || limit > MAX_BEFORE_LIMIT {
+            return Err(DbError::InvalidArgument(format!(
+                "fetch_events_before limit must be in 1..={MAX_BEFORE_LIMIT}, got {limit}"
+            )));
+        }
+        let inner = Arc::clone(&self.inner);
+        let host_id = host_id.to_owned();
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT host_id, event_seq, project_id, task_id, session_id, ts_ms, causality_cmd_id, payload_rmp
+                     FROM replica_events
+                     WHERE host_id = ?1 AND task_id = ?2 AND event_seq < ?3
+                     ORDER BY event_seq DESC
+                     LIMIT ?4",
+                )
+                .map_err(map_rusqlite_error)?;
+            let before_i64 = before_seq.min(i64::MAX as u64) as i64;
+            let rows = stmt
+                .query_map(
+                    params![host_id, task_id, before_i64, limit as i64],
+                    parse_replica_event_row,
+                )
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica fetch_events_before join: {e}")))?
+    }
+
+    async fn search_events(
+        &self,
+        query: &str,
+        host_id: Option<&str>,
+        task_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>, DbError> {
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let inner = Arc::clone(&self.inner);
+        let host_id = host_id.map(str::to_owned);
+        let task_id = task_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut hits = Vec::new();
+            if trimmed.chars().count() >= 3 {
+                let phrase = escape_fts5_phrase(&trimmed);
+                match (host_id, task_id) {
+                    (Some(hid), Some(tid)) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT e.host_id, e.event_seq, e.project_id, e.task_id, e.kind, e.ts_ms, e.searchable_text
+                                 FROM replica_events_fts f
+                                 JOIN replica_events e ON e.rowid = f.rowid
+                                 WHERE replica_events_fts MATCH ?1 AND e.host_id = ?2 AND e.task_id = ?3
+                                 ORDER BY f.rowid DESC
+                                 LIMIT ?4",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(params![phrase, hid, tid, limit as i64], parse_replica_search_hit)
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                    (Some(hid), None) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT e.host_id, e.event_seq, e.project_id, e.task_id, e.kind, e.ts_ms, e.searchable_text
+                                 FROM replica_events_fts f
+                                 JOIN replica_events e ON e.rowid = f.rowid
+                                 WHERE replica_events_fts MATCH ?1 AND e.host_id = ?2
+                                 ORDER BY f.rowid DESC
+                                 LIMIT ?3",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(params![phrase, hid, limit as i64], parse_replica_search_hit)
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                    (None, Some(tid)) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT e.host_id, e.event_seq, e.project_id, e.task_id, e.kind, e.ts_ms, e.searchable_text
+                                 FROM replica_events_fts f
+                                 JOIN replica_events e ON e.rowid = f.rowid
+                                 WHERE replica_events_fts MATCH ?1 AND e.task_id = ?2
+                                 ORDER BY f.rowid DESC
+                                 LIMIT ?3",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(params![phrase, tid, limit as i64], parse_replica_search_hit)
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                    (None, None) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT e.host_id, e.event_seq, e.project_id, e.task_id, e.kind, e.ts_ms, e.searchable_text
+                                 FROM replica_events_fts f
+                                 JOIN replica_events e ON e.rowid = f.rowid
+                                 WHERE replica_events_fts MATCH ?1
+                                 ORDER BY f.rowid DESC
+                                 LIMIT ?2",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(params![phrase, limit as i64], parse_replica_search_hit)
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                }
+            } else {
+                let pattern = escape_like_contains(&trimmed);
+                match (host_id, task_id) {
+                    (Some(hid), Some(tid)) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                 FROM (
+                                   SELECT rowid, host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                   FROM replica_events
+                                   WHERE host_id = ?2 AND task_id = ?3
+                                   ORDER BY event_seq DESC
+                                   LIMIT ?4
+                                 )
+                                 WHERE searchable_text IS NOT NULL
+                                   AND searchable_text LIKE ?1 ESCAPE '\\'
+                                 ORDER BY event_seq DESC
+                                 LIMIT ?5",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(
+                                params![pattern, hid, tid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
+                                parse_replica_search_hit,
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                    (Some(hid), None) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                 FROM (
+                                   SELECT rowid, host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                   FROM replica_events
+                                   WHERE host_id = ?2
+                                   ORDER BY event_seq DESC
+                                   LIMIT ?3
+                                 )
+                                 WHERE searchable_text IS NOT NULL
+                                   AND searchable_text LIKE ?1 ESCAPE '\\'
+                                 ORDER BY event_seq DESC
+                                 LIMIT ?4",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(
+                                params![pattern, hid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
+                                parse_replica_search_hit,
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                    (None, Some(tid)) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                 FROM (
+                                   SELECT rowid, host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                   FROM replica_events
+                                   WHERE task_id = ?2
+                                   ORDER BY rowid DESC
+                                   LIMIT ?3
+                                 )
+                                 WHERE searchable_text IS NOT NULL
+                                   AND searchable_text LIKE ?1 ESCAPE '\\'
+                                 ORDER BY rowid DESC
+                                 LIMIT ?4",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(
+                                params![pattern, tid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
+                                parse_replica_search_hit,
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                    (None, None) => {
+                        let mut stmt = conn
+                            .prepare_cached(
+                                "SELECT host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                 FROM (
+                                   SELECT rowid, host_id, event_seq, project_id, task_id, kind, ts_ms, searchable_text
+                                   FROM replica_events
+                                   ORDER BY rowid DESC
+                                   LIMIT ?2
+                                 )
+                                 WHERE searchable_text IS NOT NULL
+                                   AND searchable_text LIKE ?1 ESCAPE '\\'
+                                 ORDER BY rowid DESC
+                                 LIMIT ?3",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        let rows = stmt
+                            .query_map(
+                                params![pattern, SHORT_QUERY_SCAN_LIMIT, limit as i64],
+                                parse_replica_search_hit,
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        for row in rows {
+                            hits.push(row.map_err(map_rusqlite_error)?);
+                        }
+                    }
+                }
+            }
+            Ok(hits)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica search_events join: {e}")))?
+    }
+
+    async fn fts_lag_count(&self) -> Result<u64, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let max_rowid: i64 = conn
+                .query_row("SELECT COALESCE(MAX(rowid), 0) FROM replica_events", [], |r| {
+                    r.get(0)
+                })
+                .map_err(map_rusqlite_error)?;
+            let indexed: i64 = conn
+                .query_row(
+                    "SELECT last_indexed_rowid FROM replica_fts_index_state WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(map_rusqlite_error)?;
+            Ok(max_rowid.saturating_sub(indexed).max(0) as u64)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica fts_lag_count join: {e}")))?
+    }
+
+    async fn upsert_host_summary(
+        &self,
+        summary: HostSummary,
+        updated_at_ms: i64,
+    ) -> Result<(), DbError> {
+        let _ = i64::try_from(summary.last_event_seq)
+            .map_err(|_| DbError::InvalidArgument("last_event_seq exceeds i64::MAX".into()))?;
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(ReplicaCmd::UpsertHost {
+            summary,
+            updated_at_ms,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_hosts(&self) -> Result<Vec<HostSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT host_id, alias, os_kind, online, rtt_ms, route_tier, last_event_seq, authorized_device_count
+                     FROM replica_hosts
+                     ORDER BY alias ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let rtt: Option<i64> = r.get(4)?;
+                    let last_seq: i64 = r.get(6)?;
+                    let dev_count: i64 = r.get(7)?;
+                    Ok(HostSummary {
+                        host_id: r.get(0)?,
+                        alias: r.get(1)?,
+                        os_kind: r.get(2)?,
+                        online: r.get::<_, i64>(3)? != 0,
+                        rtt_ms: rtt.and_then(|v| u32::try_from(v).ok()),
+                        route_tier: r.get(5)?,
+                        last_event_seq: last_seq.max(0) as u64,
+                        authorized_device_count: u32::try_from(dev_count).unwrap_or(0),
+                    })
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_hosts join: {e}")))?
+    }
+
+    async fn upsert_authorized_clients(
+        &self,
+        host_id: &str,
+        clients: Vec<AuthorizedClientSummary>,
+    ) -> Result<(), DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(ReplicaCmd::UpsertAuthorizedClients {
+            host_id: host_id.to_owned(),
+            clients,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_authorized_clients(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<AuthorizedClientSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let host_id = host_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT client_pubkey_hex, x25519_pubkey_hex, device_alias, client_form, paired_at_ms, revoked_at_ms, is_current_device
+                     FROM replica_authorized_clients
+                     WHERE host_id = ?1 AND revoked_at_ms IS NULL
+                     ORDER BY paired_at_ms ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map(params![host_id], |r| {
+                    let form_str: String = r.get(3)?;
+                    Ok(AuthorizedClientSummary {
+                        client_pubkey_hex: r.get(0)?,
+                        x25519_pubkey_hex: r.get(1)?,
+                        device_alias: r.get(2)?,
+                        client_form: parse_client_form(&form_str),
+                        paired_at_ms: r.get(4)?,
+                        revoked_at_ms: r.get(5)?,
+                        is_current_device: r.get::<_, i64>(6)? != 0,
+                    })
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_authorized_clients join: {e}")))?
+    }
+
+    async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_cmd(ReplicaCmd::RemoveHost {
+            host_id: host_id.to_owned(),
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+}
+
+fn parse_replica_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+    let seq: i64 = row.get(1)?;
+    let text: String = row.get::<_, Option<String>>(6)?.unwrap_or_default();
+    Ok(SearchHit {
+        host_id: row.get(0)?,
+        event_seq: seq.max(0) as u64,
+        project_id: row.get(2)?,
+        task_id: row.get(3)?,
+        kind: row.get(4)?,
+        ts_ms: row.get(5)?,
+        snippet: build_snippet(&text, 140),
+    })
+}
+
+fn open_replica_writer(location: &ReplicaLocation) -> Result<Connection, DbError> {
+    let conn = match location {
+        ReplicaLocation::File(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| DbError::WriteFailed(format!("create replica dir: {e}")))?;
+            }
+            Connection::open(path).map_err(map_rusqlite_error)?
+        }
+        ReplicaLocation::SharedMemoryUri(uri) => Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_URI,
+        )
+        .map_err(map_rusqlite_error)?,
+    };
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -32000;",
+    )
+    .map_err(map_rusqlite_error)?;
+    Ok(conn)
+}
+
+fn open_replica_reader(location: &ReplicaLocation) -> Result<Connection, DbError> {
+    let conn = match location {
+        ReplicaLocation::File(path) => Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_rusqlite_error)?,
+        ReplicaLocation::SharedMemoryUri(uri) => Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_rusqlite_error)?,
+    };
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;",
+    )
+    .map_err(map_rusqlite_error)?;
+    Ok(conn)
+}
+
+fn migrate_replica(conn: &mut Connection) -> Result<(), DbError> {
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .map_err(map_rusqlite_error)?;
+    if version > SUPPORTED_USER_VERSION {
+        return Err(DbError::MigrationFailed {
+            current: version,
+            supported: SUPPORTED_USER_VERSION,
+        });
+    }
+    conn.execute_batch(CLIENT_REPLICA_SCHEMA_SQL)
+        .map_err(map_rusqlite_error)?;
+    if version < SUPPORTED_USER_VERSION {
+        conn.pragma_update(None, "user_version", SUPPORTED_USER_VERSION)
+            .map_err(map_rusqlite_error)?;
+    }
+    Ok(())
+}
+
+fn run_replica_writer(
+    mut conn: Connection,
+    mut rx: mpsc::Receiver<ReplicaCmd>,
+    fts_notify: Arc<(Mutex<bool>, Condvar)>,
+) {
+    while let Some(cmd) = rx.blocking_recv() {
+        match cmd {
+            ReplicaCmd::ApplyBatch {
+                host_id,
+                events,
+                reply,
+            } => {
+                let (res, appended) = apply_replica_batch_tx(&mut conn, &host_id, events);
+                if appended {
+                    let (lock, cvar) = &*fts_notify;
+                    let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *pending = true;
+                    cvar.notify_one();
+                }
+                let _ = reply.send(res);
+            }
+            ReplicaCmd::UpsertHost {
+                summary,
+                updated_at_ms,
+                reply,
+            } => {
+                let res = (|| -> Result<(), DbError> {
+                    let seq_i64 = i64::try_from(summary.last_event_seq).map_err(|_| {
+                        DbError::InvalidArgument("last_event_seq exceeds i64::MAX".into())
+                    })?;
+                    conn.execute(
+                        "INSERT INTO replica_hosts(host_id, alias, os_kind, online, rtt_ms, route_tier, last_event_seq, authorized_device_count, updated_at_ms)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                         ON CONFLICT(host_id) DO UPDATE SET
+                           alias = excluded.alias,
+                           os_kind = excluded.os_kind,
+                           online = excluded.online,
+                           rtt_ms = excluded.rtt_ms,
+                           route_tier = excluded.route_tier,
+                           last_event_seq = MAX(replica_hosts.last_event_seq, excluded.last_event_seq),
+                           authorized_device_count = excluded.authorized_device_count,
+                           updated_at_ms = excluded.updated_at_ms",
+                        params![
+                            summary.host_id,
+                            summary.alias,
+                            summary.os_kind,
+                            i64::from(summary.online),
+                            summary.rtt_ms.map(i64::from),
+                            summary.route_tier,
+                            seq_i64,
+                            i64::from(summary.authorized_device_count),
+                            updated_at_ms
+                        ],
+                    )
+                    .map(|_| ())
+                    .map_err(map_rusqlite_error)
+                })();
+                let _ = reply.send(res);
+            }
+            ReplicaCmd::UpsertAuthorizedClients {
+                host_id,
+                clients,
+                reply,
+            } => {
+                let res = (|| -> Result<(), DbError> {
+                    let tx = conn
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(map_rusqlite_error)?;
+                    tx.execute(
+                        "DELETE FROM replica_authorized_clients WHERE host_id = ?1",
+                        params![host_id],
+                    )
+                    .map_err(map_rusqlite_error)?;
+                    {
+                        let mut stmt = tx
+                            .prepare_cached(
+                                "INSERT INTO replica_authorized_clients(host_id, client_pubkey_hex, x25519_pubkey_hex, device_alias, client_form, paired_at_ms, revoked_at_ms, is_current_device)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                            )
+                            .map_err(map_rusqlite_error)?;
+                        for c in &clients {
+                            stmt.execute(params![
+                                host_id,
+                                c.client_pubkey_hex,
+                                c.x25519_pubkey_hex,
+                                c.device_alias,
+                                client_form_str(c.client_form),
+                                c.paired_at_ms,
+                                c.revoked_at_ms,
+                                i64::from(c.is_current_device)
+                            ])
+                            .map_err(map_rusqlite_error)?;
+                        }
+                    }
+                    let active_count =
+                        clients.iter().filter(|c| c.revoked_at_ms.is_none()).count() as i64;
+                    tx.execute(
+                        "UPDATE replica_hosts SET authorized_device_count = ?1 WHERE host_id = ?2",
+                        params![active_count, host_id],
+                    )
+                    .map_err(map_rusqlite_error)?;
+                    tx.commit().map_err(map_rusqlite_error)?;
+                    Ok(())
+                })();
+                let _ = reply.send(res);
+            }
+            ReplicaCmd::RemoveHost { host_id, reply } => {
+                let res = remove_host_tx(&mut conn, &host_id);
+                let _ = reply.send(res);
+            }
+            ReplicaCmd::IndexFtsBatch { max_rows, reply } => {
+                let res = index_replica_fts_batch(&mut conn, max_rows);
+                if let Some(ch) = reply {
+                    let _ = ch.send(res);
+                }
+            }
+            ReplicaCmd::FlushAllFts { reply } => {
+                let mut total = 0u64;
+                let mut err = None;
+                loop {
+                    match index_replica_fts_batch(&mut conn, REPLICA_FTS_FLUSH_BATCH_SIZE) {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                let _ = reply.send(match err {
+                    Some(e) => Err(e),
+                    None => Ok(total),
+                });
+            }
+        }
+    }
+}
+
+fn remove_host_tx(conn: &mut Connection, host_id: &str) -> Result<(), DbError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_rusqlite_error)?;
+
+    // Purge external-content FTS5 entries for rows already indexed before deleting replica_events.
+    let last_indexed_rowid: i64 = tx
+        .query_row(
+            "SELECT last_indexed_rowid FROM replica_fts_index_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_rusqlite_error)?;
+
+    let mut fts_rows: Vec<(i64, String)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT rowid, searchable_text
+                 FROM replica_events
+                 WHERE host_id = ?1 AND rowid <= ?2
+                   AND searchable_text IS NOT NULL AND searchable_text != ''",
+            )
+            .map_err(map_rusqlite_error)?;
+        let iter = stmt
+            .query_map(params![host_id, last_indexed_rowid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(map_rusqlite_error)?;
+        for item in iter {
+            fts_rows.push(item.map_err(map_rusqlite_error)?);
+        }
+    }
+    if !fts_rows.is_empty() {
+        let mut del_fts = tx
+            .prepare_cached(
+                "INSERT INTO replica_events_fts(replica_events_fts, rowid, searchable_text)
+                 VALUES ('delete', ?1, ?2)",
+            )
+            .map_err(map_rusqlite_error)?;
+        for (rowid, text) in &fts_rows {
+            del_fts
+                .execute(params![rowid, text])
+                .map_err(map_rusqlite_error)?;
+        }
+    }
+
+    for sql in [
+        "DELETE FROM replica_authorized_clients WHERE host_id = ?1",
+        "DELETE FROM replica_projects WHERE host_id = ?1",
+        "DELETE FROM replica_tasks WHERE host_id = ?1",
+        "DELETE FROM replica_approvals WHERE host_id = ?1",
+        "DELETE FROM replica_quotas WHERE host_id = ?1",
+        "DELETE FROM replica_assets WHERE host_id = ?1",
+        "DELETE FROM replica_events WHERE host_id = ?1",
+        "DELETE FROM replica_hosts WHERE host_id = ?1",
+        "DELETE FROM sync_cursors WHERE host_id = ?1",
+    ] {
+        tx.execute(sql, params![host_id])
+            .map_err(map_rusqlite_error)?;
+    }
+
+    tx.commit().map_err(map_rusqlite_error)?;
+    Ok(())
+}
+
+fn apply_replica_batch_tx(
+    conn: &mut Connection,
+    host_id: &str,
+    events: Vec<EventEnvelope>,
+) -> (Result<u64, DbError>, bool) {
+    let res = (|| -> Result<(u64, bool), DbError> {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_rusqlite_error)?;
+
+        let initial_cursor: u64 = match tx.query_row(
+            "SELECT last_event_seq FROM sync_cursors WHERE host_id = ?1",
+            params![host_id],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(v) => u64::try_from(v)
+                .map_err(|_| DbError::Corrupted(format!("negative sync_cursor {v}")))?,
+            Err(rusqlite::Error::QueryReturnedNoRows) => 0,
+            Err(e) => return Err(map_rusqlite_error(e)),
+        };
+
+        let mut cursor = initial_cursor;
+        let mut latest_ts: Option<i64> = None;
+        let mut prev_batch_seq: Option<u64> = None;
+        let mut applied_any = false;
+
+        for env in &events {
+            if env.host_id != host_id {
+                return Err(DbError::InvalidArgument(format!(
+                    "batch event host_id '{}' does not match target '{host_id}'",
+                    env.host_id
+                )));
+            }
+            let seq_i64 = i64::try_from(env.event_seq).map_err(|_| {
+                DbError::InvalidArgument(format!(
+                    "replica event_seq {} exceeds i64::MAX",
+                    env.event_seq
+                ))
+            })?;
+            if let Some(prev) = prev_batch_seq
+                && env.event_seq <= prev
+            {
+                return Err(DbError::InvalidArgument(format!(
+                    "replica batch event_seq must be strictly increasing ({} <= {prev})",
+                    env.event_seq
+                )));
+            }
+            prev_batch_seq = Some(env.event_seq);
+
+            // Strictly skip already-applied events (<= initial_cursor) for BOTH event rows AND projections
+            // so stale replays can never resurrect revoked clients or regress state.
+            if env.event_seq <= initial_cursor {
+                continue;
+            }
+
+            let kind = env.event.kind_name();
+            let searchable = env.event.searchable_text();
+            let payload_rmp = rmp_serde::to_vec_named(&env.event)
+                .map_err(|e| DbError::WriteFailed(format!("encode replica event: {e}")))?;
+            let causality = env.causality_cmd_id.map(|id| id.to_string());
+
+            {
+                let mut ins = tx
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO replica_events(host_id, event_seq, project_id, task_id, session_id, ts_ms, kind, causality_cmd_id, payload_rmp, searchable_text)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                ins.execute(params![
+                    host_id,
+                    seq_i64,
+                    env.project_id,
+                    env.task_id,
+                    env.session_id,
+                    env.ts_ms,
+                    kind,
+                    causality,
+                    payload_rmp,
+                    searchable
+                ])
+                .map_err(map_rusqlite_error)?;
+            }
+
+            apply_replica_projection(&tx, host_id, env)?;
+
+            cursor = env.event_seq;
+            latest_ts = Some(latest_ts.map_or(env.ts_ms, |prev| prev.max(env.ts_ms)));
+            applied_any = true;
+        }
+
+        if applied_any {
+            let cursor_i64 = i64::try_from(cursor)
+                .map_err(|_| DbError::InvalidArgument("cursor exceeds i64::MAX".into()))?;
+            let sync_ts = latest_ts.unwrap_or(0);
+            tx.execute(
+                "INSERT INTO sync_cursors(host_id, last_event_seq, last_synced_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(host_id) DO UPDATE SET
+                   last_event_seq = MAX(sync_cursors.last_event_seq, excluded.last_event_seq),
+                   last_synced_at_ms = excluded.last_synced_at_ms",
+                params![host_id, cursor_i64, sync_ts],
+            )
+            .map_err(map_rusqlite_error)?;
+
+            tx.execute(
+                "UPDATE replica_hosts SET last_event_seq = MAX(last_event_seq, ?1) WHERE host_id = ?2",
+                params![cursor_i64, host_id],
+            )
+            .map_err(map_rusqlite_error)?;
+        }
+
+        tx.commit().map_err(map_rusqlite_error)?;
+        Ok((cursor, applied_any))
+    })();
+
+    match res {
+        Ok((cursor, appended)) => (Ok(cursor), appended),
+        Err(e) => (Err(e), false),
+    }
+}
+
+fn apply_replica_projection(
+    tx: &rusqlite::Transaction<'_>,
+    host_id: &str,
+    env: &EventEnvelope,
+) -> Result<(), DbError> {
+    match &env.event {
+        DomainEvent::AuthorizedClientUpdated {
+            client_pubkey_hex,
+            device_alias,
+            client_form,
+            revoked,
+        } => {
+            if *revoked {
+                tx.execute(
+                    "UPDATE replica_authorized_clients
+                     SET revoked_at_ms = ?3
+                     WHERE host_id = ?1 AND client_pubkey_hex = ?2",
+                    params![host_id, client_pubkey_hex, env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            } else {
+                tx.execute(
+                    "INSERT INTO replica_authorized_clients(host_id, client_pubkey_hex, x25519_pubkey_hex, device_alias, client_form, paired_at_ms, revoked_at_ms, is_current_device)
+                     VALUES (?1, ?2, '', ?3, ?4, ?5, NULL, 0)
+                     ON CONFLICT(host_id, client_pubkey_hex) DO UPDATE SET
+                       device_alias = excluded.device_alias,
+                       client_form = excluded.client_form,
+                       revoked_at_ms = NULL",
+                    params![
+                        host_id,
+                        client_pubkey_hex,
+                        device_alias,
+                        client_form_str(*client_form),
+                        env.ts_ms
+                    ],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+            tx.execute(
+                "UPDATE replica_hosts
+                 SET authorized_device_count = (
+                   SELECT COUNT(*) FROM replica_authorized_clients
+                   WHERE host_id = ?1 AND revoked_at_ms IS NULL
+                 )
+                 WHERE host_id = ?1",
+                params![host_id],
+            )
+            .map_err(map_rusqlite_error)?;
+        }
+        DomainEvent::ApprovalRequested {
+            approval_id,
+            risk,
+            tool_name,
+            input_json,
+            ..
+        } => {
+            let task_id = env.task_id.as_deref().unwrap_or("");
+            tx.execute(
+                "INSERT INTO replica_approvals(host_id, approval_id, task_id, risk_level, tool_name, input_json, status, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7)
+                 ON CONFLICT(host_id, approval_id) DO UPDATE SET
+                   task_id = excluded.task_id,
+                   risk_level = excluded.risk_level,
+                   tool_name = excluded.tool_name,
+                   input_json = excluded.input_json,
+                   status = 'pending'",
+                params![
+                    host_id,
+                    approval_id,
+                    task_id,
+                    risk_level_str(*risk),
+                    tool_name,
+                    input_json,
+                    env.ts_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+        }
+        DomainEvent::ApprovalResolved {
+            approval_id,
+            decision,
+            ..
+        } => {
+            tx.execute(
+                "UPDATE replica_approvals
+                 SET status = ?3
+                 WHERE host_id = ?1 AND approval_id = ?2",
+                params![host_id, approval_id, approval_status_str(*decision)],
+            )
+            .map_err(map_rusqlite_error)?;
+        }
+        DomainEvent::QuotaUpdated {
+            harness,
+            channel_id,
+            usage_pct,
+            health,
+            resets_at_ms,
+        } => {
+            tx.execute(
+                "INSERT INTO replica_quotas(host_id, harness, channel_id, usage_pct, health, resets_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(host_id, harness, channel_id) DO UPDATE SET
+                   usage_pct = excluded.usage_pct,
+                   health = excluded.health,
+                   resets_at_ms = excluded.resets_at_ms,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    host_id,
+                    harness_kind_str(*harness),
+                    channel_id,
+                    f64::from(*usage_pct),
+                    quota_health_str(*health),
+                    resets_at_ms,
+                    env.ts_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+        }
+        DomainEvent::AssetProduced {
+            blake3_hex,
+            mime,
+            width,
+            height,
+            state,
+            ..
+        } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "INSERT INTO replica_assets(host_id, task_id, blake3_hex, mime, width, height, state, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(host_id, task_id, blake3_hex) DO UPDATE SET
+                       mime = excluded.mime,
+                       width = excluded.width,
+                       height = excluded.height,
+                       state = excluded.state",
+                    params![
+                        host_id,
+                        task_id,
+                        blake3_hex,
+                        mime,
+                        i64::from(*width),
+                        i64::from(*height),
+                        asset_state_str(*state),
+                        env.ts_ms
+                    ],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn index_replica_fts_batch(conn: &mut Connection, max_rows: i64) -> Result<u64, DbError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_rusqlite_error)?;
+
+    let last_rowid: i64 = tx
+        .query_row(
+            "SELECT last_indexed_rowid FROM replica_fts_index_state WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_rusqlite_error)?;
+
+    let mut rows_to_index: Vec<(i64, Option<String>)> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT rowid, searchable_text
+                 FROM replica_events
+                 WHERE rowid > ?1
+                 ORDER BY rowid ASC
+                 LIMIT ?2",
+            )
+            .map_err(map_rusqlite_error)?;
+        let iter = stmt
+            .query_map(params![last_rowid, max_rows], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .map_err(map_rusqlite_error)?;
+        for item in iter {
+            rows_to_index.push(item.map_err(map_rusqlite_error)?);
+        }
+    }
+
+    if rows_to_index.is_empty() {
+        tx.commit().map_err(map_rusqlite_error)?;
+        return Ok(0);
+    }
+
+    let mut new_watermark = last_rowid;
+    {
+        let mut ins = tx
+            .prepare_cached(
+                "INSERT INTO replica_events_fts(rowid, searchable_text) VALUES (?1, ?2)",
+            )
+            .map_err(map_rusqlite_error)?;
+        for (rowid, text_opt) in &rows_to_index {
+            if let Some(text) = text_opt
+                && !text.is_empty()
+            {
+                ins.execute(params![rowid, text])
+                    .map_err(map_rusqlite_error)?;
+            }
+            new_watermark = *rowid;
+        }
+    }
+
+    tx.execute(
+        "UPDATE replica_fts_index_state SET last_indexed_rowid = ?1 WHERE id = 1",
+        params![new_watermark],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    tx.commit().map_err(map_rusqlite_error)?;
+    Ok(rows_to_index.len() as u64)
+}
+
+fn run_replica_fts_worker(
+    tx: mpsc::Sender<ReplicaCmd>,
+    fts_notify: Arc<(Mutex<bool>, Condvar)>,
+    shutdown: Arc<AtomicBool>,
+) {
+    loop {
+        {
+            let (lock, cvar) = &*fts_notify;
+            let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*pending && !shutdown.load(Ordering::Acquire) {
+                pending = cvar.wait(pending).unwrap_or_else(|e| e.into_inner());
+            }
+            *pending = false;
+        }
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
+
+        loop {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .blocking_send(ReplicaCmd::IndexFtsBatch {
+                    max_rows: REPLICA_FTS_BATCH_SIZE,
+                    reply: Some(reply_tx),
+                })
+                .is_err()
+            {
+                return;
+            }
+            match reply_rx.blocking_recv() {
+                Ok(Ok(indexed)) if indexed >= REPLICA_FTS_BATCH_SIZE as u64 => continue,
+                Ok(Ok(_)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+}
+
+fn parse_replica_event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventEnvelope> {
+    let host_id: String = row.get(0)?;
+    let seq: i64 = row.get(1)?;
+    let project_id: Option<String> = row.get(2)?;
+    let task_id: Option<String> = row.get(3)?;
+    let session_id: Option<String> = row.get(4)?;
+    let ts_ms: i64 = row.get(5)?;
+    let causality_str: Option<String> = row.get(6)?;
+    let payload_rmp: Vec<u8> = row.get(7)?;
+
+    let causality_cmd_id = causality_str.and_then(|s| Uuid::parse_str(&s).ok());
+    let event: DomainEvent = rmp_serde::from_slice(&payload_rmp).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Blob, Box::new(e))
+    })?;
+
+    Ok(EventEnvelope {
+        host_id,
+        event_seq: seq.max(0) as u64,
+        project_id,
+        task_id,
+        session_id,
+        ts_ms,
+        causality_cmd_id,
+        event,
+    })
+}
+
+fn risk_level_str(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Low => "low",
+        RiskLevel::Medium => "medium",
+        RiskLevel::High => "high",
+        RiskLevel::Critical => "critical",
+    }
+}
+
+fn approval_status_str(res: ApprovalResolution) -> &'static str {
+    match res {
+        ApprovalResolution::AllowOnce | ApprovalResolution::AllowSession => "approved",
+        ApprovalResolution::Reject => "rejected",
+    }
+}
+
+fn harness_kind_str(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Codex => "codex",
+        HarnessKind::Claude => "claude",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Droid => "droid",
+    }
+}
+
+fn quota_health_str(health: QuotaHealth) -> &'static str {
+    match health {
+        QuotaHealth::Healthy => "healthy",
+        QuotaHealth::Warning => "warning",
+        QuotaHealth::Exhausted => "exhausted",
+    }
+}
+
+fn asset_state_str(state: AssetState) -> &'static str {
+    match state {
+        AssetState::Ready => "ready",
+        AssetState::Pending => "pending",
+        AssetState::Adopted => "adopted",
+        AssetState::Rejected => "rejected",
+    }
+}
