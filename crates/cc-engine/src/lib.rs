@@ -3,6 +3,7 @@
 
 pub mod offline_guard;
 pub mod pairing;
+pub mod project_manager;
 pub mod qr;
 pub mod settings_service;
 pub mod stream_pump;
@@ -17,6 +18,12 @@ pub use pairing::{
     PairingAuditEntry, PairingAuditEvent, PairingError, decode_pairing_uri, encode_pairing_uri,
     format_cli_pair_banner, format_short_code_grouped, generate_cli_pairing_offer,
     generate_short_code, normalize_short_code,
+};
+pub use project_manager::{
+    ProjectCommandOutcome, ProjectManager, ProjectManagerConfig, check_layer0_dangerous_command,
+    derive_target_dir_name, extract_github_repo_slug, normalize_repo_path,
+    simplify_verbatim_and_drive_path, validate_clone_repo_url, validate_deploy_command,
+    validate_safe_command_entry,
 };
 pub use qr::{QrMatrix, encode_qr_matrix, render_terminal_qr};
 pub use settings_service::{

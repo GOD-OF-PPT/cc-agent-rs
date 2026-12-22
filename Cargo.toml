@@ -85,6 +85,7 @@ regex = "1.13.2"
 base64 = "0.22"
 
 # L4: Local zero-detour MCP orchestration server
+dunce = "1"
 rmcp = { version = "3.16.0", features = ["server", "client", "macros", "transport-io", "transport-async-rw"] }
 schemars = "1"
 

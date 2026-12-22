@@ -484,6 +484,7 @@
   gap: var(--space-3);
   padding: var(--space-3) var(--space-4);
   border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
 }
 
 .cc-overlay-title {
@@ -567,6 +568,31 @@
 
 .cc-split-pane--flex {
   flex: 1 1 0%;
+}
+
+.cc-split--workspace {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+.cc-split--workspace > .cc-split-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cc-split--workspace > .cc-split-pane[data-split-primary='true'] {
+  background-color: var(--bg-sidebar);
+  padding: var(--space-3);
+}
+
+.cc-split--workspace > .cc-split-pane--flex {
+  padding: 0;
 }
 
 .cc-split-sash {

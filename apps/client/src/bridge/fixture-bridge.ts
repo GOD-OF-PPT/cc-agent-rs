@@ -1,5 +1,15 @@
 import { validatePairingCodeOrUri } from '../features/pairing/pairingValidation';
 import {
+  deriveDefaultCloneDirName,
+  hitsLayer0DangerGuard,
+  normalizeDisplayRepoPath,
+  validateBranchName,
+  validateCloneRepoUrl,
+  validateDeployCommand,
+  validateSafeCommandEntry,
+  validateTargetDirName,
+} from '../features/projects/projectValidation';
+import {
   isValidHhmm,
   isValidRelayUrl,
 } from '../features/settings/settingsValidation';
@@ -21,6 +31,8 @@ import type {
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
+  ProjectPathPreflight,
+  ProjectSummary,
   RouteTier,
   SearchHit,
   SlashCommandItem,
@@ -67,6 +79,15 @@ export interface PairingFixtureController {
   setDoctorCheckLatencyMs(ms: number): void;
   setSettingsSaveLatencyMs(ms: number): void;
   simulateRemoteHostSettingsUpdated(patch: HostSettingsPatch, hostId?: string): void;
+  // S-08 Project registry, remote streaming clone & project settings deterministic scenarios
+  seedVirtualHostFs(
+    entries: Array<{ path: string; exists: boolean; isGitRepo: boolean; branch?: string }>,
+    hostId?: string,
+  ): void;
+  setNextPickedDirectory(path: string | null): void;
+  setCloneScenarioMode(mode: 'auto_complete' | 'pause_at_35' | 'fail_git_auth'): void;
+  advancePausedCloneToComplete(cloneJobId?: string): void;
+  resetProjectsForHost(hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -338,6 +359,18 @@ export function createFixtureBridge(): ClientBridge {
   const queueByHost = new Map<string, OfflineQueueItem[]>();
   const doctorByHost = new Map<string, HostDoctorReport>();
   const settingsByHost = new Map<string, EffectiveSettings>();
+  const projectsByHost = new Map<string, ProjectSummary[]>();
+  const virtualFsByHost = new Map<
+    string,
+    Map<string, { exists: boolean; isGitRepo: boolean; branch: string }>
+  >();
+  const activeCloneTimers = new Map<
+    string,
+    { hostId: string; timers: number[]; repoUrl: string; dirName: string; targetPath: string }
+  >();
+  let nextPickedDirectory: string | null = '/Users/gordon/workspace/cc-agent-rs';
+  let cloneScenarioMode: 'auto_complete' | 'pause_at_35' | 'fail_git_auth' = 'auto_complete';
+  let projectCounter = 1;
   const consumedOnNextRevoke = new Set<string>();
   const pairingListeners = new Set<(event: PairingHostEvent) => void>();
   const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
@@ -445,6 +478,102 @@ export function createFixtureBridge(): ClientBridge {
     snapshotsByHost.set(snap.hostId, snap);
     syncHostSummaryFromSnapshot(snap);
     emitConnectionEvent({ type: 'snapshot_updated', snapshot: { ...snap } });
+  };
+
+  const ensureVirtualFs = (hostId: string) => {
+    let fsMap = virtualFsByHost.get(hostId);
+    if (!fsMap) {
+      fsMap = new Map([
+        [
+          '/Users/gordon/workspace/cc-agent-rs',
+          { exists: true, isGitRepo: true, branch: 'main' },
+        ],
+        [
+          '/Users/gordon/workspace/plain-new-app',
+          { exists: true, isGitRepo: false, branch: 'main' },
+        ],
+        [
+          'C:\\Users\\Gordon\\Repos\\cc-agent-rs',
+          { exists: true, isGitRepo: true, branch: 'main' },
+        ],
+      ]);
+      virtualFsByHost.set(hostId, fsMap);
+    }
+    return fsMap;
+  };
+
+  const clearCloneTimers = (jobId?: string) => {
+    if (jobId) {
+      const entry = activeCloneTimers.get(jobId);
+      if (entry) {
+        for (const t of entry.timers) window.clearTimeout(t);
+        activeCloneTimers.delete(jobId);
+      }
+      return;
+    }
+    for (const entry of activeCloneTimers.values()) {
+      for (const t of entry.timers) window.clearTimeout(t);
+    }
+    activeCloneTimers.clear();
+  };
+
+  const finalizeFixtureClone = (jobId: string) => {
+    const entry = activeCloneTimers.get(jobId);
+    if (!entry) return;
+    clearCloneTimers(jobId);
+    const { hostId, repoUrl, dirName, targetPath } = entry;
+    const now = Date.now();
+    const projectId = `proj-${String(projectCounter++).padStart(3, '0')}`;
+    const project: ProjectSummary = {
+      projectId,
+      name: dirName,
+      repoPath: targetPath,
+      githubRepo: repoUrl.includes('github.com')
+        ? repoUrl.replace(/^.*github\.com[/:]/, '').replace(/\.git$/, '')
+        : null,
+      defaultBranch: 'main',
+      safeCommands: [],
+      deployCommand: null,
+      maxConcurrent: 3,
+      createdAtMs: now,
+    };
+    const prev = projectsByHost.get(hostId) ?? [];
+    projectsByHost.set(hostId, [...prev, project]);
+    ensureVirtualFs(hostId).set(targetPath, { exists: true, isGitRepo: true, branch: 'main' });
+
+    emitEventBatch(hostId, [
+      {
+        hostId,
+        eventSeq: ++doctorEventSeq,
+        projectId,
+        taskId: null,
+        sessionId: null,
+        tsMs: now,
+        causalityCmdId: null,
+        event: {
+          kind: 'project_registered',
+          project: { ...project, safeCommands: [...project.safeCommands] },
+        },
+      },
+      {
+        hostId,
+        eventSeq: ++doctorEventSeq,
+        projectId,
+        taskId: null,
+        sessionId: null,
+        tsMs: now + 1,
+        causalityCmdId: null,
+        event: {
+          kind: 'project_clone_progress',
+          clone_job_id: jobId,
+          repo_url: repoUrl,
+          phase: '克隆完成',
+          percent: 100,
+          finished_project_id: projectId,
+          error: null,
+        },
+      },
+    ]);
   };
 
   const streamEngine = new S06StreamScenarioEngine({
@@ -609,11 +738,42 @@ export function createFixtureBridge(): ClientBridge {
     async getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail> {
       throw makeError(
         'INTERNAL_ERROR',
-        `Task ${taskId} not available in S-05`,
+        `Task ${taskId} not available in S-08`,
         'retry_operation',
         '重试操作',
         hostId,
       );
+    },
+
+    async listProjects(hostId: string): Promise<ProjectSummary[]> {
+      return (projectsByHost.get(hostId) ?? []).map((p) => ({
+        ...p,
+        safeCommands: [...p.safeCommands],
+      }));
+    },
+
+    async preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight> {
+      await delay(30);
+      const expanded = rawPath.trim().startsWith('~/')
+        ? `/Users/gordon/${rawPath.trim().slice(2)}`
+        : rawPath.trim();
+      const normalized = normalizeDisplayRepoPath(expanded);
+      const fsMap = ensureVirtualFs(hostId);
+      const entry = fsMap.get(normalized);
+      const existing = (projectsByHost.get(hostId) ?? []).find((p) => p.repoPath === normalized);
+      const suggestedName = normalized.split(/[\\/]/).filter(Boolean).pop() ?? null;
+      return {
+        normalizedPath: normalized,
+        exists: Boolean(entry?.exists),
+        isGitRepo: Boolean(entry?.isGitRepo),
+        detectedBranch: entry?.isGitRepo ? entry.branch : null,
+        existingProjectId: existing?.projectId ?? null,
+        suggestedName,
+      };
+    },
+
+    async pickHostLocalDirectory(): Promise<string | null> {
+      return nextPickedDirectory;
     },
 
     async startPairingHandshake(
@@ -1117,6 +1277,444 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'register_project') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        const expanded = command.repo_path.trim().startsWith('~/')
+          ? `/Users/gordon/${command.repo_path.trim().slice(2)}`
+          : command.repo_path.trim();
+        const normalized = normalizeDisplayRepoPath(expanded);
+        if (!normalized) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '项目路径不能为空',
+            'edit_project_config',
+            '检查项目配置',
+            hostAlias,
+          );
+        }
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = 1024;
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: `注册项目：${command.name || normalized}`,
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + payloadBytes,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(settingsSaveLatencyMs);
+        const fsMap = ensureVirtualFs(hostId);
+        const fsEntry = fsMap.get(normalized);
+        if (!fsEntry || !fsEntry.exists) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '目标目录在宿主机上不存在或不是文件夹，请检查路径',
+            'edit_project_config',
+            '检查项目配置',
+            hostAlias,
+          );
+        }
+        const existingList = projectsByHost.get(hostId) ?? [];
+        if (existingList.some((p) => p.repoPath === normalized)) {
+          throw makeError(
+            'PROJECT_PATH_ALREADY_EXISTS',
+            '该 Git 仓库已在当前宿主机注册',
+            'open_existing_project',
+            '跳转至已有项目',
+            hostAlias,
+          );
+        }
+        if (!fsEntry.isGitRepo) {
+          if (!command.init_if_missing) {
+            throw makeError(
+              'PROJECT_PATH_NOT_GIT_REPO',
+              '该目录尚未初始化 Git 仓库，可直接初始化后注册',
+              'init_git_and_register',
+              '初始化 Git 并注册',
+              hostAlias,
+            );
+          }
+          fsMap.set(normalized, {
+            exists: true,
+            isGitRepo: true,
+            branch: command.default_branch?.trim() || 'main',
+          });
+        }
+        const now = Date.now();
+        const projectId = `proj-${String(projectCounter++).padStart(3, '0')}`;
+        const derivedName = normalized.split(/[\\/]/).filter(Boolean).pop() ?? 'project';
+        const project: ProjectSummary = {
+          projectId,
+          name: command.name?.trim() || derivedName,
+          repoPath: normalized,
+          githubRepo: null,
+          defaultBranch: command.default_branch?.trim() || fsEntry.branch || 'main',
+          safeCommands: [],
+          deployCommand: null,
+          maxConcurrent: 3,
+          createdAtMs: now,
+        };
+        projectsByHost.set(hostId, [...existingList, project]);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'project_registered',
+              project: { ...project, safeCommands: [] },
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'clone_project') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const urlErr = validateCloneRepoUrl(command.repo_url);
+        if (urlErr) {
+          throw makeError(
+            'PROJECT_CLONE_INVALID_URL',
+            '仓库地址格式无效，仅支持 https://、ssh:// 或 git@ 地址',
+            'edit_clone_url',
+            '修改仓库地址',
+            hostAlias,
+          );
+        }
+        if (command.target_dir_name) {
+          const dirErr = validateTargetDirName(command.target_dir_name);
+          if (dirErr) {
+            throw makeError(
+              'INVALID_PROJECT_CONFIG',
+              dirErr,
+              'edit_project_config',
+              '检查项目配置',
+              hostAlias,
+            );
+          }
+        }
+        const dirName =
+          command.target_dir_name?.trim() ||
+          deriveDefaultCloneDirName(command.repo_url) ||
+          'cloned-repo';
+        const cloneRoot = (
+          settingsByHost.get(hostId)?.managedCloneRoot || '/Users/gordon/.cc-agent-rs/repos'
+        ).replace(/^~\//, '/Users/gordon/');
+        const targetPath = normalizeDisplayRepoPath(`${cloneRoot}/${dirName}`);
+        if ((projectsByHost.get(hostId) ?? []).some((p) => p.repoPath === targetPath)) {
+          throw makeError(
+            'PROJECT_PATH_ALREADY_EXISTS',
+            '该 Git 仓库已在当前宿主机注册',
+            'open_existing_project',
+            '跳转至已有项目',
+            hostAlias,
+          );
+        }
+
+        const clientCmdId = nextCmdId();
+        const cloneJobId = `clone-${clientCmdId.slice(-6)}`;
+        const emitProgress = (
+          phase: string,
+          percent: number | null,
+          error: AppError | null = null,
+        ) => {
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: null,
+              taskId: null,
+              sessionId: null,
+              tsMs: Date.now(),
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'project_clone_progress',
+                clone_job_id: cloneJobId,
+                repo_url: command.repo_url,
+                phase,
+                percent,
+                finished_project_id: null,
+                error,
+              },
+            },
+          ]);
+        };
+
+        emitProgress('正在准备克隆目录', 0);
+
+        const timers: number[] = [];
+        const entry = {
+          hostId,
+          timers,
+          repoUrl: command.repo_url,
+          dirName,
+          targetPath,
+        };
+        activeCloneTimers.set(cloneJobId, entry);
+
+        if (cloneScenarioMode === 'fail_git_auth') {
+          timers.push(
+            window.setTimeout(() => {
+              clearCloneTimers(cloneJobId);
+              emitProgress(
+                '克隆失败',
+                null,
+                makeError(
+                  'GIT_AUTH_FAILED',
+                  '宿主机 Git / gh 凭据鉴权失败，请检查本机 SSH 或 gh auth status',
+                  'open_host_doctor',
+                  '打开环境体检',
+                  hostAlias,
+                ),
+              );
+            }, 120),
+          );
+        } else if (cloneScenarioMode === 'pause_at_35') {
+          timers.push(
+            window.setTimeout(() => {
+              if (!activeCloneTimers.has(cloneJobId)) return;
+              emitProgress('接收对象', 35);
+            }, 80),
+          );
+        } else {
+          timers.push(
+            window.setTimeout(() => {
+              if (!activeCloneTimers.has(cloneJobId)) return;
+              emitProgress('接收对象', 45);
+            }, 80),
+          );
+          timers.push(
+            window.setTimeout(() => {
+              if (!activeCloneTimers.has(cloneJobId)) return;
+              finalizeFixtureClone(cloneJobId);
+            }, 180),
+          );
+        }
+
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'cancel_clone_project') {
+        const entry = activeCloneTimers.get(command.clone_job_id);
+        clearCloneTimers(command.clone_job_id);
+        const clientCmdId = nextCmdId();
+        if (entry) {
+          emitEventBatch(entry.hostId, [
+            {
+              hostId: entry.hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: null,
+              taskId: null,
+              sessionId: null,
+              tsMs: Date.now(),
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'project_clone_progress',
+                clone_job_id: command.clone_job_id,
+                repo_url: entry.repoUrl,
+                phase: '已取消并清理临时目录',
+                percent: null,
+                finished_project_id: null,
+                error: null,
+              },
+            },
+          ]);
+        }
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'update_project_settings') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        if (command.default_branch !== undefined) {
+          const bErr = validateBranchName(command.default_branch);
+          if (bErr) {
+            throw makeError('INVALID_PROJECT_CONFIG', bErr, 'edit_project_config', '检查项目配置', hostAlias);
+          }
+        }
+        if (
+          command.max_concurrent !== undefined &&
+          (command.max_concurrent < 1 || command.max_concurrent > 16)
+        ) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '并行任务上限须在 1 到 16 之间',
+            'edit_project_config',
+            '检查项目配置',
+            hostAlias,
+          );
+        }
+        if (command.safe_commands !== undefined) {
+          for (const item of command.safe_commands) {
+            if (hitsLayer0DangerGuard(item)) {
+              throw makeError(
+                'COMMAND_BLOCKED_BY_HOST_GUARD',
+                '系统安全护栏已硬拦截高危系统命令（即使在 full_auto 模式下亦不可执行）',
+                'view_guard_detail',
+                '查看拦截详情',
+                hostAlias,
+              );
+            }
+            const sErr = validateSafeCommandEntry(item);
+            if (sErr) {
+              throw makeError('INVALID_PROJECT_CONFIG', sErr, 'edit_project_config', '检查项目配置', hostAlias);
+            }
+          }
+        }
+        if (typeof command.deploy_command === 'string' && command.deploy_command.trim()) {
+          if (hitsLayer0DangerGuard(command.deploy_command)) {
+            throw makeError(
+              'COMMAND_BLOCKED_BY_HOST_GUARD',
+              '系统安全护栏已硬拦截高危系统命令（即使在 full_auto 模式下亦不可执行）',
+              'view_guard_detail',
+              '查看拦截详情',
+              hostAlias,
+            );
+          }
+          const dErr = validateDeployCommand(command.deploy_command);
+          if (dErr) {
+            throw makeError('INVALID_PROJECT_CONFIG', dErr, 'edit_project_config', '检查项目配置', hostAlias);
+          }
+        }
+
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = 1024;
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: `更新项目设置（${command.project_id}）`,
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + payloadBytes,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(settingsSaveLatencyMs);
+        const list = projectsByHost.get(hostId) ?? [];
+        const target = list.find((p) => p.projectId === command.project_id);
+        if (!target) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '未找到目标项目，请刷新项目列表后重试',
+            'edit_project_config',
+            '检查项目配置',
+            hostAlias,
+          );
+        }
+        const updated: ProjectSummary = {
+          ...target,
+          defaultBranch: command.default_branch?.trim() || target.defaultBranch,
+          safeCommands:
+            command.safe_commands !== undefined ? [...command.safe_commands] : [...target.safeCommands],
+          deployCommand:
+            command.deploy_command === undefined
+              ? target.deployCommand
+              : command.deploy_command === null
+                ? null
+                : command.deploy_command.trim() || null,
+          maxConcurrent: command.max_concurrent ?? target.maxConcurrent,
+        };
+        projectsByHost.set(
+          hostId,
+          list.map((p) => (p.projectId === updated.projectId ? updated : p)),
+        );
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: updated.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: Date.now(),
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'project_updated',
+              project: { ...updated, safeCommands: [...updated.safeCommands] },
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       const streamHandled = await streamEngine.handleStreamCommand(hostId, command, options);
       if (streamHandled !== null) {
         return streamHandled;
@@ -1321,6 +1919,12 @@ export function createFixtureBridge(): ClientBridge {
       queueByHost.clear();
       doctorByHost.clear();
       settingsByHost.clear();
+      projectsByHost.clear();
+      virtualFsByHost.clear();
+      clearCloneTimers();
+      nextPickedDirectory = '/Users/gordon/workspace/cc-agent-rs';
+      cloneScenarioMode = 'auto_complete';
+      projectCounter = 1;
       consumedSlotIds.clear();
       consumedOnNextRevoke.clear();
       revokedHostIds.clear();
@@ -1675,6 +2279,43 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    seedVirtualHostFs(
+      entries: Array<{ path: string; exists: boolean; isGitRepo: boolean; branch?: string }>,
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const fsMap = ensureVirtualFs(targetHostId);
+      for (const item of entries) {
+        const normalized = normalizeDisplayRepoPath(item.path);
+        fsMap.set(normalized, {
+          exists: item.exists,
+          isGitRepo: item.isGitRepo,
+          branch: item.branch ?? 'main',
+        });
+      }
+    },
+
+    setNextPickedDirectory(path: string | null) {
+      nextPickedDirectory = path;
+    },
+
+    setCloneScenarioMode(mode: 'auto_complete' | 'pause_at_35' | 'fail_git_auth') {
+      cloneScenarioMode = mode;
+    },
+
+    advancePausedCloneToComplete(cloneJobId?: string) {
+      const id = cloneJobId ?? activeCloneTimers.keys().next().value;
+      if (id) {
+        finalizeFixtureClone(id);
+      }
+    },
+
+    resetProjectsForHost(hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      clearCloneTimers();
+      projectsByHost.set(targetHostId, []);
     },
   };
 

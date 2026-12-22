@@ -9,14 +9,20 @@ import type {
   OfflineQueueItem,
   OfflineSkippedNotice,
   PairingRevokedNotice,
+  ProjectPathPreflight,
+  ProjectSummary,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
 import {
+  Badge,
   Button,
   EmptyState,
   ErrorBanner,
   IconButton,
+  MiddleTruncate,
   QuietContactFooter,
+  ResponsiveOverlay,
+  SplitPane,
   useTheme,
 } from '../../design-system';
 import {
@@ -38,9 +44,33 @@ import {
   hasDoctorEnvironmentWarning,
   type SettingsTabKey,
 } from '../settings';
+import {
+  AddProjectOverlay,
+  ProjectSettingsOverlay,
+  ProjectSidebar,
+  type ActiveCloneJobView,
+  type AddProjectMode,
+  type ProjectSettingsPatchPayload,
+} from '../projects';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
+
+const MOBILE_MEDIA_QUERY = '(max-width: 767px), (pointer: coarse)';
+const SIDEBAR_COLLAPSED_KEY = 'cc-agent-left-sidebar-collapsed';
+
+function detectMobileViewport(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+}
+
+function readStoredSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
 
 function isStructuredAppError(err: unknown): err is AppError {
   return (
@@ -65,10 +95,27 @@ export function PairingWorkspaceView() {
   const [queueByHost, setQueueByHost] = useState<Record<string, OfflineQueueItem[]>>({});
   const [doctorByHost, setDoctorByHost] = useState<Record<string, HostDoctorReport>>({});
   const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
+  const [projectsByHost, setProjectsByHost] = useState<Record<string, ProjectSummary[]>>({});
+  const [activeProjectIdByHost, setActiveProjectIdByHost] = useState<
+    Record<string, string | null>
+  >({});
+  const [cloneJobsByHost, setCloneJobsByHost] = useState<Record<string, ActiveCloneJobView[]>>({});
   const [doctorLoading, setDoctorLoading] = useState(false);
   const [settingsLoading, setSettingsLoading] = useState(false);
+  const [projectsLoading, setProjectsLoading] = useState(false);
   const [doctorError, setDoctorError] = useState<AppError | null>(null);
   const [settingsLoadError, setSettingsLoadError] = useState<AppError | null>(null);
+  const [projectsError, setProjectsError] = useState<AppError | null>(null);
+  const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed);
+  const [mobileProjectsOpen, setMobileProjectsOpen] = useState(false);
+  const [addProjectOpen, setAddProjectOpen] = useState(false);
+  const [addProjectInit, setAddProjectInit] = useState<{
+    initialMode?: AddProjectMode;
+    initialCloneUrl?: string;
+    initialTargetDir?: string;
+  }>({});
+  const [settingsProjectId, setSettingsProjectId] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -101,10 +148,25 @@ export function PairingWorkspaceView() {
   const liveQueueVerRef = useRef<Record<string, number>>({});
   const liveDoctorVerRef = useRef<Record<string, number>>({});
   const liveSettingsVerRef = useRef<Record<string, number>>({});
+  const liveProjectsVerRef = useRef<Record<string, number>>({});
   const doctorByHostRef = useRef<Record<string, HostDoctorReport>>({});
   doctorByHostRef.current = doctorByHost;
   const settingsByHostRef = useRef<Record<string, EffectiveSettings>>({});
   settingsByHostRef.current = settingsByHost;
+  const projectsByHostRef = useRef<Record<string, ProjectSummary[]>>({});
+  projectsByHostRef.current = projectsByHost;
+  const pendingCloneDirByUrlRef = useRef<Record<string, string | null>>({});
+  const isMobileRef = useRef(isMobile);
+  isMobileRef.current = isMobile;
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia(MOBILE_MEDIA_QUERY);
+    const onChange = () => setIsMobile(mq.matches);
+    onChange();
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
 
   const activeHost: HostSummary | null =
     hosts.find((h) => h.hostId === selectedHostId) ?? hosts[0] ?? null;
@@ -120,6 +182,20 @@ export function PairingWorkspaceView() {
   const activeSettings: EffectiveSettings | null = activeHost
     ? (settingsByHost[activeHost.hostId] ?? null)
     : null;
+  const activeProjects: ProjectSummary[] = activeHost
+    ? (projectsByHost[activeHost.hostId] ?? [])
+    : [];
+  const activeProjectId: string | null = activeHost
+    ? (activeProjectIdByHost[activeHost.hostId] ?? activeProjects[0]?.projectId ?? null)
+    : null;
+  const activeProject: ProjectSummary | null =
+    activeProjects.find((p) => p.projectId === activeProjectId) ?? null;
+  const settingsProject: ProjectSummary | null = settingsProjectId
+    ? (activeProjects.find((p) => p.projectId === settingsProjectId) ?? null)
+    : null;
+  const activeCloneJobs: ActiveCloneJobView[] = activeHost
+    ? (cloneJobsByHost[activeHost.hostId] ?? [])
+    : [];
   const showDoctorWarningDot = hasDoctorEnvironmentWarning(activeDoctor);
 
   const loadHostDetails = useCallback(
@@ -128,18 +204,23 @@ export function PairingWorkspaceView() {
       const queueVerBefore = liveQueueVerRef.current[hostId] ?? 0;
       const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
+      const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
       setSettingsLoading(true);
+      setProjectsLoading(true);
       setDoctorError(null);
       setSettingsLoadError(null);
+      setProjectsError(null);
       try {
-        const [nextClients, nextSnapshot, nextQueue, nextDoctor, nextSettings] = await Promise.all([
-          bridge.listAuthorizedClients(hostId),
-          bridge.getConnectionSnapshot(hostId),
-          bridge.listOfflineQueue(hostId),
-          bridge.getHostDoctor(hostId),
-          bridge.getEffectiveSettings(hostId),
-        ]);
+        const [nextClients, nextSnapshot, nextQueue, nextDoctor, nextSettings, nextProjects] =
+          await Promise.all([
+            bridge.listAuthorizedClients(hostId),
+            bridge.getConnectionSnapshot(hostId),
+            bridge.listOfflineQueue(hostId),
+            bridge.getHostDoctor(hostId),
+            bridge.getEffectiveSettings(hostId),
+            bridge.listProjects(hostId),
+          ]);
         if (hostLoadSeqRef.current !== seq) return;
         setClients(nextClients);
         if ((liveSnapshotVerRef.current[hostId] ?? 0) === snapVerBefore) {
@@ -154,10 +235,19 @@ export function PairingWorkspaceView() {
         if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
           setSettingsByHost((prev) => ({ ...prev, [hostId]: nextSettings }));
         }
+        if ((liveProjectsVerRef.current[hostId] ?? 0) === projectsVerBefore) {
+          setProjectsByHost((prev) => ({ ...prev, [hostId]: nextProjects }));
+          setActiveProjectIdByHost((prev) => {
+            const cur = prev[hostId];
+            if (cur && nextProjects.some((p) => p.projectId === cur)) return prev;
+            return { ...prev, [hostId]: nextProjects[0]?.projectId ?? null };
+          });
+        }
       } finally {
         if (hostLoadSeqRef.current === seq) {
           setDoctorLoading(false);
           setSettingsLoading(false);
+          setProjectsLoading(false);
         }
       }
     },
@@ -228,6 +318,7 @@ export function PairingWorkspaceView() {
         const queueVerBefore = liveQueueVerRef.current[confirmedHost.hostId] ?? 0;
         const doctorVerBefore = liveDoctorVerRef.current[confirmedHost.hostId] ?? 0;
         const settingsVerBefore = liveSettingsVerRef.current[confirmedHost.hostId] ?? 0;
+        const projectsVerBefore = liveProjectsVerRef.current[confirmedHost.hostId] ?? 0;
         void bridge
           .getConnectionSnapshot(confirmedHost.hostId)
           .then((snap) => {
@@ -260,10 +351,25 @@ export function PairingWorkspaceView() {
             }
           })
           .catch(() => {});
+        void bridge
+          .listProjects(confirmedHost.hostId)
+          .then((projects) => {
+            if ((liveProjectsVerRef.current[confirmedHost.hostId] ?? 0) === projectsVerBefore) {
+              setProjectsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: projects }));
+              setActiveProjectIdByHost((prev) => ({
+                ...prev,
+                [confirmedHost.hostId]: prev[confirmedHost.hostId] ?? projects[0]?.projectId ?? null,
+              }));
+            }
+          })
+          .catch(() => {});
       } else if (event.type === 'device_revoked') {
         const notice = event.revokedNotice;
         setDevicesOpen(false);
         setSettingsOpen(false);
+        setAddProjectOpen(false);
+        setSettingsProjectId(null);
+        setMobileProjectsOpen(false);
         setHostPopoverOpen(false);
         setMailboxOpen(false);
         setUpgradeGuideOpen(false);
@@ -335,6 +441,71 @@ export function PairingWorkspaceView() {
           }));
           if (selectedHostIdRef.current === env.hostId) {
             setSettingsLoadError(null);
+          }
+        } else if (
+          env.event.kind === 'project_registered' ||
+          env.event.kind === 'project_updated'
+        ) {
+          const project = env.event.project;
+          const isNew = env.event.kind === 'project_registered';
+          liveProjectsVerRef.current[env.hostId] =
+            (liveProjectsVerRef.current[env.hostId] ?? 0) + 1;
+          setProjectsByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            const exists = list.some((p) => p.projectId === project.projectId);
+            return {
+              ...prev,
+              [env.hostId]: exists
+                ? list.map((p) => (p.projectId === project.projectId ? project : p))
+                : [...list, project],
+            };
+          });
+          if (isNew) {
+            setActiveProjectIdByHost((prev) => ({
+              ...prev,
+              [env.hostId]: project.projectId,
+            }));
+          }
+          if (selectedHostIdRef.current === env.hostId) {
+            setProjectsError(null);
+          }
+        } else if (env.event.kind === 'project_clone_progress') {
+          const { clone_job_id, repo_url, phase, percent, finished_project_id, error } = env.event;
+          if (finished_project_id) {
+            setCloneJobsByHost((prev) => ({
+              ...prev,
+              [env.hostId]: (prev[env.hostId] ?? []).filter((j) => j.cloneJobId !== clone_job_id),
+            }));
+            setActiveProjectIdByHost((prev) => ({
+              ...prev,
+              [env.hostId]: finished_project_id,
+            }));
+          } else if (phase === '已取消并清理临时目录' && error === null) {
+            setCloneJobsByHost((prev) => ({
+              ...prev,
+              [env.hostId]: (prev[env.hostId] ?? []).filter((j) => j.cloneJobId !== clone_job_id),
+            }));
+          } else {
+            setCloneJobsByHost((prev) => {
+              const list = prev[env.hostId] ?? [];
+              const existing = list.find((j) => j.cloneJobId === clone_job_id);
+              const nextJob: ActiveCloneJobView = {
+                cloneJobId: clone_job_id,
+                repoUrl: repo_url,
+                targetDirName:
+                  existing?.targetDirName ?? pendingCloneDirByUrlRef.current[repo_url] ?? null,
+                phase,
+                percent,
+                cancelling: error ? false : (existing?.cancelling ?? false),
+                error,
+              };
+              return {
+                ...prev,
+                [env.hostId]: existing
+                  ? list.map((j) => (j.cloneJobId === clone_job_id ? nextJob : j))
+                  : [nextJob, ...list],
+              };
+            });
           }
         }
       }
@@ -415,6 +586,64 @@ export function PairingWorkspaceView() {
     [bridge],
   );
 
+  const refreshProjectsForHost = useCallback(
+    (hostId: string) => {
+      const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
+      setProjectsError(null);
+      if ((projectsByHostRef.current[hostId] ?? []).length === 0) {
+        setProjectsLoading(true);
+      }
+      void bridge
+        .listProjects(hostId)
+        .then((nextProjects) => {
+          if ((liveProjectsVerRef.current[hostId] ?? 0) === projectsVerBefore) {
+            setProjectsByHost((prev) => ({ ...prev, [hostId]: nextProjects }));
+            setActiveProjectIdByHost((prev) => {
+              const cur = prev[hostId];
+              if (cur && nextProjects.some((p) => p.projectId === cur)) return prev;
+              return { ...prev, [hostId]: nextProjects[0]?.projectId ?? null };
+            });
+          }
+        })
+        .catch((err: unknown) => {
+          if (selectedHostIdRef.current !== hostId) return;
+          setProjectsError(
+            isStructuredAppError(err)
+              ? err
+              : {
+                  code: 'INTERNAL_ERROR',
+                  hostId,
+                  harness: null,
+                  summary: '读取宿主机项目列表失败，请重试',
+                  recovery: { kind: 'retry_operation', label: '重试读取' },
+                },
+          );
+        })
+        .finally(() => {
+          if (selectedHostIdRef.current === hostId) {
+            setProjectsLoading(false);
+          }
+        });
+    },
+    [bridge],
+  );
+
+  const handleToggleSidebar = useCallback(() => {
+    if (isMobileRef.current) {
+      setMobileProjectsOpen((prev) => !prev);
+      return;
+    }
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
   const handleOpenDoctorSettings = useCallback(
     (tab: SettingsTabKey = 'doctor') => {
       setSettingsInitialTab(tab);
@@ -428,19 +657,24 @@ export function PairingWorkspaceView() {
     [refreshDoctorForHost, refreshSettingsForHost],
   );
 
-  // Global Cmd+, / Ctrl+, shortcut for Unified Settings Center (`S-07` §三 & §4.1, `I-03`, `JC-05`)
+  // Global shortcuts: Cmd+, / Ctrl+, (Unified Settings Center, S-07) & Cmd+B / Ctrl+B (Sidebar, S-08)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== ',' || (!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey) {
+      if ((!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey) {
         return;
       }
       if (event.isComposing || event.keyCode === 229 || !selectedHostIdRef.current) return;
-      event.preventDefault();
-      handleOpenDoctorSettings('doctor');
+      if (event.key === ',') {
+        event.preventDefault();
+        handleOpenDoctorSettings('doctor');
+      } else if (event.key.toLowerCase() === 'b') {
+        event.preventDefault();
+        handleToggleSidebar();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleOpenDoctorSettings]);
+  }, [handleOpenDoctorSettings, handleToggleSidebar]);
 
   useEffect(() => {
     const triggerForegroundCatchup = () => {
@@ -720,6 +954,224 @@ export function PairingWorkspaceView() {
     [bridge],
   );
 
+  const handlePreflightProjectPath = useCallback(
+    async (rawPath: string): Promise<ProjectPathPreflight> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) {
+        throw {
+          code: 'INVALID_PROJECT_CONFIG',
+          hostId: null,
+          harness: null,
+          summary: '尚未连接宿主机',
+          recovery: { kind: 'reconnect_now', label: '立即重连' },
+        };
+      }
+      return bridge.preflightProjectPath(hostId, rawPath);
+    },
+    [bridge],
+  );
+
+  const handlePickLocalDirectory = useCallback(async (): Promise<string | null> => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId || !bridge.pickHostLocalDirectory) return null;
+    return bridge.pickHostLocalDirectory(hostId);
+  }, [bridge]);
+
+  const handleRegisterProject = useCallback(
+    async (
+      payload: {
+        repoPath: string;
+        name: string | null;
+        defaultBranch: string | null;
+        initIfMissing: boolean;
+      },
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ queuedOffline: boolean }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return { queuedOffline: false };
+      const res = await bridge.sendCommand(
+        hostId,
+        {
+          type: 'register_project',
+          repo_path: payload.repoPath,
+          name: payload.name,
+          default_branch: payload.defaultBranch,
+          init_if_missing: payload.initIfMissing,
+        },
+        options,
+      );
+      if (!res.queuedOffline) {
+        refreshProjectsForHost(hostId);
+      }
+      return { queuedOffline: res.queuedOffline };
+    },
+    [bridge, refreshProjectsForHost],
+  );
+
+  const handleStartCloneProject = useCallback(
+    async (repoUrl: string, targetDirName: string | null) => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return;
+      pendingCloneDirByUrlRef.current[repoUrl] = targetDirName;
+      await bridge.sendCommand(hostId, {
+        type: 'clone_project',
+        repo_url: repoUrl,
+        target_dir_name: targetDirName,
+      });
+      if (isMobileRef.current) {
+        setMobileProjectsOpen(true);
+      } else if (sidebarCollapsed) {
+        setSidebarCollapsed(false);
+        try {
+          localStorage.setItem(SIDEBAR_COLLAPSED_KEY, 'false');
+        } catch {
+          // Ignore storage error
+        }
+      }
+    },
+    [bridge, sidebarCollapsed],
+  );
+
+  const handleCancelCloneProject = useCallback(
+    async (cloneJobId: string) => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return;
+      setCloneJobsByHost((prev) => ({
+        ...prev,
+        [hostId]: (prev[hostId] ?? []).map((j) =>
+          j.cloneJobId === cloneJobId ? { ...j, cancelling: true } : j,
+        ),
+      }));
+      let stallTimer: number | null = null;
+      const stallPromise = new Promise<never>((_, reject) => {
+        stallTimer = window.setTimeout(() => {
+          reject({
+            code: 'PROJECT_CLONE_FAILED',
+            hostId,
+            harness: null,
+            summary: '取消并清理克隆目录等待超时（> 5 s），请检查宿主机连接或手动清理托管克隆目录残留',
+            recovery: { kind: 'ack_cleanup_error', label: '关闭提示' },
+          } satisfies AppError);
+        }, 5_000);
+      });
+      try {
+        await Promise.race([
+          bridge.sendCommand(hostId, {
+            type: 'cancel_clone_project',
+            clone_job_id: cloneJobId,
+          }),
+          stallPromise,
+        ]);
+      } catch (err) {
+        const mapped: AppError = isStructuredAppError(err)
+          ? err
+          : {
+              code: 'PROJECT_CLONE_FAILED',
+              hostId,
+              harness: null,
+              summary: '取消并清理克隆目录失败，请手动核对宿主机托管克隆目录残留文件',
+              recovery: { kind: 'ack_cleanup_error', label: '关闭提示' },
+            };
+        setCloneJobsByHost((prev) => ({
+          ...prev,
+          [hostId]: (prev[hostId] ?? []).map((j) =>
+            j.cloneJobId === cloneJobId ? { ...j, cancelling: false, error: mapped } : j,
+          ),
+        }));
+      } finally {
+        if (stallTimer !== null) {
+          window.clearTimeout(stallTimer);
+        }
+      }
+    },
+    [bridge],
+  );
+
+  const handleSaveProjectSettings = useCallback(
+    async (
+      projectId: string,
+      patch: ProjectSettingsPatchPayload,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ queuedOffline: boolean; project?: ProjectSummary }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return { queuedOffline: false };
+      const res = await bridge.sendCommand(
+        hostId,
+        {
+          type: 'update_project_settings',
+          project_id: projectId,
+          ...(patch.default_branch !== undefined ? { default_branch: patch.default_branch } : {}),
+          ...(patch.safe_commands !== undefined ? { safe_commands: patch.safe_commands } : {}),
+          ...(patch.deploy_command !== undefined ? { deploy_command: patch.deploy_command } : {}),
+          ...(patch.max_concurrent !== undefined ? { max_concurrent: patch.max_concurrent } : {}),
+        },
+        options,
+      );
+      if (!res.queuedOffline) {
+        const verBeforeFetch = (liveProjectsVerRef.current[hostId] ?? 0) + 1;
+        liveProjectsVerRef.current[hostId] = verBeforeFetch;
+        const latestList = await bridge.listProjects(hostId);
+        if ((liveProjectsVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+          setProjectsByHost((prev) => ({ ...prev, [hostId]: latestList }));
+        }
+        return {
+          queuedOffline: false,
+          project: latestList.find((p) => p.projectId === projectId),
+        };
+      }
+      return { queuedOffline: true };
+    },
+    [bridge],
+  );
+
+  const handleSelectProject = useCallback((projectId: string) => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: projectId }));
+    if (isMobileRef.current) {
+      setMobileProjectsOpen(false);
+    }
+  }, []);
+
+  const handleOpenAddProject = useCallback(
+    (init?: {
+      initialMode?: AddProjectMode;
+      initialCloneUrl?: string;
+      initialTargetDir?: string;
+    }) => {
+      setAddProjectInit(init ?? {});
+      setMobileProjectsOpen(false);
+      setAddProjectOpen(true);
+    },
+    [],
+  );
+
+  const handleOpenProjectSettings = useCallback((projectId: string) => {
+    setMobileProjectsOpen(false);
+    setSettingsProjectId(projectId);
+  }, []);
+
+  const handleDismissFailedClone = useCallback((cloneJobId: string) => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    setCloneJobsByHost((prev) => ({
+      ...prev,
+      [hostId]: (prev[hostId] ?? []).filter((j) => j.cloneJobId !== cloneJobId),
+    }));
+  }, []);
+
+  const handleRetryClone = useCallback(
+    (job: ActiveCloneJobView) => {
+      handleDismissFailedClone(job.cloneJobId);
+      handleOpenAddProject({
+        initialMode: 'clone',
+        initialCloneUrl: job.repoUrl,
+        initialTargetDir: job.targetDirName ?? undefined,
+      });
+    },
+    [handleDismissFailedClone, handleOpenAddProject],
+  );
+
   const handleRecoverRevokeError = useCallback(() => {
     const retryTarget = failedRevokeClient;
     setRevokeError(null);
@@ -738,6 +1190,113 @@ export function PairingWorkspaceView() {
       ? skippedNotice
       : null;
 
+  const projectSidebarNode = activeHost ? (
+    <ProjectSidebar
+      hostAlias={activeHost.alias}
+      projects={activeProjects}
+      projectsLoading={projectsLoading}
+      projectsError={projectsError}
+      activeProjectId={activeProjectId}
+      cloneJobs={activeCloneJobs}
+      onSelectProject={handleSelectProject}
+      onOpenAddProject={() => handleOpenAddProject()}
+      onOpenProjectSettings={handleOpenProjectSettings}
+      onCancelClone={(cloneJobId) => {
+        void handleCancelCloneProject(cloneJobId);
+      }}
+      onRetryClone={handleRetryClone}
+      onDismissFailedClone={handleDismissFailedClone}
+      onOpenHostDoctor={() => {
+        setMobileProjectsOpen(false);
+        handleOpenDoctorSettings('doctor');
+      }}
+      onRetryLoadProjects={() => {
+        if (activeHost) refreshProjectsForHost(activeHost.hostId);
+      }}
+    />
+  ) : null;
+
+  const streamWorkspaceColumn = activeHost ? (
+    <div className="cc-workspace-stream-col">
+      {loadError ? (
+        <div className="cc-pairing-revoked-wrap">
+          <ErrorBanner
+            summary={loadError.summary}
+            hostLabel={loadError.hostId ?? undefined}
+            recoveryLabel={loadError.recovery.label}
+            onRecover={() => {
+              void refreshHostState(selectedHostId);
+            }}
+            data-testid="pairing-load-error-banner"
+          />
+        </div>
+      ) : null}
+
+      {revokedNotice ? (
+        <div className="cc-pairing-revoked-wrap">
+          <ErrorBanner
+            summary="此设备授权已被宿主机吊销，连接已断开"
+            hostLabel={revokedNotice.hostAlias}
+            recoveryLabel="重新配对宿主机"
+            onRecover={() => {
+              setRevokedNotice(null);
+              setWizardOpen(true);
+            }}
+            data-testid="device-revoked-banner"
+          />
+        </div>
+      ) : null}
+
+      <div className="cc-conn-banner-stack">
+        <ConnectionErrorBanners
+          statusError={activeSnapshot?.statusError ?? connectionActionError}
+          onManageOfflineQueue={() => setMailboxOpen(true)}
+          onOpenUpgradeGuide={() => setUpgradeGuideOpen(true)}
+          onReconnectNow={() => {
+            void handleReconnectNow();
+          }}
+        />
+
+        {activeSnapshot &&
+        activeSnapshot.routeTier === 'offline' &&
+        activeSnapshot.offlineQueuedCount > 0 ? (
+          <OfflineQueuedBanner
+            snapshot={activeSnapshot}
+            latestItem={latestOfflineItem}
+            revokingLatest={
+              latestOfflineItem ? revokingOfflineIds.has(latestOfflineItem.clientCmdId) : false
+            }
+            onOpenQueue={() => setMailboxOpen(true)}
+            onRevokeLatest={() => {
+              if (latestOfflineItem) {
+                void handleRevokeOfflineItem(latestOfflineItem.clientCmdId);
+              }
+            }}
+          />
+        ) : null}
+
+        {activeSkippedNotice ? (
+          <OfflineSkippedBanner
+            notice={activeSkippedNotice}
+            onRestoreDraft={handleRestoreSkippedDraft}
+            onDismiss={() => setSkippedNotice(null)}
+          />
+        ) : null}
+      </div>
+
+      <EngineeringStreamView
+        key={activeHost.hostId}
+        host={activeHost}
+        snapshot={activeSnapshot}
+        offlineQueue={activeQueue}
+        restoredDraftInjection={restoredDraftInjection}
+        onRevokeOfflineCmd={handleRevokeOfflineItem}
+        onReconnectHost={handleReconnectNow}
+        onOpenOfflineQueue={() => setMailboxOpen(true)}
+      />
+    </div>
+  ) : null;
+
   return (
     <div
       className={`cc-pairing-shell${activeHost ? ' cc-pairing-shell--ready' : ''}`}
@@ -746,11 +1305,32 @@ export function PairingWorkspaceView() {
       {activeHost ? (
         <header className="cc-pairing-topbar" data-testid="pairing-topbar">
           <div className="cc-pairing-topbar-left" ref={hostSwitcherRef}>
+            <IconButton
+              ariaLabel={
+                isMobile ? '打开项目抽屉' : sidebarCollapsed ? '展开项目侧栏' : '折叠项目侧栏'
+              }
+              shortcut={isMobile ? undefined : ['Mod', 'B']}
+              onClick={handleToggleSidebar}
+              data-testid="topbar-projects-toggle"
+            >
+              <span aria-hidden="true">☰</span>
+            </IconButton>
             <HostConnectionPill
               host={activeHost}
               snapshot={activeSnapshot}
               onClick={() => setHostPopoverOpen(true)}
             />
+            {activeProject ? (
+              <Badge tone="neutral" data-testid="topbar-active-project-badge">
+                <span className="cc-topbar-project-badge-inner">
+                  <span>{activeProject.name}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="cc-topbar-branch" translate="no">
+                    <MiddleTruncate text={activeProject.defaultBranch} />
+                  </span>
+                </span>
+              </Badge>
+            ) : null}
           </div>
 
           <div className="cc-pairing-topbar-actions">
@@ -796,98 +1376,129 @@ export function PairingWorkspaceView() {
         </header>
       ) : null}
 
-      <main className={`cc-pairing-main${activeHost ? ' cc-pairing-main--ready' : ''}`}>
-        {loadError ? (
-          <div className="cc-pairing-revoked-wrap">
-            <ErrorBanner
-              summary={loadError.summary}
-              hostLabel={loadError.hostId ?? undefined}
-              recoveryLabel={loadError.recovery.label}
-              onRecover={() => {
-                void refreshHostState(selectedHostId);
-              }}
-              data-testid="pairing-load-error-banner"
-            />
-          </div>
-        ) : null}
-
-        {revokedNotice ? (
-          <div className="cc-pairing-revoked-wrap">
-            <ErrorBanner
-              summary="此设备授权已被宿主机吊销，连接已断开"
-              hostLabel={revokedNotice.hostAlias}
-              recoveryLabel="重新配对宿主机"
-              onRecover={() => {
-                setRevokedNotice(null);
-                setWizardOpen(true);
-              }}
-              data-testid="device-revoked-banner"
-            />
-          </div>
-        ) : null}
-
+      <main
+        className={`cc-pairing-main${activeHost ? ' cc-pairing-main--ready cc-pairing-main--split' : ''}`}
+      >
         {activeHost ? (
-          <div className="cc-conn-banner-stack">
-            <ConnectionErrorBanners
-              statusError={activeSnapshot?.statusError ?? connectionActionError}
-              onManageOfflineQueue={() => setMailboxOpen(true)}
-              onOpenUpgradeGuide={() => setUpgradeGuideOpen(true)}
-              onReconnectNow={() => {
-                void handleReconnectNow();
-              }}
+          isMobile ? (
+            streamWorkspaceColumn
+          ) : (
+            <SplitPane
+              storageKey="cc-agent-left-sidebar-w"
+              defaultSize={240}
+              minSize={180}
+              maxSize={360}
+              side="left"
+              variant="workspace"
+              collapsed={sidebarCollapsed}
+              primary={projectSidebarNode}
+              secondary={streamWorkspaceColumn}
+              data-testid="workspace-left-split"
             />
-
-            {activeSnapshot &&
-            activeSnapshot.routeTier === 'offline' &&
-            activeSnapshot.offlineQueuedCount > 0 ? (
-              <OfflineQueuedBanner
-                snapshot={activeSnapshot}
-                latestItem={latestOfflineItem}
-                revokingLatest={
-                  latestOfflineItem ? revokingOfflineIds.has(latestOfflineItem.clientCmdId) : false
-                }
-                onOpenQueue={() => setMailboxOpen(true)}
-                onRevokeLatest={() => {
-                  if (latestOfflineItem) {
-                    void handleRevokeOfflineItem(latestOfflineItem.clientCmdId);
-                  }
-                }}
-              />
-            ) : null}
-
-            {activeSkippedNotice ? (
-              <OfflineSkippedBanner
-                notice={activeSkippedNotice}
-                onRestoreDraft={handleRestoreSkippedDraft}
-                onDismiss={() => setSkippedNotice(null)}
-              />
-            ) : null}
-          </div>
-        ) : null}
-
-        {activeHost ? (
-          <EngineeringStreamView
-            key={activeHost.hostId}
-            host={activeHost}
-            snapshot={activeSnapshot}
-            offlineQueue={activeQueue}
-            restoredDraftInjection={restoredDraftInjection}
-            onRevokeOfflineCmd={handleRevokeOfflineItem}
-            onReconnectHost={handleReconnectNow}
-            onOpenOfflineQueue={() => setMailboxOpen(true)}
-          />
+          )
         ) : (
-          <EmptyState
-            title="尚未配对宿主机"
-            description="在宿主机运行 cc-daemon pair 后扫码或输入 8 位短码即可建立零知识加密连接。"
-            actionLabel="配对第一台宿主机"
-            onAction={() => setWizardOpen(true)}
-            data-testid="home-empty-state"
-          />
+          <>
+            {loadError ? (
+              <div className="cc-pairing-revoked-wrap">
+                <ErrorBanner
+                  summary={loadError.summary}
+                  hostLabel={loadError.hostId ?? undefined}
+                  recoveryLabel={loadError.recovery.label}
+                  onRecover={() => {
+                    void refreshHostState(selectedHostId);
+                  }}
+                  data-testid="pairing-load-error-banner"
+                />
+              </div>
+            ) : null}
+
+            {revokedNotice ? (
+              <div className="cc-pairing-revoked-wrap">
+                <ErrorBanner
+                  summary="此设备授权已被宿主机吊销，连接已断开"
+                  hostLabel={revokedNotice.hostAlias}
+                  recoveryLabel="重新配对宿主机"
+                  onRecover={() => {
+                    setRevokedNotice(null);
+                    setWizardOpen(true);
+                  }}
+                  data-testid="device-revoked-banner"
+                />
+              </div>
+            ) : null}
+
+            <EmptyState
+              title="尚未配对宿主机"
+              description="在宿主机运行 cc-daemon pair 后扫码或输入 8 位短码即可建立零知识加密连接。"
+              actionLabel="配对第一台宿主机"
+              onAction={() => setWizardOpen(true)}
+              data-testid="home-empty-state"
+            />
+          </>
         )}
       </main>
 
       <QuietContactFooter />
+
+      {isMobile ? (
+        <ResponsiveOverlay
+          open={mobileProjectsOpen && Boolean(activeHost)}
+          onClose={() => setMobileProjectsOpen(false)}
+          title="项目列表"
+          altitude="overlay"
+          desktopVariant="modal"
+          data-testid="mobile-projects-drawer"
+        >
+          {projectSidebarNode}
+        </ResponsiveOverlay>
+      ) : null}
+
+      <AddProjectOverlay
+        open={addProjectOpen}
+        onClose={() => setAddProjectOpen(false)}
+        host={activeHost}
+        snapshot={activeSnapshot}
+        effectiveSettings={activeSettings}
+        existingProjects={activeProjects}
+        initialMode={addProjectInit.initialMode}
+        initialCloneUrl={addProjectInit.initialCloneUrl}
+        initialTargetDir={addProjectInit.initialTargetDir}
+        onPreflightPath={handlePreflightProjectPath}
+        onPickLocalDirectory={bridge.pickHostLocalDirectory ? handlePickLocalDirectory : undefined}
+        onRegisterProject={handleRegisterProject}
+        onStartClone={handleStartCloneProject}
+        onJumpToExistingProject={(projectId) => {
+          handleSelectProject(projectId);
+          if (isMobileRef.current) {
+            setMobileProjectsOpen(true);
+          } else if (sidebarCollapsed) {
+            setSidebarCollapsed(false);
+            try {
+              localStorage.setItem(SIDEBAR_COLLAPSED_KEY, 'false');
+            } catch {
+              // Ignore storage errors
+            }
+          }
+        }}
+        onOpenOfflineQueue={() => {
+          setAddProjectOpen(false);
+          setMailboxOpen(true);
+        }}
+      />
+
+      <ProjectSettingsOverlay
+        open={Boolean(settingsProjectId && settingsProject)}
+        onClose={() => setSettingsProjectId(null)}
+        host={activeHost}
+        snapshot={activeSnapshot}
+        effectiveSettings={activeSettings}
+        project={settingsProject}
+        onSaveProjectSettings={handleSaveProjectSettings}
+        onOpenOfflineQueue={() => {
+          setSettingsProjectId(null);
+          setMailboxOpen(true);
+        }}
+      />
 
       <PairingWizardOverlay open={wizardOpen} onClose={() => setWizardOpen(false)} />
 

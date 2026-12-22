@@ -16,10 +16,10 @@ pub use domain::{
     HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry,
     OfflineQueueItem, OfflineSkipReason, OfflineSkippedNotice, PairingChallenge,
     PairingHandshakeRequest, PairingHostEvent, PairingOfferV2, PairingRevokedNotice,
-    PermissionLevel, PinnedDraft, QuotaHealth, QuotaUsageSnapshot, RiskLevel, RoleSlot,
-    RollbackStrategy, RouteTier, SearchHit, SlashCommandItem, SteerMode, SupervisorTrigger,
-    TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
-    WorktreeGcCandidate,
+    PermissionLevel, PinnedDraft, ProjectPathPreflight, ProjectSummary, QuotaHealth,
+    QuotaUsageSnapshot, RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SearchHit,
+    SlashCommandItem, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory,
+    TurnErrorCategory, WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -224,6 +224,8 @@ mod tests {
         PairingOfferV2::export_all(&cfg).expect("export PairingOfferV2");
         PairingRevokedNotice::export_all(&cfg).expect("export PairingRevokedNotice");
         PinnedDraft::export_all(&cfg).expect("export PinnedDraft");
+        ProjectPathPreflight::export_all(&cfg).expect("export ProjectPathPreflight");
+        ProjectSummary::export_all(&cfg).expect("export ProjectSummary");
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
         RouteTier::export_all(&cfg).expect("export RouteTier");
         SearchHit::export_all(&cfg).expect("export SearchHit");
@@ -300,5 +302,73 @@ mod tests {
         let decoded: HostSettingsPatch =
             FrameCodec::decode_named(&bytes, compressed).expect("rmp decode");
         assert_eq!(decoded, updated);
+    }
+
+    #[test]
+    fn project_commands_and_events_roundtrip_json_and_named_msgpack() {
+        let omitted: ClientCommand = serde_json::from_str(
+            r#"{"type":"update_project_settings","project_id":"proj-1","max_concurrent":4}"#,
+        )
+        .expect("parse omitted deploy_command");
+        assert_eq!(
+            omitted,
+            ClientCommand::UpdateProjectSettings {
+                project_id: "proj-1".into(),
+                default_branch: None,
+                safe_commands: None,
+                deploy_command: None,
+                max_concurrent: Some(4),
+            }
+        );
+
+        let cleared: ClientCommand = serde_json::from_str(
+            r#"{"type":"update_project_settings","project_id":"proj-1","deploy_command":null}"#,
+        )
+        .expect("parse null deploy_command");
+        assert_eq!(
+            cleared,
+            ClientCommand::UpdateProjectSettings {
+                project_id: "proj-1".into(),
+                default_branch: None,
+                safe_commands: None,
+                deploy_command: Some(None),
+                max_concurrent: None,
+            }
+        );
+
+        let updated = ClientCommand::UpdateProjectSettings {
+            project_id: "proj-1".into(),
+            default_branch: Some("develop".into()),
+            safe_commands: Some(vec!["cargo test".into(), "pnpm lint".into()]),
+            deploy_command: Some(Some("pnpm deploy".into())),
+            max_concurrent: Some(6),
+        };
+        for cmd in [omitted, cleared, updated] {
+            let (bytes, comp) = FrameCodec::encode_named(&cmd).expect("rmp encode cmd");
+            let decoded: ClientCommand = FrameCodec::decode_named(&bytes, comp).expect("rmp cmd");
+            assert_eq!(decoded, cmd);
+        }
+
+        let summary = ProjectSummary {
+            project_id: "proj-01".into(),
+            name: "cc-agent-rs".into(),
+            repo_path: "/Users/gordon/githome/cc-agent-rs".into(),
+            github_repo: Some("GOD-OF-PPT/cc-agent-rs".into()),
+            default_branch: "main".into(),
+            safe_commands: vec!["cargo test".into()],
+            deploy_command: Some("pnpm build".into()),
+            max_concurrent: 4,
+            created_at_ms: 1_760_000_000_000,
+        };
+        for ev in [
+            DomainEvent::ProjectRegistered {
+                project: summary.clone(),
+            },
+            DomainEvent::ProjectUpdated { project: summary },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&ev).expect("rmp encode ev");
+            let decoded: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("rmp ev");
+            assert_eq!(decoded, ev);
+        }
     }
 }

@@ -13,6 +13,7 @@ cc-protocol.workspace = true
 cc-crypto.workspace = true
 cc-db.workspace = true
 cc-adapters.workspace = true
+dunce.workspace = true
 getrandom.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -191,6 +191,21 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(draft, redactor);
             }
         }
+        DomainEvent::ProjectRegistered { project } | DomainEvent::ProjectUpdated { project } => {
+            redact_in_place(&mut project.project_id, redactor);
+            redact_in_place(&mut project.name, redactor);
+            redact_in_place(&mut project.repo_path, redactor);
+            if let Some(gh) = &mut project.github_repo {
+                redact_in_place(gh, redactor);
+            }
+            redact_in_place(&mut project.default_branch, redactor);
+            for cmd in &mut project.safe_commands {
+                redact_in_place(cmd, redactor);
+            }
+            if let Some(deploy) = &mut project.deploy_command {
+                redact_in_place(deploy, redactor);
+            }
+        }
         DomainEvent::ProjectCloneProgress {
             repo_url,
             phase,

@@ -41,6 +41,8 @@ export type { PairingOfferV2 } from './PairingOfferV2';
 export type { PairingRevokedNotice } from './PairingRevokedNotice';
 export type { PermissionLevel } from './PermissionLevel';
 export type { PinnedDraft } from './PinnedDraft';
+export type { ProjectPathPreflight } from './ProjectPathPreflight';
+export type { ProjectSummary } from './ProjectSummary';
 export type { QuotaHealth } from './QuotaHealth';
 export type { QuotaUsageSnapshot } from './QuotaUsageSnapshot';
 export type { RecoveryAction } from './RecoveryAction';

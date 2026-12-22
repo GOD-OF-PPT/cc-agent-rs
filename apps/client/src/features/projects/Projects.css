@@ -1,0 +1,481 @@
+/* ==========================================================================
+   S-08 Project Sidebar, Add/Clone Overlay & Project Settings Stylesheet
+   100% Layer-2/3 semantic tokens only (CS-04 compliant)
+   ========================================================================== */
+
+.cc-project-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background-color: var(--bg-sidebar);
+}
+
+.cc-overlay-body .cc-project-sidebar {
+  background-color: transparent;
+}
+
+.cc-project-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.cc-project-sidebar-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-project-sidebar-title {
+  font-size: var(--text-title-panel);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cc-project-sidebar-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.cc-project-sidebar .cc-empty-state {
+  padding: var(--space-4) var(--space-3);
+  gap: var(--space-2);
+}
+
+.cc-project-sidebar .cc-empty-title {
+  font-size: var(--text-title-panel);
+}
+
+.cc-project-sidebar .cc-empty-desc {
+  font-size: var(--text-caption);
+}
+
+/* Streaming Clone Job Cards */
+.cc-clone-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.cc-clone-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-primary-border);
+  background-color: var(--accent-primary-tint);
+  min-width: 0;
+}
+
+.cc-clone-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-clone-card-url {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cc-clone-card-phase {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-clone-progress-track {
+  width: 100%;
+  height: var(--space-1);
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-active);
+  overflow: hidden;
+}
+
+.cc-clone-progress-fill {
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--accent-primary);
+  transform-origin: left center;
+  transition: transform 150ms ease-out;
+}
+
+.cc-clone-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.cc-clone-error-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-clone-error-url {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  min-width: 0;
+}
+
+.cc-clone-error-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cc-project-branch-badge {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.cc-project-branch-text {
+  display: inline-flex;
+  max-width: 112px;
+  min-width: 0;
+}
+
+/* Project List Rows */
+.cc-project-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cc-project-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
+  background-color: transparent;
+  min-width: 0;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.cc-project-row:hover {
+  background-color: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.cc-project-row--active {
+  background-color: var(--accent-primary-tint);
+  border-color: var(--accent-primary-border);
+}
+
+.cc-project-select-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+  height: auto;
+  padding: var(--space-2);
+  text-align: left;
+  white-space: normal;
+}
+
+.cc-project-select-btn > span {
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-project-select-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-project-name-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-project-name {
+  font-size: var(--text-body-sm);
+  font-weight: 600;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.cc-project-path {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  width: 100%;
+  min-width: 0;
+}
+
+/* Add Project & Project Settings Overlays */
+.cc-project-form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cc-project-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.cc-project-tab--active {
+  border-color: var(--accent-primary-border);
+  background-color: var(--accent-primary-tint);
+  color: var(--fg-primary);
+}
+
+.cc-project-path-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-project-path-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cc-project-preflight-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-elevated);
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+  min-width: 0;
+}
+
+.cc-project-preflight-card--ready {
+  border-color: var(--status-success-border);
+  background-color: var(--status-success-tint);
+}
+
+.cc-project-preflight-card--warn {
+  border-color: var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+}
+
+.cc-project-preflight-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  color: var(--fg-primary);
+}
+
+.cc-project-preflight-meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  min-width: 0;
+}
+
+.cc-project-clone-root-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  min-width: 0;
+}
+
+.cc-project-inherit-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  line-height: 1.5;
+}
+
+.cc-project-inherit-title {
+  font-weight: 600;
+  color: var(--fg-secondary);
+}
+
+.cc-project-safe-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cc-project-safe-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-code);
+  min-width: 0;
+}
+
+.cc-project-safe-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+  overflow-x: auto;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.cc-project-safe-add-row {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-project-footer {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border-hairline);
+}
+
+.cc-project-footer-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+}
+
+.cc-project-footer-status {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+  line-height: 1.5;
+}
+
+.cc-project-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  font-size: var(--text-body-sm);
+  color: var(--fg-primary);
+}
+
+.cc-project-banner--success {
+  border-color: var(--status-success-border);
+  background-color: var(--status-success-tint);
+}
+
+.cc-project-banner-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cc-project-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-project-row {
+    min-height: 48px;
+  }
+
+  .cc-project-select-btn {
+    min-height: 48px;
+  }
+
+  .cc-project-path-row,
+  .cc-project-safe-add-row,
+  .cc-project-footer-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cc-project-grid-2 {
+    grid-template-columns: 1fr;
+  }
+
+  .cc-project-footer-row .cc-btn-wrap,
+  .cc-project-footer-row .cc-btn {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-clone-progress-fill,
+  .cc-project-row {
+    transition: none;
+  }
+}

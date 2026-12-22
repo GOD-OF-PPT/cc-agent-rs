@@ -217,6 +217,22 @@ impl ScriptedMockHarness {
                     *draft = self.redact(draft);
                 }
             }
+            DomainEvent::ProjectRegistered { project }
+            | DomainEvent::ProjectUpdated { project } => {
+                project.project_id = self.redact(&project.project_id);
+                project.name = self.redact(&project.name);
+                project.repo_path = self.redact(&project.repo_path);
+                if let Some(gh) = &mut project.github_repo {
+                    *gh = self.redact(gh);
+                }
+                project.default_branch = self.redact(&project.default_branch);
+                for cmd in &mut project.safe_commands {
+                    *cmd = self.redact(cmd);
+                }
+                if let Some(deploy) = &mut project.deploy_command {
+                    *deploy = self.redact(deploy);
+                }
+            }
             DomainEvent::ProjectCloneProgress {
                 repo_url,
                 phase,

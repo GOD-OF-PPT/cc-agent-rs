@@ -3,8 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ts_rs::TS;
 
 /// Serde helper distinguishing omitted JSON keys (`None`) from explicit `null` (`Some(None)`)
-/// and present values (`Some(Some(T))`) for partial patch payloads (`S-07` §五).
-mod double_option {
+/// and present values (`Some(Some(T))`) for partial patch payloads (`S-07` §五, `S-08` §五).
+pub(crate) mod double_option {
     use super::*;
 
     pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -493,6 +493,41 @@ pub struct EffectiveSettings {
     pub dnd_end_hhmm: Option<String>,
     #[serde(default)]
     pub dnd_timezone: Option<String>,
+}
+
+/// Registered Git project summary synced from Host SSoT (`S-08` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub project_id: String,
+    pub name: String,
+    pub repo_path: String,
+    #[serde(default)]
+    pub github_repo: Option<String>,
+    pub default_branch: String,
+    #[serde(default)]
+    pub safe_commands: Vec<String>,
+    #[serde(default)]
+    pub deploy_command: Option<String>,
+    pub max_concurrent: u32,
+    pub created_at_ms: i64,
+}
+
+/// Read-only `200 ms` path normalization & Git preflight result (`S-08` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPathPreflight {
+    pub normalized_path: String,
+    pub exists: bool,
+    pub is_git_repo: bool,
+    #[serde(default)]
+    pub detected_branch: Option<String>,
+    #[serde(default)]
+    pub existing_project_id: Option<String>,
+    #[serde(default)]
+    pub suggested_name: Option<String>,
 }
 
 /// Task projection summary/detail (`ClientBridge::getTaskDetail`).

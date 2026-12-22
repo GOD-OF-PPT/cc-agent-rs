@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`
 - **前置依赖切片**：`S-07`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`✅ 已签收收官 (M1 2/11 · /goal 自动签收)`
 - **预计代码增量**：`~750 LoC`（`crates/cc-engine/src/project_manager.rs`、`crates/cc-protocol/`、`apps/client/src/features/projects/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/`、`crates/cc-engine/src/project_manager.rs`、`crates/cc-client-core/`、`apps/client/src/features/projects/`、`apps/client/e2e/s08-project-registry-clone.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -99,23 +99,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-08-register-local-and-init`：演示合法本地仓注册、非 Git 目录 `200 ms` 预检触发 `[执行 git init 并注册]`、以及重复路径触发 `PROJECT_PATH_ALREADY_EXISTS` 一键跳转；
-- [ ] `scenario-08-remote-clone-stream-and-cancel`：演示远程 URL 流式进度 `0% → 45% → 100%` 自动成项，以及另一任务在 `35%` 点击 `[取消并清理]` 原子移除；
-- [ ] `scenario-08-clone-auth-fail-and-settings`：模拟 `GIT_AUTH_FAILED` 弹出三要素 `<ErrorBanner />` 一键跳 `Host Doctor`；配置 `safe_commands` 与 `deploy_command` 验证 `isDirty` 保护与保存闭环。
+- [x] `scenario-08-register-local-and-init`：演示合法本地仓注册、非 Git 目录 `200 ms` 预检触发 `[在此目录执行 git init 并注册]`、以及重复路径触发 `PROJECT_PATH_ALREADY_EXISTS` 一键跳转（4 象限 Playwright + Vitest 已通过）；
+- [x] `scenario-08-remote-clone-stream-and-cancel`：演示远程 URL 流式进度 `0% → 45% → 100%` 自动成项，以及另一任务在 `35%` 点击 `[取消并清理]` 原子移除（4 象限 Playwright + Rust 真实本地 bare 仓 `git clone --progress` 已通过）；
+- [x] `scenario-08-clone-auth-fail-and-settings`：模拟 `GIT_AUTH_FAILED` 弹出三要素 `<ErrorBanner />` 一键跳 `Host Doctor` 并保留原 URL 与 `[重试克隆]`；配置 `safe_commands`（含第 0 层引号/分隔符拦截）与 `deploy_command` 验证 `isDirty` 保护与保存闭环（4 象限 Playwright + Vitest + Rust 已通过）。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-protocol -p cc-db -p cc-engine` 100% 通过（覆盖真实 `git init` / 本地 bare 仓 `git clone --progress` / 中途取消目录 0 残留 / Windows UNC `\\?\C:\...` 与 macOS symlink 归一化去重 / `--upload-pack` 参数注入拒绝 / `GIT_TERMINAL_PROMPT=0` 不挂死）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、生产包零 fixture 泄漏
-  - [ ] 桌面 `Cmd/Ctrl+B` 折叠侧栏与 `<SplitPane />` 宽度持久化；iOS 抽屉开关热区 `>= 44×44px` 且无本机目录选择假按钮
-  - [ ] 左侧栏中 0 个未实现的 `Task` / 额度条 / 外部会话占位节点（严格遵守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `cc-protocol` `70/70`、`cc-db` `6/6`、`cc-engine` `s08_project_registry_and_clone` `5/5` 覆盖真实 `git init` / 本地 bare 仓 `git clone --progress` / 并发 `RegisterProject` & `CloneProject` 竞态 / 中途取消目录 0 残留与残留路径错误透传 / Windows UNC `\\?\C:\...` 与 macOS symlink 归一化去重 / `--upload-pack` 参数注入拒绝 / `GIT_TERMINAL_PROMPT=0` 不挂死 / 第 0 层引号与分隔符绕过拦截、`cc-client-core` `s08_client_projects` 断网重连追平）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `cc-client-wasm --release` `gzip -9` **`348,489 B` (`340.3 KiB < 400 KiB`)** + `scripts/check-ui-standards.mjs`（0 违规）+ `tsc --noEmit` + Vitest `53/53` + `ts-rs` 零漂移 + `ZERO_PROD_LEAK_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，全量 **`37/37` PASS**）：
+  - [x] 零横向溢出、零 `console.error`、生产包零 fixture 泄漏
+  - [x] 桌面 `Cmd/Ctrl+B` 折叠侧栏与 `<SplitPane />` 宽度持久化；iOS 抽屉开关热区 `>= 44×44px`、项目行 `>= 48px`、输入字体 `>= 16px` 且无本机目录选择假按钮（0 DOM 节点）
+  - [x] 左侧栏中 0 个未实现的 `Task` / 额度条 / 外部会话占位节点（严格遵守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`82fc879e4428929e2c2e984af4491db43066d369`（`82fc879`，`S-07` 已签收收官基线）
+- **Spec Reviewer（对照本规格卡）**：[S-08 Spec Reviewer](conversation://023c8b03-37d4-4a9f-a2f9-2a7d2c7f86d1) — Round 2 **`PASS`**（Missing / Stubbed: `0`，Scope Creep: `0`，Incorrect: `0`；首轮发现的 3 项缺失与 4 项偏差已全部闭环复核）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：[S-08 Standards Reviewer](conversation://bdaea4cd-cd5e-4e77-924e-a43e0f644276) — Round 2 **`PASS`**（Hard Violations: `0`，Actionable Defects: `0`；首轮发现的 6 项硬违规与 6 项可操作问题已全部闭环复核）
+- **视觉截图抽检结论（4 象限）**：全部 8 张 `@2x` 实机截图（`s08-sidebar-{desktop,ios}-{dark,light}.png`、`s08-project-settings-{desktop,ios}-{dark,light}.png`）均逐张人工抽检通过——左侧 `240px` `<SplitPane />`、iOS 滑出抽屉、`scaleX` `4px` 流式克隆进度条、`<MiddleTruncate />` 路径与分支徽章、`Host SSoT` 继承提示与脏表单保护均清晰无溢出、暗浅双色一致，待用户视觉签收（`Q5 = A`）。

@@ -3,7 +3,7 @@ use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
     AuthorizedClientSummary, ClientForm, DisposalPolicy, DomainEvent, EffectiveSettings,
     EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel,
-    SearchHit, TaskStatus, WorkMode,
+    ProjectSummary, SearchHit, TaskStatus, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -95,6 +95,14 @@ pub enum HostMutation {
         settings: EffectiveSettings,
         updated_at_ms: i64,
     },
+    UpdateProjectSettings {
+        project_id: String,
+        default_branch: Option<String>,
+        safe_commands: Option<Vec<String>>,
+        deploy_command: Option<Option<String>>,
+        max_concurrent: Option<u32>,
+        updated_at_ms: i64,
+    },
 }
 
 /// System/streaming event appended by Host Engine without a client idempotency key.
@@ -165,6 +173,20 @@ pub trait HostStore: Send + Sync + 'static {
     fn get_effective_settings(
         &self,
     ) -> impl Future<Output = Result<EffectiveSettings, DbError>> + Send;
+
+    fn list_projects(&self) -> impl Future<Output = Result<Vec<ProjectSummary>, DbError>> + Send;
+
+    fn get_project(
+        &self,
+        project_id: &str,
+    ) -> impl Future<Output = Result<Option<ProjectSummary>, DbError>> + Send;
+
+    fn find_project_by_repo_path(
+        &self,
+        normalized_repo_path: &str,
+    ) -> impl Future<Output = Result<Option<ProjectSummary>, DbError>> + Send;
+
+    fn get_managed_clone_root(&self) -> impl Future<Output = Result<String, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -801,6 +823,103 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("get_effective_settings join: {e}")))?
     }
+
+    async fn list_projects(&self) -> Result<Vec<ProjectSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                     FROM projects
+                     ORDER BY created_at_ms ASC, project_id ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], parse_project_row)
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_projects join: {e}")))?
+    }
+
+    async fn get_project(&self, project_id: &str) -> Result<Option<ProjectSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let project_id = project_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                     FROM projects
+                     WHERE project_id = ?1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![project_id], parse_project_row) {
+                Ok(p) => Ok(Some(p)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_project join: {e}")))?
+    }
+
+    async fn find_project_by_repo_path(
+        &self,
+        normalized_repo_path: &str,
+    ) -> Result<Option<ProjectSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let normalized_repo_path = normalized_repo_path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                     FROM projects
+                     WHERE repo_path = ?1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![normalized_repo_path], parse_project_row) {
+                Ok(p) => Ok(Some(p)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("find_project_by_repo_path join: {e}")))?
+    }
+
+    async fn get_managed_clone_root(&self) -> Result<String, DbError> {
+        let settings = self.get_effective_settings().await?;
+        if !settings.managed_clone_root.trim().is_empty() {
+            Ok(settings.managed_clone_root)
+        } else {
+            Ok("~/.cc-agent-rs/repos".to_owned())
+        }
+    }
+}
+
+fn parse_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSummary> {
+    let safe_json: String = row.get(5)?;
+    let safe_commands: Vec<String> = serde_json::from_str(&safe_json).unwrap_or_default();
+    let max_conc_i64: i64 = row.get(7)?;
+    Ok(ProjectSummary {
+        project_id: row.get(0)?,
+        name: row.get(1)?,
+        repo_path: row.get(2)?,
+        github_repo: row.get(3)?,
+        default_branch: row.get(4)?,
+        safe_commands,
+        deploy_command: row.get(6)?,
+        max_concurrent: u32::try_from(max_conc_i64).unwrap_or(3).clamp(1, 16),
+        created_at_ms: row.get(8)?,
+    })
 }
 
 fn parse_host_search_hit(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
@@ -1371,6 +1490,70 @@ fn apply_mutation_inner(
                 conn,
                 host_id,
                 None,
+                None,
+                None,
+                updated_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
+        HostMutation::UpdateProjectSettings {
+            project_id,
+            default_branch,
+            safe_commands,
+            deploy_command,
+            max_concurrent,
+            updated_at_ms,
+        } => {
+            let mut current = match conn.query_row(
+                "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                 FROM projects
+                 WHERE project_id = ?1",
+                params![project_id],
+                parse_project_row,
+            ) {
+                Ok(p) => p,
+                Err(rusqlite::Error::QueryReturnedNoRows) => {
+                    return Err(DbError::ProjectNotFound(project_id));
+                }
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+
+            if let Some(branch) = default_branch {
+                current.default_branch = branch;
+            }
+            if let Some(cmds) = safe_commands {
+                current.safe_commands = cmds;
+            }
+            if let Some(deploy) = deploy_command {
+                current.deploy_command = deploy;
+            }
+            if let Some(conc) = max_concurrent {
+                current.max_concurrent = conc;
+            }
+
+            let safe_json = serde_json::to_string(&current.safe_commands)
+                .map_err(|e| DbError::WriteFailed(format!("encode safe_commands: {e}")))?;
+            conn.execute(
+                "UPDATE projects
+                 SET default_branch = ?2, safe_commands_json = ?3, deploy_command = ?4, max_concurrent = ?5
+                 WHERE project_id = ?1",
+                params![
+                    current.project_id,
+                    current.default_branch,
+                    safe_json,
+                    current.deploy_command,
+                    i64::from(current.max_concurrent)
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+
+            let pid = current.project_id.clone();
+            let event = DomainEvent::ProjectUpdated { project: current };
+            insert_event_row(
+                conn,
+                host_id,
+                Some(pid),
                 None,
                 None,
                 updated_at_ms,

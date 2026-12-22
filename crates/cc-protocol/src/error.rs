@@ -35,6 +35,10 @@ pub enum ErrorCode {
     TaskAlreadyIdle,
     InvalidHostSettings,
     HostDoctorTimeout,
+    ProjectPathNotGitRepo,
+    ProjectCloneInvalidUrl,
+    ProjectCloneFailed,
+    InvalidProjectConfig,
     InternalError,
 }
 
@@ -208,6 +212,26 @@ impl AppError {
                 "宿主机环境体检超时，未影响正在运行的任务",
                 "retry_host_doctor",
                 "重试体检",
+            ),
+            ErrorCode::ProjectPathNotGitRepo => (
+                "该目录尚未初始化 Git 仓库，可直接初始化后注册",
+                "init_git_and_register",
+                "初始化 Git 并注册",
+            ),
+            ErrorCode::ProjectCloneInvalidUrl => (
+                "仓库地址格式无效，仅支持 https://、ssh:// 或 git@ 地址",
+                "edit_clone_url",
+                "修改仓库地址",
+            ),
+            ErrorCode::ProjectCloneFailed => (
+                "克隆远程仓库失败，半成品目录已自动清理",
+                "retry_clone_project",
+                "重试克隆",
+            ),
+            ErrorCode::InvalidProjectConfig => (
+                "项目路径或配置参数校验未通过，请检查标注字段后重试",
+                "edit_project_config",
+                "检查项目配置",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

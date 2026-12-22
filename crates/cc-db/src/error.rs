@@ -7,6 +7,7 @@ pub enum DbError {
     Corrupted(String),
     MigrationFailed { current: i32, supported: i32 },
     ProjectPathAlreadyExists(String),
+    ProjectNotFound(String),
     WorkspaceMainDirBusy(String),
     InvalidArgument(String),
     ActorClosed,
@@ -23,6 +24,9 @@ impl std::fmt::Display for DbError {
             ),
             Self::ProjectPathAlreadyExists(path) => {
                 write!(f, "project repo_path already registered: {path}")
+            }
+            Self::ProjectNotFound(project_id) => {
+                write!(f, "project not found: {project_id}")
             }
             Self::WorkspaceMainDirBusy(path) => {
                 write!(f, "main_dir already has an active write task: {path}")
@@ -43,6 +47,7 @@ impl DbError {
             Self::Corrupted(_) => ErrorCode::DbCorrupted,
             Self::MigrationFailed { .. } => ErrorCode::DbMigrationFailed,
             Self::ProjectPathAlreadyExists(_) => ErrorCode::ProjectPathAlreadyExists,
+            Self::ProjectNotFound(_) => ErrorCode::InvalidProjectConfig,
             Self::WorkspaceMainDirBusy(_) => ErrorCode::WorkspaceMainDirBusy,
             Self::InvalidArgument(_) => ErrorCode::InternalError,
         };

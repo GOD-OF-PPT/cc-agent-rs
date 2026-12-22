@@ -14,6 +14,8 @@ import type {
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
+  ProjectPathPreflight,
+  ProjectSummary,
   SearchHit,
   SlashCommandItem,
   TaskDetail,
@@ -358,6 +360,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveSnapshots = new Map<string, HostConnectionSnapshot>();
   const liveDoctorReports = new Map<string, HostDoctorReport>();
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
+  const liveProjects = new Map<string, ProjectSummary[]>();
 
   function emitConnectionEvent(event: ConnectionHostEvent): void {
     for (const listener of connectionListeners) {
@@ -566,6 +569,18 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 });
               } else if (ev.event.kind === 'host_settings_updated') {
                 liveEffectiveSettings.set(hostId, ev.event.settings);
+              } else if (
+                ev.event.kind === 'project_registered' ||
+                ev.event.kind === 'project_updated'
+              ) {
+                const updated = ev.event.project;
+                const prevList = liveProjects.get(hostId) ?? [];
+                const idx = prevList.findIndex((p) => p.projectId === updated.projectId);
+                const nextList =
+                  idx >= 0
+                    ? prevList.map((p, i) => (i === idx ? updated : p))
+                    : [...prevList, updated];
+                liveProjects.set(hostId, nextList);
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -658,6 +673,36 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         '重试连接',
         hostId,
       );
+    },
+    async listProjects(hostId: string): Promise<ProjectSummary[]> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<ProjectSummary[]>('cc_list_projects', { hostId });
+      }
+      return (liveProjects.get(hostId) ?? []).map((p) => ({
+        ...p,
+        safeCommands: [...p.safeCommands],
+      }));
+    },
+    async preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<ProjectPathPreflight>('cc_preflight_project_path', { hostId, rawPath });
+      }
+      throw makeAppError(
+        'PAIRING_HOST_UNREACHABLE',
+        '无法联系目标宿主机进行实时路径预检，可直接提交由宿主机最终校验',
+        'retry_pairing_connect',
+        '重试连接',
+        hostId,
+      );
+    },
+    async pickHostLocalDirectory(hostId: string): Promise<string | null> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<string | null>('cc_pick_local_directory', { hostId });
+      }
+      return null;
     },
     async startPairingHandshake(
       codeOrUri: string,
@@ -892,7 +937,12 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         );
       }
 
-      if (command.type === 'send_turn' || command.type === 'update_host_settings') {
+      if (
+        command.type === 'send_turn' ||
+        command.type === 'update_host_settings' ||
+        command.type === 'register_project' ||
+        command.type === 'update_project_settings'
+      ) {
         const rec = findStoredHost(hostId);
         if (rec) {
           const prevSnap = liveSnapshots.get(hostId);
@@ -905,7 +955,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             const existing = readStoredQueue(hostId);
             const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
             const rawPayload =
-              command.type === 'send_turn' ? command.prompt : command.patch_json;
+              command.type === 'send_turn'
+                ? command.prompt
+                : command.type === 'update_host_settings'
+                  ? command.patch_json
+                  : JSON.stringify(command);
             const byteLen = Math.max(512, new TextEncoder().encode(rawPayload).byteLength * 2 + 256);
             if (currentUsed + byteLen > MAILBOX_QUOTA_BYTES) {
               throw makeAppError(
@@ -921,17 +975,22 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 ? crypto.randomUUID()
                 : `offline-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
             const now = Date.now();
+            const summaryLabel =
+              command.type === 'send_turn'
+                ? `发送指令：${
+                    command.prompt.length > 36
+                      ? `${command.prompt.slice(0, 36)}…`
+                      : command.prompt
+                  }`
+                : command.type === 'update_host_settings'
+                  ? '更新宿主机全局设置（Host SSoT）'
+                  : command.type === 'register_project'
+                    ? `注册项目：${command.name || command.repo_path}`
+                    : `更新项目设置（${command.project_id}）`;
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,
-              summaryLabel:
-                command.type === 'send_turn'
-                  ? `发送指令：${
-                      command.prompt.length > 36
-                        ? `${command.prompt.slice(0, 36)}…`
-                        : command.prompt
-                    }`
-                  : '更新宿主机全局设置（Host SSoT）',
+              summaryLabel,
               byteLen,
               createdAtMs: now,
               expiresAtMs: now + 7 * 24 * 60 * 60 * 1000,

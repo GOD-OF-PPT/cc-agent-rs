@@ -37,6 +37,20 @@
   flex-wrap: wrap;
 }
 
+.cc-topbar-project-badge-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.cc-topbar-branch {
+  display: inline-flex;
+  max-width: 140px;
+  min-width: 0;
+}
+
 .cc-host-switcher-content {
   display: inline-flex;
   align-items: center;
@@ -77,6 +91,26 @@
   max-width: 892px;
   padding: var(--space-3) var(--space-4) var(--space-3);
   gap: var(--space-3);
+}
+
+.cc-pairing-main--split {
+  max-width: 100%;
+  padding: 0;
+  gap: 0;
+}
+
+.cc-workspace-stream-col {
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-width: 892px;
+  width: 100%;
+  margin: 0 auto;
+  padding: var(--space-3) var(--space-4);
+  overflow: hidden;
 }
 
 .cc-pairing-revoked-wrap {
@@ -422,6 +456,15 @@
   .cc-pairing-main--ready {
     max-width: 100%;
     padding: var(--space-3) var(--space-4) var(--space-3);
+  }
+
+  .cc-pairing-main--split {
+    padding: 0;
+  }
+
+  .cc-workspace-stream-col {
+    max-width: 100%;
+    padding: var(--space-3) var(--space-4);
   }
 
   .cc-host-card {

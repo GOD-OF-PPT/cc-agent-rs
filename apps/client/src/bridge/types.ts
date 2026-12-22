@@ -14,6 +14,8 @@ import type {
   PairingChallenge,
   PairingHostEvent,
   PairingRevokedNotice,
+  ProjectPathPreflight,
+  ProjectSummary,
   RouteTier,
   SearchHit,
   SlashCommandItem,
@@ -29,6 +31,8 @@ export type {
   OfflineSkippedNotice,
   PairingHostEvent,
   PairingRevokedNotice,
+  ProjectPathPreflight,
+  ProjectSummary,
   RouteTier,
 };
 
@@ -51,6 +55,11 @@ export interface ClientBridge {
     taskId?: string,
   ): Promise<EffectiveSettings>;
   getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail>;
+
+  /** Project registry & `200 ms` local path preflight (`S-08`). */
+  listProjects(hostId: string): Promise<ProjectSummary[]>;
+  preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight>;
+  pickHostLocalDirectory?(hostId: string): Promise<string | null>;
 
   /** Pairing & authorized device management (`S-04`). */
   startPairingHandshake(

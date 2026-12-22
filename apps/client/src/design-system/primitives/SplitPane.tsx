@@ -14,6 +14,8 @@ export interface SplitPaneProps {
   minSize: number;
   maxSize: number;
   side: 'left' | 'right';
+  collapsed?: boolean;
+  variant?: 'framed' | 'workspace';
   primary: ReactNode;
   secondary: ReactNode;
   'data-testid'?: string;
@@ -44,6 +46,8 @@ export function SplitPane({
   minSize,
   maxSize,
   side,
+  collapsed = false,
+  variant = 'framed',
   primary,
   secondary,
   'data-testid': testId,
@@ -127,6 +131,7 @@ export function SplitPane({
       style={{ flex: `0 0 ${size}px`, width: `${size}px` }}
       data-testid={testId ? `${testId}-primary` : undefined}
       data-pane-size={size}
+      data-split-primary="true"
     >
       {primary}
     </div>
@@ -152,8 +157,14 @@ export function SplitPane({
   );
 
   return (
-    <div className="cc-split" data-testid={testId}>
-      {side === 'left' ? (
+    <div
+      className={`cc-split${variant === 'workspace' ? ' cc-split--workspace' : ''}`}
+      data-testid={testId}
+      data-collapsed={collapsed ? 'true' : 'false'}
+    >
+      {collapsed ? (
+        flexPane
+      ) : side === 'left' ? (
         <>
           {fixedPane}
           {sash}

@@ -1,7 +1,7 @@
 use crate::domain::{
     ApprovalResolution, AssetState, ClientForm, ContextMention, DiffSide, DisposalPolicy,
     EffectiveSettings, ExecutorTriple, GoalControlAction, HarnessKind, OfflineSkipReason,
-    PermissionLevel, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SteerMode,
+    PermissionLevel, ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SteerMode,
     SupervisorTrigger, ToolCategory, TurnErrorCategory, WorkMode,
 };
 use crate::error::AppError;
@@ -68,6 +68,8 @@ pub enum ClientCommand {
         name: Option<String>,
         #[serde(default)]
         default_branch: Option<String>,
+        #[serde(default)]
+        init_if_missing: bool,
     },
     CloneProject {
         repo_url: String,
@@ -76,6 +78,25 @@ pub enum ClientCommand {
     },
     CancelCloneProject {
         clone_job_id: String,
+    },
+    UpdateProjectSettings {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        default_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        safe_commands: Option<Vec<String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::domain::double_option"
+        )]
+        #[ts(optional, type = "string | null")]
+        deploy_command: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        max_concurrent: Option<u32>,
     },
     CreateTask {
         project_id: String,
@@ -351,6 +372,12 @@ pub enum DomainEvent {
         #[serde(default)]
         restored_draft: Option<String>,
     },
+    ProjectRegistered {
+        project: ProjectSummary,
+    },
+    ProjectUpdated {
+        project: ProjectSummary,
+    },
     ProjectCloneProgress {
         clone_job_id: String,
         repo_url: String,
@@ -410,6 +437,8 @@ impl DomainEvent {
             Self::AssetProduced { .. } => "asset_produced",
             Self::ExternalSessionSynced { .. } => "external_session_synced",
             Self::OfflineCommandSkipped { .. } => "offline_command_skipped",
+            Self::ProjectRegistered { .. } => "project_registered",
+            Self::ProjectUpdated { .. } => "project_updated",
             Self::ProjectCloneProgress { .. } => "project_clone_progress",
             Self::HostDoctorUpdated { .. } => "host_doctor_updated",
             Self::HostSettingsUpdated { .. } => "host_settings_updated",
@@ -432,6 +461,9 @@ impl DomainEvent {
                 input_json,
                 ..
             } => Some(format!("{tool_name} {input_json}")),
+            Self::ProjectRegistered { project } | Self::ProjectUpdated { project } => {
+                Some(format!("{} {}", project.name, project.repo_path))
+            }
             _ => None,
         }
     }

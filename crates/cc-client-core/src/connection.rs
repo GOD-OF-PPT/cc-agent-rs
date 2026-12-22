@@ -5,7 +5,7 @@ use cc_crypto::DeviceIdentity;
 use cc_db::ClientReplicaStore;
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope, HostCapabilities,
-    HostConnectionSnapshot, OfflineSkippedNotice,
+    HostConnectionSnapshot, OfflineSkippedNotice, ProjectSummary,
 };
 use cc_transport::{CommandAck, HostTransport, TransportError};
 use uuid::Uuid;
@@ -64,6 +64,14 @@ impl<R: ClientReplicaStore, T: HostTransport> DesktopConnectionController<R, T> 
 
     pub fn replica(&self) -> &R {
         &self.replica
+    }
+
+    /// Reads the host's projected `ProjectSummary` list from the local `ClientReplicaStore` (`S-08`).
+    pub async fn list_projects(&self) -> Result<Vec<ProjectSummary>, AppError> {
+        self.replica
+            .list_projects(&self.host_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
     }
 
     pub fn current_snapshot(&self) -> HostConnectionSnapshot {

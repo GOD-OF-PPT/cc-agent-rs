@@ -6,7 +6,7 @@ use crate::host_store::{
 };
 use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, DomainEvent, EventEnvelope,
-    HarnessKind, HostSummary, QuotaHealth, RiskLevel, SearchHit,
+    HarnessKind, HostSummary, ProjectSummary, QuotaHealth, RiskLevel, SearchHit,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -71,6 +71,11 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         &self,
         host_id: &str,
     ) -> impl Future<Output = Result<Vec<AuthorizedClientSummary>, DbError>> + Send;
+
+    fn list_projects(
+        &self,
+        host_id: &str,
+    ) -> impl Future<Output = Result<Vec<ProjectSummary>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -657,6 +662,73 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         .map_err(|e| DbError::WriteFailed(format!("replica list_authorized_clients join: {e}")))?
     }
 
+    async fn list_projects(&self, host_id: &str) -> Result<Vec<ProjectSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let host_id = host_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT project_id, name, repo_path, default_branch, updated_at_ms
+                     FROM replica_projects
+                     WHERE host_id = ?1
+                     ORDER BY updated_at_ms ASC, project_id ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let mut base_rows: Vec<(String, String, String, String, i64)> = Vec::new();
+            let iter = stmt
+                .query_map(params![host_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(map_rusqlite_error)?;
+            for item in iter {
+                base_rows.push(item.map_err(map_rusqlite_error)?);
+            }
+
+            let mut detail_stmt = conn
+                .prepare_cached(
+                    "SELECT payload_rmp
+                     FROM replica_events
+                     WHERE host_id = ?1 AND project_id = ?2
+                       AND kind IN ('project_registered', 'project_updated')
+                     ORDER BY event_seq DESC
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+
+            let mut out = Vec::with_capacity(base_rows.len());
+            for (project_id, name, repo_path, default_branch, updated_at_ms) in base_rows {
+                let enriched = match detail_stmt
+                    .query_row(params![host_id, project_id], |r| r.get::<_, Vec<u8>>(0))
+                {
+                    Ok(blob) => match rmp_serde::from_slice::<DomainEvent>(&blob) {
+                        Ok(
+                            DomainEvent::ProjectRegistered { project }
+                            | DomainEvent::ProjectUpdated { project },
+                        ) => Some(project),
+                        _ => None,
+                    },
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(map_rusqlite_error(e)),
+                };
+                out.push(enriched.unwrap_or(ProjectSummary {
+                    project_id,
+                    name,
+                    repo_path,
+                    github_repo: None,
+                    default_branch,
+                    safe_commands: Vec::new(),
+                    deploy_command: None,
+                    max_concurrent: 3,
+                    created_at_ms: updated_at_ms,
+                }));
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_projects join: {e}")))?
+    }
+
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(ReplicaCmd::RemoveHost {
@@ -1194,6 +1266,26 @@ fn apply_replica_projection(
                     f64::from(*usage_pct),
                     quota_health_str(*health),
                     resets_at_ms,
+                    env.ts_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+        }
+        DomainEvent::ProjectRegistered { project } | DomainEvent::ProjectUpdated { project } => {
+            tx.execute(
+                "INSERT INTO replica_projects(host_id, project_id, name, repo_path, default_branch, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(host_id, project_id) DO UPDATE SET
+                   name = excluded.name,
+                   repo_path = excluded.repo_path,
+                   default_branch = excluded.default_branch,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    host_id,
+                    project.project_id,
+                    project.name,
+                    project.repo_path,
+                    project.default_branch,
                     env.ts_ms
                 ],
             )
