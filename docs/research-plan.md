@@ -1,8 +1,8 @@
 # CC-AGENT-RS 分层细化调研与技术预研方案
 
-- **文档版本**：v1.3（`✅ Phase 1 全部规格与设计已 100% 定稿`，详见 [CONTEXT.md](../CONTEXT.md)、[domain-spec.md](domain-spec.md)、[adr-v2.md](adr-v2.md) 与 [ui-design-spec.md](ui-design-spec.md)）
+- **文档版本**：v1.4（`✅ Phase 1 已 100% 定稿`；`✅ Phase 2 本机可验证 Spike SR-01 ~ SR-11 已全部实测过关`，详见 [spike-report-rs.md](spike-report-rs.md)）
 - **创建日期**：2026-12-21
-- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**Phase 1 全套定稿基线**：[CONTEXT.md](../CONTEXT.md) ｜ [domain-spec.md](domain-spec.md)（`✅ v1.0`）｜ [adr-v2.md](adr-v2.md)（`✅ D2-01 ~ D2-11`）｜ [ui-design-spec.md](ui-design-spec.md)（`✅ v1.0 + 6 张 @2x 画板`）
+- **上游基线**：[Rust项目重写调研](conversation://d92179ef-a0b7-4fbe-b41d-145c220d7906)（已完成宏观痛点诊断、11 款竞品架构拆解、护城河校验与「独立建仓」决策）；**Phase 1–2 定稿基线**：[CONTEXT.md](../CONTEXT.md) ｜ [domain-spec.md](domain-spec.md)（`✅ v1.0`）｜ [adr-v2.md](adr-v2.md)（`✅ D2-01 ~ D2-11`）｜ [ui-design-spec.md](ui-design-spec.md)（`✅ v1.0 + 6 张 @2x 画板`）｜ [spike-report-rs.md](spike-report-rs.md)（`✅ v1.0 本机全量实测`）
 - **文档定位**：将宏观架构方向拆解为 **7 个正交技术层（`L0`–`L6`）** 的细化选型调研、深水区陷阱清单、**11 项量化技术预研验证（`SR-01`–`SR-11`）**、**4 大架构分叉点拍板门禁（`DG-1`–`DG-4`）** 与 **三阶段调研执行计划**，在正式编写生产代码前将技术不确定性清零。
 
 ---
@@ -408,14 +408,14 @@ flowchart LR
   2. ✅ 与用户逐一拍板 `DG-1` ~ `DG-4` 并细化生成 v2 架构决策基线（`D2-01` ~ `D2-11`），已输出 [docs/adr-v2.md](adr-v2.md)。
   3. ✅ 制定跨桌面（Tauri v2）与移动端（iOS 主屏幕 E2EE PWA）的统一交互、排版与三层设计 Token 规范并完成 6 张 `@2x` 高保真设计稿定稿，已输出 [docs/ui-design-spec.md](ui-design-spec.md) 与 `design/`。
 
-### Phase 2：核心深水区 Spike 四轨并行实测（`spikes/` 沙盒）
+### Phase 2：核心深水区 Spike 四轨并行实测（`spikes/` 沙盒 — ✅ Mac 本机全量实测过关，跨机/真机项纳入 `M0` 联调）
 - **核心原则**：所有高风险选型必须用真机/真实 CLI/真实网络跑出量化基准，绝不纸上谈兵。
-- **四条并行预研轨道**：
-  - **Track A（网络、穿透与薄中继）**：执行 `SR-02`、`SR-03`，实测桌面 `iroh` 四级路由、`cc-relay` 内存占用、灰云部署约束与 iOS PWA E2EE WSS / `str0m` WebRTC 局域网直连及 VAPID 唤醒。
-  - **Track B（协议、加密与本地数据库）**：执行 `SR-01`、`SR-04`，锁定 `specta` / `rmp-serde + zstd` 帧格式与 `rusqlite` 单写 Actor + `trigram` FTS5 性能曲线。
-  - **Track C（宿主机 CLI、ConPTY 与本地 MCP）**：执行 `SR-05`、`SR-06`、`SR-07`、`SR-08`、`SR-09`，打穿官方 ACP / `rmcp` / Codex & Claude 管道、Win11 Job Object 与 Git 混合引擎。
-  - **Track D（Tauri v2 桌面与 iOS PWA 满帧质感）**：执行 `SR-10`、`SR-11`，跑通桌面 `ipc::Channel` 满帧压测、大 JSONL/Diff 后台线程计算与 iOS 主屏幕 PWA `cc-client-wasm` Worker 持久化体验。
-- **阶段交付物**：`docs/spike-report-rs.md`（包含全部 11 项预研的实测数据、通过/降级结论与最终锁定的 Crate 版本清单）。
+- **四条并行预研轨道实测结果**（完整原始数据见 [docs/spike-report-rs.md](spike-report-rs.md)）：
+  - **Track A（网络、穿透与薄中继）**：✅ 完成 `SR-02` / `SR-03` Mac 本机全闭环（Tier-0 UDS `P99 = 0.1228 ms`、`iroh 1.7` 直连 `4.48 ms` / `76.1 MiB/s`、`redb 5.0` 零明文信箱与 Ed25519 ACK 销毁、E2EE WSS 200 条事件 `17.76 ms` 追平、`str0m 0.26` 局域网 DataChannel `60.61 ms` 握手、`web-push 0.11` 230 B 零明文 VAPID 包）；⏳ 海外 VPS musl RSS 与 5G⇄家宽/iPhone 真机推送纳入 `M0`。
+  - **Track B（协议、加密与本地数据库）**：✅ 完成 `SR-01` / `SR-04` 全项实测（`rmp-serde (named)+zstd(3)` 压缩降幅 `95.41%`、Native `zstd`⇄WASM `ruzstd` 互通、`specta 2.0` 因 Rust 1.95 MSRV 启用预设 Fallback `ts-rs 12.0.1`；`rusqlite 0.44` 10 万条并发零 `SQLITE_BUSY`、解耦 WAL 微批 `P50 = 0.033 ms`、FTS5 `trigram` `P95 = 6.556 ms`）。
+  - **Track C（宿主机 CLI、ConPTY 与本地 MCP）**：✅ 完成 `SR-05` / `SR-06` / `SR-07-Mac` / `SR-08` / `SR-09` 本机实测（本机真实 `agy 1.6.1` 与 `droid 0.228.0` 通过官方 `acp-schema 1.26`、`codex 0.171` & `claude 2.1.220` 探活、30 类防关机/Base64 混淆 `100%` 拦截且 `0%` 误报、`portable-pty` `P99 = 0.087 ms` + `killpg` 零孙进程残留、5 万文件增量脏扫描 `86.89 ms` + 万行 `imara-diff` `1.05 ms` & 视口首屏 `16.02 ms`、`rmcp 3.16` 10×100 并发 UDS RPC `P99 = 0.464 ms` 且跨任务 `100%` 隔离）；⏳ Win11 ConPTY + JobObject 纳入 `M0` Win11 实机校验。
+  - **Track D（Tauri v2 桌面与 iOS PWA 满帧质感）**：✅ 完成 `SR-10-CPU`（`5.06 MiB` 强类型 `Cow<str>` JSONL 脱敏解析 `16.40 ms` / `308.8 MiB/s`，零泄漏）与 `SR-11`（`sr-wasm` `wasm32` `gzip -9` 仅 `167.85 KiB`，远低于 `400 KB` 门禁）；⏳ Tauri WebView 60fps UI 压测与 iPhone Safari 真机前后台切换纳入 `M0`。
+- **阶段交付物**：✅ [docs/spike-report-rs.md](spike-report-rs.md)（含全部 11 项预研实测数据、6 大架构反哺发现与冻结的 2026 Crate 依赖清单）及可复现沙盒 [spikes/](../spikes/)。
 
 ### Phase 3：Workspace 蓝图与垂直切片路线图定稿
 - **具体行动**：
@@ -432,10 +432,10 @@ flowchart LR
 - [x] `DG-1` ~ `DG-4` 四大架构分叉点全部完成用户确认并落盘 [docs/adr-v2.md](adr-v2.md)（`D2-01` ~ `D2-11`）；
 - [x] 交互、排版与双端视觉设计系统规范已定稿落盘 [docs/ui-design-spec.md](ui-design-spec.md) 与 6 张 `@2x` 高清画板；
 - [x] 五大护城河核心业务行为契约沉淀为独立、无旧架构耦合的 [docs/domain-spec.md](domain-spec.md)（及根级术语表 [CONTEXT.md](../CONTEXT.md)）；
-- [ ] `SR-01` ~ `SR-11` 全部形成可复现实测数据，每一项明确标注「通过」或「已切换预设 Fallback」并汇总至 `docs/spike-report-rs.md`；
-- [ ] 至少完成一次真实环境验证：本机/局域网断外网可控 + 国内 5G ⇄ 家宽 `iroh` 连通率摸底 + Win11 Job Object 回收验证；
+- [x] `SR-01` ~ `SR-11` 本机可验证项全部形成可复现实测数据，每一项明确标注「通过」或「已切换预设 Fallback」并汇总至 [docs/spike-report-rs.md](spike-report-rs.md)；
+- [ ] 跨机/真机专项联调补测（海外 VPS `cc-relay` musl RSS `< 30 MB` + 国内 5G ⇄ 家宽 `iroh` 穿透 + iPhone 主屏幕 PWA 真实 VAPID 推送 + Win11 Job Object 回收验证，随 `M0` 首版可运行切片落地）；
 - [ ] 垂直切片路线图 `docs/roadmap-rs.md` 冻结，明确每个切片的独立可运行验收标准与 CI 门禁。
 
 ### 推荐下一步动作
-1. **提交 Phase 1 收官文档至 `origin/main`**：将 [CONTEXT.md](../CONTEXT.md)、[docs/domain-spec.md](domain-spec.md) 及更新后的 `adr-v2.md` / `research-plan.md` 固化入库；
-2. **正式启动 Phase 2 四轨技术预研 Spike 实测**：在独立 `spikes/` 沙盒优先跑通高风险底座验证（建议首轮并行推进：`Track B: SR-01 协议 + SR-04 rusqlite 单写 Actor & trigram FTS5`、`Track C: SR-05 官方 ACP crate 实驱本机 agy/droid + SR-06 防关机护栏`、`Track A: SR-02 iroh 四级路由`）。
+1. **提交 Phase 2 实测沙盒与报告至 `origin/main`**：将 `spikes/`、[docs/spike-report-rs.md](spike-report-rs.md) 及更新后的 [docs/research-plan.md](research-plan.md) 固化入库；
+2. **启动 Phase 3（Workspace 蓝图与垂直切片路线图定稿）**：基于 6 大 Spike 工程发现回写修正 [docs/adr-v2.md](adr-v2.md)，并冻结 [docs/roadmap-rs.md](roadmap-rs.md) 与 `M0` 验收门禁。

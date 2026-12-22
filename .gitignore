@@ -1,4 +1,8 @@
 /target
+/spikes/target
 .DS_Store
 .env
 .env.local
+*.db
+*.db-wal
+*.db-shm
