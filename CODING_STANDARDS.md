@@ -3,7 +3,7 @@
 - **文档版本**：v1.1（`/grill-me` `Q1`–`Q5` 终审锁版）
 - **适用范围**：`cc-agent-rs` 全仓 Rust Workspace（`crates/`、`bins/`）与双态前端（`apps/client/`）
 - **执法主体**：CI 自动化脚本 + `/review` 并行双轴子 Agent 中的 **Standards Reviewer**（审查报告必须直接引用下方规则编号，如 `CODING_STANDARDS.md#CS-02`）
-- **上游基线**：[CONTEXT.md](CONTEXT.md) ｜ [docs/scenarios-and-boundaries.md](docs/scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/ui-design-spec.md](docs/ui-design-spec.md) ｜ [docs/adr-v2.md](docs/adr-v2.md) ｜ [docs/roadmap-rs.md](docs/roadmap-rs.md)
+- **上游基线**：[CONTEXT.md](CONTEXT.md) ｜ [docs/scenarios-and-boundaries.md](docs/scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](docs/functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/ui-design-spec.md](docs/ui-design-spec.md) ｜ [docs/adr-v2.md](docs/adr-v2.md) ｜ [docs/roadmap-rs.md](docs/roadmap-rs.md)（`v2.0`）
 
 ---
 

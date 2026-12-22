@@ -1,9 +1,9 @@
-# CC-AGENT-RS 核心领域模型与五大护城河行为契约（v1.0）
+# CC-AGENT-RS 核心领域模型与五大护城河行为契约（v2.0）
 
-- **文档版本**：v1.0
-- **创建日期**：2026-12-21
-- **状态**：`✅ Phase 1 收官规格已完稿`（零旧云端架构假设，纯领域行为与不变量契约）
-- **关联文档**：[CONTEXT.md](../CONTEXT.md)（统一领域术语表）｜ [adr-v2.md](adr-v2.md)（`D2-01`–`D2-11`）｜ [ui-design-spec.md](ui-design-spec.md) ｜ [research-plan.md](research-plan.md)
+- **文档版本**：v2.0（已同步 `UC-01`–`UC-16` 场景、`B-01`–`B-07` 边界与 `FD-1`–`FD-7` 深层功能细则）
+- **创建日期**：2026-12-21（v2.0 修订：2026-12-22）
+- **状态**：`✅ 领域契约、主流场景与深层功能细则全量锁版`（零旧云端架构假设，纯领域行为与不变量契约）
+- **关联文档**：[CONTEXT.md](../CONTEXT.md)（统一领域术语表）｜ [scenarios-and-boundaries.md](scenarios-and-boundaries.md)（`UC-01`–`UC-16`, `B-01`–`B-07`）｜ [functional-details-spec.md](functional-details-spec.md)（`FD-1`–`FD-7`）｜ [adr-v2.md](adr-v2.md)（`D2-01`–`D2-11`）｜ [ui-design-spec.md](ui-design-spec.md) ｜ [roadmap-rs.md](roadmap-rs.md)（`v2.0`）
 
 ---
 
@@ -25,7 +25,10 @@ CC-AGENT-RS 将“状态裁决”与“远程通道”彻底解耦。以下五�
 | **`Host`** | `host_id`（`Ed25519` 公钥指纹） | 别名、操作系统（`windows` / `macos` / `linux`）、默认托管 Clone 根目录、已探测的 `Harness` 清单、单调递增 `last_event_seq`、授权客户端列表 `AuthorizedClient[]` |
 | **`AuthorizedClient`** | `(host_id, client_pubkey)` | 设备别名、形态（`desktop_native` / `mobile_pwa`）、配对时间、静默/吊销状态；吊销后立即拒绝新连接与离线指令验签 |
 | **`Project`** | `(host_id, project_id)` | 规范化绝对路径 `repo_path`、可选 `github_repo`（`owner/repo`）、`default_branch`、项目级 `safe_commands` 白名单、`deploy_command`、并发任务上限 `max_concurrent_tasks`、项目级 `Fallback Chain` |
-| **`Task`** | `(host_id, task_id)` | 所属 `project_id`、工作模式（`worktree` 隔离分支 vs `main_dir` 主目录）、`branch_name`、`base_branch`、`worktree_path`、`TaskStatus`、绑定 `TeamTemplate` / 默认 `ExecutorTriple`、可选 `GoalContract`、完结处置契约 `DisposalPolicy`（`merge_push_deploy` / `merge_and_push` / `merge` / `create_pr` / `keep_worktree`） |
+| **`Task`** | `(host_id, task_id)` | 所属 `project_id`、工作模式（`worktree` 隔离分支 vs `main_dir` 主目录）、`branch_name`、`base_branch`、`worktree_path`、`TaskStatus`、单调 `last_turn_seq`、`session_trust_rules_json`、绑定 `TeamTemplate` / 默认 `ExecutorTriple`、可选 `GoalContract`、完结处置契约 `DisposalPolicy`、可选 `muted_until_ms` 与 `archived_at_ms` |
+| **`TurnCheckpoint`** | `(task_id, turn_seq)` | 私有 Git 引用 `refs/cc-agent/checkpoints/<task_id>/turn-<seq>-{pre,post}` 对应的树 OID、受影响文件 `BLAKE3` 指纹（外部手改漂移保护）、超大未跟踪跳过清单与原始用户输入快照（最近 10 轮滑动窗口，见 `FD-4`） |
+| **`TaskAsset` / `DiffComment`** | `(task_id, blake3_hex)` / `comment_id` | 多模态输入截图与设计稿内容寻址元数据；按 `(host_id, task_id)` 隔离存储的未提交/已发回行内 Diff 审查评论 |
+| **`HostSettings` / `TeamTemplate`** | `key` / `template_id` | 归属宿主机 SSoT 的全局设置（`Relay URL`、`Equivalence Groups`、免打扰时段、默认权限与全局白名单）及可复用 5 角色团队模板（遵循 `FD-7` 三级继承优先级） |
 | **`Session`** | `(host_id, session_id)` | 归属 `task_id`、承担的 `RoleSlot`、类型（`managed` / `external_takeover`）、`ExecutorTriple` + `ChannelId` + `PermissionLevel`、底层 CLI 恢复锚点 `external_thread_id`、当前上下文窗口占比 `context_usage_pct`、跨跳 `LineageBridge`、双向切换链指针 `switched_from / switched_to` |
 | **`EventEnvelope`** | `(host_id, event_seq)` | `task_id`、`session_id`、RFC 3339 时间戳、归一化事件种类 `EventKind`、脱敏后载荷、关联 `client_cmd_id`（若由客户端指令触发） |
 
@@ -58,21 +61,26 @@ stateDiagram-v2
     Cancelled --> [*]
 ```
 
-### 1.4 统一领域事件流契约（15 类归一化事件原语）
-四大 `Harness` 的异构协议输出在离开适配器边界时，必须全部归一化为以下 15 类标准事件（按 `(host_id, event_seq)` 有序发出）：
+### 1.4 统一领域事件流契约（18 类归一化事件原语）
+四大 `Harness` 的异构协议输出与宿主机编排生命周期事件在离开宿主机边界时，必须全部归一化为以下 18 类标准事件（按 `(host_id, event_seq)` 单调只追加有序发出，严禁物理删库）：
 1. `TurnStarted` / `TurnCompleted` / `TurnFailed`（含结构化错误分类：`rate_limit_exhausted`、`transient_network`、`auth_expired`、`guard_blocked`、`process_crashed`、`cancelled`）
-2. `ThinkingDelta` / `ThinkingCompleted`（含耗时毫秒与行数摘要，供前端自动折叠）
-3. `MessageDelta` / `MessageCompleted`（含实时 TPS 与本次 Turn Token 用量）
-4. `ToolCallStarted` / `ToolCallOutputDelta` / `ToolCallCompleted`（带只读/写/命令分类标签 `read_only` / `file_edit` / `shell_exec` / `mcp_call`，供前端自动归并连续只读调用）
-5. `FileEdited`（规范化相对路径、`additions` / `deletions`、工作区脏摘要）
-6. `ApprovalRequested` / `ApprovalResolved`（审批 ID、风险等级、待执行命令/参数、是否支持 `updatedInput` 原地编辑、最终裁决人）
-7. `PlanSubmitted` / `PlanDecided`（多步 DAG 结构、依赖关系、用户确认或修订意见）
-8. `QuotaUpdated`（分 `Harness` / `Channel` 的窗口使用率、重置时间戳、健康级别）
-9. `HandoffPrepared` / `ExecutorSwitched`（权威 `/handoff` 原文或合成摘要、源/目标三元组、继承的 `LineageBridge` 清单）
-10. `GoalIterated`（当前轮次、棘轮锁定 AC 快照、Verify Gate 退出码与日志摘要、上下文轮转事件）
-11. `SupervisorNoted`（触发器类型、精简巡检笔记、纠偏或升级人工决策）
-12. `AssetProduced`（`BLAKE3` 内容哈希、尺寸、来源角色、采用状态 `pending / adopted / rejected`）
-13. `ExternalSessionSynced`（外部会话发现、锁状态变化、接管/释放增量同步）
+2. `TurnSteered` / `TurnRolledBack`（记录 `native_live` / `soft_preempt` 运行中插话引导，以及只追加的 Turn 文件快照回滚事件，详见 `FD-2` & `FD-4`）
+3. `ThinkingDelta` / `ThinkingCompleted`（含耗时毫秒与行数摘要，供前端 5 行渐隐折叠与 `userToggled` 免疫）
+4. `MessageDelta` / `MessageCompleted`（含实时 TPS 与本次 Turn Token 用量）
+5. `ToolCallStarted` / `ToolCallOutputDelta` / `ToolCallCompleted`（带只读/写/命令分类标签 `read_only` / `file_edit` / `shell_exec` / `mcp_call`，供前端自动归并连续只读调用）
+6. `FileEdited`（规范化相对路径、`additions` / `deletions`、工作区脏摘要）
+7. `ApprovalRequested` / `ApprovalResolved`（审批 ID、风险等级、待执行命令/参数、是否支持 `updatedInput` 原地编辑、会话信任规范前缀、`hibernated` 温休眠态与最终裁决人）
+8. `PlanSubmitted` / `PlanDecided`（多步 DAG 结构、依赖关系、用户确认或修订意见）
+9. `QuotaUpdated`（分 `Harness` / `Channel` 的窗口使用率、重置时间戳、健康级别）
+10. `HandoffPrepared` / `ExecutorSwitched`（权威 `/handoff` 原文或合成摘要、源/目标三元组、继承的 `LineageBridge` 清单）
+11. `GoalIterated`（当前轮次、棘轮锁定 AC 快照、Verify Gate 退出码与日志摘要、上下文轮转事件）
+12. `SupervisorNoted`（触发器类型、精简巡检笔记、纠偏或升级人工决策）
+13. `AssetProduced`（`BLAKE3` 内容哈希、尺寸、来源角色、采用状态 `pending / adopted / rejected`）
+14. `ExternalSessionSynced`（外部会话发现、锁状态变化、接管/释放增量同步）
+15. `OfflineCommandSkipped`（离线信箱指令经状态前置校验跳过时的原因码与原始草稿无损退回载荷，见 `FD-6`）
+16. `ProjectCloneProgress`（远程 Git URL 流式 Clone 阶段、百分比、取消清理或完成后的 `project_id`）
+17. `HostDoctorUpdated`（四大 CLI / `git` / `gh` 路径、版本、登录就绪态与守护服务状态体检快照）
+18. `TaskDisposed`（`DisposalPolicy` 完结结果：`pr_url`、无 `gh` 降级 `compare_url` 或 `conflict_files` 冲突清单）
 
 ---
 
@@ -186,7 +194,7 @@ sequenceDiagram
 | **`Reviewer`**（审查者） | 独立上下文交叉审查变更并产出 `.agents/task/review.md` | **强制 `read_only`** | 绝不复用实施者上下文，保持独立客观视角 |
 | **`Supervisor`**（监督者） | 宏观巡检进度、记录 `supervisor.md`、纠偏或升级人工 | **强制 `read_only`** | 不直接改代码；空闲零进程；受共享额度优先降频约束 |
 
-- **解耦原则**：工作流步骤只引用抽象 `RoleSlot`（支持用户扩展自定义角色），不写死具体 `Harness`；`TeamTemplate` 负责将每个 `RoleSlot` 映射到主 `ExecutorTriple` 及角色专属备选列表。同一 `Harness` 可在同一 `Task` 内兼任多个角色，各角色拥有独立 `Managed Session`，上下文严格隔离互不污染。
+- **解耦原则与单 Worktree 写租约（`FD-5`）**：工作流步骤只引用抽象 `RoleSlot`（支持用户扩展自定义角色），不写死具体 `Harness`；`TeamTemplate` 负责将每个 `RoleSlot` 映射到主 `ExecutorTriple` 及角色专属备选列表。同一 `Harness` 可在同一 `Task` 内兼任多个角色，各角色拥有独立 `Managed Session` 且上下文严格隔离；**单个 `Task` 的权威 Worktree 同一时刻强制执行「`1` 写 `N` 读租约（`WorktreeAccessLease`）」——只读角色（`Reviewer`/`Supervisor`）与生图角色（`Designer`）可随时真并行，写角色（`Implementer`）并发派发时自动在单 Worktree 内串行排队零踩踏，真并行写代码通过同项目多 `Task` 隔离 Worktree 实现**。
 
 ### 5.2 本地零绕路平台编排 MCP 工具契约（Host `rmcp`）
 每个编排者或监督者子进程通过本机 `mcp-stdio --task <task_id>` 接入宿主机本地 MCP Server；**服务端强制校验调用者的 `task_id` 与 `RoleSlot` 作用域，100% 阻断跨任务越权操作**：

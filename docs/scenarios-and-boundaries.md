@@ -2,7 +2,7 @@
 
 - **文档版本**：v1.0（场景驱动与边界锁版基线）
 - **适用范围**：`cc-agent-rs` 全生命周期需求锚点（驱动 [docs/specs/INDEX.md](specs/INDEX.md) 34 张原子垂直微切片 `S-01` ~ `S-34`）
-- **关联基线**：[CONTEXT.md](../CONTEXT.md) ｜ [CODING_STANDARDS.md](../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/domain-spec.md](domain-spec.md)（`GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](ui-design-spec.md)（`D2-11`）｜ [docs/roadmap-rs.md](roadmap-rs.md)
+- **关联基线**：[CONTEXT.md](../CONTEXT.md) ｜ [CODING_STANDARDS.md](../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/functional-details-spec.md](functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/domain-spec.md](domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](ui-design-spec.md)（`D2-11`）｜ [docs/roadmap-rs.md](roadmap-rs.md)（`v2.0`）
 
 > **设计铁律**：任何功能切片（`S-xx`）必须能追溯到本文件至少一条真实开发者使用场景（`UC-01` ~ `UC-16`），且严禁突破 **产品能力边界与明确不做清单（`B-01` ~ `B-07`）**——绝不把时间浪费在造残缺轮子上，也绝不让高频日常场景掉进技术模块的夹缝里。
 

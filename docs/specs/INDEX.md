@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v2.0（场景驱动重构终审版 · 100% 锚定 `UC-01`–`UC-16` 与 `B-01`–`B-07`）
-- **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
-- **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
+- **文档版本**：v2.1（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 微规格卡全量齐备）
+- **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
+- **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁把多个无关用户场景塞进同一张“拼盘切片”。所有开发必须以本表中的 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元；每张切片动工前必须落盘五维穷举规格卡 `docs/specs/S-XX-*.md`，明确声明承接的 `UC-xx` 场景与遵循的 `B-xx` 边界红线，严格执行 **Zero-Stub 零假控件铁律（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 全量完稿**；进入 `M1` 前将先一次性写全并审定 `S-07`–`S-17` 全部 11 张卡，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -75,12 +75,12 @@ flowchart TD
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-01`** | [S-01-design-system-primitives.md](S-01-design-system-primitives.md) | 11 包 Cargo Workspace 骨架、`.cargo/config.toml`、`deny.toml`、`tokens.css`、10 大受控原语、CI 静态检查脚本与开发门控 `/__lab` 实验室 | `UC-01`–`UC-16` / `B-01`, `B-04` | `UI-Visible` | `D2-11`, `CS-04`–`CS-07` | ✅ 已通过 `/grill-me` 终审 |
-| **`S-02`** | `S-02-protocol-crypto-wasm.md` | 36B 明文路由头 + `ChaCha20-Poly1305` + named `rmp-serde` + `zstd`/`ruzstd` + `SecretRedactor` + `ts-rs` 零漂移校验 + `cc-client-wasm` Worker | `UC-01`, `UC-05`, `UC-16` / `B-04` | `Headless-Foundation` | `SR-01`, `SR-11` (`<400KB gz`) | ⏳ 待写卡 |
-| **`S-03`** | `S-03-db-actor-async-fts.md` | `cc-db` 单写线程 Actor、`0001_init.sql` Host SSoT & 桌面多主机副本、`cmd_dedup_log` UUIDv7 幂等、单调 `event_seq` 与后台 `FtsIndexerWorker` | `UC-01`, `UC-16` / `B-04` | `Headless-Foundation` | `SR-04` (`BUSY==0`, 异步 FTS) | ⏳ 待写卡 |
-| **`S-04`** | `S-04-device-pairing-sas.md` | 首次启动空态引导 → `cc-daemon` 一次性二维码/短配对码 → 桌面与 iOS PWA SAS 短指纹核验 → `AuthorizedClient` 登记与 `Arm-to-Confirm` 吊销即断流 | `UC-01` / `B-04` | `UI-Visible` | `D2-05`, `CS-07` | ⏳ 待写卡 |
-| **`S-05`** | `S-05-transport-relay-mailbox-vapid.md` | `cc-transport` 四级自动路由 + `bins/cc-relay`（静态 `musl`、`redb` `8 MiB` 离线信箱排队/撤回/签名 ACK 即焚 + VAPID `15s` 合并防轰炸推送）+ 顶栏连接态徽标 | `UC-01`, `UC-06`, `UC-16` / `B-07` | `UI-Visible` | 闭环 **`SR-02` VPS `<30MB`**, **`SR-03`/`SR-11` iPhone 真机** | ⏳ 待写卡 |
-| **`S-06`** | `S-06-scenario-replay-and-stream.md` | `ScriptedMockHarness` + `PlaywrightFixtureBridge` 剧本回放剧场 + 最小无气泡工程流（用户锚点、5 行流式思考折叠、`userToggled` 免疫、`<32px` 粘性追底、IME 双守卫与 Steer/Interrupt） | `UC-05` / `B-01` | `UI-Visible` | `CS-05`, `CS-11`（6 套极端剧本全绿） | ⏳ 待写卡 |
+| **`S-01`** | [S-01-design-system-primitives.md](S-01-design-system-primitives.md) | 11 包 Cargo Workspace 骨架、`.cargo/config.toml`、`deny.toml`、`tokens.css`、10 大受控原语、CI 静态检查脚本与开发门控 `/__lab` 实验室 | `UC-01`–`UC-16` / `B-01`, `B-04` | `UI-Visible` | `D2-11`, `CS-04`–`CS-07` | ✅ 规格卡已完稿 (`M0 6/6`) |
+| **`S-02`** | [S-02-protocol-crypto-wasm.md](S-02-protocol-crypto-wasm.md) | 36B 明文路由头 + `ChaCha20-Poly1305` + named `rmp-serde` + `zstd`/`ruzstd` + `SecretRedactor` + `ts-rs` 零漂移校验 + `cc-client-wasm` Worker & iOS 48MiB LRU | `UC-01`, `UC-05`, `UC-16` / `B-04`, `B-07` | `Headless-Foundation` | `SR-01`, `SR-11` (`<400KB gz`) | ✅ 规格卡已完稿 (`M0 6/6`) |
+| **`S-03`** | [S-03-db-actor-async-fts.md](S-03-db-actor-async-fts.md) | `cc-db` 单写线程 Actor、`v2.0` 全量 `0001_init.sql` Host SSoT & 桌面多主机副本、`cmd_dedup_log` UUIDv7 幂等、单调 `event_seq` 与后台 `FtsIndexerWorker` | `UC-01`, `UC-16` / `B-04`, `B-07` | `Headless-Foundation` | `SR-04` (`BUSY==0`, 异步 FTS) | ✅ 规格卡已完稿 (`M0 6/6`) |
+| **`S-04`** | [S-04-device-pairing-sas.md](S-04-device-pairing-sas.md) | 首次启动空态引导 → `cc-daemon pair` 全网二维码/8 位短码 → 桌面与 iOS PWA 6 位 SAS 核验 → `AuthorizedClient` 登记与 `Arm-to-Confirm` 吊销即断流 | `UC-01` / `B-04` | `UI-Visible` | `D2-05`, `CS-07`, `FD-6` | ✅ 规格卡已完稿 (`M0 6/6`) |
+| **`S-05`** | [S-05-transport-relay-mailbox-vapid.md](S-05-transport-relay-mailbox-vapid.md) | `cc-transport` 四级自动路由 + `bins/cc-relay`（静态 `musl`、`redb` `8 MiB` 离线信箱排队/撤回/ACK 即焚/陈旧跳过 + VAPID `15s` 合并防轰炸）+ 顶栏连接态徽标 | `UC-01`, `UC-06`, `UC-16` / `B-04`, `B-07` | `UI-Visible` | 闭环 **`SR-02` VPS `<30MB`**, **`SR-03`/`SR-11` iPhone 真机** | ✅ 规格卡已完稿 (`M0 6/6`) |
+| **`S-06`** | [S-06-scenario-replay-and-stream.md](S-06-scenario-replay-and-stream.md) | `ScriptedMockHarness` + `PlaywrightFixtureBridge` 6 套极端剧本回放剧场 + 最小无气泡工程流（5 行思考折叠、`userToggled` 免疫、`<32px` 粘性追底、IME 双守卫与 Steer/Interrupt） | `UC-05` / `B-01`, `B-04` | `UI-Visible` | `CS-05`, `CS-11`（6 套极端剧本全绿） | ✅ 规格卡已完稿 (`M0 6/6`) |
 
 ### `M1` 环境体检、日常 1v1 深度编码闭环、回滚收尾与 Win11 对等（`S-07` ~ `S-17`）
 

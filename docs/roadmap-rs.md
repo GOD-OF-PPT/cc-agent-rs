@@ -1,9 +1,9 @@
-# CC-AGENT-RS Workspace 架构蓝图、核心契约冻结与垂直切片路线图（v1.0）
+# CC-AGENT-RS Workspace 架构蓝图、核心契约冻结与垂直切片路线图（v2.0）
 
-- **文档版本**：v1.0（Phase 3 收官冻结基线 — `M0` 编码直接可执行依据）
+- **文档版本**：v2.0（已同步 `UC-01`–`UC-16` 场景、`B-01`–`B-07` 边界、`FD-1`–`FD-7` 深层细则与 34 张切片全量契约）
 - **创建日期**：2026-12-22
-- **状态**：`✅ Phase 1–3 全套规格、实测与契约已冻结`
-- **关联基线**：[CONTEXT.md](../CONTEXT.md)（统一领域术语表）｜ [CODING_STANDARDS.md](../CODING_STANDARDS.md)（`CS-01`–`CS-12` 防缝合红线）｜ [scenarios-and-boundaries.md](scenarios-and-boundaries.md)（`UC-01`–`UC-16` 场景与 `B-01`–`B-07` 边界红线）｜ [docs/specs/INDEX.md](specs/INDEX.md)（34 张场景驱动原子微切片施工索引）｜ [domain-spec.md](domain-spec.md)（五大护城河与 `GAS-01`–`GAS-04`）｜ [adr-v2.md](adr-v2.md)（`v2.1` 架构决策）｜ [ui-design-spec.md](ui-design-spec.md)（`D2-11` 视觉与交互规范）｜ [spike-report-rs.md](spike-report-rs.md)（`SR-01`–`SR-11` 实测数据与依赖锁）｜ [research-plan.md](research-plan.md)
+- **状态**：`✅ 全套架构、领域、场景边界、深层细则、v2.0 协议/SQLite DDL 与 M0 全部 6 张微规格卡已完备`
+- **关联基线**：[CONTEXT.md](../CONTEXT.md)（统一领域术语表）｜ [CODING_STANDARDS.md](../CODING_STANDARDS.md)（`CS-01`–`CS-12` 防缝合红线）｜ [scenarios-and-boundaries.md](scenarios-and-boundaries.md)（`UC-01`–`UC-16` 场景与 `B-01`–`B-07` 边界红线）｜ [functional-details-spec.md](functional-details-spec.md)（`FD-1`–`FD-7` 功能细则与边界判据）｜ [docs/specs/INDEX.md](specs/INDEX.md)（34 张场景驱动原子微切片施工索引）｜ [domain-spec.md](domain-spec.md)（`v2.0` 五大护城河与 `GAS-01`–`GAS-04`）｜ [adr-v2.md](adr-v2.md)（`v2.1` 架构决策）｜ [ui-design-spec.md](ui-design-spec.md)（`D2-11` 视觉与交互规范）｜ [spike-report-rs.md](spike-report-rs.md)（`SR-01`–`SR-11` 实测数据与依赖锁）｜ [research-plan.md](research-plan.md)
 
 ---
 
@@ -118,9 +118,9 @@ flowchart TD
 
 ---
 
-## 二、 冻结核心契约：线缆帧格式、SQLite Schema 与五大接缝 Trait（v1.0 Freeze）
+## 二、 冻结核心契约：线缆帧格式、SQLite Schema 与五大接缝 Trait（v2.0 Freeze）
 
-本节冻结的线缆布局、数据库 DDL 与接口签名作为 `M0`–`M4` 的编译期与存储层基线；后续仅允许遵循 `D2-09` 向后兼容规则增量追加可选字段（`#[serde(default)]`）。
+本节冻结的线缆布局、数据库 DDL 与接口签名已完整覆盖全部 **34 张场景驱动微切片（`S-01` ~ `S-34`）** 与 **`FD-1` ~ `FD-7`** 深层细则，确保 `S-02` / `S-03` 建协议与建库一步到位零返工；后续仅允许遵循 `D2-09` 向后兼容规则增量追加可选字段（`#[serde(default)]`）。
 
 ### 2.1 跨节点 E2EE 二进制线缆帧与幂等指令信封（`cc-protocol` + `cc-crypto`）
 
@@ -194,14 +194,81 @@ pub struct EventEnvelope {
     pub event: DomainEvent,
 }
 
-/// 严格对应 domain-spec.md §1.4 的 15 类归一化领域事件原语（所有扩展字段 #[serde(default)]）
+/// 跨 Rust -> ClientBridge 唯一结构化错误契约（严禁裸抛 anyhow 堆栈，CS-09）
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct AppError {
+    pub code: ErrorCode,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    pub summary: String,
+    pub recovery: RecoveryAction,
+}
+
+/// 握手期交换的协议版本与宿主机能力位图（用于 minor 版本偏斜无感隐藏未支持入口，FD-6）
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCapabilities {
+    pub protocol_major: u8,
+    pub protocol_minor: u8,
+    pub supports_turn_rollback: bool,
+    pub supports_remote_clone: bool,
+    pub supports_rmcp_team: bool,
+    pub supports_str0m_lan: bool,
+}
+
+/// 覆盖全部 34 切片的顶层客户端指令集（按领域子命令枚举，ts-rs 自动导出）
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientCommand {
+    // M0: 配对、吊销与离线信箱撤回
+    RevokeAuthorizedClient { client_pubkey_hex: String },
+    RevokeOfflineCommand { target_cmd_id: Uuid },
+    // M1: 体检设置、项目管理、任务、上下文/Turn 控制、审批、Diff 评论与交付回滚
+    RunHostDoctor,
+    UpdateHostSettings { patch_json: String },
+    RegisterProject { repo_path: String, name: Option<String>, default_branch: Option<String> },
+    CloneProject { repo_url: String, target_dir_name: Option<String> },
+    CancelCloneProject { clone_job_id: String },
+    CreateTask { project_id: String, title: String, work_mode: WorkMode, base_branch: Option<String>, triple: ExecutorTriple, permission_level: Option<PermissionLevel>, team_template_id: Option<String> },
+    SendTurn { task_id: String, prompt: String, mentions: Vec<ContextMention>, asset_hashes: Vec<String>, #[serde(default)] expected_last_turn_seq: Option<u32> },
+    SteerTurn { task_id: String, text: String, force_preempt: bool },
+    InterruptTask { task_id: String },
+    RollbackTurn { task_id: String, target_turn_seq: u32, strategy: RollbackStrategy },
+    ResolveApproval { approval_id: String, decision: ApprovalResolution, updated_input_json: Option<String>, trust_prefix: Option<String> },
+    RevokeSessionTrust { task_id: String, rule_id: Option<String> },
+    AddDiffComment { task_id: String, rel_path: String, line_no: u32, side: DiffSide, body: String },
+    SubmitDiffCommentsBatch { task_id: String, comment_ids: Vec<String> },
+    DisposeTask { task_id: String, policy: DisposalPolicy },
+    // M2-M5: 热切、外部接管、Goal 2.0、计划/团队、设计稿、Cron、归档与 Worktree GC
+    SwitchExecutor { task_id: String, target: ExecutorTriple, channel_id: Option<String>, enable_safe_switchback: bool },
+    TakeoverExternalSession { external_id: String, harness: HarnessKind },
+    ReleaseExternalSession { task_id: String },
+    ControlGoal { task_id: String, action: GoalControlAction },
+    DecidePlan { plan_id: String, approved: bool, feedback: Option<String> },
+    AdoptAsset { task_id: String, blake3_hex: String, adopt: bool },
+    UpsertCronJob { job_json: String },
+    TriggerCronNow { cron_id: String },
+    SetTaskMute { task_id: String, muted_until_ms: Option<i64> },
+    ArchiveTask { task_id: String, archive: bool },
+    ExecuteWorktreeGc { task_ids: Vec<String>, force_dirty: bool },
+}
+
+/// 严格对应 domain-spec.md v2.0 §1.4 的 18 类归一化领域事件原语（所有扩展字段 #[serde(default)]）
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DomainEvent {
-    TurnStarted { role: RoleSlot, triple: ExecutorTriple },
-    TurnCompleted { token_in: u64, token_out: u64, context_usage_pct: f32, duration_ms: u64 },
-    TurnFailed { category: TurnErrorCategory, message: String, retryable: bool },
+    TurnStarted { turn_seq: u32, role: RoleSlot, triple: ExecutorTriple },
+    TurnCompleted { turn_seq: u32, token_in: u64, token_out: u64, context_usage_pct: f32, duration_ms: u64 },
+    TurnFailed { turn_seq: u32, category: TurnErrorCategory, error: AppError, retryable: bool },
+    TurnSteered { turn_seq: u32, mode: SteerMode, text: String },
+    TurnRolledBack { target_turn_seq: u32, strategy: RollbackStrategy, restored_files: u32, kept_external_files: u32 },
     ThinkingDelta { text: String },
     ThinkingCompleted { summary_lines: u32, duration_ms: u64 },
     MessageDelta { text: String },
@@ -216,6 +283,10 @@ pub enum DomainEvent {
         tool_name: String,
         input_json: String,
         supports_updated_input: bool,
+        #[serde(default)]
+        session_trust_prefix: Option<String>,
+        #[serde(default)]
+        hibernated: bool,
     },
     ApprovalResolved { approval_id: String, decision: ApprovalResolution, decided_by: String },
     PlanSubmitted { plan_id: String, steps_json: String },
@@ -227,6 +298,10 @@ pub enum DomainEvent {
     SupervisorNoted { trigger: SupervisorTrigger, note: String, escalated: bool },
     AssetProduced { blake3_hex: String, mime: String, width: u32, height: u32, role: RoleSlot, state: AssetState },
     ExternalSessionSynced { external_id: String, harness: HarnessKind, locked_by_external: bool, delta_items: u32 },
+    OfflineCommandSkipped { client_cmd_id: Uuid, reason: OfflineSkipReason, restored_draft: Option<String> },
+    ProjectCloneProgress { clone_job_id: String, repo_url: String, phase: String, percent: Option<u8>, finished_project_id: Option<String>, error: Option<AppError> },
+    HostDoctorUpdated { tools_json: String, service_active: bool },
+    TaskDisposed { policy: DisposalPolicy, pr_url: Option<String>, compare_url: Option<String>, conflict_files: Vec<String> },
 }
 ```
 
@@ -260,6 +335,22 @@ CREATE TABLE authorized_clients (
     vapid_sub_json      TEXT                       -- 可选 iOS PWA PushSubscription JSON
 );
 
+-- 宿主机 SSoT 全局设置 (FD-7: relay_url, equivalence_groups, global_dnd_window, default_triple, global_safe_commands 等)
+CREATE TABLE host_settings (
+    key                 TEXT PRIMARY KEY,
+    value_json          TEXT NOT NULL,
+    updated_at_ms       INTEGER NOT NULL
+);
+
+-- 可复用 5 角色团队模板 (FD-5 / FD-7)
+CREATE TABLE team_templates (
+    template_id         TEXT PRIMARY KEY,
+    name                TEXT NOT NULL,
+    bindings_json       TEXT NOT NULL,
+    is_builtin          INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms       INTEGER NOT NULL
+);
+
 CREATE TABLE projects (
     project_id          TEXT PRIMARY KEY,
     name                TEXT NOT NULL,
@@ -274,23 +365,28 @@ CREATE TABLE projects (
 );
 
 CREATE TABLE tasks (
-    task_id             TEXT PRIMARY KEY,
-    project_id          TEXT NOT NULL REFERENCES projects(project_id),
-    title               TEXT NOT NULL,
-    work_mode           TEXT NOT NULL,             -- 'worktree' | 'main_dir'
-    branch_name         TEXT,
-    base_branch         TEXT,
-    worktree_path       TEXT,
-    status              TEXT NOT NULL,             -- 对应 domain-spec.md §1.3 TaskStatus
-    permission_level    TEXT NOT NULL DEFAULT 'supervised', -- 'read_only' | 'supervised' | 'full_auto'
-    team_template_json  TEXT,
-    default_triple_json TEXT NOT NULL,
-    goal_contract_json  TEXT,
-    disposal_policy     TEXT NOT NULL DEFAULT 'create_pr',
-    created_at_ms       INTEGER NOT NULL,
-    updated_at_ms       INTEGER NOT NULL
+    task_id                  TEXT PRIMARY KEY,
+    project_id               TEXT NOT NULL REFERENCES projects(project_id),
+    title                    TEXT NOT NULL,
+    work_mode                TEXT NOT NULL,             -- 'worktree' | 'main_dir'
+    branch_name              TEXT,
+    base_branch              TEXT,
+    worktree_path            TEXT,
+    status                   TEXT NOT NULL,             -- 对应 domain-spec.md §1.3 TaskStatus
+    last_turn_seq            INTEGER NOT NULL DEFAULT 0,-- 单调递增轮次号，用于 Turn 快照与离线信箱防过期校验 (FD-4 / FD-6)
+    permission_level         TEXT NOT NULL DEFAULT 'supervised', -- 'read_only' | 'supervised' | 'full_auto'
+    session_trust_rules_json TEXT NOT NULL DEFAULT '[]',-- 当前会话已授予的可撤销临时信任规则 (FD-3)
+    team_template_json       TEXT,
+    default_triple_json      TEXT NOT NULL,
+    goal_contract_json       TEXT,
+    disposal_policy          TEXT NOT NULL DEFAULT 'create_pr',
+    muted_until_ms           INTEGER,                   -- 单任务静音到期时间，NULL=未静音，-1=永久静音 (B-07)
+    archived_at_ms           INTEGER,                   -- 非 NULL 即已归档 (UC-16 / S-30)
+    created_at_ms            INTEGER NOT NULL,
+    updated_at_ms            INTEGER NOT NULL
 );
 CREATE INDEX idx_tasks_project_status ON tasks(project_id, status);
+CREATE INDEX idx_tasks_archived ON tasks(archived_at_ms, updated_at_ms);
 
 CREATE TABLE sessions (
     session_id          TEXT PRIMARY KEY,
@@ -313,20 +409,64 @@ CREATE TABLE sessions (
 CREATE INDEX idx_sessions_task_role ON sessions(task_id, role_slot);
 
 CREATE TABLE approvals (
-    approval_id         TEXT PRIMARY KEY,
-    task_id             TEXT NOT NULL REFERENCES tasks(task_id),
-    session_id          TEXT NOT NULL REFERENCES sessions(session_id),
-    risk_level          TEXT NOT NULL,             -- 'low' | 'medium' | 'high' | 'critical'
-    tool_name           TEXT NOT NULL,
-    input_json          TEXT NOT NULL,
-    supports_rewrite    INTEGER NOT NULL DEFAULT 0,
-    status              TEXT NOT NULL,             -- 'pending' | 'approved' | 'rejected' | 'expired'
-    updated_input_json  TEXT,
-    decided_by_client   TEXT,
-    created_at_ms       INTEGER NOT NULL,
-    resolved_at_ms      INTEGER
+    approval_id          TEXT PRIMARY KEY,
+    task_id              TEXT NOT NULL REFERENCES tasks(task_id),
+    session_id           TEXT NOT NULL REFERENCES sessions(session_id),
+    risk_level           TEXT NOT NULL,             -- 'low' | 'medium' | 'high' | 'critical'
+    tool_name            TEXT NOT NULL,
+    input_json           TEXT NOT NULL,
+    supports_rewrite     INTEGER NOT NULL DEFAULT 0,
+    session_trust_prefix TEXT,                      -- 允许本会话信任时展示的规范前缀，高危命令为 NULL (FD-3)
+    hibernated           INTEGER NOT NULL DEFAULT 0,-- 超 30 分钟回收进程槽转温休眠标志 (FD-3)
+    status               TEXT NOT NULL,             -- 'pending' | 'approved' | 'rejected' | 'expired'
+    updated_input_json   TEXT,
+    decided_by_client    TEXT,
+    created_at_ms        INTEGER NOT NULL,
+    resolved_at_ms       INTEGER
 );
 CREATE INDEX idx_approvals_pending ON approvals(status, created_at_ms);
+
+-- Turn 级轻量 Git Tree 快照 (FD-4: 私有引用 refs/cc-agent/checkpoints/, 10 轮滑动窗口)
+CREATE TABLE turn_checkpoints (
+    task_id                  TEXT NOT NULL REFERENCES tasks(task_id),
+    turn_seq                 INTEGER NOT NULL,
+    pre_tree_oid             TEXT NOT NULL,
+    post_tree_oid            TEXT,
+    post_files_blake3_json   TEXT NOT NULL DEFAULT '{}',
+    oversized_untracked_json TEXT NOT NULL DEFAULT '[]',
+    user_prompt              TEXT NOT NULL,
+    attachments_json         TEXT NOT NULL DEFAULT '[]',
+    created_at_ms            INTEGER NOT NULL,
+    PRIMARY KEY (task_id, turn_seq)
+);
+
+-- 任务多模态资产索引 (用户输入报错截图 & Codex 生图设计稿，按 BLAKE3 内容寻址)
+CREATE TABLE task_assets (
+    task_id             TEXT NOT NULL REFERENCES tasks(task_id),
+    blake3_hex          TEXT NOT NULL,
+    kind                TEXT NOT NULL,             -- 'user_input_image' | 'design_mockup'
+    mime                TEXT NOT NULL,
+    rel_path            TEXT NOT NULL,
+    byte_len            INTEGER NOT NULL,
+    width               INTEGER,
+    height              INTEGER,
+    state               TEXT NOT NULL DEFAULT 'ready', -- 'ready' | 'pending' | 'adopted' | 'rejected'
+    created_at_ms       INTEGER NOT NULL,
+    PRIMARY KEY (task_id, blake3_hex)
+);
+
+-- Diff 行内审查评论 (支持按 taskId 暂存草稿与批量发回 Agent 修复，UC-07 / S-14)
+CREATE TABLE diff_comments (
+    comment_id          TEXT PRIMARY KEY,
+    task_id             TEXT NOT NULL REFERENCES tasks(task_id),
+    rel_path            TEXT NOT NULL,
+    line_no             INTEGER NOT NULL,
+    side                TEXT NOT NULL,             -- 'old' | 'new'
+    body                TEXT NOT NULL,
+    status              TEXT NOT NULL DEFAULT 'draft', -- 'draft' | 'submitted' | 'resolved'
+    created_at_ms       INTEGER NOT NULL
+);
+CREATE INDEX idx_diff_comments_task ON diff_comments(task_id, status);
 
 CREATE TABLE quota_snapshots (
     harness             TEXT NOT NULL,
@@ -391,7 +531,9 @@ CREATE VIRTUAL TABLE events_fts USING fts5(
 ```
 
 - **桌面客户端多主机投影副本（`~/.cc-agent-rs/client-replica.db`）**：
-  - 所有表统一采用 `(host_id, entity_id)` 复合主键（`replica_hosts`、`replica_projects`、`replica_tasks`、`replica_approvals`、`replica_quotas`、`replica_events(host_id, event_seq)`），配 `sync_cursors(host_id TEXT PRIMARY KEY, last_event_seq INTEGER NOT NULL, last_synced_at_ms INTEGER NOT NULL)` 与本地异步 `replica_events_fts USING fts5(..., tokenize='trigram')`，保障跨 Win11/Mac 全局聚合零主键冲突与 `< 10 ms` 本地 `Cmd+K` 检索。
+  - 所有表统一采用 `(host_id, entity_id)` 复合主键（`replica_hosts`、`replica_projects`、`replica_tasks`、`replica_approvals`、`replica_quotas`、`replica_assets`、`replica_events(host_id, event_seq)`），配 `sync_cursors(host_id TEXT PRIMARY KEY, last_event_seq INTEGER NOT NULL, last_synced_at_ms INTEGER NOT NULL)` 与本地异步 `replica_events_fts USING fts5(..., tokenize='trigram')`，保障跨 Win11/Mac 全局聚合零主键冲突与 `< 10 ms` 本地 `Cmd+K` 检索。
+- **iOS 主屏幕 PWA 三表隔离 IndexedDB 契约（详见 [functional-details-spec.md](functional-details-spec.md) `FD-1`）**：
+  - `pinned_vault`（`< 1 MiB` 永不淘汰：密钥对、已配对 Host、`hostId + taskId` 草稿/评论/滚动位、离线排队指令，调用 `navigator.storage.persist()`）、`hot_projection`（`<= 16 MiB` / `15,000` 条事件：全量摘要 + 待办 + 最近 20 任务最新 200 条事件，上滚按 `before_seq` 懒加载 100 条）、`asset_blobs`（`<= 32 MiB` 图片缓存），总水位 `48 MiB` 任务级 LRU 自动裁剪。
 
 ### 2.3 五大核心深模块 Rust Trait 冻结签名
 
@@ -478,14 +620,31 @@ pub trait CommandSafetyGuard: Send + Sync {
 桌面 `TauriBridge` 与 iOS 主屏幕 PWA `PwaWasmBridge` 实现完全一致的 TypeScript 接口，所有 DTO 均由 `crates/cc-protocol` 通过 `ts-rs 12.0.1` 自动导出至 `apps/client/src/bridge/generated/`：
 
 ```typescript
-import type { ClientCommand, EventEnvelope, HostSummary, TaskDetail, DiffViewport } from './generated';
+import type {
+  ClientCommand,
+  DiffViewport,
+  EffectiveSettings,
+  EventEnvelope,
+  HostDoctorReport,
+  HostSummary,
+  SearchHit,
+  SlashCommandItem,
+  TaskDetail,
+  WorkspaceFileMatch,
+  WorktreeGcCandidate,
+} from './generated';
 
 export interface ClientBridge {
   readonly mode: 'desktop_tauri' | 'mobile_pwa';
 
-  /** 多 Host 全局视图快照（离线零网秒开，直接读本地副本） */
+  /** 多 Host 全局视图快照与环境体检/继承设置（离线零网秒开，直接读本地副本） */
   listHosts(): Promise<HostSummary[]>;
+  getHostDoctor(hostId: string): Promise<HostDoctorReport>;
+  getEffectiveSettings(hostId: string, projectId?: string, taskId?: string): Promise<EffectiveSettings>;
   getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail>;
+
+  /** 按 beforeSeq 向上分页懒加载更早历史（支撑 iOS 热窗口按需反查，FD-1） */
+  fetchEventsBefore(hostId: string, taskId: string, beforeSeq: number, limit: number): Promise<EventEnvelope[]>;
 
   /** 幂等提交写指令（Bridge 自动生成 UUIDv7 client_cmd_id，离线时入 Sealed Offline Mailbox） */
   sendCommand(hostId: string, command: ClientCommand): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
@@ -493,14 +652,29 @@ export interface ClientBridge {
   /** 高吞吐增量事件订阅（桌面走 tauri::ipc::Channel，移动走 WASM Web Worker postMessage） */
   subscribeEvents(hostId: string | '*', onBatch: (events: EventEnvelope[]) => void): () => void;
 
+  /** 日常上下文精准投喂：@文件/@目录 (<20ms 模糊检索)、/ 作用域技能列表与 256 KiB 分片图片上传 (FD-2) */
+  searchWorkspaceFiles(hostId: string, taskId: string, query: string, limit?: number): Promise<WorkspaceFileMatch[]>;
+  listSlashCommands(hostId: string, taskId: string): Promise<SlashCommandItem[]>;
+  uploadAsset(
+    hostId: string,
+    taskId: string,
+    file: Blob,
+    mime: 'image/png' | 'image/jpeg' | 'image/webp',
+    onProgress?: (pct: number) => void,
+  ): Promise<{ blake3Hex: string; relPath: string }>;
+
   /** 两阶段视口优先万行 Diff 查询（Stage 1 立即返回 80 行高亮视口，Stage 2 后台流式补齐） */
   getDiffViewport(hostId: string, taskId: string, path: string, startLine: number, count: number): Promise<DiffViewport>;
 
   /** 零拷贝媒体资源 URL 解析（桌面返回 cc-asset://<blake3>，移动按需解密后返回 Blob URL） */
   resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string>;
 
-  /** 本地 FTS5 trigram 全局检索 (< 10 ms) */
-  searchLocal(query: string, hostId?: string): Promise<Array<{ hostId: string; taskId: string; seq: number; snippet: string }>>;
+  /** 全局检索（桌面走本地 FTS5 <10ms；iOS 在线合并本地热缓存 + 宿主机 FTS5，离线查热缓存并标注，FD-1） */
+  searchGlobal(query: string, hostId?: string): Promise<{ hits: SearchHit[]; offlinePartial: boolean }>;
+
+  /** 外部专业 IDE 外跳与 Worktree 垃圾回收安全预览 (B-01 / B-07) */
+  openInExternalIde(hostId: string, worktreePath: string, relPath?: string, lineNo?: number): Promise<void>;
+  previewWorktreeGc(hostId: string): Promise<WorktreeGcCandidate[]>;
 
   /** PTY 终端双向通道（桌面低延迟直连，移动按需开启） */
   openPty(hostId: string, taskId: string, onData: (bytes: Uint8Array) => void): Promise<{
