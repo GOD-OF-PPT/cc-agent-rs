@@ -1,0 +1,700 @@
+//! Tier-0 local IPC transport (`UnixListener`/`UnixStream` on Unix, `NamedPipe` on Windows).
+
+use crate::error::TransportError;
+use crate::types::{
+    CommandAck, RouteState, TransportHandshakeHello, TransportHandshakeWelcome, TransportRpcReply,
+};
+use cc_crypto::{DeviceIdentity, SessionCipher, SessionRole, decode_hex_array};
+use cc_protocol::{
+    AppError, ClientCommandEnvelope, ConnectionPhase, EventEnvelope, FrameCodec, HostCapabilities,
+    RouteTier, StreamKind, WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR, WireFrame,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+
+const SYNC_READY_MARKER: &[u8] = b"CC_SYNC_READY";
+
+pub type HostCommandHandler = Arc<
+    dyn Fn(ClientCommandEnvelope) -> Result<(CommandAck, Vec<EventEnvelope>), AppError>
+        + Send
+        + Sync,
+>;
+
+/// Shared in-process Host fixture/daemon state served over Tier-0 IPC, Tier-1/2 `iroh` QUIC,
+/// and Tier-3 online WSS.
+pub struct HostEndpointState {
+    pub host_id: String,
+    pub host_alias: String,
+    pub identity: DeviceIdentity,
+    pub capabilities: HostCapabilities,
+    pub events: Mutex<Vec<EventEnvelope>>,
+    event_bcast: broadcast::Sender<EventEnvelope>,
+    pub on_command: HostCommandHandler,
+}
+
+impl HostEndpointState {
+    pub fn new(
+        host_id: impl Into<String>,
+        host_alias: impl Into<String>,
+        identity: DeviceIdentity,
+        capabilities: HostCapabilities,
+        on_command: HostCommandHandler,
+    ) -> Self {
+        let (event_bcast, _) = broadcast::channel(512);
+        Self {
+            host_id: host_id.into(),
+            host_alias: host_alias.into(),
+            identity,
+            capabilities,
+            events: Mutex::new(Vec::new()),
+            event_bcast,
+            on_command,
+        }
+    }
+
+    pub async fn push_event(&self, event: EventEnvelope) {
+        self.events.lock().await.push(event.clone());
+        let _ = self.event_bcast.send(event);
+    }
+
+    pub fn subscribe_broadcast(&self) -> broadcast::Receiver<EventEnvelope> {
+        self.event_bcast.subscribe()
+    }
+
+    pub async fn events_since(&self, since_seq: u64) -> Vec<EventEnvelope> {
+        self.events
+            .lock()
+            .await
+            .iter()
+            .filter(|e| e.event_seq > since_seq)
+            .cloned()
+            .collect()
+    }
+}
+
+pub(crate) async fn write_packet<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), TransportError> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| TransportError::Protocol("packet exceeds u32 length".into()))?;
+    writer
+        .write_all(&len.to_le_bytes())
+        .await
+        .map_err(|e| TransportError::Io(e.to_string()))?;
+    writer
+        .write_all(bytes)
+        .await
+        .map_err(|e| TransportError::Io(e.to_string()))?;
+    Ok(())
+}
+
+pub(crate) async fn read_packet<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .await
+        .map_err(|e| TransportError::Io(e.to_string()))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > max_len {
+        return Err(TransportError::Protocol(format!(
+            "packet length {len} exceeds max {max_len}"
+        )));
+    }
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .await
+        .map_err(|e| TransportError::Io(e.to_string()))?;
+    Ok(buf)
+}
+
+/// Runs the Host side of a single authenticated Tier-0/Tier-1/Tier-2 stream (handshake + continuous E2EE stream).
+pub(crate) async fn serve_host_stream<S>(
+    mut stream: S,
+    state: Arc<HostEndpointState>,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let hello_bytes = read_packet(&mut stream, 64 * 1024).await?;
+    let hello: TransportHandshakeHello = rmp_serde::from_slice(&hello_bytes)
+        .map_err(|e| TransportError::Protocol(format!("decode hello: {e}")))?;
+
+    if hello.client_major != state.capabilities.protocol_major {
+        let err = AppError::protocol_major_mismatch(
+            hello.client_major,
+            hello.client_minor,
+            state.capabilities.protocol_major,
+            state.capabilities.protocol_minor,
+            Some(state.host_id.clone()),
+        );
+        let welcome = TransportHandshakeWelcome {
+            host_id: state.host_id.clone(),
+            host_alias: state.host_alias.clone(),
+            capabilities: state.capabilities.clone(),
+            session_salt: [0u8; 32],
+            error: Some(err),
+        };
+        let encoded = rmp_serde::to_vec_named(&welcome)
+            .map_err(|e| TransportError::Protocol(e.to_string()))?;
+        write_packet(&mut stream, &encoded).await?;
+        return Ok(());
+    }
+
+    let client_x: [u8; 32] = decode_hex_array(&hello.client_x25519_pub_hex)?;
+    let shared = state.identity.diffie_hellman(&client_x)?;
+    let mut session_salt = [0u8; 32];
+    session_salt.copy_from_slice(blake3::hash(hello_bytes.as_slice()).as_bytes());
+    if session_salt.iter().all(|&b| b == 0) {
+        session_salt[0] = 1;
+    }
+
+    let welcome = TransportHandshakeWelcome {
+        host_id: state.host_id.clone(),
+        host_alias: state.host_alias.clone(),
+        capabilities: state.capabilities.clone(),
+        session_salt,
+        error: None,
+    };
+    let encoded_welcome =
+        rmp_serde::to_vec_named(&welcome).map_err(|e| TransportError::Protocol(e.to_string()))?;
+    write_packet(&mut stream, &encoded_welcome).await?;
+
+    let mut cipher =
+        SessionCipher::from_session_material(&shared, &session_salt, SessionRole::Host)?;
+    let prefix = state.identity.target_key_prefix();
+
+    // Subscribe BEFORE reading backlog so zero live events can be missed between backlog and live stream.
+    let mut bcast_rx = state.subscribe_broadcast();
+    let streaming_events = hello.since_seq != u64::MAX;
+    let mut high_water_seq = hello.since_seq;
+
+    if streaming_events {
+        let backlog = state.events_since(hello.since_seq).await;
+        for ev in backlog {
+            high_water_seq = high_water_seq.max(ev.event_seq);
+            let (payload, compressed) = FrameCodec::encode_named(&ev)?;
+            let wf = cipher.seal_frame(
+                StreamKind::Event,
+                prefix,
+                ev.event_seq,
+                &payload,
+                compressed,
+            )?;
+            write_packet(&mut stream, &wf.encode_wire()?).await?;
+        }
+        // Emit backlog-complete marker so client can hand back EventStream immediately while staying open for live events.
+        let ready_wf = cipher.seal_frame(
+            StreamKind::Rpc,
+            prefix,
+            high_water_seq,
+            SYNC_READY_MARKER,
+            false,
+        )?;
+        write_packet(&mut stream, &ready_wf.encode_wire()?).await?;
+    }
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    if streaming_events {
+        loop {
+            tokio::select! {
+                incoming = read_packet(&mut reader, 5 * 1024 * 1024) => {
+                    let Ok(raw_frame) = incoming else { break };
+                    let wf = WireFrame::decode_wire(&raw_frame)?;
+                    let plaintext = cipher.open_frame(&wf)?;
+                    let cmd: ClientCommandEnvelope =
+                        FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
+                    let reply = match (state.on_command)(cmd) {
+                        Ok((ack, emitted)) => {
+                            for ev in emitted {
+                                high_water_seq = high_water_seq.max(ev.event_seq);
+                                state.push_event(ev.clone()).await;
+                                let (ev_payload, ev_comp) = FrameCodec::encode_named(&ev)?;
+                                let ev_wf = cipher.seal_frame(
+                                    StreamKind::Event,
+                                    prefix,
+                                    ev.event_seq,
+                                    &ev_payload,
+                                    ev_comp,
+                                )?;
+                                write_packet(&mut writer, &ev_wf.encode_wire()?).await?;
+                            }
+                            TransportRpcReply::Ack(ack)
+                        }
+                        Err(app_err) => TransportRpcReply::Err(app_err),
+                    };
+                    let (rep_payload, rep_comp) = FrameCodec::encode_named(&reply)?;
+                    let rep_wf = cipher.seal_frame(
+                        StreamKind::Rpc,
+                        prefix,
+                        wf.header.seq_or_req_id,
+                        &rep_payload,
+                        rep_comp,
+                    )?;
+                    write_packet(&mut writer, &rep_wf.encode_wire()?).await?;
+                }
+                live = bcast_rx.recv() => {
+                    match live {
+                        Ok(ev) => {
+                            if ev.event_seq > high_water_seq {
+                                high_water_seq = ev.event_seq;
+                                let (ev_payload, ev_comp) = FrameCodec::encode_named(&ev)?;
+                                let ev_wf = cipher.seal_frame(
+                                    StreamKind::Event,
+                                    prefix,
+                                    ev.event_seq,
+                                    &ev_payload,
+                                    ev_comp,
+                                )?;
+                                if write_packet(&mut writer, &ev_wf.encode_wire()?).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let missed = state.events_since(high_water_seq).await;
+                            for ev in missed {
+                                high_water_seq = high_water_seq.max(ev.event_seq);
+                                let (ev_payload, ev_comp) = FrameCodec::encode_named(&ev)?;
+                                let ev_wf = cipher.seal_frame(
+                                    StreamKind::Event,
+                                    prefix,
+                                    ev.event_seq,
+                                    &ev_payload,
+                                    ev_comp,
+                                )?;
+                                if write_packet(&mut writer, &ev_wf.encode_wire()?).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    } else {
+        while let Ok(raw_frame) = read_packet(&mut reader, 5 * 1024 * 1024).await {
+            let wf = WireFrame::decode_wire(&raw_frame)?;
+            let plaintext = cipher.open_frame(&wf)?;
+            let cmd: ClientCommandEnvelope =
+                FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
+            let reply = match (state.on_command)(cmd) {
+                Ok((ack, emitted)) => {
+                    for ev in emitted {
+                        state.push_event(ev.clone()).await;
+                        let (ev_payload, ev_comp) = FrameCodec::encode_named(&ev)?;
+                        let ev_wf = cipher.seal_frame(
+                            StreamKind::Event,
+                            prefix,
+                            ev.event_seq,
+                            &ev_payload,
+                            ev_comp,
+                        )?;
+                        write_packet(&mut writer, &ev_wf.encode_wire()?).await?;
+                    }
+                    TransportRpcReply::Ack(ack)
+                }
+                Err(app_err) => TransportRpcReply::Err(app_err),
+            };
+            let (rep_payload, rep_comp) = FrameCodec::encode_named(&reply)?;
+            let rep_wf = cipher.seal_frame(
+                StreamKind::Rpc,
+                prefix,
+                wf.header.seq_or_req_id,
+                &rep_payload,
+                rep_comp,
+            )?;
+            write_packet(&mut writer, &rep_wf.encode_wire()?).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Runs the Client side handshake over any bidirectional stream (`Tier0Ipc` / `IrohQuic`).
+pub(crate) async fn client_handshake_stream<S>(
+    stream: &mut S,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    client_major: u8,
+    client_minor: u8,
+    since_seq: u64,
+) -> Result<(TransportHandshakeWelcome, SessionCipher, u32), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let t0 = Instant::now();
+    let hello = TransportHandshakeHello {
+        client_major,
+        client_minor,
+        client_ed25519_pub_hex: client_identity.ed25519_pubkey_hex(),
+        client_x25519_pub_hex: client_identity.x25519_pubkey_hex(),
+        since_seq,
+    };
+    let encoded =
+        rmp_serde::to_vec_named(&hello).map_err(|e| TransportError::Protocol(e.to_string()))?;
+    write_packet(stream, &encoded).await?;
+
+    let welcome_bytes = read_packet(stream, 64 * 1024).await?;
+    let rtt_us = (t0.elapsed().as_micros().max(1)).min(u32::MAX as u128) as u32;
+    let welcome: TransportHandshakeWelcome = rmp_serde::from_slice(&welcome_bytes)
+        .map_err(|e| TransportError::Protocol(format!("decode welcome: {e}")))?;
+
+    if welcome.capabilities.protocol_major != client_major || welcome.error.is_some() {
+        return Err(TransportError::MajorMismatch {
+            client_major,
+            client_minor,
+            host_major: welcome.capabilities.protocol_major,
+            host_minor: welcome.capabilities.protocol_minor,
+        });
+    }
+
+    let shared = client_identity.diffie_hellman(host_x25519_pub)?;
+    let cipher =
+        SessionCipher::from_session_material(&shared, &welcome.session_salt, SessionRole::Client)?;
+    Ok((welcome, cipher, rtt_us))
+}
+
+/// Reads initial backlog frames up to `SYNC_READY_MARKER` synchronously into `tx`, returning highest seq.
+pub(crate) async fn drain_initial_stream_backlog<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    cipher: &mut SessionCipher,
+    tx: &mpsc::UnboundedSender<EventEnvelope>,
+    mut max_seq: u64,
+) -> Result<u64, TransportError> {
+    loop {
+        let raw = read_packet(reader, 5 * 1024 * 1024).await?;
+        let wf = WireFrame::decode_wire(&raw)?;
+        let pt = cipher.open_frame(&wf)?;
+        if wf.header.stream_kind == StreamKind::Rpc && pt.as_slice() == SYNC_READY_MARKER {
+            return Ok(max_seq);
+        }
+        if wf.header.stream_kind == StreamKind::Event {
+            let ev: EventEnvelope = FrameCodec::decode_named(&pt, wf.header.is_compressed())?;
+            max_seq = max_seq.max(ev.event_seq);
+            let _ = tx.send(ev);
+        }
+    }
+}
+
+/// Continues pumping live E2EE `EventEnvelope` frames until stream EOF or caller drops `EventStream`.
+pub(crate) async fn pump_live_stream_events<R: AsyncRead + Unpin>(
+    mut reader: R,
+    mut cipher: SessionCipher,
+    tx: mpsc::UnboundedSender<EventEnvelope>,
+    route_tx: Arc<watch::Sender<RouteState>>,
+    mut max_seq: u64,
+) -> u64 {
+    loop {
+        tokio::select! {
+            _ = tx.closed() => break,
+            pkt = read_packet(&mut reader, 5 * 1024 * 1024) => {
+                let Ok(raw) = pkt else { break };
+                let Ok(wf) = WireFrame::decode_wire(&raw) else { break };
+                let Ok(pt) = cipher.open_frame(&wf) else { break };
+                if wf.header.stream_kind == StreamKind::Event
+                    && let Ok(ev) = FrameCodec::decode_named::<EventEnvelope>(&pt, wf.header.is_compressed())
+                {
+                    max_seq = max_seq.max(ev.event_seq);
+                    route_tx.send_modify(|s| {
+                        s.last_event_seq = s.last_event_seq.max(max_seq);
+                    });
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    max_seq
+}
+
+#[cfg(unix)]
+pub struct Tier0IpcServer {
+    socket_path: PathBuf,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Tier0IpcServer {
+    pub async fn bind(
+        socket_path: impl AsRef<Path>,
+        state: Arc<HostEndpointState>,
+    ) -> Result<Self, TransportError> {
+        let path = socket_path.as_ref().to_path_buf();
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| TransportError::Io(e.to_string()))?;
+        }
+        let listener = tokio::net::UnixListener::bind(&path)
+            .map_err(|e| TransportError::Io(format!("bind UDS {}: {e}", path.display())))?;
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let join = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let st = state.clone();
+                                tokio::spawn(async move {
+                                    let _ = serve_host_stream(stream, st).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            socket_path: path,
+            shutdown_tx: Some(shutdown_tx),
+            join,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(windows)]
+fn to_windows_pipe_name(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\.\pipe\") {
+        return raw.into_owned();
+    }
+    let hash = blake3::hash(raw.as_bytes());
+    let hex = cc_crypto::encode_hex(&hash.as_bytes()[..8]);
+    format!(r"\\.\pipe\cc-agent-rs-{hex}")
+}
+
+#[cfg(windows)]
+pub struct Tier0IpcServer {
+    socket_path: PathBuf,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(windows)]
+impl Tier0IpcServer {
+    pub async fn bind(
+        socket_path: impl AsRef<Path>,
+        state: Arc<HostEndpointState>,
+    ) -> Result<Self, TransportError> {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let path = socket_path.as_ref().to_path_buf();
+        let pipe_name = to_windows_pipe_name(&path);
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&pipe_name)
+            .map_err(|e| TransportError::Io(format!("bind NamedPipe {pipe_name}: {e}")))?;
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let join = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    connected = server.connect() => {
+                        match connected {
+                            Ok(()) => {
+                                let connected_pipe = server;
+                                let st = state.clone();
+                                tokio::spawn(async move {
+                                    let _ = serve_host_stream(connected_pipe, st).await;
+                                });
+                                match ServerOptions::new().create(&pipe_name) {
+                                    Ok(next_srv) => server = next_srv,
+                                    Err(_) => break,
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            socket_path: path,
+            shutdown_tx: Some(shutdown_tx),
+            join,
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.join.await;
+    }
+}
+
+#[cfg(unix)]
+async fn connect_tier0_stream(path: &Path) -> Result<tokio::net::UnixStream, TransportError> {
+    tokio::net::UnixStream::connect(path)
+        .await
+        .map_err(|e| TransportError::Io(format!("connect UDS: {e}")))
+}
+
+#[cfg(windows)]
+async fn connect_tier0_stream(
+    path: &Path,
+) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, TransportError> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+    let pipe_name = to_windows_pipe_name(path);
+    ClientOptions::new()
+        .open(&pipe_name)
+        .map_err(|e| TransportError::Io(format!("connect NamedPipe {pipe_name}: {e}")))
+}
+
+/// Probes Tier-0 local IPC (UDS on Unix, NamedPipe on Windows) and returns telemetry + capabilities.
+pub async fn probe_tier0_ipc(
+    socket_path: &Path,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    client_major: u8,
+    client_minor: u8,
+) -> Result<(TransportHandshakeWelcome, u32), TransportError> {
+    let mut stream = connect_tier0_stream(socket_path).await?;
+    let (welcome, _cipher, rtt_us) = client_handshake_stream(
+        &mut stream,
+        client_identity,
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        u64::MAX,
+    )
+    .await?;
+    Ok((welcome, rtt_us))
+}
+
+/// Sends a single E2EE `ClientCommandEnvelope` over Tier-0 IPC and collects emitted events.
+pub async fn send_command_tier0_ipc(
+    socket_path: &Path,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    target_key_prefix: [u8; 16],
+    env: &ClientCommandEnvelope,
+    client_major: u8,
+    client_minor: u8,
+) -> Result<(CommandAck, Vec<EventEnvelope>, u32), TransportError> {
+    let mut stream = connect_tier0_stream(socket_path).await?;
+    let (_welcome, mut cipher, _hs_rtt) = client_handshake_stream(
+        &mut stream,
+        client_identity,
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        u64::MAX,
+    )
+    .await?;
+
+    let t0 = Instant::now();
+    let (payload, compressed) = FrameCodec::encode_named(env)?;
+    let wf = cipher.seal_frame(StreamKind::Rpc, target_key_prefix, 1, &payload, compressed)?;
+    write_packet(&mut stream, &wf.encode_wire()?).await?;
+
+    let mut emitted = Vec::new();
+    loop {
+        let raw = read_packet(&mut stream, 5 * 1024 * 1024).await?;
+        let resp_wf = WireFrame::decode_wire(&raw)?;
+        let pt = cipher.open_frame(&resp_wf)?;
+        if resp_wf.header.stream_kind == StreamKind::Event {
+            let ev: EventEnvelope = FrameCodec::decode_named(&pt, resp_wf.header.is_compressed())?;
+            emitted.push(ev);
+            continue;
+        }
+        let reply: TransportRpcReply =
+            FrameCodec::decode_named(&pt, resp_wf.header.is_compressed())?;
+        let rtt_us = (t0.elapsed().as_micros().max(1)).min(u32::MAX as u128) as u32;
+        return match reply {
+            TransportRpcReply::Ack(ack) => Ok((ack, emitted, rtt_us)),
+            TransportRpcReply::Err(app_err) => Err(map_app_error_to_transport(app_err)),
+        };
+    }
+}
+
+/// Opens a continuous Tier-0 IPC event stream starting strictly after `since_seq`.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_events_tier0_ipc(
+    socket_path: &Path,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    since_seq: u64,
+    client_major: u8,
+    client_minor: u8,
+    tx: mpsc::UnboundedSender<EventEnvelope>,
+    route_tx: Arc<watch::Sender<RouteState>>,
+) -> Result<(u64, tokio::task::JoinHandle<u64>), TransportError> {
+    let mut stream = connect_tier0_stream(socket_path).await?;
+    let (welcome, mut cipher, rtt_us) = client_handshake_stream(
+        &mut stream,
+        client_identity,
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        since_seq,
+    )
+    .await?;
+
+    let max_seq = drain_initial_stream_backlog(&mut stream, &mut cipher, &tx, since_seq).await?;
+    route_tx.send_modify(|s| {
+        s.phase = ConnectionPhase::Ready;
+        s.route_tier = RouteTier::Tier0Ipc;
+        s.rtt_us = Some(rtt_us);
+        s.capabilities = welcome.capabilities;
+        s.last_event_seq = s.last_event_seq.max(max_seq);
+        s.status_error = None;
+    });
+
+    let handle = tokio::spawn(async move {
+        pump_live_stream_events(stream, cipher, tx, route_tx, max_seq).await
+    });
+    Ok((max_seq, handle))
+}
+
+pub(crate) fn map_app_error_to_transport(err: AppError) -> TransportError {
+    match err.code {
+        cc_protocol::ErrorCode::ProtocolMajorMismatch => TransportError::MajorMismatch {
+            client_major: WIRE_PROTOCOL_MAJOR,
+            client_minor: WIRE_PROTOCOL_MINOR,
+            host_major: 0,
+            host_minor: 0,
+        },
+        cc_protocol::ErrorCode::MailboxQuotaExceeded => TransportError::MailboxQuotaExceeded,
+        cc_protocol::ErrorCode::RelayUnreachable => TransportError::RelayUnreachable(err.summary),
+        cc_protocol::ErrorCode::OfflineCmdAlreadyConsumed => {
+            TransportError::OfflineCmdAlreadyConsumed
+        }
+        cc_protocol::ErrorCode::DeviceRevoked => TransportError::DeviceRevoked,
+        _ => TransportError::Protocol(err.summary),
+    }
+}

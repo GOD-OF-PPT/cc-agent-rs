@@ -7,6 +7,7 @@
  * 2. Any file in src/ containing `outline: none`/`outline: 0`/`outline-none` without `:focus-visible` + `--ring-focus`.
  * 3. Any file in src/features/ containing raw `<button`, `<input`, `<textarea`, `<div onClick`, or `<span onClick` (handles JSX arrow props containing `>`).
  * 4. Any file in src/features/ OR any `.css` outside `src/design-system/tokens.css` containing hardcoded hex/rgb/rgba colors or raw numeric `z-index`, or Layer-1 `--p-*` primitive tokens inside `src/features/`.
+ * 5. Any `.css` referencing `var(--token)` that is not defined in `src/design-system/tokens.css` or locally in the same file.
  */
 
 import fs from 'node:fs';
@@ -92,6 +93,15 @@ function findClickableDivOrSpan(content) {
 export function scanUiStandards(srcDir) {
   const violations = [];
   const files = walkFiles(srcDir);
+
+  const tokensPath = path.join(srcDir, 'design-system', 'tokens.css');
+  const definedGlobalTokens = new Set();
+  if (fs.existsSync(tokensPath)) {
+    const tokensText = stripCssComments(fs.readFileSync(tokensPath, 'utf8'));
+    for (const m of tokensText.matchAll(/(--[a-zA-Z0-9-]+)\s*:/g)) {
+      definedGlobalTokens.add(m[1]);
+    }
+  }
 
   for (const absFile of files) {
     const rel = path.relative(srcDir, absFile).split(path.sep).join('/');
@@ -202,6 +212,25 @@ export function scanUiStandards(srcDir) {
           rule: 'CS-04/no-primitive-tokens-in-features',
           message: `Layer-1 primitive token "${m[0]}" is forbidden in features/; use Layer-2/3 semantic tokens.`,
         });
+      }
+    }
+
+    // Rule 6: Ban undefined CSS custom property references (`var(--unknown)`) when tokens.css exists
+    if (ext === '.css' && !isTokensCss && definedGlobalTokens.size > 0) {
+      const localDefs = new Set();
+      for (const def of content.matchAll(/(--[a-zA-Z0-9-]+)\s*:/g)) {
+        localDefs.add(def[1]);
+      }
+      for (const m of content.matchAll(/var\(\s*(--[a-zA-Z0-9-]+)/g)) {
+        const tokenName = m[1];
+        if (!definedGlobalTokens.has(tokenName) && !localDefs.has(tokenName)) {
+          violations.push({
+            file: rel,
+            line: lineNumberAt(content, m.index ?? 0),
+            rule: 'CS-04/no-undefined-css-token',
+            message: `Undefined CSS token "${tokenName}" is not declared in design-system/tokens.css.`,
+          });
+        }
       }
     }
   }

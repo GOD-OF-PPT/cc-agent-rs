@@ -1,9 +1,14 @@
 //! L4 Host orchestration engine: device pairing (`S-04`), TaskSupervisorActor, Goal 2.0,
 //! quota hot-switch, 5-role team, local rmcp, and Cron.
 
+pub mod offline_guard;
 pub mod pairing;
 pub mod qr;
 
+pub use offline_guard::{
+    CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,
+    evaluate_stale_causality, process_offline_mailbox_batch,
+};
 pub use pairing::{
     CROCKFORD_ALPHABET, HostPairingCoordinator, MAX_WRONG_CODE_ATTEMPTS, PAIRING_TTL_MS,
     PairingAuditEntry, PairingAuditEvent, PairingError, decode_pairing_uri, encode_pairing_uri,

@@ -1,3 +1,4 @@
+use crate::error::{AppError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -496,4 +497,139 @@ pub struct QuotaUsageSnapshot {
     pub blob_count: u32,
     pub blob_bytes: u64,
     pub total_cache_bytes: u64,
+}
+
+/// Active four-tier transport path selected by `HostTransport` (`S-05` §1 / `D2-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteTier {
+    Tier0Ipc,
+    Tier1LanQuic,
+    Tier2P2pQuic,
+    Tier3RelayWss,
+    Offline,
+}
+
+/// Lifecycle phase of a client-to-host transport session (`S-05` §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionPhase {
+    Ready,
+    Reconnecting,
+    Syncing,
+    Offline,
+    IncompatibleMajor,
+}
+
+/// Live connection, RTT, capability negotiation, and Sealed Offline Mailbox snapshot (`S-05` §2 & §3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HostConnectionSnapshot {
+    pub host_id: String,
+    pub host_alias: String,
+    pub phase: ConnectionPhase,
+    pub route_tier: RouteTier,
+    /// Measured round-trip latency in microseconds (`100` -> `0.1 ms`, `18_000` -> `18 ms`).
+    #[serde(default)]
+    pub rtt_us: Option<u32>,
+    pub client_protocol_major: u8,
+    pub client_protocol_minor: u8,
+    pub capabilities: HostCapabilities,
+    pub relay_reachable: bool,
+    #[serde(default)]
+    pub offline_queued_count: u32,
+    #[serde(default)]
+    pub offline_used_bytes: u64,
+    pub offline_quota_bytes: u64,
+    #[serde(default)]
+    pub last_event_seq: u64,
+    #[serde(default)]
+    pub status_error: Option<AppError>,
+}
+
+/// Local client-side metadata for an encrypted command queued in `Sealed Offline Mailbox` (`S-05` §2).
+/// Never transmitted in plaintext to `cc-relay`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineQueueItem {
+    pub client_cmd_id: String,
+    pub host_id: String,
+    pub summary_label: String,
+    pub byte_len: u64,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+
+/// Recoverable notice emitted when Host skips a stale offline mailbox command (`FD-6` §6.2 / `S-05` §2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineSkippedNotice {
+    pub host_id: String,
+    pub host_alias: String,
+    pub client_cmd_id: String,
+    pub reason: OfflineSkipReason,
+    #[serde(default)]
+    pub restored_draft: Option<String>,
+    pub ts_ms: i64,
+}
+
+/// Notice emitted when the current client device is remotely revoked by a Host (`S-04` / `CS-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingRevokedNotice {
+    pub host_id: String,
+    pub host_alias: String,
+    pub reason_code: ErrorCode,
+}
+
+/// Single-sourced pairing lifecycle events crossing Rust/WASM -> `ClientBridge` (`CS-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PairingHostEvent {
+    #[serde(rename_all = "camelCase")]
+    SasConfirmed {
+        host: HostSummary,
+        #[serde(default)]
+        authorized_clients: Option<Vec<AuthorizedClientSummary>>,
+    },
+    SasRejected,
+    #[serde(rename_all = "camelCase")]
+    DeviceRevoked {
+        revoked_notice: PairingRevokedNotice,
+    },
+}
+
+/// Single-sourced connection, route-tier, and offline mailbox events (`S-05` / `CS-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ConnectionHostEvent {
+    #[serde(rename_all = "camelCase")]
+    SnapshotUpdated {
+        snapshot: HostConnectionSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    QueueUpdated {
+        host_id: String,
+        items: Vec<OfflineQueueItem>,
+    },
+    #[serde(rename_all = "camelCase")]
+    OfflineCommandConsumed {
+        host_id: String,
+        client_cmd_id: String,
+        message: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    OfflineCommandSkipped {
+        notice: OfflineSkippedNotice,
+    },
 }

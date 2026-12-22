@@ -211,3 +211,194 @@ pub fn canonical_command_signing_bytes(
     hasher.update(cmd_hash.as_bytes());
     Ok(*hasher.finalize().as_bytes())
 }
+
+/// Canonical digest signed by a Client when enqueuing a Sealed Offline Mailbox frame at `cc-relay`.
+pub fn canonical_mailbox_enqueue_digest(
+    target_key_prefix: &[u8; 16],
+    cmd_id: uuid::Uuid,
+    raw_sealed_frame: &[u8],
+    now_ms: i64,
+) -> [u8; 32] {
+    let frame_hash = blake3::hash(raw_sealed_frame);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cc-mailbox-enqueue-v2");
+    hasher.update(target_key_prefix);
+    hasher.update(cmd_id.as_bytes());
+    hasher.update(&now_ms.to_le_bytes());
+    hasher.update(frame_hash.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+pub fn sign_mailbox_enqueue(
+    identity: &DeviceIdentity,
+    target_key_prefix: &[u8; 16],
+    cmd_id: uuid::Uuid,
+    raw_sealed_frame: &[u8],
+    now_ms: i64,
+) -> String {
+    let digest = canonical_mailbox_enqueue_digest(target_key_prefix, cmd_id, raw_sealed_frame, now_ms);
+    encode_hex(&identity.sign(&digest))
+}
+
+pub fn verify_mailbox_enqueue(
+    sender_pubkey_hex: &str,
+    target_key_prefix: &[u8; 16],
+    cmd_id: uuid::Uuid,
+    raw_sealed_frame: &[u8],
+    now_ms: i64,
+    sig_hex: &str,
+) -> Result<(), CryptoError> {
+    let pubkey: [u8; 32] = decode_hex_array(sender_pubkey_hex)?;
+    validate_ed25519_pubkey(&pubkey)?;
+    let sig: [u8; 64] = decode_hex_array(sig_hex)?;
+    let digest = canonical_mailbox_enqueue_digest(target_key_prefix, cmd_id, raw_sealed_frame, now_ms);
+    verify_ed25519(&pubkey, &digest, &sig)
+}
+
+/// Canonical digest signed by a Client when revoking a queued Sealed Offline Mailbox command.
+pub fn canonical_mailbox_revoke_digest(
+    target_key_prefix: &[u8; 16],
+    cmd_id: uuid::Uuid,
+    now_ms: i64,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cc-mailbox-revoke-v2");
+    hasher.update(target_key_prefix);
+    hasher.update(cmd_id.as_bytes());
+    hasher.update(&now_ms.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+pub fn sign_mailbox_revoke(
+    identity: &DeviceIdentity,
+    target_key_prefix: &[u8; 16],
+    cmd_id: uuid::Uuid,
+    now_ms: i64,
+) -> String {
+    let digest = canonical_mailbox_revoke_digest(target_key_prefix, cmd_id, now_ms);
+    encode_hex(&identity.sign(&digest))
+}
+
+pub fn verify_mailbox_revoke(
+    sender_pubkey_hex: &str,
+    target_key_prefix: &[u8; 16],
+    cmd_id: uuid::Uuid,
+    now_ms: i64,
+    sig_hex: &str,
+) -> Result<(), CryptoError> {
+    let pubkey: [u8; 32] = decode_hex_array(sender_pubkey_hex)?;
+    validate_ed25519_pubkey(&pubkey)?;
+    let sig: [u8; 64] = decode_hex_array(sig_hex)?;
+    let digest = canonical_mailbox_revoke_digest(target_key_prefix, cmd_id, now_ms);
+    verify_ed25519(&pubkey, &digest, &sig)
+}
+
+/// Canonical digest signed by a Host when pulling queued Sealed Offline Mailbox frames.
+pub fn canonical_mailbox_pull_digest(target_key_prefix: &[u8; 16], now_ms: i64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cc-mailbox-pull-v2");
+    hasher.update(target_key_prefix);
+    hasher.update(&now_ms.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+pub fn sign_mailbox_pull(
+    host_identity: &DeviceIdentity,
+    target_key_prefix: &[u8; 16],
+    now_ms: i64,
+) -> String {
+    let digest = canonical_mailbox_pull_digest(target_key_prefix, now_ms);
+    encode_hex(&host_identity.sign(&digest))
+}
+
+pub fn verify_mailbox_pull(
+    host_pubkey_hex: &str,
+    target_key_prefix: &[u8; 16],
+    now_ms: i64,
+    sig_hex: &str,
+) -> Result<(), CryptoError> {
+    let pubkey: [u8; 32] = decode_hex_array(host_pubkey_hex)?;
+    validate_ed25519_pubkey(&pubkey)?;
+    if pubkey[..16] != *target_key_prefix {
+        return Err(CryptoError::SignatureInvalid);
+    }
+    let sig: [u8; 64] = decode_hex_array(sig_hex)?;
+    let digest = canonical_mailbox_pull_digest(target_key_prefix, now_ms);
+    verify_ed25519(&pubkey, &digest, &sig)
+}
+
+/// Canonical digest signed by a Host to authorize immediate physical burn of ACKed mailbox entries.
+pub fn canonical_mailbox_ack_digest(
+    target_key_prefix: &[u8; 16],
+    cmd_ids: &[uuid::Uuid],
+) -> [u8; 32] {
+    let mut sorted: Vec<[u8; 16]> = cmd_ids.iter().map(|id| *id.as_bytes()).collect();
+    sorted.sort_unstable();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cc-mailbox-ack-v2");
+    hasher.update(target_key_prefix);
+    hasher.update(&(sorted.len() as u32).to_le_bytes());
+    for id in sorted {
+        hasher.update(&id);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+pub fn sign_mailbox_ack_burn(
+    host_identity: &DeviceIdentity,
+    target_key_prefix: &[u8; 16],
+    cmd_ids: &[uuid::Uuid],
+) -> String {
+    let digest = canonical_mailbox_ack_digest(target_key_prefix, cmd_ids);
+    encode_hex(&host_identity.sign(&digest))
+}
+
+pub fn verify_mailbox_ack_burn(
+    host_pubkey_hex: &str,
+    target_key_prefix: &[u8; 16],
+    cmd_ids: &[uuid::Uuid],
+    sig_hex: &str,
+) -> Result<(), CryptoError> {
+    let pubkey: [u8; 32] = decode_hex_array(host_pubkey_hex)?;
+    validate_ed25519_pubkey(&pubkey)?;
+    if pubkey[..16] != *target_key_prefix {
+        return Err(CryptoError::SignatureInvalid);
+    }
+    let sig: [u8; 64] = decode_hex_array(sig_hex)?;
+    let digest = canonical_mailbox_ack_digest(target_key_prefix, cmd_ids);
+    verify_ed25519(&pubkey, &digest, &sig)
+}
+
+/// Canonical digest signed by a Host when registering its online blind-forwarding channel at `cc-relay`.
+pub fn canonical_relay_host_register_digest(target_key_prefix: &[u8; 16], ts_ms: i64) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cc-relay-host-reg-v2");
+    hasher.update(target_key_prefix);
+    hasher.update(&ts_ms.to_le_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+pub fn sign_relay_host_register(
+    host_identity: &DeviceIdentity,
+    target_key_prefix: &[u8; 16],
+    ts_ms: i64,
+) -> String {
+    let digest = canonical_relay_host_register_digest(target_key_prefix, ts_ms);
+    encode_hex(&host_identity.sign(&digest))
+}
+
+pub fn verify_relay_host_register(
+    host_pubkey_hex: &str,
+    target_key_prefix: &[u8; 16],
+    ts_ms: i64,
+    sig_hex: &str,
+) -> Result<(), CryptoError> {
+    let pubkey: [u8; 32] = decode_hex_array(host_pubkey_hex)?;
+    validate_ed25519_pubkey(&pubkey)?;
+    if pubkey[..16] != *target_key_prefix {
+        return Err(CryptoError::SignatureInvalid);
+    }
+    let sig: [u8; 64] = decode_hex_array(sig_hex)?;
+    let digest = canonical_relay_host_register_digest(target_key_prefix, ts_ms);
+    verify_ed25519(&pubkey, &digest, &sig)
+}

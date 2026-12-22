@@ -6,16 +6,19 @@ pub mod domain;
 pub mod envelope;
 pub mod error;
 pub mod frame;
+pub mod relay;
 
 pub use domain::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention, DiffSide,
-    DiffViewport, DisposalPolicy, EffectiveSettings, EffortLevel, ExecutorTriple,
-    GeneratedDeviceIdentity, GoalControlAction, HarnessKind, HostCapabilities, HostDoctorReport,
-    HostSummary, OfflineMailboxEntry, OfflineSkipReason, PairingChallenge,
-    PairingHandshakeRequest, PairingOfferV2, PermissionLevel, PinnedDraft, QuotaHealth,
-    QuotaUsageSnapshot, RiskLevel, RoleSlot, RollbackStrategy, SearchHit, SlashCommandItem,
-    SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory,
-    WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
+    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ConnectionHostEvent,
+    ConnectionPhase, ContextMention, DiffSide, DiffViewport, DisposalPolicy, EffectiveSettings,
+    EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction, HarnessKind,
+    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSummary, OfflineMailboxEntry,
+    OfflineQueueItem, OfflineSkipReason, OfflineSkippedNotice, PairingChallenge,
+    PairingHandshakeRequest, PairingHostEvent, PairingOfferV2, PairingRevokedNotice,
+    PermissionLevel, PinnedDraft, QuotaHealth, QuotaUsageSnapshot, RiskLevel, RoleSlot,
+    RollbackStrategy, RouteTier, SearchHit, SlashCommandItem, SteerMode, SupervisorTrigger,
+    TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
+    WorktreeGcCandidate,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -25,6 +28,10 @@ pub use frame::{
     MAX_ASSET_BYTES, MAX_DECOMPRESSED_PAYLOAD_LEN, MAX_FRAME_CIPHERTEXT_LEN, ProtocolError,
     ROUTING_HEADER_LEN, RoutingHeader, StreamKind, WIRE_MAGIC, WIRE_PROTOCOL_MAJOR,
     WIRE_PROTOCOL_MINOR, WireFrame, chunk_asset_bytes,
+};
+pub use relay::{
+    RELAY_MAILBOX_QUOTA_BYTES, RELAY_MAILBOX_TTL_MS, RelayPacket, RelayPulledItem,
+    VAPID_COALESCE_WINDOW_MS,
 };
 
 #[cfg(test)]
@@ -194,19 +201,26 @@ mod tests {
         AssetChunkFrame::export_all(&cfg).expect("export AssetChunkFrame");
         AuthorizedClientSummary::export_all(&cfg).expect("export AuthorizedClientSummary");
         ClientCommandEnvelope::export_all(&cfg).expect("export ClientCommandEnvelope");
+        ConnectionHostEvent::export_all(&cfg).expect("export ConnectionHostEvent");
         DiffViewport::export_all(&cfg).expect("export DiffViewport");
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
         EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
         GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
         HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
+        HostConnectionSnapshot::export_all(&cfg).expect("export HostConnectionSnapshot");
         HostDoctorReport::export_all(&cfg).expect("export HostDoctorReport");
         HostSummary::export_all(&cfg).expect("export HostSummary");
         OfflineMailboxEntry::export_all(&cfg).expect("export OfflineMailboxEntry");
+        OfflineQueueItem::export_all(&cfg).expect("export OfflineQueueItem");
+        OfflineSkippedNotice::export_all(&cfg).expect("export OfflineSkippedNotice");
         PairingChallenge::export_all(&cfg).expect("export PairingChallenge");
         PairingHandshakeRequest::export_all(&cfg).expect("export PairingHandshakeRequest");
+        PairingHostEvent::export_all(&cfg).expect("export PairingHostEvent");
         PairingOfferV2::export_all(&cfg).expect("export PairingOfferV2");
+        PairingRevokedNotice::export_all(&cfg).expect("export PairingRevokedNotice");
         PinnedDraft::export_all(&cfg).expect("export PinnedDraft");
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
+        RouteTier::export_all(&cfg).expect("export RouteTier");
         SearchHit::export_all(&cfg).expect("export SearchHit");
         SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
         StreamKind::export_all(&cfg).expect("export StreamKind");

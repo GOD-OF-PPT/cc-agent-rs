@@ -10,11 +10,12 @@ pub mod quota;
 
 use cc_crypto::{
     CryptoError, DeviceIdentity, SecretRedactor, SessionCipher, SessionRole, decode_hex_array,
-    derive_sas_6digit, derive_session_key, encode_hex, seal_offline_frame,
+    derive_sas_6digit, derive_session_key, encode_hex, seal_offline_frame, sign_mailbox_revoke,
 };
 use cc_protocol::{
     AppError, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope, FrameCodec,
-    GeneratedDeviceIdentity, ProtocolError, StreamKind, WIRE_PROTOCOL_MAJOR, WireFrame,
+    GeneratedDeviceIdentity, ProtocolError, RelayPacket, StreamKind, WIRE_PROTOCOL_MAJOR,
+    WireFrame,
 };
 use std::sync::OnceLock;
 use wasm_bindgen::prelude::*;
@@ -233,6 +234,64 @@ impl WasmSessionCipher {
         serde_json::to_string(&env)
             .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
     }
+    /// Decodes an incoming binary `cc-relay` `RelayPacket` (`SubscribeClientAck`, `BlindWireFrame`,
+    /// or `MailboxRevokeAck`), decrypting & redacting `EventEnvelope` frames via `WasmSessionCipher`.
+    pub fn decode_relay_packet_and_open_event_json(
+        &mut self,
+        packet_bytes: &[u8],
+    ) -> Result<String, AppError> {
+        let pkt: RelayPacket = rmp_serde::from_slice(packet_bytes)
+            .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
+        let val = match pkt {
+            RelayPacket::SubscribeClientAck {
+                host_online,
+                replayed_frames,
+                ..
+            } => serde_json::json!({
+                "kind": "subscribe_client_ack",
+                "hostOnline": host_online,
+                "replayedFrames": replayed_frames,
+            }),
+            RelayPacket::BlindWireFrame { raw_wire_frame } => {
+                let frame =
+                    WireFrame::decode_wire(&raw_wire_frame).map_err(|e| e.to_app_error(None))?;
+                if frame.header.stream_kind != StreamKind::Event || frame.header.is_sealed_offline()
+                {
+                    serde_json::json!({ "kind": "ignored" })
+                } else {
+                    let plaintext = self
+                        .inner
+                        .open_frame(&frame)
+                        .map_err(|e| e.to_app_error(None))?;
+                    let mut env: EventEnvelope =
+                        FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
+                            .map_err(|e| e.to_app_error(None))?;
+                    redact_domain_event(&mut env.event, shared_redactor());
+                    serde_json::json!({
+                        "kind": "event",
+                        "event": env,
+                    })
+                }
+            }
+            RelayPacket::MailboxRevokeAck {
+                cmd_id,
+                removed,
+                already_consumed,
+                remaining_bytes,
+                error,
+            } => serde_json::json!({
+                "kind": "mailbox_revoke_ack",
+                "cmdId": cmd_id.to_string(),
+                "removed": removed,
+                "alreadyConsumed": already_consumed,
+                "remainingBytes": remaining_bytes,
+                "error": error,
+            }),
+            _ => serde_json::json!({ "kind": "ignored" }),
+        };
+        serde_json::to_string(&val)
+            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+    }
 }
 
 #[wasm_bindgen]
@@ -271,6 +330,15 @@ impl WasmSessionCipher {
     pub fn open_event_frame(&mut self, wire_bytes: &[u8]) -> Result<String, JsValue> {
         self.open_event_frame_json(wire_bytes).map_err(app_error_js)
     }
+
+    /// Decodes a binary `RelayPacket` from `cc-relay` `/ws/e2ee` and decrypts event frames in one step.
+    pub fn decode_relay_packet_and_open_event(
+        &mut self,
+        packet_bytes: &[u8],
+    ) -> Result<String, JsValue> {
+        self.decode_relay_packet_and_open_event_json(packet_bytes)
+            .map_err(app_error_js)
+    }
 }
 
 /// Signs a `ClientCommandEnvelope` with Ed25519 and wraps it in a `flags.bit1 = 1` Sealed Box frame.
@@ -307,6 +375,103 @@ pub fn seal_offline_command_frame(
     )
     .map_err(crypto_err_js)?;
     frame.encode_wire().map_err(protocol_err_js)
+}
+
+/// Signs a Sealed Offline Mailbox revocation digest inside the PWA Web Worker (`S-05` §3).
+#[wasm_bindgen]
+pub fn sign_mailbox_revoke_hex(
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    cmd_id_str: &str,
+    now_ms: f64,
+) -> Result<String, JsValue> {
+    let target_ed: [u8; 32] = decode_hex_array(target_ed25519_hex).map_err(crypto_err_js)?;
+    let ed_seed: [u8; 32] = decode_hex_array(client_ed25519_seed_hex).map_err(crypto_err_js)?;
+    let x_seed: [u8; 32] = decode_hex_array(client_x25519_seed_hex).map_err(crypto_err_js)?;
+    let cmd_id = uuid::Uuid::parse_str(cmd_id_str).map_err(|_| internal_err_js())?;
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&target_ed[..16]);
+    let identity = DeviceIdentity::from_seeds(ed_seed, x_seed);
+    Ok(sign_mailbox_revoke(&identity, &prefix, cmd_id, now_ms as i64))
+}
+
+/// Encodes a binary MessagePack `RelayPacket::SubscribeClient` for `cc-relay` `/ws/e2ee` (`S-05` §4.1).
+#[wasm_bindgen]
+pub fn encode_relay_subscribe_client(
+    target_ed25519_hex: &str,
+    since_seq: f64,
+) -> Result<Vec<u8>, JsValue> {
+    let target_ed: [u8; 32] = decode_hex_array(target_ed25519_hex).map_err(crypto_err_js)?;
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&target_ed[..16]);
+    let pkt = RelayPacket::SubscribeClient {
+        target_key_prefix: prefix,
+        since_seq: if since_seq.is_finite() && since_seq >= 0.0 {
+            since_seq as u64
+        } else {
+            0
+        },
+    };
+    rmp_serde::to_vec_named(&pkt).map_err(|_| internal_err_js())
+}
+
+/// Signs and encodes a binary MessagePack `RelayPacket::MailboxRevoke` for `cc-relay` `/ws/e2ee` (`S-05` §3).
+#[wasm_bindgen]
+pub fn encode_relay_mailbox_revoke(
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    cmd_id_str: &str,
+    now_ms: f64,
+) -> Result<Vec<u8>, JsValue> {
+    let target_ed: [u8; 32] = decode_hex_array(target_ed25519_hex).map_err(crypto_err_js)?;
+    let ed_seed: [u8; 32] = decode_hex_array(client_ed25519_seed_hex).map_err(crypto_err_js)?;
+    let x_seed: [u8; 32] = decode_hex_array(client_x25519_seed_hex).map_err(crypto_err_js)?;
+    let cmd_id = uuid::Uuid::parse_str(cmd_id_str).map_err(|_| internal_err_js())?;
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&target_ed[..16]);
+    let identity = DeviceIdentity::from_seeds(ed_seed, x_seed);
+    let ts_ms = now_ms as i64;
+    let sig_hex = sign_mailbox_revoke(&identity, &prefix, cmd_id, ts_ms);
+    let pkt = RelayPacket::MailboxRevoke {
+        target_key_prefix: prefix,
+        cmd_id,
+        sender_pubkey_hex: identity.ed25519_pubkey_hex(),
+        now_ms: ts_ms,
+        sig_hex,
+    };
+    rmp_serde::to_vec_named(&pkt).map_err(|_| internal_err_js())
+}
+
+/// Decodes a binary `RelayPacket::MailboxRevokeAck` returned by `cc-relay` `/ws/e2ee` into JSON.
+#[wasm_bindgen]
+pub fn decode_relay_revoke_ack_json(packet_bytes: &[u8]) -> Result<String, JsValue> {
+    let pkt: RelayPacket = rmp_serde::from_slice(packet_bytes)
+        .map_err(|_| app_error_js(AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None)))?;
+    match pkt {
+        RelayPacket::MailboxRevokeAck {
+            cmd_id,
+            removed,
+            already_consumed,
+            remaining_bytes,
+            error,
+        } => {
+            let val = serde_json::json!({
+                "cmdId": cmd_id.to_string(),
+                "removed": removed,
+                "alreadyConsumed": already_consumed,
+                "remainingBytes": remaining_bytes,
+                "error": error,
+            });
+            serde_json::to_string(&val).map_err(|_| internal_err_js())
+        }
+        _ => Err(app_error_js(AppError::from_code(
+            ErrorCode::FrameIntegrityFailed,
+            None,
+            None,
+        ))),
+    }
 }
 
 /// Cached, high-speed secret redaction exposed to the PWA Worker (`OnceLock` zero-rebuild).
@@ -521,5 +686,109 @@ mod tests {
                 .map(|d| d.text.as_str()),
             Some("重要未发送草稿，严禁淘汰")
         );
+    }
+
+    #[test]
+    fn wasm_worker_20_cycle_catchup_and_mailbox_revoke_signature_stay_under_300ms() {
+        let host = DeviceIdentity::from_seeds([0x41; 32], [0x42; 32]);
+        let client = DeviceIdentity::from_seeds([0x51; 32], [0x52; 32]);
+        let shared = host
+            .diffie_hellman(&client.x25519_pubkey_bytes())
+            .expect("ecdh");
+        let key = derive_session_key(&shared, &[0x88; 32]).expect("key");
+        let prefix = host.target_key_prefix();
+
+        let cmd_id = Uuid::now_v7();
+        let sig = sign_mailbox_revoke(&client, &prefix, cmd_id, 1_760_000_000_000);
+        cc_crypto::verify_mailbox_revoke(
+            &client.ed25519_pubkey_hex(),
+            &prefix,
+            cmd_id,
+            1_760_000_000_000,
+            &sig,
+        )
+        .expect("revoke sig valid");
+
+        assert_eq!(sig.len(), 128);
+
+        // Verify RelayPacket::SubscribeClient + BlindWireFrame round-trip through WasmSessionCipher
+        let sub_pkt = RelayPacket::SubscribeClient {
+            target_key_prefix: prefix,
+            since_seq: 12,
+        };
+        let sub_bytes = rmp_serde::to_vec_named(&sub_pkt).expect("encode sub");
+        let decoded_sub: RelayPacket = rmp_serde::from_slice(&sub_bytes).expect("decode sub");
+        assert_eq!(decoded_sub, sub_pkt);
+
+        let mut host_c = SessionCipher::from_raw_key(key, SessionRole::Host);
+        let mut wasm_c = WasmSessionCipher {
+            inner: SessionCipher::from_raw_key(key, SessionRole::Client),
+        };
+        let sample_ev = EventEnvelope {
+            host_id: "host-mac-01".into(),
+            event_seq: 13,
+            project_id: None,
+            task_id: Some("task-1".into()),
+            session_id: None,
+            ts_ms: 1_760_000_000_013,
+            causality_cmd_id: None,
+            event: DomainEvent::MessageDelta {
+                text: "relay blind frame".into(),
+            },
+        };
+        let (ep, ec) = FrameCodec::encode_named(&sample_ev).expect("encode ev");
+        let ewf = host_c
+            .seal_frame(StreamKind::Event, prefix, 13, &ep, ec)
+            .expect("seal ev");
+        let relay_bytes = rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame {
+            raw_wire_frame: ewf.encode_wire().expect("wire"),
+        })
+        .expect("encode blind");
+        let opened_relay = wasm_c
+            .decode_relay_packet_and_open_event_json(&relay_bytes)
+            .expect("decode relay blind frame");
+        let parsed_relay: serde_json::Value =
+            serde_json::from_str(&opened_relay).expect("relay json");
+        assert_eq!(parsed_relay["kind"], "event");
+        assert_eq!(parsed_relay["event"]["eventSeq"], 13);
+
+        // 20 consecutive reconnect catch-up cycles decoding 200 events via pure-Rust ruzstd + AEAD + redactor
+        for cycle in 0..20u64 {
+            let mut host_cipher = SessionCipher::from_raw_key(key, SessionRole::Host);
+            let mut wasm_client = WasmSessionCipher {
+                inner: SessionCipher::from_raw_key(key, SessionRole::Client),
+            };
+            let mut frames = Vec::with_capacity(200);
+            for seq in 1..=200u64 {
+                let ev = EventEnvelope {
+                    host_id: "host-mac-01".into(),
+                    event_seq: cycle * 200 + seq,
+                    project_id: Some("proj-1".into()),
+                    task_id: Some("task-1".into()),
+                    session_id: Some("sess-1".into()),
+                    ts_ms: 1_760_000_000_000 + seq as i64,
+                    causality_cmd_id: None,
+                    event: DomainEvent::MessageDelta {
+                        text: format!("cycle={cycle} seq={seq} key=sk-proj-fakeSecretToken12345678"),
+                    },
+                };
+                let (payload, compressed) = FrameCodec::encode_named(&ev).expect("encode");
+                let wf = host_cipher
+                    .seal_frame(StreamKind::Event, prefix, ev.event_seq, &payload, compressed)
+                    .expect("seal");
+                frames.push(wf.encode_wire().expect("wire"));
+            }
+
+            let t0 = std::time::Instant::now();
+            for wire in &frames {
+                let json = wasm_client.open_event_frame_json(wire).expect("open");
+                assert!(!json.contains("fakeSecretToken12345678"));
+            }
+            assert!(
+                t0.elapsed() < std::time::Duration::from_millis(300),
+                "cycle {cycle} WASM catchup took {:?} >= 300ms",
+                t0.elapsed()
+            );
+        }
     }
 }

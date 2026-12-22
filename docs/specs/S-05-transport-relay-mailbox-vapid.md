@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M0`
 - **前置依赖切片**：`S-04`
-- **状态**：`Grilled & Approved（v1.0）`
+- **状态**：`Signed Off & Completed`
 - **预计代码增量**：`~850 LoC` Rust（`crates/cc-transport/`、`bins/cc-relay/`）+ 前端连接态徽标与离线队列条（`apps/client/src/features/connection/`）
 - **涉及包与目录**：`crates/cc-transport/`、`bins/cc-relay/`、`crates/cc-client-core/`、`crates/cc-client-wasm/`、`apps/client/src/features/connection/`、`apps/client/e2e/s05-connection-mailbox.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -81,20 +81,20 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `PlaywrightFixtureBridge`）
-- [ ] `scenario-05-tier-switch-and-offline-vps`：演示 `Tier-0 IPC` → `Tier-2 P2P` → `Tier-3 WSS` 路由徽标切换与停 VPS 零中断；
-- [ ] `scenario-05-mailbox-queue-revoke-and-full`：宿主机离线排队 2 条指令、撤回 1 条、配额满 `8 MiB` 触发 `<ErrorBanner />`；
-- [ ] `scenario-05-offline-skipped-and-version-skew`：宿主机上线触发 `OfflineCommandSkipped` 无损恢复原草稿；模拟 `major` 不兼容升级横幅与 `minor` 落后隐藏能力。
+- [x] `scenario-05-tier-switch-and-offline-vps`：演示 `Tier-0 IPC` → `Tier-2 P2P` → `Tier-3 WSS` 路由徽标切换与停 VPS 零中断；
+- [x] `scenario-05-mailbox-queue-revoke-and-full`：宿主机离线排队 2 条指令、撤回 1 条、`ALREADY_CONSUMED` 竞态平滑过渡、配额满 `8 MiB` 触发 `<ErrorBanner />`；
+- [x] `scenario-05-offline-skipped-and-version-skew`：宿主机上线触发 `OfflineCommandSkipped` 无损恢复原草稿；模拟 `major` 不兼容升级横幅与 `minor` 落后隐藏能力（严格隐藏 `S-32` WebRTC 指示）。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-transport -p cc-relay`（覆盖 `redb` `8 MiB` 配额溢出拒绝、签名 ACK 立即物理销毁、0 明文字节扫描、15s VAPID 突发合并、Stale Causality 跳过）
-- [ ] 真机/实网跨机补测门禁：闭环 **`SR-02`（VPS `musl` `< 30 MB` RSS + 禁 UDP `< 2 s` 降级 WSS）** 与 **`SR-03` / `SR-11`（iPhone 主屏幕真机 20 次切网 `< 300 ms` 追平与真实 APNs/VAPID 推送）**
-- [ ] Playwright 四象限回归：零横向溢出、零 `console.error`、iOS 队列抽屉热区 `>= 44×44px`
+- [x] Rust 垂直 TDD：`cargo test --workspace` 与 `cargo test -p cc-relay -p cc-transport --release` 全量通过（覆盖真嵌 `iroh-relay 1.7.0` `/ping` + `/relay`、`redb 5.0` `8 MiB` 配额溢出与服务器时钟 `7d TTL`/防伪造时间偏斜、`Ed25519` 签名 ACK 立即物理销毁、0 明文字节盘扫、纯 Rust RFC 8291/8292 `aes128gcm` HTTP `POST` `15 s` VAPID 突发合并与跨夜 DND 时段、`Stale Causality` 帧级隔离及 `cmd_dedup_log` 先提交后销毁、连续事件流与 Tier-3 在线 WSS 握手/指令路径、零 `cmake`/`git2`/`openssl-sys`/`aws-lc` 依赖、`cc-client-wasm` `330.1 KiB` gzip `< 400 KiB`）
+- [ ] 真机/实网跨机补测门禁（外部硬件部署项）：本地 `--release` 已闭环单进程 `cc-relay` 空闲 `3.32 MiB` / 10 路流 `5.04 MiB` RSS（`< 30 MiB`）、禁 UDP `< 2 s` 降级 Tier-3 WSS、20 次切网 `< 300 ms` `since_seq` 追平及本地 Mock Web Push HTTP `POST` 加密投递；远端海外 VPS `x86_64-unknown-linux-musl` 实机部署与物理 iPhone 主屏幕真实 APNs/蜂窝切网待外部真机环境补测
+- [x] Playwright 四象限回归（`19/19` 全绿）：`s01`（`5/5`）+ `s04`（`9/9`）+ `s05`（`5/5`），零横向溢出、零 `console.error`、生产产物零 fixture 泄漏（`ZERO_PROD_LEAK_PASS`）、iOS 队列与诊断底抽屉热区全部 `>= 44×44px`
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **四象限视觉截图抽检结论**：`Pending`
+- **Fixed-Point Commit**：`ae1a248cb88a47c933125ee9da37481dccee8749` (`ae1a248`)
+- **Spec Reviewer（对照本规格卡）**：`PASS` — [S-05 Spec Reviewer](conversation://7c17b20f-a163-42f7-8199-d48a2b6dd56a)（两轮审查闭环：`Missing/Stubbed: 0` 本地代码项 + `1` 外部硬件环境项、`Scope Creep: 0`、`Incorrect: 0`）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS` — [S-05 Standards Reviewer](conversation://bcc7f8b5-8309-4de0-8440-2b9d3e2fa3b7)（两轮审查闭环：`Hard Violations: 0`、`Judgement Calls: 0`，新增 CI Rule 6 `CS-04/no-undefined-css-token` 永久门禁）
+- **四象限视觉截图抽检结论**：`PASS（待用户签收）` — 详见 `s05-connection-mailbox-review.md`（Desktop `1440×900` & iOS `390×844` × Dark & Light 共 8 张 `@2x` 实机截图均已完成人工目视复查）

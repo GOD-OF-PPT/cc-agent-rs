@@ -15,6 +15,11 @@ describe('check-ui-standards static CI gate (CS-04 / CS-06)', () => {
   it('blocks transition:all, naked outline:none, raw controls, hardcoded colors, and numeric z-index', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-ui-std-'));
     try {
+      fs.mkdirSync(path.join(tmp, 'design-system'), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmp, 'design-system', 'tokens.css'),
+        `:root { --fg-primary: #ffffff; }`,
+      );
       fs.mkdirSync(path.join(tmp, 'features'), { recursive: true });
       fs.writeFileSync(
         path.join(tmp, 'features', 'BadView.tsx'),
@@ -28,7 +33,7 @@ describe('check-ui-standards static CI gate (CS-04 / CS-06)', () => {
       );
       fs.writeFileSync(
         path.join(tmp, 'features', 'bad.css'),
-        `.x { transition: all 0.2s; outline: none; background: rgba(0, 0, 0, 0.5); color: var(--p-slate-900); z-index: 999; }`,
+        `.x { transition: all 0.2s; outline: none; background: rgba(0, 0, 0, 0.5); color: var(--p-slate-900); border-color: var(--undefined-token); z-index: 999; }`,
       );
 
       const violations = scanUiStandards(tmp);
@@ -39,6 +44,7 @@ describe('check-ui-standards static CI gate (CS-04 / CS-06)', () => {
       expect(rules.has('CS-04/token-only-colors')).toBe(true);
       expect(rules.has('CS-04/token-only-z-index')).toBe(true);
       expect(rules.has('CS-04/no-primitive-tokens-in-features')).toBe(true);
+      expect(rules.has('CS-04/no-undefined-css-token')).toBe(true);
       expect(
         violations.some(
           (v: { file: string; message: string }) =>

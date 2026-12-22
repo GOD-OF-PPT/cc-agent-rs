@@ -4,21 +4,41 @@ import type {
   AuthorizedClientSummary,
   ClientCommand,
   ClientForm,
+  ConnectionHostEvent,
   DiffViewport,
   EffectiveSettings,
   EventEnvelope,
+  HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
+  OfflineQueueItem,
   PairingChallenge,
+  PairingHostEvent,
+  RouteTier,
   SearchHit,
   SlashCommandItem,
   TaskDetail,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
-import type { ClientBridge, PairingHostEvent } from './types';
+import type { ClientBridge } from './types';
+
+export type S05TierScenarioStep =
+  | 'tier0'
+  | 'reconnecting'
+  | 'tier2_p2p'
+  | 'tier3_wss'
+  | 'vps_stopped_on_tier0';
+
+export type S05MailboxScenarioStep =
+  | 'offline_2_items'
+  | 'mark_next_revoke_consumed'
+  | 'quota_full_8mib';
+
+export type S05SkewScenarioStep = 'skipped_with_draft' | 'major_mismatch' | 'minor_skew';
 
 export interface PairingFixtureController {
+  // S-04 pairing & revocation controls
   confirmHostSas(): void;
   rejectHostSas(): void;
   revokeCurrentDevice(hostId?: string): void;
@@ -27,6 +47,12 @@ export interface PairingFixtureController {
   reset(): void;
   setLatencyMs(ms: number): void;
   setSlowDelayMs(ms: number): void;
+  // S-05 four-tier transport, offline mailbox, & version-skew controls
+  setReconnectLatencyMs(ms: number): void;
+  setRevokeLatencyMs(ms: number): void;
+  runScenarioTierSwitchAndOfflineVps(step: S05TierScenarioStep): void;
+  runScenarioMailboxQueueAndFull(step: S05MailboxScenarioStep): void;
+  runScenarioOfflineSkippedAndSkew(step: S05SkewScenarioStep): void;
 }
 
 interface PendingPairingState {
@@ -48,6 +74,11 @@ const SLOW_SHORT_CODE = 'S10W5500';
 
 const DEFAULT_HOST_ID = 'host-mac-studio-01';
 const DEFAULT_HOST_ALIAS = 'MacBook-Pro-M4';
+const WIN11_HOST_ID = 'host-win11-workstation-02';
+const WIN11_HOST_ALIAS = 'Win11-Workstation';
+const MAILBOX_QUOTA_BYTES = 8 * 1024 * 1024;
+const MAILBOX_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
 const CURRENT_PUBKEY = '7f3c91a4e2b850d6c4f18e920a5b73d16e4c82f09a13b5d74c8e0f126a9b3c41';
 const SIBLING_PUBKEY = '4b82e6c019f73a5d8e2c40b17f6a93d25c0e84a71b39f2d68e4c1a057b9d2e14';
 const THIRD_PUBKEY = '9c15d0a83e6274fb1a8c50e3d94b72f60e8a13c57b24d9f06a3e81c45d7b90f2';
@@ -119,14 +150,49 @@ function detectInitialForm(): ClientForm {
   return 'desktop_native';
 }
 
+function makeHealthySnapshot(
+  hostId: string,
+  hostAlias: string,
+  routeTier: RouteTier = 'tier0_ipc',
+  rttUs: number | null = 100,
+): HostConnectionSnapshot {
+  return {
+    hostId,
+    hostAlias,
+    phase: routeTier === 'offline' ? 'offline' : 'ready',
+    routeTier,
+    rttUs,
+    clientProtocolMajor: 2,
+    clientProtocolMinor: 0,
+    capabilities: {
+      protocolMajor: 2,
+      protocolMinor: 0,
+      supportsTurnRollback: true,
+      supportsRemoteClone: true,
+      supportsRmcpTeam: true,
+      supportsStr0mLan: false,
+    },
+    relayReachable: true,
+    offlineQueuedCount: 0,
+    offlineUsedBytes: 0,
+    offlineQuotaBytes: MAILBOX_QUOTA_BYTES,
+    lastEventSeq: 48,
+    statusError: null,
+  };
+}
+
 /**
- * Deterministic `PlaywrightFixtureBridge` for `S-04` (`CS-11`).
+ * Deterministic `PlaywrightFixtureBridge` for `S-04` + `S-05` (`CS-11`).
  * Tree-shaken to 0 bytes in production builds (`!import.meta.env.DEV && VITE_CC_LAB !== '1'`).
  */
 export function createFixtureBridge(): ClientBridge {
   let hosts: HostSummary[] = [];
   const clientsByHost = new Map<string, AuthorizedClientSummary[]>();
+  const snapshotsByHost = new Map<string, HostConnectionSnapshot>();
+  const queueByHost = new Map<string, OfflineQueueItem[]>();
+  const consumedOnNextRevoke = new Set<string>();
   const pairingListeners = new Set<(event: PairingHostEvent) => void>();
+  const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
   const consumedSlotIds = new Set<string>();
   const revokedHostIds = new Set<string>();
 
@@ -135,12 +201,70 @@ export function createFixtureBridge(): ClientBridge {
   let slotBurned = false;
   let handshakeLatencyMs = 180;
   let slowDelayMs = 5_600;
+  let reconnectLatencyMs = 40;
+  let revokeLatencyMs = 40;
   let cmdCounter = 1;
 
   const emitPairingEvent = (event: PairingHostEvent) => {
     for (const listener of pairingListeners) {
       listener(event);
     }
+  };
+
+  const emitConnectionEvent = (event: ConnectionHostEvent) => {
+    for (const listener of connectionListeners) {
+      listener(event);
+    }
+  };
+
+  const syncHostSummaryFromSnapshot = (snap: HostConnectionSnapshot) => {
+    hosts = hosts.map((h) =>
+      h.hostId === snap.hostId
+        ? {
+            ...h,
+            alias: snap.hostAlias,
+            online: snap.phase === 'ready' || snap.phase === 'syncing',
+            rttMs: snap.rttUs === null ? null : Math.max(0, Math.round(snap.rttUs / 1000)),
+            routeTier: snap.routeTier,
+            lastEventSeq: snap.lastEventSeq,
+          }
+        : h,
+    );
+  };
+
+  const ensureHostPresent = (hostId: string, alias: string, osKind: string) => {
+    if (!hosts.some((h) => h.hostId === hostId)) {
+      const form = detectInitialForm();
+      const clients = defaultClientsFor(
+        form === 'mobile_pwa' ? 'iPhone 16 Pro · 主屏幕 PWA' : 'Mac Studio · 主力桌面端',
+        form,
+      );
+      clientsByHost.set(hostId, clients);
+      const summary: HostSummary = {
+        hostId,
+        alias,
+        osKind,
+        online: true,
+        rttMs: 0,
+        routeTier: 'tier0_ipc',
+        lastEventSeq: 48,
+        authorizedDeviceCount: clients.length,
+      };
+      hosts = [summary, ...hosts.filter((h) => h.hostId !== hostId)];
+      snapshotsByHost.set(hostId, makeHealthySnapshot(hostId, alias, 'tier0_ipc', 100));
+      queueByHost.set(hostId, []);
+      emitPairingEvent({
+        type: 'sas_confirmed',
+        host: summary,
+        authorizedClients: [...clients],
+      });
+    }
+  };
+
+  const putSnapshot = (snap: HostConnectionSnapshot) => {
+    snapshotsByHost.set(snap.hostId, snap);
+    syncHostSummaryFromSnapshot(snap);
+    emitConnectionEvent({ type: 'snapshot_updated', snapshot: { ...snap } });
   };
 
   const bridge: ClientBridge = {
@@ -160,14 +284,14 @@ export function createFixtureBridge(): ClientBridge {
         defaultTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
         permissionLevel: 'supervised',
         disposalPolicy: 'create_pr',
-        relayUrl: null,
+        relayUrl: 'wss://relay.cc-agent.local/ws/e2ee',
       };
     },
 
     async getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail> {
       throw makeError(
         'INTERNAL_ERROR',
-        `Task ${taskId} not available in S-04`,
+        `Task ${taskId} not available in S-05`,
         'retry_operation',
         '重试操作',
         hostId,
@@ -301,6 +425,57 @@ export function createFixtureBridge(): ClientBridge {
       };
     },
 
+    async getConnectionSnapshot(hostId: string): Promise<HostConnectionSnapshot> {
+      const existing = snapshotsByHost.get(hostId);
+      if (existing) return { ...existing };
+      const host = hosts.find((h) => h.hostId === hostId);
+      const snap = makeHealthySnapshot(hostId, host?.alias ?? DEFAULT_HOST_ALIAS);
+      snapshotsByHost.set(hostId, snap);
+      return { ...snap };
+    },
+
+    async reconnectHostNow(hostId: string): Promise<HostConnectionSnapshot> {
+      const prev =
+        snapshotsByHost.get(hostId) ??
+        makeHealthySnapshot(hostId, hosts.find((h) => h.hostId === hostId)?.alias ?? hostId);
+      if (prev.phase === 'incompatible_major') {
+        return { ...prev };
+      }
+
+      putSnapshot({ ...prev, phase: 'reconnecting' });
+      await delay(reconnectLatencyMs);
+
+      const nextTier: RouteTier =
+        prev.routeTier === 'offline'
+          ? 'tier2_p2p_quic'
+          : prev.routeTier === 'tier3_relay_wss'
+            ? 'tier2_p2p_quic'
+            : prev.routeTier;
+      const nextRttUs =
+        nextTier === 'tier0_ipc' ? 100 : nextTier === 'tier1_lan_quic' ? 1_200 : 18_000;
+      const restored: HostConnectionSnapshot = {
+        ...prev,
+        phase: 'ready',
+        routeTier: nextTier,
+        rttUs: nextRttUs,
+        lastEventSeq: prev.lastEventSeq + 1,
+        statusError: null,
+      };
+      putSnapshot(restored);
+      return { ...restored };
+    },
+
+    async listOfflineQueue(hostId: string): Promise<OfflineQueueItem[]> {
+      return (queueByHost.get(hostId) ?? []).map((item) => ({ ...item }));
+    },
+
+    subscribeConnectionEvents(onEvent: (event: ConnectionHostEvent) => void): () => void {
+      connectionListeners.add(onEvent);
+      return () => {
+        connectionListeners.delete(onEvent);
+      };
+    },
+
     async fetchEventsBefore(): Promise<EventEnvelope[]> {
       return [];
     },
@@ -315,6 +490,71 @@ export function createFixtureBridge(): ClientBridge {
           hostId,
         );
       }
+
+      const snap = snapshotsByHost.get(hostId);
+      if (snap?.phase === 'incompatible_major' && command.type !== 'revoke_offline_command') {
+        throw (
+          snap.statusError ??
+          makeError(
+            'PROTOCOL_MAJOR_MISMATCH',
+            `客户端 (v${snap.clientProtocolMajor}.${snap.clientProtocolMinor}) 与宿主机 (v${snap.capabilities.protocolMajor}.${snap.capabilities.protocolMinor}) 主版本不兼容`,
+            'open_upgrade_guide',
+            '查看升级指引',
+            snap.hostAlias,
+          )
+        );
+      }
+
+      if (command.type === 'revoke_offline_command') {
+        await delay(revokeLatencyMs);
+        const list = queueByHost.get(hostId) ?? [];
+        const targetId = command.target_cmd_id;
+        const wasConsumed = consumedOnNextRevoke.delete(targetId);
+        const nextList = list.filter((item) => item.clientCmdId !== targetId);
+        const usedBytes = nextList.reduce((sum, item) => sum + item.byteLen, 0);
+        queueByHost.set(hostId, nextList);
+
+        if (snap) {
+          const updatedSnap: HostConnectionSnapshot = {
+            ...snap,
+            offlineQueuedCount: nextList.length,
+            offlineUsedBytes: usedBytes,
+            lastEventSeq: wasConsumed ? snap.lastEventSeq + 1 : snap.lastEventSeq,
+            statusError:
+              snap.statusError?.code === 'MAILBOX_QUOTA_EXCEEDED' && usedBytes < MAILBOX_QUOTA_BYTES
+                ? null
+                : snap.statusError,
+          };
+          putSnapshot(updatedSnap);
+        }
+        emitConnectionEvent({
+          type: 'queue_updated',
+          hostId,
+          items: nextList.map((i) => ({ ...i })),
+        });
+
+        if (wasConsumed) {
+          emitConnectionEvent({
+            type: 'offline_command_consumed',
+            hostId,
+            clientCmdId: targetId,
+            message: '宿主机已上线接收执行',
+          });
+          throw makeError(
+            'OFFLINE_CMD_ALREADY_CONSUMED',
+            '宿主机已上线接收执行该指令，无需撤回',
+            'sync_latest_events',
+            '同步最新状态',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+
+        return {
+          clientCmdId: `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`,
+          queuedOffline: false,
+        };
+      }
+
       if (command.type === 'revoke_authorized_client') {
         const list = clientsByHost.get(hostId) ?? [];
         const target = list.find((c) => c.clientPubkeyHex === command.client_pubkey_hex);
@@ -346,9 +586,10 @@ export function createFixtureBridge(): ClientBridge {
           queuedOffline: false,
         };
       }
+
       return {
         clientCmdId: `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`,
-        queuedOffline: false,
+        queuedOffline: snap?.routeTier === 'offline',
       };
     },
 
@@ -419,18 +660,22 @@ export function createFixtureBridge(): ClientBridge {
         alias: snap.hostAlias,
         osKind: 'macos',
         online: true,
-        rttMs: 4,
-        routeTier: 'tier1_lan',
-        lastEventSeq: 12,
+        rttMs: 0,
+        routeTier: 'tier0_ipc',
+        lastEventSeq: 48,
         authorizedDeviceCount: clients.length,
       };
       hosts = [hostSummary, ...hosts.filter((h) => h.hostId !== snap.hostId)];
+      const connSnap = makeHealthySnapshot(snap.hostId, snap.hostAlias, 'tier0_ipc', 100);
+      snapshotsByHost.set(snap.hostId, connSnap);
+      queueByHost.set(snap.hostId, []);
 
       emitPairingEvent({
         type: 'sas_confirmed',
         host: hostSummary,
         authorizedClients: [...clients],
       });
+      emitConnectionEvent({ type: 'snapshot_updated', snapshot: connSnap });
     },
 
     rejectHostSas() {
@@ -444,11 +689,12 @@ export function createFixtureBridge(): ClientBridge {
       const resolvedHostId = target?.hostId ?? DEFAULT_HOST_ID;
       const resolvedAlias = target?.alias ?? DEFAULT_HOST_ALIAS;
       revokedHostIds.add(resolvedHostId);
-      // Fresh cc-daemon pair flow is permitted after remote revocation
       slotBurned = false;
       wrongCodeStrikes = 0;
       hosts = hosts.filter((h) => h.hostId !== resolvedHostId);
       clientsByHost.delete(resolvedHostId);
+      snapshotsByHost.delete(resolvedHostId);
+      queueByHost.delete(resolvedHostId);
       emitPairingEvent({
         type: 'device_revoked',
         revokedNotice: {
@@ -483,14 +729,18 @@ export function createFixtureBridge(): ClientBridge {
         alias: DEFAULT_HOST_ALIAS,
         osKind: 'macos',
         online: true,
-        rttMs: 4,
-        routeTier: 'tier1_lan',
-        lastEventSeq: 12,
+        rttMs: 0,
+        routeTier: 'tier0_ipc',
+        lastEventSeq: 48,
         authorizedDeviceCount: clients.length,
       };
       hosts = [hostSummary];
+      const connSnap = makeHealthySnapshot(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'tier0_ipc', 100);
+      snapshotsByHost.set(DEFAULT_HOST_ID, connSnap);
+      queueByHost.set(DEFAULT_HOST_ID, []);
       revokedHostIds.clear();
       consumedSlotIds.clear();
+      consumedOnNextRevoke.clear();
       slotBurned = false;
       wrongCodeStrikes = 0;
       pendingPairing = null;
@@ -499,18 +749,24 @@ export function createFixtureBridge(): ClientBridge {
         host: hostSummary,
         authorizedClients: [...clients],
       });
+      emitConnectionEvent({ type: 'snapshot_updated', snapshot: connSnap });
     },
 
     reset() {
       hosts = [];
       clientsByHost.clear();
+      snapshotsByHost.clear();
+      queueByHost.clear();
       consumedSlotIds.clear();
+      consumedOnNextRevoke.clear();
       revokedHostIds.clear();
       pendingPairing = null;
       wrongCodeStrikes = 0;
       slotBurned = false;
       handshakeLatencyMs = 180;
       slowDelayMs = 5_600;
+      reconnectLatencyMs = 40;
+      revokeLatencyMs = 40;
     },
 
     setLatencyMs(ms: number) {
@@ -519,6 +775,231 @@ export function createFixtureBridge(): ClientBridge {
 
     setSlowDelayMs(ms: number) {
       slowDelayMs = Math.max(0, ms);
+    },
+
+    setReconnectLatencyMs(ms: number) {
+      reconnectLatencyMs = Math.max(0, ms);
+    },
+
+    setRevokeLatencyMs(ms: number) {
+      revokeLatencyMs = Math.max(0, ms);
+    },
+
+    runScenarioTierSwitchAndOfflineVps(step: S05TierScenarioStep) {
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      const base =
+        snapshotsByHost.get(DEFAULT_HOST_ID) ??
+        makeHealthySnapshot(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS);
+
+      if (step === 'tier0') {
+        putSnapshot({
+          ...base,
+          phase: 'ready',
+          routeTier: 'tier0_ipc',
+          rttUs: 100,
+          relayReachable: true,
+          statusError: null,
+        });
+      } else if (step === 'reconnecting') {
+        putSnapshot({
+          ...base,
+          phase: 'reconnecting',
+          routeTier: 'tier2_p2p_quic',
+          rttUs: null,
+          relayReachable: true,
+          statusError: null,
+        });
+      } else if (step === 'tier2_p2p') {
+        putSnapshot({
+          ...base,
+          phase: 'ready',
+          routeTier: 'tier2_p2p_quic',
+          rttUs: 18_000,
+          relayReachable: true,
+          statusError: null,
+        });
+      } else if (step === 'tier3_wss') {
+        putSnapshot({
+          ...base,
+          phase: 'ready',
+          routeTier: 'tier3_relay_wss',
+          rttUs: 46_000,
+          relayReachable: true,
+          statusError: null,
+        });
+      } else if (step === 'vps_stopped_on_tier0') {
+        putSnapshot({
+          ...base,
+          phase: 'ready',
+          routeTier: 'tier0_ipc',
+          rttUs: 100,
+          relayReachable: false,
+          statusError: null,
+        });
+      }
+    },
+
+    runScenarioMailboxQueueAndFull(step: S05MailboxScenarioStep) {
+      ensureHostPresent(WIN11_HOST_ID, WIN11_HOST_ALIAS, 'windows');
+      const now = Date.now();
+      const base =
+        snapshotsByHost.get(WIN11_HOST_ID) ??
+        makeHealthySnapshot(WIN11_HOST_ID, WIN11_HOST_ALIAS, 'offline', null);
+
+      if (step === 'offline_2_items') {
+        const items: OfflineQueueItem[] = [
+          {
+            clientCmdId: '01950000-0000-7000-8000-000000000501',
+            hostId: WIN11_HOST_ID,
+            summaryLabel: '批准构建命令：cargo test -p cc-transport',
+            byteLen: 210_000,
+            createdAtMs: now - 120_000,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: 'task-win11-01',
+          },
+          {
+            clientCmdId: '01950000-0000-7000-8000-000000000502',
+            hostId: WIN11_HOST_ID,
+            summaryLabel: '追加任务指令：补齐四级路由超时单测并检查 Clippy',
+            byteLen: 209_430,
+            createdAtMs: now - 45_000,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: 'task-win11-01',
+          },
+        ];
+        queueByHost.set(WIN11_HOST_ID, items);
+        consumedOnNextRevoke.clear();
+        const usedBytes = items.reduce((s, i) => s + i.byteLen, 0);
+        putSnapshot({
+          ...base,
+          hostAlias: WIN11_HOST_ALIAS,
+          phase: 'offline',
+          routeTier: 'offline',
+          rttUs: null,
+          relayReachable: true,
+          offlineQueuedCount: items.length,
+          offlineUsedBytes: usedBytes,
+          offlineQuotaBytes: MAILBOX_QUOTA_BYTES,
+          statusError: null,
+        });
+        emitConnectionEvent({
+          type: 'queue_updated',
+          hostId: WIN11_HOST_ID,
+          items: items.map((i) => ({ ...i })),
+        });
+      } else if (step === 'mark_next_revoke_consumed') {
+        const list = queueByHost.get(WIN11_HOST_ID) ?? [];
+        for (const item of list) {
+          consumedOnNextRevoke.add(item.clientCmdId);
+        }
+      } else if (step === 'quota_full_8mib') {
+        const items: OfflineQueueItem[] = [
+          {
+            clientCmdId: '01950000-0000-7000-8000-000000000509',
+            hostId: WIN11_HOST_ID,
+            summaryLabel: '大附件指令包（待主机上线拉取）',
+            byteLen: MAILBOX_QUOTA_BYTES,
+            createdAtMs: now - 30_000,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: 'task-win11-01',
+          },
+        ];
+        queueByHost.set(WIN11_HOST_ID, items);
+        putSnapshot({
+          ...base,
+          hostAlias: WIN11_HOST_ALIAS,
+          phase: 'offline',
+          routeTier: 'offline',
+          rttUs: null,
+          relayReachable: true,
+          offlineQueuedCount: items.length,
+          offlineUsedBytes: MAILBOX_QUOTA_BYTES,
+          offlineQuotaBytes: MAILBOX_QUOTA_BYTES,
+          statusError: makeError(
+            'MAILBOX_QUOTA_EXCEEDED',
+            '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+            'manage_offline_queue',
+            '管理离线队列',
+            WIN11_HOST_ALIAS,
+          ),
+        });
+        emitConnectionEvent({
+          type: 'queue_updated',
+          hostId: WIN11_HOST_ID,
+          items: items.map((i) => ({ ...i })),
+        });
+      }
+    },
+
+    runScenarioOfflineSkippedAndSkew(step: S05SkewScenarioStep) {
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      const base =
+        snapshotsByHost.get(DEFAULT_HOST_ID) ??
+        makeHealthySnapshot(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS);
+
+      if (step === 'skipped_with_draft') {
+        putSnapshot({
+          ...base,
+          phase: 'ready',
+          routeTier: 'tier2_p2p_quic',
+          rttUs: 18_000,
+          lastEventSeq: base.lastEventSeq + 3,
+          statusError: null,
+        });
+        emitConnectionEvent({
+          type: 'offline_command_skipped',
+          notice: {
+            hostId: DEFAULT_HOST_ID,
+            hostAlias: DEFAULT_HOST_ALIAS,
+            clientCmdId: '01950000-0000-7000-8000-000000000599',
+            reason: 'turn_seq_stale',
+            restoredDraft: '请重构 cc-transport 四级路由重连状态机并验证 20 次切网追平',
+            tsMs: Date.now(),
+          },
+        });
+      } else if (step === 'major_mismatch') {
+        putSnapshot({
+          ...base,
+          phase: 'incompatible_major',
+          routeTier: 'offline',
+          rttUs: null,
+          clientProtocolMajor: 2,
+          clientProtocolMinor: 1,
+          capabilities: {
+            protocolMajor: 1,
+            protocolMinor: 0,
+            supportsTurnRollback: false,
+            supportsRemoteClone: false,
+            supportsRmcpTeam: false,
+            supportsStr0mLan: false,
+          },
+          statusError: makeError(
+            'PROTOCOL_MAJOR_MISMATCH',
+            '客户端 (v2.1) 与宿主机 (v1.0) 主版本不兼容',
+            'open_upgrade_guide',
+            '查看升级指引',
+            DEFAULT_HOST_ALIAS,
+          ),
+        });
+      } else if (step === 'minor_skew') {
+        putSnapshot({
+          ...base,
+          phase: 'ready',
+          routeTier: 'tier0_ipc',
+          rttUs: 100,
+          clientProtocolMajor: 2,
+          clientProtocolMinor: 1,
+          capabilities: {
+            protocolMajor: 2,
+            protocolMinor: 0,
+            supportsTurnRollback: false,
+            supportsRemoteClone: true,
+            supportsRmcpTeam: true,
+            supportsStr0mLan: false,
+          },
+          statusError: null,
+        });
+      }
     },
   };
 

@@ -1,8 +1,12 @@
 //! L5 Desktop native client core: device pairing controller (`S-04`), multi-Host pool,
 //! replica aggregation, warmed syntect two-stage Diff, and `cc-asset://`.
 
+pub mod connection;
 pub mod pairing;
 
+pub use connection::{
+    DesktopConnectionController, OfflineRevokeUiOutcome, list_pending_upgrade_capabilities,
+};
 pub use pairing::{ClientPairingError, DesktopPairingController};
 
 use cc_crypto::sas_domain_tag;

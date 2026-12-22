@@ -2,7 +2,16 @@ import { createFixtureBridge } from './fixture-bridge';
 import { createLiveClientBridge } from './live-bridge';
 import type { ClientBridge } from './types';
 
-export type { ClientBridge, PairingHostEvent, PairingRevokedNotice } from './types';
+export type {
+  ClientBridge,
+  ConnectionHostEvent,
+  HostConnectionSnapshot,
+  OfflineQueueItem,
+  OfflineSkippedNotice,
+  PairingHostEvent,
+  PairingRevokedNotice,
+  RouteTier,
+} from './types';
 
 let defaultBridgeSingleton: ClientBridge | null = null;
 

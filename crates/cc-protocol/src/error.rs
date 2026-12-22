@@ -20,6 +20,8 @@ pub enum ErrorCode {
     PairingHostUnreachable,
     DeviceRevoked,
     MailboxQuotaExceeded,
+    RelayUnreachable,
+    OfflineCmdAlreadyConsumed,
     CommandBlockedByHostGuard,
     WorkspaceMainDirBusy,
     GitAuthFailed,
@@ -123,9 +125,19 @@ impl AppError {
                 "重新配对宿主机",
             ),
             ErrorCode::MailboxQuotaExceeded => (
-                "离线密文信箱已满（8 MiB），请清理待发队列或等待宿主机上线",
+                "离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线",
                 "manage_offline_queue",
                 "管理离线队列",
+            ),
+            ErrorCode::RelayUnreachable => (
+                "无法连接零知识中继节点，离线信箱暂不可达，同机与局域网直连不受影响",
+                "reconnect_now",
+                "立即重连",
+            ),
+            ErrorCode::OfflineCmdAlreadyConsumed => (
+                "宿主机已上线接收执行该指令，无需撤回",
+                "sync_latest_events",
+                "同步最新状态",
             ),
             ErrorCode::CommandBlockedByHostGuard => (
                 "系统安全护栏已硬拦截高危系统命令（即使在 full_auto 模式下亦不可执行）",
@@ -182,6 +194,28 @@ impl AppError {
             recovery: RecoveryAction {
                 kind: action_kind.to_owned(),
                 label: action_label.to_owned(),
+            },
+        }
+    }
+
+    /// Builds a `PROTOCOL_MAJOR_MISMATCH` error embedding concrete client & host version numbers (`S-05` §2).
+    pub fn protocol_major_mismatch(
+        client_major: u8,
+        client_minor: u8,
+        host_major: u8,
+        host_minor: u8,
+        host_id: Option<String>,
+    ) -> Self {
+        Self {
+            code: ErrorCode::ProtocolMajorMismatch,
+            host_id,
+            harness: None,
+            summary: format!(
+                "客户端 (v{client_major}.{client_minor}) 与宿主机 (v{host_major}.{host_minor}) 主版本不兼容"
+            ),
+            recovery: RecoveryAction {
+                kind: "open_upgrade_guide".to_owned(),
+                label: "查看升级指引".to_owned(),
             },
         }
     }

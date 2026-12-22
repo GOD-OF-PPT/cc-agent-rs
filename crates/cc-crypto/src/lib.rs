@@ -11,8 +11,13 @@ pub use cipher::{
     SessionCipher, SessionRole, derive_session_key, open_offline_frame, seal_offline_frame,
 };
 pub use identity::{
-    DeviceIdentity, canonical_command_signing_bytes, decode_hex, decode_hex_array, encode_hex,
-    validate_ed25519_pubkey, verify_command_envelope, verify_ed25519,
+    DeviceIdentity, canonical_command_signing_bytes, canonical_mailbox_ack_digest,
+    canonical_mailbox_enqueue_digest, canonical_mailbox_pull_digest,
+    canonical_mailbox_revoke_digest, canonical_relay_host_register_digest, decode_hex,
+    decode_hex_array, encode_hex, sign_mailbox_ack_burn, sign_mailbox_enqueue, sign_mailbox_pull,
+    sign_mailbox_revoke, sign_relay_host_register, validate_ed25519_pubkey,
+    verify_command_envelope, verify_ed25519, verify_mailbox_ack_burn, verify_mailbox_enqueue,
+    verify_mailbox_pull, verify_mailbox_revoke, verify_relay_host_register,
 };
 pub use redactor::SecretRedactor;
 pub use sas::{derive_sas_6digit, format_sas_grouped, sas_domain_tag};
@@ -219,6 +224,57 @@ mod tests {
                 .expect("decode offline cmd");
         verify_command_envelope(&decoded_cmd).expect("verify decoded offline cmd");
         assert_eq!(decoded_cmd, cmd_env);
+    }
+
+    #[test]
+    fn relay_and_mailbox_ed25519_signatures_enforce_prefix_and_payload_binding() {
+        let host = DeviceIdentity::from_seeds([0x51; 32], [0x52; 32]);
+        let client = DeviceIdentity::from_seeds([0x61; 32], [0x62; 32]);
+        let prefix = host.target_key_prefix();
+        let cmd_id = Uuid::now_v7();
+        let now_ms = 1_760_000_555_000;
+        let frame = b"CC\x02\x00\x02\x01opaque-ciphertext";
+
+        let enq_sig = sign_mailbox_enqueue(&client, &prefix, cmd_id, frame, now_ms);
+        verify_mailbox_enqueue(
+            &client.ed25519_pubkey_hex(),
+            &prefix,
+            cmd_id,
+            frame,
+            now_ms,
+            &enq_sig,
+        )
+        .expect("enqueue sig valid");
+        assert!(
+            verify_mailbox_enqueue(
+                &client.ed25519_pubkey_hex(),
+                &prefix,
+                cmd_id,
+                b"tampered",
+                now_ms,
+                &enq_sig,
+            )
+            .is_err()
+        );
+
+        let rev_sig = sign_mailbox_revoke(&client, &prefix, cmd_id, now_ms);
+        verify_mailbox_revoke(&client.ed25519_pubkey_hex(), &prefix, cmd_id, now_ms, &rev_sig)
+            .expect("revoke sig valid");
+
+        let pull_sig = sign_mailbox_pull(&host, &prefix, now_ms);
+        verify_mailbox_pull(&host.ed25519_pubkey_hex(), &prefix, now_ms, &pull_sig)
+            .expect("pull sig valid");
+        assert!(
+            verify_mailbox_pull(&client.ed25519_pubkey_hex(), &prefix, now_ms, &pull_sig).is_err()
+        );
+
+        let ack_sig = sign_mailbox_ack_burn(&host, &prefix, &[cmd_id]);
+        verify_mailbox_ack_burn(&host.ed25519_pubkey_hex(), &prefix, &[cmd_id], &ack_sig)
+            .expect("ack sig valid");
+
+        let reg_sig = sign_relay_host_register(&host, &prefix, now_ms);
+        verify_relay_host_register(&host.ed25519_pubkey_hex(), &prefix, now_ms, &reg_sig)
+            .expect("register sig valid");
     }
 
     #[test]

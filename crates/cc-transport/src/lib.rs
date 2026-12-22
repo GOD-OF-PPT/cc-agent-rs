@@ -1,4 +1,28 @@
-//! L1 four-tier automatic transport router (Tier-0 IPC / Tier-1 LAN / Tier-2 iroh / Tier-3 WSS).
+//! L1 four-tier automatic transport router (`Tier-0 IPC` / `Tier-1 LAN QUIC` / `Tier-2 iroh P2P` / `Tier-3 WSS`).
+
+pub mod error;
+pub mod ipc;
+pub mod memory;
+pub mod quic;
+pub mod router;
+pub mod types;
+pub mod wss;
+
+pub use error::TransportError;
+pub use ipc::{HostCommandHandler, HostEndpointState, Tier0IpcServer};
+pub use memory::InMemoryTransport;
+pub use quic::{DEFAULT_QUIC_PROBE_TIMEOUT, IrohQuicServer};
+pub use router::{FourTierConfig, FourTierTransportRouter};
+pub use types::{
+    CommandAck, EventStream, HostTransport, IROH_ALPN, RouteState, TransportHandshakeHello,
+    TransportHandshakeWelcome, TransportRpcReply,
+};
+pub use wss::{
+    RelayWssHostServer, connect_relay_ws, enqueue_offline_mailbox_via_relay,
+    host_ack_burn_mailbox_via_relay, host_pull_offline_mailbox_via_relay,
+    host_register_and_publish_events_via_relay, probe_relay_status, probe_relay_wss_handshake,
+    revoke_offline_mailbox_via_relay, send_command_via_relay_wss, stream_events_via_relay_wss,
+};
 
 use cc_crypto::sas_domain_tag;
 use cc_protocol::WIRE_MAGIC;

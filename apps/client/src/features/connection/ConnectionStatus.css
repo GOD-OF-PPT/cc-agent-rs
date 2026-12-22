@@ -1,0 +1,377 @@
+/* S-05 Four-Tier Connection Pill, Diagnostics Popover/Sheet, Offline Sealed Mailbox & Recovery Bars */
+/* Strictly Layer-2/3 semantic tokens defined in design-system/tokens.css; zero raw hex/rgb/off-grid px */
+
+.cc-conn-pill-btn {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.cc-conn-pill-content {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cc-conn-pill-text {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-conn-pill-sep {
+  color: var(--fg-muted);
+}
+
+.cc-conn-banner-stack {
+  width: 100%;
+  max-width: 820px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+/* State 5: Offline-Queued amber banner */
+.cc-offline-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-warning-border);
+  background: var(--status-warning-tint);
+  color: var(--fg-primary);
+}
+
+.cc-offline-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.cc-offline-banner-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--fg-primary);
+}
+
+.cc-offline-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* Gentle non-error banner for OfflineCommandSkipped & AlreadyConsumed */
+.cc-skipped-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--fg-primary);
+}
+
+.cc-skipped-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.cc-skipped-banner-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+}
+
+.cc-skipped-banner-desc {
+  margin: 0;
+  font-size: var(--text-label);
+  color: var(--fg-secondary);
+}
+
+.cc-skipped-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* Scoped restored draft slot (only mounted when restored draft is non-empty) */
+.cc-restored-draft-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.cc-restored-draft-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cc-restored-draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  justify-content: flex-end;
+}
+
+/* Connection Diagnostics Popover / Sheet */
+.cc-conn-diag {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cc-conn-diag-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+}
+
+.cc-conn-diag-metric {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.cc-conn-diag-label {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+}
+
+.cc-conn-diag-value {
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-conn-diag-notice {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  font-size: var(--text-label);
+  color: var(--fg-secondary);
+}
+
+.cc-conn-diag-notice--warning {
+  border-color: var(--status-warning-border);
+  background: var(--status-warning-tint);
+  color: var(--fg-primary);
+}
+
+.cc-conn-caps-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cc-conn-cap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-label);
+  color: var(--fg-secondary);
+}
+
+.cc-conn-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cc-conn-section-divider {
+  height: 1px;
+  background: var(--border-hairline);
+}
+
+.cc-conn-section-label {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--fg-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* Offline Sealed Mailbox Queue Overlay */
+.cc-mailbox-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cc-mailbox-quota-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.cc-mailbox-quota-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-label);
+  color: var(--fg-secondary);
+}
+
+.cc-mailbox-quota-track {
+  width: 100%;
+  height: calc(var(--space-1) + var(--space-0-5));
+  border-radius: var(--radius-pill);
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.cc-mailbox-quota-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--status-warning);
+  transition: transform 150ms ease-out;
+  transform-origin: left center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-mailbox-quota-fill {
+    transition: none;
+  }
+}
+
+.cc-mailbox-quota-fill--danger {
+  background: var(--status-danger);
+}
+
+.cc-mailbox-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.cc-mailbox-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.cc-mailbox-item-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.cc-mailbox-item-summary {
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--fg-primary);
+  overflow-wrap: anywhere;
+}
+
+.cc-mailbox-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+}
+
+.cc-upgrade-code {
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  font-variant-ligatures: none;
+  color: var(--fg-primary);
+  overflow-x: auto;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-conn-diag-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .cc-mailbox-item {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cc-mailbox-item-info {
+    flex: 0 0 auto;
+  }
+
+  .cc-offline-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cc-offline-banner-main,
+  .cc-skipped-banner-main {
+    flex: 0 0 auto;
+  }
+
+  .cc-offline-banner-actions,
+  .cc-skipped-banner-actions {
+    width: 100%;
+  }
+
+  .cc-offline-banner-actions > *,
+  .cc-skipped-banner-actions > * {
+    flex: 1 1 auto;
+  }
+}

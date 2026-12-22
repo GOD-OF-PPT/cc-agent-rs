@@ -2,12 +2,19 @@ import type {
   AuthorizedClientSummary,
   ClientCommand,
   ClientForm,
+  ConnectionHostEvent,
   DiffViewport,
   EffectiveSettings,
   EventEnvelope,
+  HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
+  OfflineQueueItem,
+  OfflineSkippedNotice,
   PairingChallenge,
+  PairingHostEvent,
+  PairingRevokedNotice,
+  RouteTier,
   SearchHit,
   SlashCommandItem,
   TaskDetail,
@@ -15,24 +22,22 @@ import type {
   WorktreeGcCandidate,
 } from './generated';
 
-export interface PairingRevokedNotice {
-  hostId: string;
-  hostAlias: string;
-  reasonCode: 'DEVICE_REVOKED';
-}
-
-export interface PairingHostEvent {
-  type: 'sas_confirmed' | 'sas_rejected' | 'device_revoked';
-  host?: HostSummary;
-  authorizedClients?: AuthorizedClientSummary[];
-  revokedNotice?: PairingRevokedNotice;
-}
+export type {
+  ConnectionHostEvent,
+  HostConnectionSnapshot,
+  OfflineQueueItem,
+  OfflineSkippedNotice,
+  PairingHostEvent,
+  PairingRevokedNotice,
+  RouteTier,
+};
 
 /**
  * Unified Dual-Mode ClientBridge Seam (`docs/roadmap-rs.md` §2.4 & `CODING_STANDARDS.md#CS-08/CS-09`).
  *
- * Every domain DTO is imported exclusively from `./generated` (`ts-rs 12.0.1` single source of truth).
- * Implemented by Desktop `TauriBridge`, iOS PWA `PwaWasmBridge`, and deterministic `PlaywrightFixtureBridge`.
+ * Every domain DTO and event union is imported exclusively from `./generated` (`ts-rs 12.0.1` single
+ * source of truth). Implemented by Desktop `TauriBridge`, iOS PWA `PwaWasmBridge`, and deterministic
+ * `PlaywrightFixtureBridge`.
  */
 export interface ClientBridge {
   readonly mode: 'desktop_tauri' | 'mobile_pwa';
@@ -53,9 +58,18 @@ export interface ClientBridge {
     deviceAlias: string,
     clientForm: ClientForm,
   ): Promise<PairingChallenge>;
-  abortPairingHandshake(pairingSessionId: string, reason: 'sas_mismatch' | 'user_cancelled'): Promise<void>;
+  abortPairingHandshake(
+    pairingSessionId: string,
+    reason: 'sas_mismatch' | 'user_cancelled',
+  ): Promise<void>;
   listAuthorizedClients(hostId: string): Promise<AuthorizedClientSummary[]>;
   subscribePairingEvents(onEvent: (event: PairingHostEvent) => void): () => void;
+
+  /** Four-tier connection telemetry, manual re-probe & Sealed Offline Mailbox queue (`S-05`). */
+  getConnectionSnapshot(hostId: string): Promise<HostConnectionSnapshot>;
+  reconnectHostNow(hostId: string): Promise<HostConnectionSnapshot>;
+  listOfflineQueue(hostId: string): Promise<OfflineQueueItem[]>;
+  subscribeConnectionEvents(onEvent: (event: ConnectionHostEvent) => void): () => void;
 
   /** Upward lazy pagination for older history (`FD-1` §1.2). */
   fetchEventsBefore(
@@ -103,7 +117,10 @@ export interface ClientBridge {
   resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string>;
 
   /** Global search (Desktop local FTS5 `<10ms`; iOS online hybrid / offline hot cache, `FD-1` §1.3). */
-  searchGlobal(query: string, hostId?: string): Promise<{ hits: SearchHit[]; offlinePartial: boolean }>;
+  searchGlobal(
+    query: string,
+    hostId?: string,
+  ): Promise<{ hits: SearchHit[]; offlinePartial: boolean }>;
 
   /** External IDE handoff & safe Worktree GC preview (`B-01` / `B-07`). */
   openInExternalIde(

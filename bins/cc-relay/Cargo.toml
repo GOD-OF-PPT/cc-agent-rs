@@ -8,6 +8,38 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[lib]
+name = "cc_relay"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cc-relay"
+path = "src/main.rs"
+
 [dependencies]
+# Strict §1.2 DAG: ONLY cc-protocol + cc-crypto internal crates (zero cc-db / cc-engine / cc-transport)
 cc-protocol.workspace = true
 cc-crypto.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hkdf.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+iroh-relay.workspace = true
+p256.workspace = true
+redb.workspace = true
+reqwest.workspace = true
+rmp-serde.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true
