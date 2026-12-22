@@ -9,4 +9,14 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
+blake3.workspace = true
 cc-protocol.workspace = true
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+rmp-serde.workspace = true
+x25519-dalek.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true

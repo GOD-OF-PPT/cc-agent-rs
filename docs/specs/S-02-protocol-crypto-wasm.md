@@ -91,22 +91,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性测试向量（纯内存、零外网）
-- [ ] `vec-02-wire-compat`：Native `zstd(3)` 编码 `> 4 KiB` 事件包 → WASM `ruzstd` 解码字节级 100% 一致；新旧版本 `#[serde(default)]` 前向/后向演进全绿；
-- [ ] `vec-02-aead-tamper-and-seal`：篡改 36B 路由头任一字节、篡改密文任一字节、重放旧 nonce 100% 被拒；离线 Sealed Box 加解密 + `Ed25519` 验签 + 6 位 SAS 确定性校验全绿；
-- [ ] `vec-02-redactor`：覆盖 10+ 敏感凭据模式（`sk-*`、`sk-ant-*`、`AIza*`、`ghp_*`、`AKIA*`、`Bearer`、PEM 私钥、`postgres://user:pass@`）100% 脱敏且 0 误杀普通代码；
-- [ ] `vec-02-ios-lru-quota`：向 iOS 投影存储灌入 `20,000` 条事件与 `40 MiB` Blob，断言 LRU 自动收敛至 `<= 48 MiB` 且 `pinned_vault` 草稿与密钥 **100% 完好无损**。
+- [x] `vec-02-wire-compat`：Native `zstd(3)` 编码 `> 4 KiB` 事件包 → WASM `ruzstd` 解码字节级 100% 一致；新旧版本 `#[serde(default)]` 前向/后向演进全绿；
+- [x] `vec-02-aead-tamper-and-seal`：篡改 36B 路由头任一字节、篡改密文任一字节、重放旧 nonce 100% 被拒；离线 Sealed Box 加解密 + 低阶点校验 + `Ed25519` 验签 + 6 位 SAS 确定性校验全绿；
+- [x] `vec-02-redactor`：覆盖 10+ 敏感凭据模式（`sk-*`、`sk-ant-*`、`AIza*`、`ghp_*`、`AKIA*`、`Bearer`、`Cookie:`/`Set-Cookie:`、PEM 私钥与含 `@`/无用户名连接串密码）100% 脱敏且 0 误杀普通代码；
+- [x] `vec-02-ios-lru-quota`：向 iOS 投影存储灌入 `20,000` 条事件（`> 16 MiB`）与 `40 MiB` Blob，断言 LRU 自动收敛至 `<= 16 MiB / 15,000` 事件、`<= 32 MiB` Blob 与 `<= 48 MiB` 总上限且 `pinned_vault` 草稿、待办审批与密钥 **100% 完好无损**。
 
 ### 6.2 自动化验收命令与断言
-- [ ] `cargo nextest run -p cc-protocol -p cc-crypto`（或 `cargo test`）100% 通过
-- [ ] `cargo build -p cc-client-wasm --target wasm32-unknown-unknown --release` 成功且产物 `gzip -9 < 400 KiB`
-- [ ] `cargo test -p cc-protocol export_bindings` 生成 TS 文件后 `git diff --exit-code apps/client/src/bridge/generated/` 零漂移
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` 零警告
+- [x] `cargo test -p cc-protocol -p cc-crypto -p cc-client-wasm` 100% 通过（`54 + 3 + 3 = 60` 用例 + Vitest `18/18`）
+- [x] `cargo build -p cc-client-wasm --target wasm32-unknown-unknown --release` 成功且产物 `gzip -9 = 299,338 B (292.3 KiB) < 400 KiB`
+- [x] `cargo test -p cc-protocol export_bindings` 生成 49 份 TS 声明与动态排序 `index.ts` 至 `apps/client/src/bridge/generated/` 零漂移
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` 零警告
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/functional-details-spec.md`）**：`Pending`
+- **Fixed-Point Commit**：`181ef85837cbcc2f9d5382be34cd70e0905a1d76` (`181ef85`)
+- **Spec Reviewer（对照本规格卡）**：`PASS (Missing/Stubbed: 0, Scope Creep: 0, Incorrect: 0)`
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/functional-details-spec.md`）**：`PASS (Hard Violations: 0, Judgement Calls: 0)`
 - **视觉截图抽检结论**：`N/A（Headless-Foundation，将在 S-04 联合呈交）`

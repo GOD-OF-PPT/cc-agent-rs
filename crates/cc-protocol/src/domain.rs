@@ -1,0 +1,499 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Supported local AI coding CLI runtimes (`CONTEXT.md` -> Harness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Codex,
+    Claude,
+    Agy,
+    Droid,
+}
+
+/// Reasoning effort tier paired with a harness and model id (`ExecutorTriple`, `domain-spec.md` §2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+/// Canonical `(harness, model_id, effort)` tuple (`CONTEXT.md` -> Executor Triple).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutorTriple {
+    pub harness: HarnessKind,
+    pub model_id: String,
+    pub effort: EffortLevel,
+}
+
+/// Logical 5-role team slot decoupled from concrete CLI harnesses (`CONTEXT.md` -> Role Slot).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum RoleSlot {
+    Orchestrator,
+    Designer,
+    Implementer,
+    Reviewer,
+    Supervisor,
+    Custom(String),
+}
+
+/// Task execution permission level (`FD-3` / `FD-7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionLevel {
+    ReadOnly,
+    Supervised,
+    FullAuto,
+}
+
+/// Isolated Git worktree vs direct repository main directory (`FD-5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkMode {
+    Worktree,
+    MainDir,
+}
+
+/// Canonical task lifecycle status (`domain-spec.md` §1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Planning,
+    Running,
+    AwaitingApproval,
+    PausedStandby,
+    UnderReview,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Task completion delivery strategy (`UC-08` / `FD-7` §7.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum DisposalPolicy {
+    CreatePr,
+    Merge,
+    MergeAndPush,
+    MergePushDeploy,
+    KeepWorktree,
+}
+
+/// Turn checkpoint file rollback resolution strategy (`FD-4` §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum RollbackStrategy {
+    Clean,
+    KeepExternalEdits,
+    ForceOverwriteAll,
+}
+
+/// Decision submitted for a pending tool approval card (`FD-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalResolution {
+    AllowOnce,
+    AllowSession,
+    Reject,
+}
+
+/// Risk classification for approval cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+/// Tool call grouping category for timeline micro-capsules (`domain-spec.md` §1.4 / `FD-2` §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCategory {
+    ReadOnly,
+    FileEdit,
+    ShellExec,
+    McpCall,
+}
+
+/// Mid-turn steer mechanism selected per harness protocol capability (`FD-2` §2.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum SteerMode {
+    NativeLive,
+    SoftPreempt,
+}
+
+/// Normalized failure category emitted on `TurnFailed` (`domain-spec.md` §1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnErrorCategory {
+    RateLimitExhausted,
+    TransientNetwork,
+    AuthExpired,
+    GuardBlocked,
+    ProcessCrashed,
+    BootTimeout,
+    Cancelled,
+    Other,
+}
+
+/// Three-level quota health state (`< 80%` / `>= 80%` / `100%`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaHealth {
+    Healthy,
+    Warning,
+    Exhausted,
+}
+
+/// Stateless supervisor wake-up trigger (`M3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorTrigger {
+    Event,
+    Periodic15m,
+    Stall20m,
+}
+
+/// Multimodal asset lifecycle state (`FD-2` / `S-27`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetState {
+    Ready,
+    Pending,
+    Adopted,
+    Rejected,
+}
+
+/// Causality guard reason for skipping a stale offline mailbox command (`FD-6` §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OfflineSkipReason {
+    ApprovalAlreadyResolved,
+    PlanAlreadyDecided,
+    TaskTerminal,
+    TurnSeqStale,
+}
+
+/// Side of a unified diff hunk where an inline review comment is anchored (`S-14`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+/// `@file` or `@dir` context mention attached to a prompt (`FD-2` §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextMention {
+    pub rel_path: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub start_line: Option<u32>,
+    #[serde(default)]
+    pub end_line: Option<u32>,
+}
+
+/// Six Goal Mode 2.0 control actions (`S-23`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum GoalControlAction {
+    Arm { contract_json: String },
+    Update { contract_json: String },
+    Pause,
+    Resume,
+    Stop,
+    VerifyNow,
+}
+
+/// Client device form factor registered in `authorized_clients`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientForm {
+    DesktopNative,
+    MobilePwa,
+}
+
+/// Authorized client device summary shown in Device Management (`S-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedClientSummary {
+    pub client_pubkey_hex: String,
+    pub x25519_pubkey_hex: String,
+    pub device_alias: String,
+    pub client_form: ClientForm,
+    pub paired_at_ms: i64,
+    #[serde(default)]
+    pub revoked_at_ms: Option<i64>,
+    #[serde(default)]
+    pub is_current_device: bool,
+}
+
+/// Full-network one-time pairing offer payload encoded in `cc-agent://pair?v=2&...` (`FD-6` §6.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingOfferV2 {
+    pub version: u8,
+    pub host_id: String,
+    pub host_alias: String,
+    pub host_ed25519_pub_hex: String,
+    pub host_x25519_pub_hex: String,
+    #[serde(default)]
+    pub iroh_node_id: Option<String>,
+    #[serde(default)]
+    pub lan_addrs: Vec<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+    pub pairing_slot_id: String,
+    pub one_time_token: String,
+    pub expires_at_ms: i64,
+}
+
+/// Handshake request submitted by a new client to enter 6-digit SAS verification (`S-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingHandshakeRequest {
+    pub pairing_slot_id: String,
+    pub one_time_token: String,
+    pub client_ed25519_pub_hex: String,
+    pub client_x25519_pub_hex: String,
+    pub device_alias: String,
+    pub client_form: ClientForm,
+}
+
+/// Challenge returned by Host after ephemeral ECDH awaiting human 6-digit SAS confirmation (`S-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingChallenge {
+    pub pairing_session_id: String,
+    pub host_id: String,
+    pub host_alias: String,
+    pub host_ed25519_pub_hex: String,
+    pub host_x25519_pub_hex: String,
+    pub sas_code: String,
+    pub expires_at_ms: i64,
+}
+
+/// Handshake capability bitmap exchanged on connect for minor-version skew (`FD-6` §6.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HostCapabilities {
+    pub protocol_major: u8,
+    pub protocol_minor: u8,
+    #[serde(default)]
+    pub supports_turn_rollback: bool,
+    #[serde(default)]
+    pub supports_remote_clone: bool,
+    #[serde(default)]
+    pub supports_rmcp_team: bool,
+    #[serde(default)]
+    pub supports_str0m_lan: bool,
+}
+
+/// Host summary rendered in top bar and multi-host switcher (`ClientBridge::listHosts`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSummary {
+    pub host_id: String,
+    pub alias: String,
+    pub os_kind: String,
+    pub online: bool,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub route_tier: Option<String>,
+    pub last_event_seq: u64,
+    #[serde(default)]
+    pub authorized_device_count: u32,
+}
+
+/// Full-text or fallback search hit returned by `HostStore::search_events` & `ClientBridge::searchGlobal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub host_id: String,
+    pub event_seq: u64,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub ts_ms: i64,
+    pub snippet: String,
+}
+
+/// Host environment doctor tool check item (`S-07` / `ClientBridge::getHostDoctor`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDoctorReport {
+    pub host_id: String,
+    pub service_active: bool,
+    pub tools_json: String,
+    pub checked_at_ms: i64,
+}
+
+/// Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `ClientBridge`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct EffectiveSettings {
+    pub host_id: String,
+    pub default_triple: ExecutorTriple,
+    pub permission_level: PermissionLevel,
+    pub disposal_policy: DisposalPolicy,
+    #[serde(default)]
+    pub relay_url: Option<String>,
+}
+
+/// Task projection summary/detail (`ClientBridge::getTaskDetail`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDetail {
+    pub host_id: String,
+    pub task_id: String,
+    pub project_id: String,
+    pub title: String,
+    pub work_mode: WorkMode,
+    pub status: TaskStatus,
+    pub last_turn_seq: u32,
+    pub permission_level: PermissionLevel,
+    pub default_triple: ExecutorTriple,
+    pub disposal_policy: DisposalPolicy,
+}
+
+/// Stage-1 viewport slice of a unified diff (`ClientBridge::getDiffViewport`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffViewport {
+    pub rel_path: String,
+    pub start_line: u32,
+    pub total_lines: u32,
+    pub lines: Vec<String>,
+}
+
+/// Scoped `/` slash command descriptor (`FD-2` §2.4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommandItem {
+    pub name: String,
+    pub description: String,
+    pub scope: String,
+}
+
+/// Workspace fuzzy `@file`/`@dir` search result (`FD-2` §2.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileMatch {
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub score: u32,
+}
+
+/// Worktree garbage-collection candidate preview (`FD-7` §7.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeGcCandidate {
+    pub task_id: String,
+    pub branch_name: String,
+    pub worktree_path: String,
+    pub dirty_protected: bool,
+    pub approx_bytes: u64,
+}
+
+/// Newly generated Ed25519 + X25519 device identity exported across the WASM/TS boundary (`CS-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedDeviceIdentity {
+    pub ed25519_seed_hex: String,
+    pub x25519_seed_hex: String,
+    pub ed25519_pubkey_hex: String,
+    pub x25519_pubkey_hex: String,
+}
+
+/// Non-evictable per-`(hostId, taskId)` state persisted in iOS PWA `pinned_vault` (`FD-1` §1.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedDraft {
+    pub scope_key: String,
+    pub text: String,
+    #[serde(default)]
+    pub attachment_hashes: Vec<String>,
+    #[serde(default)]
+    pub inline_comments_json: Option<String>,
+    #[serde(default)]
+    pub scroll_offset_px: u32,
+    pub updated_at_ms: i64,
+}
+
+/// Queued Sealed Offline Mailbox command persisted in `pinned_vault` (`FD-1` §1.2 / `S-02` §2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OfflineMailboxEntry {
+    pub client_cmd_id: String,
+    pub host_id: String,
+    pub sealed_frame_base64: String,
+    pub created_at_ms: i64,
+}
+
+/// Three-table iOS PWA storage quota telemetry (`FD-1` §1.2 / `CS-09` single SSoT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaUsageSnapshot {
+    pub pinned_key_count: u32,
+    pub pinned_draft_count: u32,
+    pub offline_mailbox_count: u32,
+    pub hot_events: u32,
+    pub hot_bytes: u64,
+    pub blob_count: u32,
+    pub blob_bytes: u64,
+    pub total_cache_bytes: u64,
+}

@@ -1,0 +1,431 @@
+use crate::domain::{
+    ApprovalResolution, AssetState, ClientForm, ContextMention, DiffSide, DisposalPolicy,
+    ExecutorTriple, GoalControlAction, HarnessKind, OfflineSkipReason, PermissionLevel,
+    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SteerMode, SupervisorTrigger, ToolCategory,
+    TurnErrorCategory, WorkMode,
+};
+use crate::error::AppError;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+use uuid::Uuid;
+
+/// Any write command envelope sent from Desktop / iOS PWA / Offline Mailbox to Host (`roadmap-rs.md` §2.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientCommandEnvelope {
+    /// UUIDv7 global idempotency key; Host enforces Exactly-Once execution via `cmd_dedup_log`.
+    pub client_cmd_id: Uuid,
+    pub host_id: String,
+    pub client_pubkey_hex: String,
+    pub issued_at_ms: i64,
+    pub command: ClientCommand,
+    /// Ed25519 signature over `(client_cmd_id || host_id || issued_at_ms || blake3(named_rmp(command)))`.
+    /// Optional on live authenticated channels; mandatory for Sealed Offline Mailbox frames.
+    #[serde(default)]
+    pub ed25519_sig_hex: Option<String>,
+}
+
+/// Monotonic Host event envelope assigned `(host_id, event_seq)` before broadcast & WAL commit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct EventEnvelope {
+    pub host_id: String,
+    pub event_seq: u64,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub ts_ms: i64,
+    #[serde(default)]
+    pub causality_cmd_id: Option<Uuid>,
+    pub event: DomainEvent,
+}
+
+/// Complete v2.0 top-level client command union covering `S-01`..`S-34` (`roadmap-rs.md` §2.1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientCommand {
+    // M0: Pairing, revocation & offline mailbox cancel
+    RevokeAuthorizedClient {
+        client_pubkey_hex: String,
+    },
+    RevokeOfflineCommand {
+        target_cmd_id: Uuid,
+    },
+    // M1: Doctor, settings, projects, tasks, turns, approvals, diff comments, disposal & rollback
+    RunHostDoctor,
+    UpdateHostSettings {
+        patch_json: String,
+    },
+    RegisterProject {
+        repo_path: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        default_branch: Option<String>,
+    },
+    CloneProject {
+        repo_url: String,
+        #[serde(default)]
+        target_dir_name: Option<String>,
+    },
+    CancelCloneProject {
+        clone_job_id: String,
+    },
+    CreateTask {
+        project_id: String,
+        title: String,
+        work_mode: WorkMode,
+        #[serde(default)]
+        base_branch: Option<String>,
+        triple: ExecutorTriple,
+        #[serde(default)]
+        permission_level: Option<PermissionLevel>,
+        #[serde(default)]
+        team_template_id: Option<String>,
+    },
+    SendTurn {
+        task_id: String,
+        prompt: String,
+        #[serde(default)]
+        mentions: Vec<ContextMention>,
+        #[serde(default)]
+        asset_hashes: Vec<String>,
+        #[serde(default)]
+        expected_last_turn_seq: Option<u32>,
+    },
+    SteerTurn {
+        task_id: String,
+        text: String,
+        #[serde(default)]
+        force_preempt: bool,
+    },
+    InterruptTask {
+        task_id: String,
+    },
+    RollbackTurn {
+        task_id: String,
+        target_turn_seq: u32,
+        strategy: RollbackStrategy,
+    },
+    ResolveApproval {
+        approval_id: String,
+        decision: ApprovalResolution,
+        #[serde(default)]
+        updated_input_json: Option<String>,
+        #[serde(default)]
+        trust_prefix: Option<String>,
+    },
+    RevokeSessionTrust {
+        task_id: String,
+        #[serde(default)]
+        rule_id: Option<String>,
+    },
+    AddDiffComment {
+        task_id: String,
+        rel_path: String,
+        line_no: u32,
+        side: DiffSide,
+        body: String,
+    },
+    SubmitDiffCommentsBatch {
+        task_id: String,
+        comment_ids: Vec<String>,
+    },
+    DisposeTask {
+        task_id: String,
+        policy: DisposalPolicy,
+    },
+    // M2-M5: Hot-switch, external takeover, Goal 2.0, plans, assets, Cron, archive & GC
+    SwitchExecutor {
+        task_id: String,
+        target: ExecutorTriple,
+        #[serde(default)]
+        channel_id: Option<String>,
+        #[serde(default)]
+        enable_safe_switchback: bool,
+    },
+    TakeoverExternalSession {
+        external_id: String,
+        harness: HarnessKind,
+    },
+    ReleaseExternalSession {
+        task_id: String,
+    },
+    ControlGoal {
+        task_id: String,
+        action: GoalControlAction,
+    },
+    DecidePlan {
+        plan_id: String,
+        approved: bool,
+        #[serde(default)]
+        feedback: Option<String>,
+    },
+    AdoptAsset {
+        task_id: String,
+        blake3_hex: String,
+        adopt: bool,
+    },
+    UpsertCronJob {
+        job_json: String,
+    },
+    TriggerCronNow {
+        cron_id: String,
+    },
+    SetTaskMute {
+        task_id: String,
+        #[serde(default)]
+        muted_until_ms: Option<i64>,
+    },
+    ArchiveTask {
+        task_id: String,
+        archive: bool,
+    },
+    ExecuteWorktreeGc {
+        task_ids: Vec<String>,
+        #[serde(default)]
+        force_dirty: bool,
+    },
+}
+
+/// Complete v2.0 normalized domain event primitives (`roadmap-rs.md` §2.1 & `domain-spec.md` §1.4).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DomainEvent {
+    AuthorizedClientUpdated {
+        client_pubkey_hex: String,
+        device_alias: String,
+        client_form: ClientForm,
+        #[serde(default)]
+        revoked: bool,
+    },
+    TurnStarted {
+        turn_seq: u32,
+        role: RoleSlot,
+        triple: ExecutorTriple,
+    },
+    TurnCompleted {
+        turn_seq: u32,
+        token_in: u64,
+        token_out: u64,
+        context_usage_pct: f32,
+        duration_ms: u64,
+    },
+    TurnFailed {
+        turn_seq: u32,
+        category: TurnErrorCategory,
+        error: AppError,
+        retryable: bool,
+    },
+    TurnSteered {
+        turn_seq: u32,
+        mode: SteerMode,
+        text: String,
+    },
+    TurnRolledBack {
+        target_turn_seq: u32,
+        strategy: RollbackStrategy,
+        restored_files: u32,
+        kept_external_files: u32,
+    },
+    ThinkingDelta {
+        text: String,
+    },
+    ThinkingCompleted {
+        summary_lines: u32,
+        duration_ms: u64,
+    },
+    MessageDelta {
+        text: String,
+    },
+    MessageCompleted {
+        full_text: String,
+        tps: f32,
+    },
+    ToolCallStarted {
+        call_id: String,
+        category: ToolCategory,
+        title: String,
+        summary: String,
+    },
+    ToolCallOutputDelta {
+        call_id: String,
+        chunk: String,
+    },
+    ToolCallCompleted {
+        call_id: String,
+        ok: bool,
+        duration_ms: u64,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    FileEdited {
+        rel_path: String,
+        additions: u32,
+        deletions: u32,
+    },
+    ApprovalRequested {
+        approval_id: String,
+        risk: RiskLevel,
+        tool_name: String,
+        input_json: String,
+        supports_updated_input: bool,
+        #[serde(default)]
+        session_trust_prefix: Option<String>,
+        #[serde(default)]
+        hibernated: bool,
+    },
+    ApprovalResolved {
+        approval_id: String,
+        decision: ApprovalResolution,
+        decided_by: String,
+    },
+    PlanSubmitted {
+        plan_id: String,
+        steps_json: String,
+    },
+    PlanDecided {
+        plan_id: String,
+        approved: bool,
+        #[serde(default)]
+        feedback: Option<String>,
+    },
+    QuotaUpdated {
+        harness: HarnessKind,
+        channel_id: String,
+        usage_pct: f32,
+        health: QuotaHealth,
+        #[serde(default)]
+        resets_at_ms: Option<i64>,
+    },
+    HandoffPrepared {
+        from: ExecutorTriple,
+        authoritative_verbatim: bool,
+        artifact_path: String,
+    },
+    ExecutorSwitched {
+        from_session_id: String,
+        to_session_id: String,
+        to: ExecutorTriple,
+        lineage_count: u32,
+    },
+    GoalIterated {
+        iteration: u32,
+        #[serde(default)]
+        verify_exit_code: Option<i32>,
+        locked_ac_count: u32,
+        total_ac_count: u32,
+        rotated: bool,
+    },
+    SupervisorNoted {
+        trigger: SupervisorTrigger,
+        note: String,
+        escalated: bool,
+    },
+    AssetProduced {
+        blake3_hex: String,
+        mime: String,
+        width: u32,
+        height: u32,
+        role: RoleSlot,
+        state: AssetState,
+    },
+    ExternalSessionSynced {
+        external_id: String,
+        harness: HarnessKind,
+        locked_by_external: bool,
+        delta_items: u32,
+    },
+    OfflineCommandSkipped {
+        client_cmd_id: Uuid,
+        reason: OfflineSkipReason,
+        #[serde(default)]
+        restored_draft: Option<String>,
+    },
+    ProjectCloneProgress {
+        clone_job_id: String,
+        repo_url: String,
+        phase: String,
+        #[serde(default)]
+        percent: Option<u8>,
+        #[serde(default)]
+        finished_project_id: Option<String>,
+        #[serde(default)]
+        error: Option<AppError>,
+    },
+    HostDoctorUpdated {
+        tools_json: String,
+        service_active: bool,
+    },
+    TaskDisposed {
+        policy: DisposalPolicy,
+        #[serde(default)]
+        pr_url: Option<String>,
+        #[serde(default)]
+        compare_url: Option<String>,
+        #[serde(default)]
+        conflict_files: Vec<String>,
+    },
+}
+
+impl DomainEvent {
+    /// Stable snake_case kind label persisted in SQLite `event_log.kind`.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::AuthorizedClientUpdated { .. } => "authorized_client_updated",
+            Self::TurnStarted { .. } => "turn_started",
+            Self::TurnCompleted { .. } => "turn_completed",
+            Self::TurnFailed { .. } => "turn_failed",
+            Self::TurnSteered { .. } => "turn_steered",
+            Self::TurnRolledBack { .. } => "turn_rolled_back",
+            Self::ThinkingDelta { .. } => "thinking_delta",
+            Self::ThinkingCompleted { .. } => "thinking_completed",
+            Self::MessageDelta { .. } => "message_delta",
+            Self::MessageCompleted { .. } => "message_completed",
+            Self::ToolCallStarted { .. } => "tool_call_started",
+            Self::ToolCallOutputDelta { .. } => "tool_call_output_delta",
+            Self::ToolCallCompleted { .. } => "tool_call_completed",
+            Self::FileEdited { .. } => "file_edited",
+            Self::ApprovalRequested { .. } => "approval_requested",
+            Self::ApprovalResolved { .. } => "approval_resolved",
+            Self::PlanSubmitted { .. } => "plan_submitted",
+            Self::PlanDecided { .. } => "plan_decided",
+            Self::QuotaUpdated { .. } => "quota_updated",
+            Self::HandoffPrepared { .. } => "handoff_prepared",
+            Self::ExecutorSwitched { .. } => "executor_switched",
+            Self::GoalIterated { .. } => "goal_iterated",
+            Self::SupervisorNoted { .. } => "supervisor_noted",
+            Self::AssetProduced { .. } => "asset_produced",
+            Self::ExternalSessionSynced { .. } => "external_session_synced",
+            Self::OfflineCommandSkipped { .. } => "offline_command_skipped",
+            Self::ProjectCloneProgress { .. } => "project_clone_progress",
+            Self::HostDoctorUpdated { .. } => "host_doctor_updated",
+            Self::TaskDisposed { .. } => "task_disposed",
+        }
+    }
+
+    /// Extracts terminal searchable text for asynchronous FTS5 trigram indexing (`cc-db` `S-03`).
+    pub fn searchable_text(&self) -> Option<String> {
+        match self {
+            Self::MessageCompleted { full_text, .. } => Some(full_text.clone()),
+            Self::ToolCallStarted { title, summary, .. } => Some(format!("{title} {summary}")),
+            Self::FileEdited { rel_path, .. } => Some(rel_path.clone()),
+            Self::TurnSteered { text, .. } => Some(text.clone()),
+            Self::SupervisorNoted { note, .. } => Some(note.clone()),
+            Self::TurnFailed { error, .. } => Some(error.summary.clone()),
+            Self::ApprovalRequested {
+                tool_name,
+                input_json,
+                ..
+            } => Some(format!("{tool_name} {input_json}")),
+            _ => None,
+        }
+    }
+}

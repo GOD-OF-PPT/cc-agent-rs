@@ -1,34 +1,244 @@
-//! L0 protocol contract for CC-AGENT-RS (Host <-> Relay <-> Client).
+//! L0 protocol contract for CC-AGENT-RS (`Host <-> Relay <-> Client`).
 //!
-//! Compiles on both native targets and `wasm32-unknown-unknown`.
+//! Compiles on both native targets and `wasm32-unknown-unknown` with zero `cmake` dependencies.
 
-/// Current wire protocol major version (36-byte routing header byte 2).
-pub const WIRE_PROTOCOL_MAJOR: u8 = 2;
+pub mod domain;
+pub mod envelope;
+pub mod error;
+pub mod frame;
 
-/// Current wire protocol minor version (36-byte routing header byte 3).
-pub const WIRE_PROTOCOL_MINOR: u8 = 0;
-
-/// Two-byte ASCII frame magic prefix.
-pub const WIRE_MAGIC: [u8; 2] = *b"CC";
-
-/// Supported local AI coding CLI runtimes (`CONTEXT.md` -> Harness).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessKind {
-    Codex,
-    Claude,
-    Agy,
-    Droid,
-}
+pub use domain::{
+    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention, DiffSide,
+    DiffViewport, DisposalPolicy, EffectiveSettings, EffortLevel, ExecutorTriple,
+    GeneratedDeviceIdentity, GoalControlAction, HarnessKind, HostCapabilities, HostDoctorReport,
+    HostSummary, OfflineMailboxEntry, OfflineSkipReason, PairingChallenge,
+    PairingHandshakeRequest, PairingOfferV2, PermissionLevel, PinnedDraft, QuotaHealth,
+    QuotaUsageSnapshot, RiskLevel, RoleSlot, RollbackStrategy, SearchHit, SlashCommandItem,
+    SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory,
+    WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
+};
+pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
+pub use error::{AppError, ErrorCode, RecoveryAction};
+pub use frame::{
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, ASSET_CHUNK_BYTES, AssetChunkAssembler, AssetChunkFrame,
+    COMPRESS_THRESHOLD_BYTES, FLAG_SEALED_OFFLINE, FLAG_ZSTD_COMPRESSED, FrameCodec,
+    MAX_ASSET_BYTES, MAX_DECOMPRESSED_PAYLOAD_LEN, MAX_FRAME_CIPHERTEXT_LEN, ProtocolError,
+    ROUTING_HEADER_LEN, RoutingHeader, StreamKind, WIRE_MAGIC, WIRE_PROTOCOL_MAJOR,
+    WIRE_PROTOCOL_MINOR, WireFrame, chunk_asset_bytes,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::{Deserialize, Serialize};
+    use ts_rs::TS;
+    use uuid::Uuid;
 
     #[test]
     fn wire_constants_match_v2_freeze() {
         assert_eq!(WIRE_MAGIC, *b"CC");
         assert_eq!(WIRE_PROTOCOL_MAJOR, 2);
         assert_eq!(WIRE_PROTOCOL_MINOR, 0);
+        assert_eq!(ROUTING_HEADER_LEN, 36);
+        assert_eq!(MAX_FRAME_CIPHERTEXT_LEN, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn vec_02_wire_compat_native_zstd_to_ruzstd_and_schema_evolution() {
+        // 1. Construct a realistic > 4 KiB event batch and encode via Native zstd(3) + named MessagePack
+        let long_text = "正在执行 S-02 线缆帧与纯 Rust ruzstd 压缩互通校验 · ".repeat(240);
+        let original = EventEnvelope {
+            host_id: "host-mac-studio".into(),
+            event_seq: 9001,
+            project_id: Some("proj-1".into()),
+            task_id: Some("task-alpha".into()),
+            session_id: Some("sess-1".into()),
+            ts_ms: 1_760_000_000_123,
+            causality_cmd_id: Some(Uuid::now_v7()),
+            event: DomainEvent::MessageCompleted {
+                full_text: long_text,
+                tps: 68.4,
+            },
+        };
+
+        let (payload, compressed) = FrameCodec::encode_named(&original).expect("encode payload");
+        assert!(compressed, "payload > 4 KiB must use zstd(3) on native");
+
+        // Decode exclusively via pure-Rust ruzstd (identical to wasm32 path)
+        let decoded: EventEnvelope =
+            FrameCodec::decode_named(&payload, compressed).expect("ruzstd decode");
+        assert_eq!(decoded, original);
+
+        // 2. Round-trip 36B routing header & binary wire frame
+        let header = RoutingHeader::new(
+            FLAG_ZSTD_COMPRESSED,
+            StreamKind::Event,
+            [0xAB; 16],
+            9001,
+            payload.len() as u32,
+        )
+        .expect("valid header");
+        let frame = WireFrame {
+            header,
+            nonce: [7u8; AEAD_NONCE_LEN],
+            ciphertext: payload,
+        };
+        let wire = frame.encode_wire().expect("encode wire");
+        assert_eq!(wire[0..2], *b"CC");
+        assert_eq!(wire[2], 2);
+        assert_eq!(wire[4] & FLAG_ZSTD_COMPRESSED, FLAG_ZSTD_COMPRESSED);
+        assert_eq!(wire[5], StreamKind::Event as u8);
+
+        let parsed = WireFrame::decode_wire(&wire).expect("decode wire");
+        assert_eq!(parsed, frame);
+
+        // 3. Forward/backward schema evolution with named rmp-serde + #[serde(default)]
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        struct OldMinor {
+            host_id: String,
+            seq: u64,
+        }
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        struct NewMinor {
+            host_id: String,
+            seq: u64,
+            #[serde(default)]
+            extra_capability: Option<String>,
+        }
+
+        let newer = NewMinor {
+            host_id: "host-1".into(),
+            seq: 42,
+            extra_capability: Some("str0m_lan".into()),
+        };
+        let (bytes, flag) = FrameCodec::encode_named(&newer).expect("encode newer");
+        let downgraded: OldMinor = FrameCodec::decode_named(&bytes, flag).expect("decode older");
+        assert_eq!(
+            downgraded,
+            OldMinor {
+                host_id: "host-1".into(),
+                seq: 42
+            }
+        );
+
+        let (old_bytes, old_flag) = FrameCodec::encode_named(&downgraded).expect("encode old");
+        let upgraded: NewMinor =
+            FrameCodec::decode_named(&old_bytes, old_flag).expect("decode newer");
+        assert_eq!(upgraded.extra_capability, None);
+    }
+
+    #[test]
+    fn wire_rejects_bad_magic_major_mismatch_and_oversize_without_panicking() {
+        let mut bad_magic = vec![0u8; 64];
+        bad_magic[0..2].copy_from_slice(b"XX");
+        assert!(matches!(
+            WireFrame::decode_wire(&bad_magic),
+            Err(ProtocolError::InvalidFrame(_))
+        ));
+
+        let mut bad_major = vec![0u8; 64];
+        bad_major[0..2].copy_from_slice(b"CC");
+        bad_major[2] = 3;
+        let err = WireFrame::decode_wire(&bad_major).unwrap_err();
+        assert_eq!(
+            err,
+            ProtocolError::MajorMismatch {
+                expected: 2,
+                actual: 3
+            }
+        );
+        assert_eq!(
+            err.to_app_error(Some("host-1".into())).code,
+            ErrorCode::ProtocolMajorMismatch
+        );
+
+        assert!(matches!(
+            RoutingHeader::new(0, StreamKind::Rpc, [0u8; 16], 1, MAX_FRAME_CIPHERTEXT_LEN + 1),
+            Err(ProtocolError::FrameTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn asset_chunking_enforces_10mib_cap_and_blake3_reassembly() {
+        let sample: Vec<u8> = (0..(ASSET_CHUNK_BYTES * 2 + 1234))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let chunks = chunk_asset_bytes("tx-1", "task-1", "image/png", &sample).expect("chunk");
+        assert_eq!(chunks.len(), 3);
+
+        let mut assembler = AssetChunkAssembler::from_first_chunk(&chunks[0]).expect("assembler");
+        let mut last_pct = 0;
+        for chunk in chunks {
+            last_pct = assembler.push_chunk(chunk).expect("push chunk");
+        }
+        assert_eq!(last_pct, 100);
+        assert!(assembler.is_complete());
+        let restored = assembler.finish().expect("finish");
+        assert_eq!(restored, sample);
+
+        let oversized = vec![0u8; MAX_ASSET_BYTES + 1];
+        assert!(matches!(
+            chunk_asset_bytes("tx-big", "task-1", "image/png", &oversized),
+            Err(ProtocolError::AssetTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn export_bindings_barrel_index() {
+        let cfg = ts_rs::Config::from_env();
+        let export_dir = cfg.out_dir().to_path_buf();
+        std::fs::create_dir_all(&export_dir).expect("create ts export dir");
+
+        // Trigger export of all root bindings so running this single test keeps dir complete.
+        AppError::export_all(&cfg).expect("export AppError");
+        AssetChunkFrame::export_all(&cfg).expect("export AssetChunkFrame");
+        AuthorizedClientSummary::export_all(&cfg).expect("export AuthorizedClientSummary");
+        ClientCommandEnvelope::export_all(&cfg).expect("export ClientCommandEnvelope");
+        DiffViewport::export_all(&cfg).expect("export DiffViewport");
+        EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
+        EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
+        GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
+        HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
+        HostDoctorReport::export_all(&cfg).expect("export HostDoctorReport");
+        HostSummary::export_all(&cfg).expect("export HostSummary");
+        OfflineMailboxEntry::export_all(&cfg).expect("export OfflineMailboxEntry");
+        PairingChallenge::export_all(&cfg).expect("export PairingChallenge");
+        PairingHandshakeRequest::export_all(&cfg).expect("export PairingHandshakeRequest");
+        PairingOfferV2::export_all(&cfg).expect("export PairingOfferV2");
+        PinnedDraft::export_all(&cfg).expect("export PinnedDraft");
+        QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
+        SearchHit::export_all(&cfg).expect("export SearchHit");
+        SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
+        StreamKind::export_all(&cfg).expect("export StreamKind");
+        TaskDetail::export_all(&cfg).expect("export TaskDetail");
+        WorkspaceFileMatch::export_all(&cfg).expect("export WorkspaceFileMatch");
+        WorktreeGcCandidate::export_all(&cfg).expect("export WorktreeGcCandidate");
+
+        // Dynamically discover every generated `.ts` declaration so barrel index never drifts.
+        let mut names: Vec<String> = std::fs::read_dir(&export_dir)
+            .expect("read ts export dir")
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                if path.extension()?.to_str()? != "ts" {
+                    return None;
+                }
+                let stem = path.file_stem()?.to_str()?;
+                if stem == "index" {
+                    return None;
+                }
+                Some(stem.to_owned())
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        assert!(names.len() >= 45, "expected >= 45 generated bindings");
+
+        let mut barrel = String::from(
+            "// Auto-generated by `cargo test -p cc-protocol export_bindings`. Do not edit manually.\n",
+        );
+        for name in names {
+            barrel.push_str(&format!("export type {{ {name} }} from './{name}';\n"));
+        }
+        std::fs::write(export_dir.join("index.ts"), barrel).expect("write generated index.ts");
     }
 }

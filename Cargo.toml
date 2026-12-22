@@ -43,12 +43,12 @@ serde_json = "1"
 rmp-serde = "1.3.1"
 zstd = "0.13"
 ruzstd = "0.9.1"
-ts-rs = "12.0.1"
+ts-rs = { version = "12.0.1", features = ["uuid-impl"] }
 ed25519-dalek = "3.0.0"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 chacha20poly1305 = "0.11.0"
 blake3 = "1.8.9"
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["v7", "serde", "js"] }
 
 # L1: Smart transport, zero-knowledge relay, PWA wireless stack (zero-cmake pure Rust/ring)
 tokio = { version = "1", features = ["full"] }
@@ -80,10 +80,32 @@ wasm-bindgen = "0.2.130"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [profile.release]
-lto = "thin"
+lto = true
+codegen-units = 1
 strip = "symbols"
 
 [profile.release.package.cc-client-wasm]
+opt-level = "z"
+
+[profile.release.package.cc-protocol]
+opt-level = "z"
+
+[profile.release.package.cc-crypto]
+opt-level = "z"
+
+[profile.release.package.rmp-serde]
+opt-level = "z"
+
+[profile.release.package.serde_json]
+opt-level = "z"
+
+[profile.release.package.ruzstd]
+opt-level = "z"
+
+[profile.release.package.aho-corasick]
+opt-level = "z"
+
+[profile.release.package.curve25519-dalek]
 opt-level = "z"
 
 [profile.release.package.cc-relay]

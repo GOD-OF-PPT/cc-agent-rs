@@ -1,0 +1,196 @@
+use crate::domain::HarnessKind;
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// Structured cross-layer error code (unique SSoT across Rust & TypeScript, CS-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    FrameIntegrityFailed,
+    ProtocolMajorMismatch,
+    AssetTooLarge,
+    ClientStorageQuotaExceeded,
+    DbWriteFailed,
+    DbCorrupted,
+    DbMigrationFailed,
+    ProjectPathAlreadyExists,
+    PairingTokenExpired,
+    PairingSasMismatch,
+    PairingHostUnreachable,
+    DeviceRevoked,
+    MailboxQuotaExceeded,
+    CommandBlockedByHostGuard,
+    WorkspaceMainDirBusy,
+    GitAuthFailed,
+    DisposalMergeConflict,
+    RollbackExternalDrift,
+    HarnessAuthExpired,
+    HarnessBootTimeout,
+    ExternalSessionLocked,
+    InternalError,
+}
+
+/// Deterministic one-click recovery guidance paired with every `AppError`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryAction {
+    pub kind: String,
+    pub label: String,
+}
+
+/// Structured error envelope crossing Rust -> ClientBridge (`CODING_STANDARDS.md#CS-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct AppError {
+    pub code: ErrorCode,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    #[serde(default)]
+    pub harness: Option<HarnessKind>,
+    pub summary: String,
+    pub recovery: RecoveryAction,
+}
+
+impl AppError {
+    /// Constructs an `AppError` with canonical user-facing Chinese summary & recovery action.
+    pub fn from_code(
+        code: ErrorCode,
+        host_id: Option<String>,
+        harness: Option<HarnessKind>,
+    ) -> Self {
+        let (summary, action_kind, action_label) = match code {
+            ErrorCode::FrameIntegrityFailed => (
+                "检测到加密数据包校验异常，已丢弃损坏帧",
+                "reconnect_channel",
+                "重新建立安全通道",
+            ),
+            ErrorCode::ProtocolMajorMismatch => (
+                "客户端与宿主机主版本不兼容，请先升级两端",
+                "open_upgrade_guide",
+                "查看升级指引",
+            ),
+            ErrorCode::AssetTooLarge => (
+                "单个附件超过 10 MiB 体积上限",
+                "replace_asset",
+                "压缩或更换图片",
+            ),
+            ErrorCode::ClientStorageQuotaExceeded => (
+                "设备本地缓存空间不足，请清理旧缓存后重试",
+                "clear_asset_cache",
+                "清理离线图片缓存",
+            ),
+            ErrorCode::DbWriteFailed => (
+                "本地数据库写入失败，请检查磁盘剩余空间",
+                "retry_operation",
+                "重试操作",
+            ),
+            ErrorCode::DbCorrupted => (
+                "本地数据库完整性校验失败，请检查数据目录状态",
+                "inspect_data_dir",
+                "查看数据目录指引",
+            ),
+            ErrorCode::DbMigrationFailed => (
+                "本地数据库版本较新，请升级 cc-daemon / 客户端",
+                "open_upgrade_guide",
+                "查看升级指引",
+            ),
+            ErrorCode::ProjectPathAlreadyExists => (
+                "该 Git 仓库已在当前宿主机注册",
+                "open_existing_project",
+                "跳转至已有项目",
+            ),
+            ErrorCode::PairingTokenExpired => (
+                "配对码已失效（超 5 分钟或输错达上限），请在宿主机重新运行 cc-daemon pair",
+                "reenter_pairing_code",
+                "重新输入配对码",
+            ),
+            ErrorCode::PairingSasMismatch => (
+                "安全指纹不匹配，已终止配对以防中间人拦截",
+                "restart_pairing",
+                "重新扫码配对",
+            ),
+            ErrorCode::PairingHostUnreachable => (
+                "无法联系目标宿主机，请确认 cc-daemon 正在运行且网络畅通",
+                "retry_pairing_connect",
+                "重试连接",
+            ),
+            ErrorCode::DeviceRevoked => (
+                "此设备授权已被宿主机吊销，连接已断开",
+                "repair_host",
+                "重新配对宿主机",
+            ),
+            ErrorCode::MailboxQuotaExceeded => (
+                "离线密文信箱已满（8 MiB），请清理待发队列或等待宿主机上线",
+                "manage_offline_queue",
+                "管理离线队列",
+            ),
+            ErrorCode::CommandBlockedByHostGuard => (
+                "系统安全护栏已硬拦截高危系统命令（即使在 full_auto 模式下亦不可执行）",
+                "view_guard_detail",
+                "查看拦截详情",
+            ),
+            ErrorCode::WorkspaceMainDirBusy => (
+                "当前主目录已有活跃写任务，为防文件踩踏已阻断启动",
+                "switch_to_worktree",
+                "改为隔离 Worktree 启动",
+            ),
+            ErrorCode::GitAuthFailed => (
+                "宿主机 Git / gh 凭据鉴权失败，请检查本机 SSH 或 gh auth status",
+                "open_host_doctor",
+                "打开环境体检",
+            ),
+            ErrorCode::DisposalMergeConflict => (
+                "合并至目标分支存在冲突，已安全中止合并保持工作区干净",
+                "resolve_merge_conflict",
+                "派执行器自动解冲突",
+            ),
+            ErrorCode::RollbackExternalDrift => (
+                "检测到你在外部编辑器修改了部分文件，已暂停自动覆盖",
+                "choose_rollback_strategy",
+                "仅回滚其余文件",
+            ),
+            ErrorCode::HarnessAuthExpired => (
+                "当前执行器订阅登录已过期，任务已安全挂起",
+                "switch_equivalent_harness",
+                "切换同等价组执行器",
+            ),
+            ErrorCode::HarnessBootTimeout => (
+                "执行器启动超时，本地工作区未受影响",
+                "retry_harness_boot",
+                "重试启动",
+            ),
+            ErrorCode::ExternalSessionLocked => (
+                "原终端仍在使用该会话，已切换为只读预览以防冲突",
+                "refresh_lock_state",
+                "刷新锁状态",
+            ),
+            ErrorCode::InternalError => (
+                "发生内部异常，请稍后重试",
+                "retry_operation",
+                "重试操作",
+            ),
+        };
+
+        Self {
+            code,
+            host_id,
+            harness,
+            summary: summary.to_owned(),
+            recovery: RecoveryAction {
+                kind: action_kind.to_owned(),
+                label: action_label.to_owned(),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{:?}] {}", self.code, self.summary)
+    }
+}
+
+impl std::error::Error for AppError {}

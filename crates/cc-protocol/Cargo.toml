@@ -9,4 +9,12 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+rmp-serde.workspace = true
+ruzstd.workspace = true
 serde.workspace = true
+ts-rs.workspace = true
+uuid.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+zstd.workspace = true
