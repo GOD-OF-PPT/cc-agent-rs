@@ -1,7 +1,7 @@
 //! Host resident daemon binary (`cc-daemon`) for macOS (`launchd`) and Windows 11 (`windows-service`).
 
-use cc_engine::{engine_descriptor, generate_cli_pairing_offer};
-use cc_protocol::WIRE_PROTOCOL_MAJOR;
+use cc_engine::{HostDoctorProber, engine_descriptor, generate_cli_pairing_offer};
+use cc_protocol::{HostToolAuthState, HostToolProbeItem, WIRE_PROTOCOL_MAJOR};
 use cc_transport::transport_signature;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 enum DaemonCommand {
     Status,
     Pair(PairCliArgs),
+    Doctor { json: bool },
     Help,
 }
 
@@ -121,8 +122,23 @@ where
                 print_offer_json,
             }))
         }
+        "doctor" => {
+            let mut json = false;
+            for flag in &args[2..] {
+                match flag.as_str() {
+                    "--json" => json = true,
+                    "-h" | "--help" => return Ok(DaemonCommand::Help),
+                    unknown => {
+                        return Err(format!("unknown flag for `cc-daemon doctor`: {unknown}"));
+                    }
+                }
+            }
+            Ok(DaemonCommand::Doctor { json })
+        }
         "-h" | "--help" | "help" => Ok(DaemonCommand::Help),
-        other => Err(format!("unknown subcommand `{other}` (expected `pair` or `--help`)")),
+        other => Err(format!(
+            "unknown subcommand `{other}` (expected `pair`, `doctor`, or `--help`)"
+        )),
     }
 }
 
@@ -156,6 +172,7 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
         DaemonCommand::Help => Ok(concat!(
             "Usage:\n",
             "  cc-daemon                     Show daemon protocol/engine status\n",
+            "  cc-daemon doctor [--json]     Probe local CLI versions, login readiness & service state\n",
             "  cc-daemon pair [OPTIONS]      Generate one-time QR, 8-char code & 05:00 pairing offer\n\n",
             "Options for `pair`:\n",
             "  --alias <NAME>                Human-readable host alias\n",
@@ -185,6 +202,47 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
                 Ok(format!("{json}\n"))
             } else {
                 Ok(banner)
+            }
+        }
+        DaemonCommand::Doctor { json } => {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("init runtime for doctor: {e}"))?;
+            let host_alias = default_host_alias();
+            let report = rt
+                .block_on(HostDoctorProber::system_default().probe_report(&host_alias, now_ms))
+                .map_err(|e| e.to_string())?;
+            if json {
+                let encoded = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("serialize HostDoctorReport: {e}"))?;
+                Ok(format!("{encoded}\n"))
+            } else {
+                let items: Vec<HostToolProbeItem> =
+                    serde_json::from_str(&report.tools_json).unwrap_or_default();
+                let mut out = format!(
+                    "Host Doctor ({}) — daemon service: {}\n",
+                    report.host_id,
+                    if report.service_active {
+                        "active"
+                    } else {
+                        "inactive"
+                    }
+                );
+                for item in items {
+                    let status = if !item.installed {
+                        "not installed"
+                    } else {
+                        match item.auth_state {
+                            HostToolAuthState::Ready | HostToolAuthState::NotApplicable => "ready",
+                            HostToolAuthState::AuthRequired => "auth required",
+                            HostToolAuthState::Unknown => "unknown",
+                        }
+                    };
+                    let ver = item.version.as_deref().unwrap_or("-");
+                    out.push_str(&format!("  {:?}: {status} ({ver})\n", item.tool));
+                }
+                Ok(out)
             }
         }
     }
@@ -284,6 +342,19 @@ mod tests {
         assert!(parse_args(["cc-daemon", "pair", "--alias", ""]).is_err());
         assert!(parse_args(["cc-daemon", "pair", "--host-id", "   "]).is_err());
         assert!(parse_args(["cc-daemon", "pair", "--iroh-node-id", ""]).is_err());
+        assert!(parse_args(["cc-daemon", "doctor", "--unknown"]).is_err());
         assert!(parse_args(["cc-daemon", "nope"]).is_err());
+    }
+
+    #[test]
+    fn doctor_cli_parses_default_and_json_modes() {
+        assert_eq!(
+            parse_args(["cc-daemon", "doctor"]).expect("parse doctor"),
+            DaemonCommand::Doctor { json: false }
+        );
+        assert_eq!(
+            parse_args(["cc-daemon", "doctor", "--json"]).expect("parse doctor json"),
+            DaemonCommand::Doctor { json: true }
+        );
     }
 }

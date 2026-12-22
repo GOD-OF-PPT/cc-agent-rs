@@ -86,7 +86,7 @@ flowchart TD
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-07`** | [S-07-host-doctor-and-settings.md](S-07-host-doctor-and-settings.md) | **宿主机环境体检（Host Doctor）与全局唯一设置中心壳**：探测四大 CLI/`git`/`gh` 安装版本与登录就绪态、未装复制安装命令、配置 `Relay URL`、外跳 IDE（`Zed/Cursor/VS Code`）与通知免打扰 | `UC-02` / `B-01`, `B-03`, `B-07` | `UI-Visible` | 统一设置入口防缝合 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-07`** | [S-07-host-doctor-and-settings.md](S-07-host-doctor-and-settings.md) | **宿主机环境体检（Host Doctor）与全局唯一设置中心壳**：探测四大 CLI/`git`/`gh` 安装版本与登录就绪态、未装复制安装命令、配置 `Relay URL`、外跳 IDE（`Zed/Cursor/VS Code`）与通知免打扰 | `UC-02` / `B-01`, `B-03`, `B-07` | `UI-Visible` | 统一设置入口防缝合 | ✅ 已签收收官 (`M1 1/11`) |
 | **`S-08`** | [S-08-project-registry-and-clone.md](S-08-project-registry-and-clone.md) | **`Project` 本地路径注册 + 远程 Git URL 流式 Clone / 空仓 Init**：macOS/Win11 UNC 路径规范化、`200 ms` `.git` 预检、远程 URL 克隆至 `managed_clone_root` 流式进度与取消清理、`safe_commands`/`deploy_command` | `UC-03` / `B-02` | `UI-Visible` | `D2-08` 路径归一化 | ✅ 规格卡已审定 (`M1 11/11`) |
 | **`S-09`** | [S-09-task-worktree-mutex.md](S-09-task-worktree-mutex.md) | `Task` 生命周期状态机、隔离 Git Worktree 自动建删、`main_dir` 同目录并发写互斥守卫、`.agents/task/` 布局与左栏 `240px` 项目/任务树正式显露 | `UC-04` / `B-05` | `UI-Visible` | 同目录互斥硬守卫 | ✅ 规格卡已审定 (`M1 11/11`) |
 | **`S-10`** | [S-10-safety-guard-proc-tree-service.md](S-10-safety-guard-proc-tree-service.md) | 30+ 高危命令护栏（含 PowerShell UTF-16LE Base64 解码）+ `ProcessTreeGuard`（macOS `killpg` / Win11 `JobObject`）+ `launchd` / 用户态 `windows-service` | `UC-02`, `UC-05` / `B-03` | `Headless-Foundation` | 闭环 **`SR-07` Win11 真机** & **`GAS-04`** | ✅ 规格卡已审定 (`M1 11/11`) |

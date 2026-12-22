@@ -1,8 +1,9 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
-    AuthorizedClientSummary, ClientForm, DomainEvent, EventEnvelope, ExecutorTriple,
-    PermissionLevel, SearchHit, TaskStatus, WorkMode,
+    AuthorizedClientSummary, ClientForm, DisposalPolicy, DomainEvent, EffectiveSettings,
+    EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel,
+    SearchHit, TaskStatus, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -85,6 +86,15 @@ pub enum HostMutation {
         ts_ms: i64,
         event: DomainEvent,
     },
+    SaveHostDoctorReport {
+        tools_json: String,
+        service_active: bool,
+        checked_at_ms: i64,
+    },
+    UpdateHostSettings {
+        settings: EffectiveSettings,
+        updated_at_ms: i64,
+    },
 }
 
 /// System/streaming event appended by Host Engine without a client idempotency key.
@@ -142,6 +152,19 @@ pub trait HostStore: Send + Sync + 'static {
         &self,
         client_pubkey_hex: &str,
     ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    fn find_dedup_seq(
+        &self,
+        cmd_id: Uuid,
+    ) -> impl Future<Output = Result<Option<u64>, DbError>> + Send;
+
+    fn get_host_doctor_report(
+        &self,
+    ) -> impl Future<Output = Result<Option<HostDoctorReport>, DbError>> + Send;
+
+    fn get_effective_settings(
+        &self,
+    ) -> impl Future<Output = Result<EffectiveSettings, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -682,6 +705,102 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("is_client_authorized join: {e}")))?
     }
+
+    async fn find_dedup_seq(&self, cmd_id: Uuid) -> Result<Option<u64>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let cmd_id_str = cmd_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+                .map_err(map_rusqlite_error)?;
+            let found: rusqlite::Result<i64> = stmt.query_row(params![cmd_id_str], |r| r.get(0));
+            match found {
+                Ok(seq) => Ok(Some(seq.max(0) as u64)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("find_dedup_seq join: {e}")))?
+    }
+
+    async fn get_host_doctor_report(&self) -> Result<Option<HostDoctorReport>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT value_json FROM host_settings WHERE key = 'host_doctor_report'",
+                )
+                .map_err(map_rusqlite_error)?;
+            let raw: rusqlite::Result<String> = stmt.query_row([], |r| r.get(0));
+            match raw {
+                Ok(json) => {
+                    let report: HostDoctorReport = serde_json::from_str(&json)
+                        .map_err(|e| DbError::WriteFailed(format!("decode doctor report: {e}")))?;
+                    Ok(Some(report))
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_host_doctor_report join: {e}")))?
+    }
+
+    async fn get_effective_settings(&self) -> Result<EffectiveSettings, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let clone_root: String = conn
+                .query_row(
+                    "SELECT managed_clone_root FROM host_meta WHERE host_id = ?1",
+                    params![inner.host_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "~/.cc-agent-rs/repos".to_owned());
+
+            let raw: rusqlite::Result<String> = conn.query_row(
+                "SELECT value_json FROM host_settings WHERE key = 'effective_settings'",
+                [],
+                |r| r.get(0),
+            );
+            match raw {
+                Ok(json) => {
+                    let mut settings: EffectiveSettings = serde_json::from_str(&json)
+                        .map_err(|e| {
+                            DbError::WriteFailed(format!("decode effective_settings: {e}"))
+                        })?;
+                    if settings.host_id.is_empty() {
+                        settings.host_id = inner.host_id.clone();
+                    }
+                    if settings.managed_clone_root.is_empty() {
+                        settings.managed_clone_root = clone_root;
+                    }
+                    Ok(settings)
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(EffectiveSettings {
+                    host_id: inner.host_id.clone(),
+                    default_triple: ExecutorTriple {
+                        harness: HarnessKind::Claude,
+                        model_id: "claude-sonnet-4-6".to_owned(),
+                        effort: EffortLevel::High,
+                    },
+                    permission_level: PermissionLevel::Supervised,
+                    disposal_policy: DisposalPolicy::CreatePr,
+                    relay_url: None,
+                    managed_clone_root: clone_root,
+                    dnd_start_hhmm: None,
+                    dnd_end_hhmm: None,
+                    dnd_timezone: None,
+                }),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_effective_settings join: {e}")))?
+    }
 }
 
 fn parse_host_search_hit(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
@@ -1187,6 +1306,78 @@ fn apply_mutation_inner(
             Some(cmd_id),
             event,
         ),
+        HostMutation::SaveHostDoctorReport {
+            tools_json,
+            service_active,
+            checked_at_ms,
+        } => {
+            let report = HostDoctorReport {
+                host_id: host_id.to_owned(),
+                service_active,
+                tools_json: tools_json.clone(),
+                checked_at_ms,
+            };
+            let report_json = serde_json::to_string(&report)
+                .map_err(|e| DbError::WriteFailed(format!("encode doctor report: {e}")))?;
+            conn.execute(
+                "INSERT INTO host_settings(key, value_json, updated_at_ms)
+                 VALUES ('host_doctor_report', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![report_json, checked_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+            let event = DomainEvent::HostDoctorUpdated {
+                tools_json,
+                service_active,
+            };
+            insert_event_row(
+                conn,
+                host_id,
+                None,
+                None,
+                None,
+                checked_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
+        HostMutation::UpdateHostSettings {
+            mut settings,
+            updated_at_ms,
+        } => {
+            settings.host_id = host_id.to_owned();
+            let settings_json = serde_json::to_string(&settings)
+                .map_err(|e| DbError::WriteFailed(format!("encode effective_settings: {e}")))?;
+            conn.execute(
+                "INSERT INTO host_settings(key, value_json, updated_at_ms)
+                 VALUES ('effective_settings', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET
+                   value_json = excluded.value_json,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![settings_json, updated_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+            if !settings.managed_clone_root.trim().is_empty() {
+                conn.execute(
+                    "UPDATE host_meta SET managed_clone_root = ?2, updated_at_ms = ?3 WHERE host_id = ?1",
+                    params![host_id, settings.managed_clone_root, updated_at_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+            let event = DomainEvent::HostSettingsUpdated { settings };
+            insert_event_row(
+                conn,
+                host_id,
+                None,
+                None,
+                None,
+                updated_at_ms,
+                Some(cmd_id),
+                event,
+            )
+        }
     }
 }
 

@@ -1,6 +1,31 @@
 use crate::error::{AppError, ErrorCode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use ts_rs::TS;
+
+/// Serde helper distinguishing omitted JSON keys (`None`) from explicit `null` (`Some(None)`)
+/// and present values (`Some(Some(T))`) for partial patch payloads (`S-07` §五).
+mod double_option {
+    use super::*;
+
+    pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Deserialize::deserialize(deserializer).map(Some)
+    }
+
+    pub fn serialize<T, S>(value: &Option<Option<T>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        T: Serialize,
+        S: Serializer,
+    {
+        match value {
+            Some(inner) => inner.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+}
 
 /// Supported local AI coding CLI runtimes (`CONTEXT.md` -> Harness).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -362,6 +387,82 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Probed local CLI tool category for Host Doctor (`S-07` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum HostToolKind {
+    Claude,
+    Codex,
+    Agy,
+    Droid,
+    Git,
+    Gh,
+}
+
+/// Non-interactive authentication readiness reported by Host Doctor (`S-07` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum HostToolAuthState {
+    Ready,
+    AuthRequired,
+    Unknown,
+    NotApplicable,
+}
+
+/// Strongly-typed Host Doctor probe entry serialized inside `HostDoctorReport.tools_json` (`S-07` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HostToolProbeItem {
+    pub tool: HostToolKind,
+    pub installed: bool,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    pub auth_state: HostToolAuthState,
+    #[serde(default)]
+    pub install_hint: Option<String>,
+    #[serde(default)]
+    pub auth_hint: Option<String>,
+}
+
+/// Partial update patch for Host SSoT settings (`ClientCommand::UpdateHostSettings`, `S-07` §五).
+///
+/// Optional nullable fields distinguish omitted (`None`, keep existing) from explicit JSON `null`
+/// (`Some(None)`, clear setting) and string values (`Some(Some(val))`, update setting).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HostSettingsPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[ts(optional, type = "string | null")]
+    pub relay_url: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub managed_clone_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_triple: Option<ExecutorTriple>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub permission_level: Option<PermissionLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub disposal_policy: Option<DisposalPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[ts(optional, type = "string | null")]
+    pub dnd_start_hhmm: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[ts(optional, type = "string | null")]
+    pub dnd_end_hhmm: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    #[ts(optional, type = "string | null")]
+    pub dnd_timezone: Option<Option<String>>,
+}
+
 /// Host environment doctor tool check item (`S-07` / `ClientBridge::getHostDoctor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -373,7 +474,7 @@ pub struct HostDoctorReport {
     pub checked_at_ms: i64,
 }
 
-/// Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `ClientBridge`).
+/// Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `S-07` / `ClientBridge`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -384,6 +485,14 @@ pub struct EffectiveSettings {
     pub disposal_policy: DisposalPolicy,
     #[serde(default)]
     pub relay_url: Option<String>,
+    #[serde(default)]
+    pub managed_clone_root: String,
+    #[serde(default)]
+    pub dnd_start_hhmm: Option<String>,
+    #[serde(default)]
+    pub dnd_end_hhmm: Option<String>,
+    #[serde(default)]
+    pub dnd_timezone: Option<String>,
 }
 
 /// Task projection summary/detail (`ClientBridge::getTaskDetail`).

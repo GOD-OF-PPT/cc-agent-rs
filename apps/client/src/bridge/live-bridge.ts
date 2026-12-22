@@ -356,6 +356,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const eventSubscribers = new Map<string, Set<(events: EventEnvelope[]) => void>>();
   const activeSockets = new Map<string, WebSocket>();
   const liveSnapshots = new Map<string, HostConnectionSnapshot>();
+  const liveDoctorReports = new Map<string, HostDoctorReport>();
+  const liveEffectiveSettings = new Map<string, EffectiveSettings>();
 
   function emitConnectionEvent(event: ConnectionHostEvent): void {
     for (const listener of connectionListeners) {
@@ -555,7 +557,16 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 liveSnapshots.set(hostId, updatedSnap);
                 emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });
               }
-              if (ev.event.kind === 'offline_command_skipped') {
+              if (ev.event.kind === 'host_doctor_updated') {
+                liveDoctorReports.set(hostId, {
+                  hostId,
+                  serviceActive: ev.event.service_active,
+                  toolsJson: ev.event.tools_json,
+                  checkedAtMs: ev.tsMs,
+                });
+              } else if (ev.event.kind === 'host_settings_updated') {
+                liveEffectiveSettings.set(hostId, ev.event.settings);
+              } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
                   notice: {
@@ -607,19 +618,32 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       if (invoke) {
         return invoke<HostDoctorReport>('cc_get_host_doctor', { hostId });
       }
-      return { hostId, serviceActive: false, toolsJson: '[]', checkedAtMs: Date.now() };
+      return (
+        liveDoctorReports.get(hostId) ?? {
+          hostId,
+          serviceActive: false,
+          toolsJson: '[]',
+          checkedAtMs: 0,
+        }
+      );
     },
     async getEffectiveSettings(hostId: string): Promise<EffectiveSettings> {
       const invoke = getTauriInvoke();
       if (invoke) {
         return invoke<EffectiveSettings>('cc_get_effective_settings', { hostId });
       }
+      const cached = liveEffectiveSettings.get(hostId);
+      if (cached) return { ...cached };
       return {
         hostId,
-        defaultTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
+        defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
         permissionLevel: 'supervised',
         disposalPolicy: 'create_pr',
         relayUrl: findStoredHost(hostId)?.relayWsUrl ?? null,
+        managedCloneRoot: '~/.cc-agent-rs/repos',
+        dndStartHhmm: null,
+        dndEndHhmm: null,
+        dndTimezone: null,
       };
     },
     async getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail> {
@@ -868,7 +892,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         );
       }
 
-      if (command.type === 'send_turn') {
+      if (command.type === 'send_turn' || command.type === 'update_host_settings') {
         const rec = findStoredHost(hostId);
         if (rec) {
           const prevSnap = liveSnapshots.get(hostId);
@@ -880,10 +904,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           if (isOffline) {
             const existing = readStoredQueue(hostId);
             const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
-            const byteLen = Math.max(
-              512,
-              new TextEncoder().encode(command.prompt).byteLength * 2 + 256,
-            );
+            const rawPayload =
+              command.type === 'send_turn' ? command.prompt : command.patch_json;
+            const byteLen = Math.max(512, new TextEncoder().encode(rawPayload).byteLength * 2 + 256);
             if (currentUsed + byteLen > MAILBOX_QUOTA_BYTES) {
               throw makeAppError(
                 'MAILBOX_QUOTA_EXCEEDED',
@@ -901,13 +924,18 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,
-              summaryLabel: `发送指令：${
-                command.prompt.length > 36 ? `${command.prompt.slice(0, 36)}…` : command.prompt
-              }`,
+              summaryLabel:
+                command.type === 'send_turn'
+                  ? `发送指令：${
+                      command.prompt.length > 36
+                        ? `${command.prompt.slice(0, 36)}…`
+                        : command.prompt
+                    }`
+                  : '更新宿主机全局设置（Host SSoT）',
               byteLen,
               createdAtMs: now,
               expiresAtMs: now + 7 * 24 * 60 * 60 * 1000,
-              taskId: command.task_id,
+              taskId: command.type === 'send_turn' ? command.task_id : null,
             };
             const nextQueue = [...existing, item];
             writeStoredQueue(hostId, nextQueue);

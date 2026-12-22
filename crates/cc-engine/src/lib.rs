@@ -4,8 +4,10 @@
 pub mod offline_guard;
 pub mod pairing;
 pub mod qr;
+pub mod settings_service;
 pub mod stream_pump;
 
+pub use cc_adapters::HostDoctorProber;
 pub use offline_guard::{
     CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,
     evaluate_stale_causality, process_offline_mailbox_batch,
@@ -17,6 +19,10 @@ pub use pairing::{
     generate_short_code, normalize_short_code,
 };
 pub use qr::{QrMatrix, encode_qr_matrix, render_terminal_qr};
+pub use settings_service::{
+    HostSettingsController, SettingsCommandOutcome, is_valid_hhmm, is_valid_relay_url,
+    validate_and_merge_settings_patch,
+};
 pub use stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome};
 
 use cc_adapters::SUPPORTED_HARNESSES;

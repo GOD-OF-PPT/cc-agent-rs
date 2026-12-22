@@ -2,9 +2,15 @@
 //! CLI Harness drivers (`S-11`/`S-17`/`S-18`/`S-19`), PTY/ProcessTreeGuard, CommandSafetyGuard,
 //! and Git/Diff inspector.
 
+pub mod doctor;
 pub mod harness;
 pub mod mock;
 
+pub use doctor::{
+    DEFAULT_OVERALL_TIMEOUT, DEFAULT_PER_TOOL_TIMEOUT, DOCTOR_TOOL_ORDER, DoctorProbeConfig,
+    HostDoctorProber, extract_semantic_version, official_auth_hint, official_install_hint,
+    tool_binary_name,
+};
 pub use harness::{
     AdapterCancelToken, AdapterError, EventSink, HarnessAdapter, HarnessCapabilities,
     MidTurnSteerSignal, QuotaSample, SteerReceiver, TurnOutcome, TurnSpec,

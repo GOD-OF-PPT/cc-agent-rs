@@ -206,6 +206,23 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::HostDoctorUpdated { tools_json, .. } => {
             redact_in_place(tools_json, redactor);
         }
+        DomainEvent::HostSettingsUpdated { settings } => {
+            redact_in_place(&mut settings.host_id, redactor);
+            redact_in_place(&mut settings.managed_clone_root, redactor);
+            redact_in_place(&mut settings.default_triple.model_id, redactor);
+            if let Some(url) = &mut settings.relay_url {
+                redact_in_place(url, redactor);
+            }
+            if let Some(start) = &mut settings.dnd_start_hhmm {
+                redact_in_place(start, redactor);
+            }
+            if let Some(end) = &mut settings.dnd_end_hhmm {
+                redact_in_place(end, redactor);
+            }
+            if let Some(tz) = &mut settings.dnd_timezone {
+                redact_in_place(tz, redactor);
+            }
+        }
         DomainEvent::TaskDisposed {
             pr_url,
             compare_url,

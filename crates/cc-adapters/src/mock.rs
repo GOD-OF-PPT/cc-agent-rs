@@ -232,6 +232,23 @@ impl ScriptedMockHarness {
             DomainEvent::HostDoctorUpdated { tools_json, .. } => {
                 *tools_json = self.redact(tools_json);
             }
+            DomainEvent::HostSettingsUpdated { settings } => {
+                settings.host_id = self.redact(&settings.host_id);
+                settings.managed_clone_root = self.redact(&settings.managed_clone_root);
+                settings.default_triple.model_id = self.redact(&settings.default_triple.model_id);
+                if let Some(url) = &mut settings.relay_url {
+                    *url = self.redact(url);
+                }
+                if let Some(start) = &mut settings.dnd_start_hhmm {
+                    *start = self.redact(start);
+                }
+                if let Some(end) = &mut settings.dnd_end_hhmm {
+                    *end = self.redact(end);
+                }
+                if let Some(tz) = &mut settings.dnd_timezone {
+                    *tz = self.redact(tz);
+                }
+            }
             DomainEvent::TaskDisposed {
                 pr_url,
                 compare_url,

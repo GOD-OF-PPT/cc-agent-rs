@@ -4,6 +4,6 @@ import type { ExecutorTriple } from "./ExecutorTriple";
 import type { PermissionLevel } from "./PermissionLevel";
 
 /**
- * Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `ClientBridge`).
+ * Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `S-07` / `ClientBridge`).
  */
-export type EffectiveSettings = { hostId: string, defaultTriple: ExecutorTriple, permissionLevel: PermissionLevel, disposalPolicy: DisposalPolicy, relayUrl: string | null, };
+export type EffectiveSettings = { hostId: string, defaultTriple: ExecutorTriple, permissionLevel: PermissionLevel, disposalPolicy: DisposalPolicy, relayUrl: string | null, managedCloneRoot: string, dndStartHhmm: string | null, dndEndHhmm: string | null, dndTimezone: string | null, };

@@ -319,6 +319,7 @@ version = "0.1.0"
 dependencies = [
  "cc-crypto",
  "cc-protocol",
+ "serde_json",
  "tokio",
 ]
 
@@ -371,6 +372,7 @@ dependencies = [
  "cc-protocol",
  "cc-transport",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -395,6 +397,7 @@ dependencies = [
  "cc-protocol",
  "cc-transport",
  "getrandom 0.4.4",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -407,6 +410,7 @@ dependencies = [
  "rmp-serde",
  "ruzstd",
  "serde",
+ "serde_json",
  "ts-rs",
  "uuid",
  "zstd",

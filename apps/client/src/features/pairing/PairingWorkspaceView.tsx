@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AppError,
   AuthorizedClientSummary,
+  EffectiveSettings,
   HostConnectionSnapshot,
+  HostDoctorReport,
   HostSummary,
   OfflineQueueItem,
   OfflineSkippedNotice,
@@ -31,6 +33,11 @@ import {
   type InlineOfflineRevokeOutcome,
   type RestoredDraftInjection,
 } from '../stream';
+import {
+  HostDoctorSettingsOverlay,
+  hasDoctorEnvironmentWarning,
+  type SettingsTabKey,
+} from '../settings';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -56,8 +63,16 @@ export function PairingWorkspaceView() {
     {},
   );
   const [queueByHost, setQueueByHost] = useState<Record<string, OfflineQueueItem[]>>({});
+  const [doctorByHost, setDoctorByHost] = useState<Record<string, HostDoctorReport>>({});
+  const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
+  const [doctorLoading, setDoctorLoading] = useState(false);
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [doctorError, setDoctorError] = useState<AppError | null>(null);
+  const [settingsLoadError, setSettingsLoadError] = useState<AppError | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [devicesOpen, setDevicesOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabKey>('doctor');
   const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
   const [mailboxOpen, setMailboxOpen] = useState(false);
   const [upgradeGuideOpen, setUpgradeGuideOpen] = useState(false);
@@ -84,6 +99,12 @@ export function PairingWorkspaceView() {
   const hostLoadSeqRef = useRef(0);
   const liveSnapshotVerRef = useRef<Record<string, number>>({});
   const liveQueueVerRef = useRef<Record<string, number>>({});
+  const liveDoctorVerRef = useRef<Record<string, number>>({});
+  const liveSettingsVerRef = useRef<Record<string, number>>({});
+  const doctorByHostRef = useRef<Record<string, HostDoctorReport>>({});
+  doctorByHostRef.current = doctorByHost;
+  const settingsByHostRef = useRef<Record<string, EffectiveSettings>>({});
+  settingsByHostRef.current = settingsByHost;
 
   const activeHost: HostSummary | null =
     hosts.find((h) => h.hostId === selectedHostId) ?? hosts[0] ?? null;
@@ -93,23 +114,51 @@ export function PairingWorkspaceView() {
     ? (snapshotsByHost[activeHost.hostId] ?? null)
     : null;
   const activeQueue: OfflineQueueItem[] = activeHost ? (queueByHost[activeHost.hostId] ?? []) : [];
+  const activeDoctor: HostDoctorReport | null = activeHost
+    ? (doctorByHost[activeHost.hostId] ?? null)
+    : null;
+  const activeSettings: EffectiveSettings | null = activeHost
+    ? (settingsByHost[activeHost.hostId] ?? null)
+    : null;
+  const showDoctorWarningDot = hasDoctorEnvironmentWarning(activeDoctor);
 
   const loadHostDetails = useCallback(
     async (hostId: string, seq: number) => {
       const snapVerBefore = liveSnapshotVerRef.current[hostId] ?? 0;
       const queueVerBefore = liveQueueVerRef.current[hostId] ?? 0;
-      const [nextClients, nextSnapshot, nextQueue] = await Promise.all([
-        bridge.listAuthorizedClients(hostId),
-        bridge.getConnectionSnapshot(hostId),
-        bridge.listOfflineQueue(hostId),
-      ]);
-      if (hostLoadSeqRef.current !== seq) return;
-      setClients(nextClients);
-      if ((liveSnapshotVerRef.current[hostId] ?? 0) === snapVerBefore) {
-        setSnapshotsByHost((prev) => ({ ...prev, [hostId]: nextSnapshot }));
-      }
-      if ((liveQueueVerRef.current[hostId] ?? 0) === queueVerBefore) {
-        setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
+      const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
+      const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
+      setDoctorLoading(true);
+      setSettingsLoading(true);
+      setDoctorError(null);
+      setSettingsLoadError(null);
+      try {
+        const [nextClients, nextSnapshot, nextQueue, nextDoctor, nextSettings] = await Promise.all([
+          bridge.listAuthorizedClients(hostId),
+          bridge.getConnectionSnapshot(hostId),
+          bridge.listOfflineQueue(hostId),
+          bridge.getHostDoctor(hostId),
+          bridge.getEffectiveSettings(hostId),
+        ]);
+        if (hostLoadSeqRef.current !== seq) return;
+        setClients(nextClients);
+        if ((liveSnapshotVerRef.current[hostId] ?? 0) === snapVerBefore) {
+          setSnapshotsByHost((prev) => ({ ...prev, [hostId]: nextSnapshot }));
+        }
+        if ((liveQueueVerRef.current[hostId] ?? 0) === queueVerBefore) {
+          setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
+        }
+        if ((liveDoctorVerRef.current[hostId] ?? 0) === doctorVerBefore) {
+          setDoctorByHost((prev) => ({ ...prev, [hostId]: nextDoctor }));
+        }
+        if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
+          setSettingsByHost((prev) => ({ ...prev, [hostId]: nextSettings }));
+        }
+      } finally {
+        if (hostLoadSeqRef.current === seq) {
+          setDoctorLoading(false);
+          setSettingsLoading(false);
+        }
       }
     },
     [bridge],
@@ -170,23 +219,51 @@ export function PairingWorkspaceView() {
         if (event.authorizedClients) {
           setClients(event.authorizedClients);
         } else {
-          void bridge.listAuthorizedClients(confirmedHost.hostId).then(setClients);
+          void bridge
+            .listAuthorizedClients(confirmedHost.hostId)
+            .then(setClients)
+            .catch(() => {});
         }
         const snapVerBefore = liveSnapshotVerRef.current[confirmedHost.hostId] ?? 0;
         const queueVerBefore = liveQueueVerRef.current[confirmedHost.hostId] ?? 0;
-        void bridge.getConnectionSnapshot(confirmedHost.hostId).then((snap) => {
-          if ((liveSnapshotVerRef.current[confirmedHost.hostId] ?? 0) === snapVerBefore) {
-            setSnapshotsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: snap }));
-          }
-        });
-        void bridge.listOfflineQueue(confirmedHost.hostId).then((items) => {
-          if ((liveQueueVerRef.current[confirmedHost.hostId] ?? 0) === queueVerBefore) {
-            setQueueByHost((prev) => ({ ...prev, [confirmedHost.hostId]: items }));
-          }
-        });
+        const doctorVerBefore = liveDoctorVerRef.current[confirmedHost.hostId] ?? 0;
+        const settingsVerBefore = liveSettingsVerRef.current[confirmedHost.hostId] ?? 0;
+        void bridge
+          .getConnectionSnapshot(confirmedHost.hostId)
+          .then((snap) => {
+            if ((liveSnapshotVerRef.current[confirmedHost.hostId] ?? 0) === snapVerBefore) {
+              setSnapshotsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: snap }));
+            }
+          })
+          .catch(() => {});
+        void bridge
+          .listOfflineQueue(confirmedHost.hostId)
+          .then((items) => {
+            if ((liveQueueVerRef.current[confirmedHost.hostId] ?? 0) === queueVerBefore) {
+              setQueueByHost((prev) => ({ ...prev, [confirmedHost.hostId]: items }));
+            }
+          })
+          .catch(() => {});
+        void bridge
+          .getHostDoctor(confirmedHost.hostId)
+          .then((report) => {
+            if ((liveDoctorVerRef.current[confirmedHost.hostId] ?? 0) === doctorVerBefore) {
+              setDoctorByHost((prev) => ({ ...prev, [confirmedHost.hostId]: report }));
+            }
+          })
+          .catch(() => {});
+        void bridge
+          .getEffectiveSettings(confirmedHost.hostId)
+          .then((settings) => {
+            if ((liveSettingsVerRef.current[confirmedHost.hostId] ?? 0) === settingsVerBefore) {
+              setSettingsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: settings }));
+            }
+          })
+          .catch(() => {});
       } else if (event.type === 'device_revoked') {
         const notice = event.revokedNotice;
         setDevicesOpen(false);
+        setSettingsOpen(false);
         setHostPopoverOpen(false);
         setMailboxOpen(false);
         setUpgradeGuideOpen(false);
@@ -228,6 +305,142 @@ export function PairingWorkspaceView() {
       }
     });
   }, [bridge]);
+
+  useEffect(() => {
+    return bridge.subscribeEvents('*', (batch) => {
+      for (const env of batch) {
+        if (env.event.kind === 'host_doctor_updated') {
+          const { tools_json, service_active } = env.event;
+          liveDoctorVerRef.current[env.hostId] =
+            (liveDoctorVerRef.current[env.hostId] ?? 0) + 1;
+          setDoctorByHost((prev) => ({
+            ...prev,
+            [env.hostId]: {
+              hostId: env.hostId,
+              serviceActive: service_active,
+              toolsJson: tools_json,
+              checkedAtMs: env.tsMs,
+            },
+          }));
+          if (selectedHostIdRef.current === env.hostId) {
+            setDoctorError(null);
+          }
+        } else if (env.event.kind === 'host_settings_updated') {
+          const updated = env.event.settings;
+          liveSettingsVerRef.current[env.hostId] =
+            (liveSettingsVerRef.current[env.hostId] ?? 0) + 1;
+          setSettingsByHost((prev) => ({
+            ...prev,
+            [env.hostId]: updated,
+          }));
+          if (selectedHostIdRef.current === env.hostId) {
+            setSettingsLoadError(null);
+          }
+        }
+      }
+    });
+  }, [bridge]);
+
+  const refreshDoctorForHost = useCallback(
+    (hostId: string) => {
+      const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
+      setDoctorError(null);
+      if (!doctorByHostRef.current[hostId]) {
+        setDoctorLoading(true);
+      }
+      void bridge
+        .getHostDoctor(hostId)
+        .then((report) => {
+          if ((liveDoctorVerRef.current[hostId] ?? 0) === doctorVerBefore) {
+            setDoctorByHost((prev) => ({ ...prev, [hostId]: report }));
+          }
+        })
+        .catch((err: unknown) => {
+          if (selectedHostIdRef.current !== hostId) return;
+          setDoctorError(
+            isStructuredAppError(err)
+              ? err
+              : {
+                  code: 'HOST_DOCTOR_TIMEOUT',
+                  hostId,
+                  harness: null,
+                  summary: '读取宿主机环境体检快照失败，请重试',
+                  recovery: { kind: 'retry_load_doctor', label: '重试读取' },
+                },
+          );
+        })
+        .finally(() => {
+          if (selectedHostIdRef.current === hostId) {
+            setDoctorLoading(false);
+          }
+        });
+    },
+    [bridge],
+  );
+
+  const refreshSettingsForHost = useCallback(
+    (hostId: string) => {
+      const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
+      setSettingsLoadError(null);
+      if (!settingsByHostRef.current[hostId]) {
+        setSettingsLoading(true);
+      }
+      void bridge
+        .getEffectiveSettings(hostId)
+        .then((settings) => {
+          if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
+            setSettingsByHost((prev) => ({ ...prev, [hostId]: settings }));
+          }
+        })
+        .catch((err: unknown) => {
+          if (selectedHostIdRef.current !== hostId) return;
+          setSettingsLoadError(
+            isStructuredAppError(err)
+              ? err
+              : {
+                  code: 'INTERNAL_ERROR',
+                  hostId,
+                  harness: null,
+                  summary: '读取宿主机全局设置失败，请重试',
+                  recovery: { kind: 'retry_load_settings', label: '重试读取' },
+                },
+          );
+        })
+        .finally(() => {
+          if (selectedHostIdRef.current === hostId) {
+            setSettingsLoading(false);
+          }
+        });
+    },
+    [bridge],
+  );
+
+  const handleOpenDoctorSettings = useCallback(
+    (tab: SettingsTabKey = 'doctor') => {
+      setSettingsInitialTab(tab);
+      setSettingsOpen(true);
+      const hostId = selectedHostIdRef.current;
+      if (hostId) {
+        refreshDoctorForHost(hostId);
+        refreshSettingsForHost(hostId);
+      }
+    },
+    [refreshDoctorForHost, refreshSettingsForHost],
+  );
+
+  // Global Cmd+, / Ctrl+, shortcut for Unified Settings Center (`S-07` §三 & §4.1, `I-03`, `JC-05`)
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== ',' || (!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey) {
+        return;
+      }
+      if (event.isComposing || event.keyCode === 229 || !selectedHostIdRef.current) return;
+      event.preventDefault();
+      handleOpenDoctorSettings('doctor');
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleOpenDoctorSettings]);
 
   useEffect(() => {
     const triggerForegroundCatchup = () => {
@@ -468,6 +681,45 @@ export function PairingWorkspaceView() {
     [activeHost, bridge, refreshHostState],
   );
 
+  const handleRunHostDoctor = useCallback(async () => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    setDoctorError(null);
+    await bridge.sendCommand(hostId, { type: 'run_host_doctor' });
+    const verBeforeFetch = (liveDoctorVerRef.current[hostId] ?? 0) + 1;
+    liveDoctorVerRef.current[hostId] = verBeforeFetch;
+    const latest = await bridge.getHostDoctor(hostId);
+    if ((liveDoctorVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+      setDoctorByHost((prev) => ({ ...prev, [hostId]: latest }));
+    }
+  }, [bridge]);
+
+  const handleSaveHostSettings = useCallback(
+    async (
+      patchJson: string,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ queuedOffline: boolean; effectiveSettings?: EffectiveSettings }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return { queuedOffline: false };
+      const res = await bridge.sendCommand(
+        hostId,
+        { type: 'update_host_settings', patch_json: patchJson },
+        options,
+      );
+      if (!res.queuedOffline) {
+        const verBeforeFetch = (liveSettingsVerRef.current[hostId] ?? 0) + 1;
+        liveSettingsVerRef.current[hostId] = verBeforeFetch;
+        const latest = await bridge.getEffectiveSettings(hostId);
+        if ((liveSettingsVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+          setSettingsByHost((prev) => ({ ...prev, [hostId]: latest }));
+        }
+        return { queuedOffline: false, effectiveSettings: latest };
+      }
+      return { queuedOffline: true };
+    },
+    [bridge],
+  );
+
   const handleRecoverRevokeError = useCallback(() => {
     const retryTarget = failedRevokeClient;
     setRevokeError(null);
@@ -502,6 +754,21 @@ export function PairingWorkspaceView() {
           </div>
 
           <div className="cc-pairing-topbar-actions">
+            <Button
+              variant="secondary"
+              size="md"
+              onClick={() => handleOpenDoctorSettings('doctor')}
+              data-testid="topbar-doctor-settings-btn"
+            >
+              {showDoctorWarningDot ? (
+                <span
+                  className="cc-settings-topbar-dot"
+                  aria-label="宿主机环境存在待处理项"
+                  data-testid="topbar-doctor-warning-dot"
+                />
+              ) : null}
+              环境体检与设置
+            </Button>
             <Button
               variant="secondary"
               size="md"
@@ -678,6 +945,32 @@ export function PairingWorkspaceView() {
         open={upgradeGuideOpen}
         onClose={() => setUpgradeGuideOpen(false)}
         snapshot={activeSnapshot}
+      />
+
+      <HostDoctorSettingsOverlay
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        host={activeHost}
+        snapshot={activeSnapshot}
+        doctorReport={activeDoctor}
+        doctorLoading={doctorLoading}
+        doctorError={doctorError}
+        effectiveSettings={activeSettings}
+        settingsLoading={settingsLoading}
+        settingsLoadError={settingsLoadError}
+        initialTab={settingsInitialTab}
+        onRunDoctor={handleRunHostDoctor}
+        onRetryLoadDoctor={() => {
+          if (activeHost) refreshDoctorForHost(activeHost.hostId);
+        }}
+        onRetryLoadSettings={() => {
+          if (activeHost) refreshSettingsForHost(activeHost.hostId);
+        }}
+        onSaveHostSettings={handleSaveHostSettings}
+        onOpenOfflineQueue={() => {
+          setSettingsOpen(false);
+          setMailboxOpen(true);
+        }}
       />
     </div>
   );

@@ -19,6 +19,9 @@ export interface ButtonProps {
   armToConfirm?: ArmToConfirmConfig;
   onClick?: () => void;
   className?: string;
+  role?: 'tab' | 'radio';
+  'aria-selected'?: boolean;
+  'aria-checked'?: boolean;
   children: ReactNode;
   'data-testid'?: string;
 }
@@ -39,6 +42,9 @@ export function Button({
   armToConfirm,
   onClick,
   className,
+  role,
+  'aria-selected': ariaSelected,
+  'aria-checked': ariaChecked,
   children,
   'data-testid': testId,
 }: ButtonProps) {
@@ -157,7 +163,10 @@ export function Button({
     <button
       type={type}
       className={classes}
+      role={role}
       disabled={isDisabled}
+      aria-selected={ariaSelected}
+      aria-checked={ariaChecked}
       aria-busy={loading || undefined}
       aria-disabled={isDisabled || loading || undefined}
       aria-describedby={disabledReason ? reasonId : undefined}

@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`
 - **前置依赖切片**：`S-04`, `S-05`, `S-06`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`✅ 已签收收官 (S-07 Signed Off)`
 - **预计代码增量**：`~650 LoC`（`crates/cc-protocol/`、`crates/cc-adapters/src/doctor.rs`、`bins/cc-daemon/`、`apps/client/src/features/settings/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,error.rs}`、`crates/cc-adapters/src/doctor.rs`、`crates/cc-engine/`、`bins/cc-daemon/`、`crates/cc-client-core/`、`apps/client/src/features/settings/`、`apps/client/e2e/s07-doctor-settings.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -93,23 +93,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-07-doctor-partial-missing`：模拟 `git`/`claude` 就绪、`gh` 未登录、`agy`/`codex`/`droid` 未安装，验证顶栏告警点、复制安装命令、`[重新体检]` 刷新至全部就绪；
-- [ ] `scenario-07-settings-split-and-dirty-guard`：验证桌面显示外跳 IDE 而 iOS 严格隐藏；修改 `Relay URL` 触发 `200 ms` 非法预检与 `isDirty` `Esc` 防误关；提交合法补丁同步生效；
-- [ ] `scenario-07-offline-settings-queue-and-race`：宿主机离线保存设置进入离线信箱且 `[重新体检]` 呈 `Guarded`；模拟另一端并发改写设置弹出温和冲突选择条且不覆盖本地脏草稿。
+- [x] `scenario-07-doctor-partial-missing`：模拟 `git`/`claude` 就绪、`gh` 未登录、`agy`/`codex`/`droid` 未安装，验证顶栏告警点、复制安装命令、`[重新体检]` 刷新至全部就绪（已实测于 [s07-doctor-settings.spec.ts](../../apps/client/e2e/s07-doctor-settings.spec.ts) 与 [fixture-bridge.ts](../../apps/client/src/bridge/fixture-bridge.ts)）；
+- [x] `scenario-07-settings-split-and-dirty-guard`：验证桌面显示外跳 IDE 而 iOS 严格隐藏（0 个 DOM 元素）、代码连字默认关闭（`D2-11` §3.1）；修改 `Relay URL` 触发 `200 ms` 非法预检与 `isDirty` `Esc` 防误关（`[继续编辑]` 聚焦首个修改字段）；提交合法补丁同步生效；
+- [x] `scenario-07-offline-settings-queue-and-race`：宿主机离线保存设置进入离线信箱且设置底部呈琥珀黄 `<Badge tone="warning" />`、`[重新体检]` 呈 `Guarded`；模拟另一端并发改写设置弹出温和冲突选择条，`[保留我的草稿]` 合并对端未改字段且绝不覆盖本地脏草稿；`> 5 s` 慢保存双逃生舱与 `HOST_DOCTOR_TIMEOUT` 恢复验证通过。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-protocol -p cc-adapters -p cc-engine -p cc-daemon` 100% 通过（验证伪 `PATH` 目录探测 `git`/`claude`/`gh`、单工具超时不拖垮整份报告、`host_settings` 持久化与校验、`HostSettingsPatch` 非法值拒绝）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 400 KiB`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出（`scrollWidth <= clientWidth`）、零 `console.error` / `pageerror`
-  - [ ] 移动端交互热区 `>= 44×44px`、输入字号 `>= 16px`、iOS DOM 中 0 个外跳 IDE 控件
-  - [ ] `Esc` 脏表单保护与焦点归还、生产包 `ZERO_PROD_LEAK_PASS`
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `cc-protocol` 67 项、`cc-adapters` 6 项含 `binary_path` 脱敏与单工具 `version + auth` 统一超时、`cc-engine` 含并发 `tokio::join!` 不相交补丁合并与密钥脱敏持久化、`cc-daemon` `doctor [--json]` 4 项）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` 0 警告 + `scripts/check-ui-standards.mjs` 0 违规 + `ts-rs` 零漂移 + `cc-client-wasm` `--release` **`341,727 B`（`333.7 KiB < 400 KiB`）`gzip -9`** + Vitest **`8/8` 文件、`42/42` 测试通过**
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，全套 **`33/33`** 通过）：
+  - [x] 零横向溢出（`scrollWidth <= clientWidth`）、零 `console.error` / `pageerror`
+  - [x] 移动端交互热区 `>= 44×44px`、输入字号 `>= 16px`、iOS DOM 中 0 个外跳 IDE 控件
+  - [x] `Esc` 脏表单保护与焦点归还、生产包 `ZERO_PROD_LEAK_PASS`
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`90509054e0762e93e736a320dff58b7679df2704`（`9050905`）
+- **Spec Reviewer（对照本规格卡）**：**`PASS`**（Round 2：[S-07 Spec Reviewer](conversation://9265eca1-6ab3-4338-9f5f-c5ee9db0e040) — `Missing/Stubbed: 0`、`Scope Creep: 0`、`Incorrect: 0`）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：**`PASS`**（Round 2：[S-07 Standards Reviewer](conversation://47875cc5-d453-4070-9a1c-2811279fa850) — `Hard Violations: 0`、`Judgement Calls: 0`）
+- **视觉截图抽检结论（4 象限）**：✅ 8 张 `@2x` 四象限实机截图（Desktop `1440×900` Dark/Light & iOS `390×844` Dark/Light）经用户人工检视签收通过

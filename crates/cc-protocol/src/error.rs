@@ -33,6 +33,8 @@ pub enum ErrorCode {
     TurnSendTimeout,
     TurnExecutionFailed,
     TaskAlreadyIdle,
+    InvalidHostSettings,
+    HostDoctorTimeout,
     InternalError,
 }
 
@@ -196,6 +198,16 @@ impl AppError {
                 "当前任务已处于空闲就绪态，无需重复中断",
                 "sync_latest_events",
                 "同步最新状态",
+            ),
+            ErrorCode::InvalidHostSettings => (
+                "宿主机设置参数校验未通过，请检查标注字段后重试",
+                "focus_invalid_field",
+                "定位错误字段",
+            ),
+            ErrorCode::HostDoctorTimeout => (
+                "宿主机环境体检超时，未影响正在运行的任务",
+                "retry_host_doctor",
+                "重试体检",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

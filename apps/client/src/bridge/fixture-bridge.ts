@@ -1,4 +1,8 @@
 import { validatePairingCodeOrUri } from '../features/pairing/pairingValidation';
+import {
+  isValidHhmm,
+  isValidRelayUrl,
+} from '../features/settings/settingsValidation';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AppError,
@@ -11,7 +15,9 @@ import type {
   EventEnvelope,
   HostConnectionSnapshot,
   HostDoctorReport,
+  HostSettingsPatch,
   HostSummary,
+  HostToolProbeItem,
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
@@ -54,6 +60,13 @@ export interface PairingFixtureController {
   runScenarioTierSwitchAndOfflineVps(step: S05TierScenarioStep): void;
   runScenarioMailboxQueueAndFull(step: S05MailboxScenarioStep): void;
   runScenarioOfflineSkippedAndSkew(step: S05SkewScenarioStep): void;
+  // S-07 Host Doctor & Unified Settings deterministic scenarios
+  runScenarioS07DoctorPartialMissing(opts?: { allHarnessesMissing?: boolean }): void;
+  runScenarioS07DoctorEmpty(): void;
+  runScenarioS07DoctorTimeout(failNext: boolean): void;
+  setDoctorCheckLatencyMs(ms: number): void;
+  setSettingsSaveLatencyMs(ms: number): void;
+  simulateRemoteHostSettingsUpdated(patch: HostSettingsPatch, hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -151,6 +164,138 @@ function detectInitialForm(): ClientForm {
   return 'desktop_native';
 }
 
+function makeHealthyDoctorTools(): HostToolProbeItem[] {
+  return [
+    {
+      tool: 'claude',
+      installed: true,
+      binaryPath: '/opt/homebrew/bin/claude',
+      version: '2.1.40',
+      authState: 'ready',
+      installHint: null,
+      authHint: null,
+    },
+    {
+      tool: 'codex',
+      installed: true,
+      binaryPath: '/opt/homebrew/bin/codex',
+      version: '0.42.0',
+      authState: 'ready',
+      installHint: null,
+      authHint: null,
+    },
+    {
+      tool: 'agy',
+      installed: true,
+      binaryPath: '/usr/local/bin/agy',
+      version: '1.8.2',
+      authState: 'ready',
+      installHint: null,
+      authHint: null,
+    },
+    {
+      tool: 'droid',
+      installed: true,
+      binaryPath: '/Users/gordon/.local/bin/droid',
+      version: '0.28.4',
+      authState: 'ready',
+      installHint: null,
+      authHint: null,
+    },
+    {
+      tool: 'git',
+      installed: true,
+      binaryPath: '/opt/homebrew/bin/git',
+      version: '2.49.0',
+      authState: 'not_applicable',
+      installHint: null,
+      authHint: null,
+    },
+    {
+      tool: 'gh',
+      installed: true,
+      binaryPath: '/opt/homebrew/bin/gh',
+      version: '2.67.0',
+      authState: 'ready',
+      installHint: null,
+      authHint: null,
+    },
+  ];
+}
+
+function makePartialMissingDoctorTools(allHarnessesMissing = false): HostToolProbeItem[] {
+  return [
+    {
+      tool: 'claude',
+      installed: !allHarnessesMissing,
+      binaryPath: allHarnessesMissing ? null : '/opt/homebrew/bin/claude',
+      version: allHarnessesMissing ? null : '2.1.40',
+      authState: allHarnessesMissing ? 'auth_required' : 'ready',
+      installHint: allHarnessesMissing ? 'npm install -g @anthropic-ai/claude-code' : null,
+      authHint: allHarnessesMissing ? 'claude login' : null,
+    },
+    {
+      tool: 'codex',
+      installed: false,
+      binaryPath: null,
+      version: null,
+      authState: 'auth_required',
+      installHint: 'npm install -g @openai/codex',
+      authHint: 'codex login',
+    },
+    {
+      tool: 'agy',
+      installed: false,
+      binaryPath: null,
+      version: null,
+      authState: 'auth_required',
+      installHint: 'brew install --cask antigravity',
+      authHint: 'agy acp --login',
+    },
+    {
+      tool: 'droid',
+      installed: false,
+      binaryPath: null,
+      version: null,
+      authState: 'auth_required',
+      installHint: 'curl -fsSL https://app.factory.ai/cli | sh',
+      authHint: 'droid login',
+    },
+    {
+      tool: 'git',
+      installed: true,
+      binaryPath: '/opt/homebrew/bin/git',
+      version: '2.49.0',
+      authState: 'not_applicable',
+      installHint: null,
+      authHint: null,
+    },
+    {
+      tool: 'gh',
+      installed: true,
+      binaryPath: '/opt/homebrew/bin/gh',
+      version: '2.67.0',
+      authState: 'auth_required',
+      installHint: null,
+      authHint: 'gh auth login',
+    },
+  ];
+}
+
+function makeDefaultEffectiveSettings(hostId: string): EffectiveSettings {
+  return {
+    hostId,
+    defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+    permissionLevel: 'supervised',
+    disposalPolicy: 'create_pr',
+    relayUrl: 'wss://relay.cc-agent.local/ws/e2ee',
+    managedCloneRoot: '~/.cc-agent-rs/repos',
+    dndStartHhmm: '23:00',
+    dndEndHhmm: '08:00',
+    dndTimezone: 'Asia/Shanghai',
+  };
+}
+
 function makeHealthySnapshot(
   hostId: string,
   hostAlias: string,
@@ -191,6 +336,8 @@ export function createFixtureBridge(): ClientBridge {
   const clientsByHost = new Map<string, AuthorizedClientSummary[]>();
   const snapshotsByHost = new Map<string, HostConnectionSnapshot>();
   const queueByHost = new Map<string, OfflineQueueItem[]>();
+  const doctorByHost = new Map<string, HostDoctorReport>();
+  const settingsByHost = new Map<string, EffectiveSettings>();
   const consumedOnNextRevoke = new Set<string>();
   const pairingListeners = new Set<(event: PairingHostEvent) => void>();
   const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
@@ -206,7 +353,12 @@ export function createFixtureBridge(): ClientBridge {
   let slowDelayMs = 5_600;
   let reconnectLatencyMs = 40;
   let revokeLatencyMs = 40;
+  let doctorCheckLatencyMs = 40;
+  let settingsSaveLatencyMs = 40;
+  let failNextDoctorWithTimeout = false;
+  let doctorRecheckResolvesHealthy = true;
   let cmdCounter = 1;
+  let doctorEventSeq = 200;
 
   const emitPairingEvent = (event: PairingHostEvent) => {
     for (const listener of pairingListeners) {
@@ -434,17 +586,24 @@ export function createFixtureBridge(): ClientBridge {
     },
 
     async getHostDoctor(hostId: string): Promise<HostDoctorReport> {
-      return { hostId, serviceActive: true, toolsJson: '[]', checkedAtMs: Date.now() };
+      const existing = doctorByHost.get(hostId);
+      if (existing) return { ...existing };
+      const initial: HostDoctorReport = {
+        hostId,
+        serviceActive: true,
+        toolsJson: JSON.stringify(makeHealthyDoctorTools()),
+        checkedAtMs: Date.now() - 60_000,
+      };
+      doctorByHost.set(hostId, initial);
+      return { ...initial };
     },
 
     async getEffectiveSettings(hostId: string): Promise<EffectiveSettings> {
-      return {
-        hostId,
-        defaultTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
-        permissionLevel: 'supervised',
-        disposalPolicy: 'create_pr',
-        relayUrl: 'wss://relay.cc-agent.local/ws/e2ee',
-      };
+      const existing = settingsByHost.get(hostId);
+      if (existing) return { ...existing, defaultTriple: { ...existing.defaultTriple } };
+      const initial = makeDefaultEffectiveSettings(hostId);
+      settingsByHost.set(hostId, initial);
+      return { ...initial, defaultTriple: { ...initial.defaultTriple } };
     },
 
     async getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail> {
@@ -755,6 +914,209 @@ export function createFixtureBridge(): ClientBridge {
         };
       }
 
+      if (command.type === 'run_host_doctor') {
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+          throw makeError(
+            'HOST_DOCTOR_TIMEOUT',
+            '宿主机离线，暂无法实时探测本机环境',
+            'retry_host_doctor',
+            '重试体检',
+            snap.hostAlias,
+          );
+        }
+        await delay(doctorCheckLatencyMs);
+        if (failNextDoctorWithTimeout) {
+          failNextDoctorWithTimeout = false;
+          throw makeError(
+            'HOST_DOCTOR_TIMEOUT',
+            '体检超时，请确认宿主机负载正常',
+            'retry_host_doctor',
+            '重试体检',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+        const tools = doctorRecheckResolvesHealthy
+          ? makeHealthyDoctorTools()
+          : makePartialMissingDoctorTools(false);
+        const now = Date.now();
+        const nextReport: HostDoctorReport = {
+          hostId,
+          serviceActive: true,
+          toolsJson: JSON.stringify(tools),
+          checkedAtMs: now,
+        };
+        doctorByHost.set(hostId, nextReport);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'host_doctor_updated',
+              tools_json: nextReport.toolsJson,
+              service_active: nextReport.serviceActive,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'update_host_settings') {
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+
+        let parsedPatch: HostSettingsPatch;
+        try {
+          parsedPatch = JSON.parse(command.patch_json) as HostSettingsPatch;
+        } catch {
+          throw makeError(
+            'INVALID_HOST_SETTINGS',
+            '保存设置失败：设置补丁 JSON 格式无效',
+            'focus_invalid_field',
+            '定位错误字段',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+
+        const current = settingsByHost.get(hostId) ?? makeDefaultEffectiveSettings(hostId);
+        const next: EffectiveSettings = {
+          ...current,
+          defaultTriple: { ...current.defaultTriple },
+        };
+        if ('relayUrl' in parsedPatch) {
+          const val = parsedPatch.relayUrl?.trim() ?? '';
+          if (val && !isValidRelayUrl(val)) {
+            throw makeError(
+              'INVALID_HOST_SETTINGS',
+              '保存设置失败：中继地址须以 wss:// 或 https:// 开头',
+              'focus_invalid_field',
+              '定位错误字段',
+              snap?.hostAlias ?? hostId,
+            );
+          }
+          next.relayUrl = val || null;
+        }
+        if (parsedPatch.managedCloneRoot !== undefined) {
+          const root = parsedPatch.managedCloneRoot.trim();
+          if (!root) {
+            throw makeError(
+              'INVALID_HOST_SETTINGS',
+              '保存设置失败：托管克隆根目录不能为空',
+              'focus_invalid_field',
+              '定位错误字段',
+              snap?.hostAlias ?? hostId,
+            );
+          }
+          next.managedCloneRoot = root;
+        }
+        if (parsedPatch.defaultTriple !== undefined) {
+          next.defaultTriple = { ...parsedPatch.defaultTriple };
+        }
+        if (parsedPatch.permissionLevel !== undefined) {
+          next.permissionLevel = parsedPatch.permissionLevel;
+        }
+        if (parsedPatch.disposalPolicy !== undefined) {
+          next.disposalPolicy = parsedPatch.disposalPolicy;
+        }
+        if ('dndStartHhmm' in parsedPatch) {
+          next.dndStartHhmm = parsedPatch.dndStartHhmm?.trim() || null;
+        }
+        if ('dndEndHhmm' in parsedPatch) {
+          next.dndEndHhmm = parsedPatch.dndEndHhmm?.trim() || null;
+        }
+        if ('dndTimezone' in parsedPatch) {
+          next.dndTimezone = parsedPatch.dndTimezone?.trim() || null;
+        }
+        if (
+          (next.dndStartHhmm && !next.dndEndHhmm) ||
+          (!next.dndStartHhmm && next.dndEndHhmm) ||
+          (next.dndStartHhmm &&
+            next.dndEndHhmm &&
+            (!isValidHhmm(next.dndStartHhmm) ||
+              !isValidHhmm(next.dndEndHhmm) ||
+              next.dndStartHhmm === next.dndEndHhmm))
+        ) {
+          throw makeError(
+            'INVALID_HOST_SETTINGS',
+            '保存设置失败：免打扰时段须成对填写且符合 24 小时制 HH:MM',
+            'focus_invalid_field',
+            '定位错误字段',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const byteLen = Math.max(512, command.patch_json.length * 2 + 256);
+          const currentUsed = existing.reduce((s, item) => s + item.byteLen, 0);
+          if (currentUsed + byteLen > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              snap?.hostAlias ?? hostId,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: '更新宿主机全局设置（Host SSoT）',
+            byteLen,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + byteLen,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(settingsSaveLatencyMs);
+        settingsByHost.set(hostId, next);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: Date.now(),
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'host_settings_updated',
+              settings: { ...next, defaultTriple: { ...next.defaultTriple } },
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       const streamHandled = await streamEngine.handleStreamCommand(hostId, command, options);
       if (streamHandled !== null) {
         return streamHandled;
@@ -957,6 +1319,8 @@ export function createFixtureBridge(): ClientBridge {
       clientsByHost.clear();
       snapshotsByHost.clear();
       queueByHost.clear();
+      doctorByHost.clear();
+      settingsByHost.clear();
       consumedSlotIds.clear();
       consumedOnNextRevoke.clear();
       revokedHostIds.clear();
@@ -969,6 +1333,10 @@ export function createFixtureBridge(): ClientBridge {
       slowDelayMs = 5_600;
       reconnectLatencyMs = 40;
       revokeLatencyMs = 40;
+      doctorCheckLatencyMs = 40;
+      settingsSaveLatencyMs = 40;
+      failNextDoctorWithTimeout = false;
+      doctorRecheckResolvesHealthy = true;
     },
 
     setLatencyMs(ms: number) {
@@ -1202,6 +1570,111 @@ export function createFixtureBridge(): ClientBridge {
           statusError: null,
         });
       }
+    },
+
+    runScenarioS07DoctorPartialMissing(opts?: { allHarnessesMissing?: boolean }) {
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      const tools = makePartialMissingDoctorTools(Boolean(opts?.allHarnessesMissing));
+      const now = Date.now();
+      const report: HostDoctorReport = {
+        hostId: DEFAULT_HOST_ID,
+        serviceActive: true,
+        toolsJson: JSON.stringify(tools),
+        checkedAtMs: now,
+      };
+      doctorByHost.set(DEFAULT_HOST_ID, report);
+      doctorRecheckResolvesHealthy = true;
+      emitEventBatch(DEFAULT_HOST_ID, [
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'host_doctor_updated',
+            tools_json: report.toolsJson,
+            service_active: report.serviceActive,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS07DoctorEmpty() {
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      const report: HostDoctorReport = {
+        hostId: DEFAULT_HOST_ID,
+        serviceActive: false,
+        toolsJson: '[]',
+        checkedAtMs: 0,
+      };
+      doctorByHost.set(DEFAULT_HOST_ID, report);
+      doctorRecheckResolvesHealthy = true;
+      emitEventBatch(DEFAULT_HOST_ID, [
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: 0,
+          causalityCmdId: null,
+          event: {
+            kind: 'host_doctor_updated',
+            tools_json: '[]',
+            service_active: false,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS07DoctorTimeout(failNext: boolean) {
+      failNextDoctorWithTimeout = failNext;
+    },
+
+    setDoctorCheckLatencyMs(ms: number) {
+      doctorCheckLatencyMs = Math.max(0, ms);
+    },
+
+    setSettingsSaveLatencyMs(ms: number) {
+      settingsSaveLatencyMs = Math.max(0, ms);
+    },
+
+    simulateRemoteHostSettingsUpdated(patch: HostSettingsPatch, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
+      const current = settingsByHost.get(targetHostId) ?? makeDefaultEffectiveSettings(targetHostId);
+      const next: EffectiveSettings = {
+        ...current,
+        defaultTriple: { ...current.defaultTriple },
+      };
+      if ('relayUrl' in patch) next.relayUrl = patch.relayUrl?.trim() || null;
+      if (patch.managedCloneRoot !== undefined) next.managedCloneRoot = patch.managedCloneRoot;
+      if (patch.defaultTriple !== undefined) next.defaultTriple = { ...patch.defaultTriple };
+      if (patch.permissionLevel !== undefined) next.permissionLevel = patch.permissionLevel;
+      if (patch.disposalPolicy !== undefined) next.disposalPolicy = patch.disposalPolicy;
+      if ('dndStartHhmm' in patch) next.dndStartHhmm = patch.dndStartHhmm?.trim() || null;
+      if ('dndEndHhmm' in patch) next.dndEndHhmm = patch.dndEndHhmm?.trim() || null;
+      if ('dndTimezone' in patch) next.dndTimezone = patch.dndTimezone?.trim() || null;
+
+      settingsByHost.set(targetHostId, next);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: Date.now(),
+          causalityCmdId: null,
+          event: {
+            kind: 'host_settings_updated',
+            settings: { ...next, defaultTriple: { ...next.defaultTriple } },
+          },
+        },
+      ]);
     },
   };
 

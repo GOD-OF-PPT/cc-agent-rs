@@ -12,7 +12,8 @@ pub use domain::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ConnectionHostEvent,
     ConnectionPhase, ContextMention, DiffSide, DiffViewport, DisposalPolicy, EffectiveSettings,
     EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction, HarnessKind,
-    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSummary, OfflineMailboxEntry,
+    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
+    HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry,
     OfflineQueueItem, OfflineSkipReason, OfflineSkippedNotice, PairingChallenge,
     PairingHandshakeRequest, PairingHostEvent, PairingOfferV2, PairingRevokedNotice,
     PermissionLevel, PinnedDraft, QuotaHealth, QuotaUsageSnapshot, RiskLevel, RoleSlot,
@@ -209,7 +210,11 @@ mod tests {
         HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
         HostConnectionSnapshot::export_all(&cfg).expect("export HostConnectionSnapshot");
         HostDoctorReport::export_all(&cfg).expect("export HostDoctorReport");
+        HostSettingsPatch::export_all(&cfg).expect("export HostSettingsPatch");
         HostSummary::export_all(&cfg).expect("export HostSummary");
+        HostToolAuthState::export_all(&cfg).expect("export HostToolAuthState");
+        HostToolKind::export_all(&cfg).expect("export HostToolKind");
+        HostToolProbeItem::export_all(&cfg).expect("export HostToolProbeItem");
         OfflineMailboxEntry::export_all(&cfg).expect("export OfflineMailboxEntry");
         OfflineQueueItem::export_all(&cfg).expect("export OfflineQueueItem");
         OfflineSkippedNotice::export_all(&cfg).expect("export OfflineSkippedNotice");
@@ -254,5 +259,46 @@ mod tests {
             barrel.push_str(&format!("export type {{ {name} }} from './{name}';\n"));
         }
         std::fs::write(export_dir.join("index.ts"), barrel).expect("write generated index.ts");
+    }
+
+    #[test]
+    fn host_settings_patch_distinguishes_omitted_null_clear_and_set_values() {
+        let omitted: HostSettingsPatch = serde_json::from_str("{}").expect("parse empty patch");
+        assert_eq!(omitted.relay_url, None);
+        assert_eq!(omitted.dnd_start_hhmm, None);
+
+        let cleared: HostSettingsPatch = serde_json::from_str(
+            r#"{"relayUrl":null,"dndStartHhmm":null,"dndEndHhmm":null,"managedCloneRoot":"/Users/gordon/repos"}"#,
+        )
+        .expect("parse clear patch");
+        assert_eq!(cleared.relay_url, Some(None));
+        assert_eq!(cleared.dnd_start_hhmm, Some(None));
+        assert_eq!(cleared.dnd_end_hhmm, Some(None));
+        assert_eq!(cleared.dnd_timezone, None);
+        assert_eq!(
+            cleared.managed_clone_root.as_deref(),
+            Some("/Users/gordon/repos")
+        );
+
+        let updated: HostSettingsPatch = serde_json::from_str(
+            r#"{"relayUrl":"wss://relay.example.com/ws/e2ee","dndStartHhmm":"23:00","dndEndHhmm":"08:00","dndTimezone":"Asia/Shanghai"}"#,
+        )
+        .expect("parse set patch");
+        assert_eq!(
+            updated.relay_url,
+            Some(Some("wss://relay.example.com/ws/e2ee".to_owned()))
+        );
+        assert_eq!(updated.dnd_start_hhmm, Some(Some("23:00".to_owned())));
+        assert_eq!(updated.dnd_end_hhmm, Some(Some("08:00".to_owned())));
+        assert_eq!(
+            updated.dnd_timezone,
+            Some(Some("Asia/Shanghai".to_owned()))
+        );
+
+        // Round-trip over named MessagePack wire codec
+        let (bytes, compressed) = FrameCodec::encode_named(&updated).expect("rmp encode");
+        let decoded: HostSettingsPatch =
+            FrameCodec::decode_named(&bytes, compressed).expect("rmp decode");
+        assert_eq!(decoded, updated);
     }
 }

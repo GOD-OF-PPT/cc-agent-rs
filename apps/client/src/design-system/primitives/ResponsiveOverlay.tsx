@@ -26,9 +26,11 @@ export interface ResponsiveOverlayProps {
   title: string;
   altitude: 'popover' | 'overlay' | 'palette';
   desktopVariant: 'modal' | 'popover';
+  desktopSize?: 'default' | 'wide';
   anchorRef?: RefObject<HTMLElement | null>;
   isDirty?: boolean;
   dirtyConfirm?: DirtyConfirmCopy;
+  onKeepEditing?: () => void;
   children: ReactNode;
   'data-testid'?: string;
 }
@@ -51,9 +53,11 @@ export function ResponsiveOverlay({
   title,
   altitude,
   desktopVariant,
+  desktopSize = 'default',
   anchorRef,
   isDirty = false,
   dirtyConfirm,
+  onKeepEditing,
   children,
   'data-testid': testId,
 }: ResponsiveOverlayProps) {
@@ -62,6 +66,7 @@ export function ResponsiveOverlay({
   const stack = useOverlayStack();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const lastBodyFocusRef = useRef<HTMLElement | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
   const dragStartYRef = useRef<number | null>(null);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
@@ -144,13 +149,30 @@ export function ResponsiveOverlay({
     onClose();
   }, [isDirty, onClose]);
 
+  const dismissDirtyConfirmAndRestoreFocus = useCallback(() => {
+    setConfirmingDiscard(false);
+    window.requestAnimationFrame(() => {
+      if (onKeepEditing) {
+        onKeepEditing();
+        return;
+      }
+      const last = lastBodyFocusRef.current;
+      if (last && bodyRef.current?.contains(last) && !last.hasAttribute('disabled')) {
+        last.focus();
+        return;
+      }
+      const first = bodyRef.current?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (first ?? panelRef.current)?.focus();
+    });
+  }, [onKeepEditing]);
+
   const handleEscape = useCallback(() => {
     if (confirmingDiscard) {
-      setConfirmingDiscard(false);
+      dismissDirtyConfirmAndRestoreFocus();
       return;
     }
     requestDismiss();
-  }, [confirmingDiscard, requestDismiss]);
+  }, [confirmingDiscard, dismissDirtyConfirmAndRestoreFocus, requestDismiss]);
 
   // Register on altitude stack & capture/restore focus on open/close
   useEffect(() => {
@@ -270,7 +292,9 @@ export function ResponsiveOverlay({
       ? 'cc-overlay-panel--sheet'
       : desktopVariant === 'popover'
         ? 'cc-overlay-panel--popover'
-        : '',
+        : desktopSize === 'wide'
+          ? 'cc-overlay-panel--wide'
+          : '',
     isAnchoredPopover ? 'cc-overlay-panel--anchored' : '',
   ]
     .filter(Boolean)
@@ -325,7 +349,15 @@ export function ResponsiveOverlay({
           </IconButton>
         </div>
 
-        <div ref={bodyRef} className="cc-overlay-body">
+        <div
+          ref={bodyRef}
+          className="cc-overlay-body"
+          onFocusCapture={(event) => {
+            if (event.target instanceof HTMLElement) {
+              lastBodyFocusRef.current = event.target;
+            }
+          }}
+        >
           {children}
         </div>
 
@@ -337,7 +369,7 @@ export function ResponsiveOverlay({
                 variant="secondary"
                 size="sm"
                 data-testid="overlay-dirty-keep"
-                onClick={() => setConfirmingDiscard(false)}
+                onClick={dismissDirtyConfirmAndRestoreFocus}
               >
                 {dirtyConfirm?.keepLabel ?? '继续编辑'}
               </Button>

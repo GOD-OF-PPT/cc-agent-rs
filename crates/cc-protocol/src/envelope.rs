@@ -1,8 +1,8 @@
 use crate::domain::{
     ApprovalResolution, AssetState, ClientForm, ContextMention, DiffSide, DisposalPolicy,
-    ExecutorTriple, GoalControlAction, HarnessKind, OfflineSkipReason, PermissionLevel,
-    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SteerMode, SupervisorTrigger, ToolCategory,
-    TurnErrorCategory, WorkMode,
+    EffectiveSettings, ExecutorTriple, GoalControlAction, HarnessKind, OfflineSkipReason,
+    PermissionLevel, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SteerMode,
+    SupervisorTrigger, ToolCategory, TurnErrorCategory, WorkMode,
 };
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -366,6 +366,9 @@ pub enum DomainEvent {
         tools_json: String,
         service_active: bool,
     },
+    HostSettingsUpdated {
+        settings: EffectiveSettings,
+    },
     TaskDisposed {
         policy: DisposalPolicy,
         #[serde(default)]
@@ -409,6 +412,7 @@ impl DomainEvent {
             Self::OfflineCommandSkipped { .. } => "offline_command_skipped",
             Self::ProjectCloneProgress { .. } => "project_clone_progress",
             Self::HostDoctorUpdated { .. } => "host_doctor_updated",
+            Self::HostSettingsUpdated { .. } => "host_settings_updated",
             Self::TaskDisposed { .. } => "task_disposed",
         }
     }
