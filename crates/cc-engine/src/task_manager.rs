@@ -96,6 +96,9 @@ fn validate_task_branch_name(raw: &str, host_id: Option<&str>) -> Result<String,
     Ok(trimmed.to_owned())
 }
 
+/// Optional host hook invoked when a task transitions to `Cancelled` (e.g. reaping live PTY trees).
+pub type TaskCleanupHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Host-side Task lifecycle, Worktree provisioning, and `main_dir` mutex coordinator (`S-09`).
 pub struct TaskManager<S: HostStore> {
     host_id: String,
@@ -105,6 +108,7 @@ pub struct TaskManager<S: HostStore> {
     redactor: Arc<SecretRedactor>,
     create_lock: Mutex<()>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
+    on_task_cancelled: Option<TaskCleanupHook>,
 }
 
 impl<S: HostStore> TaskManager<S> {
@@ -123,7 +127,15 @@ impl<S: HostStore> TaskManager<S> {
             redactor: Arc::new(SecretRedactor::new()),
             create_lock: Mutex::new(()),
             broadcast_tx,
+            on_task_cancelled: None,
         }
+    }
+
+    /// Attaches a host teardown callback invoked when a task is cancelled (e.g. closing `PtySessionManager`
+    /// sessions so cancelling a task leaves `0` surviving background dev servers, `S-15` §一 #1).
+    pub fn with_task_cleanup_hook(mut self, hook: TaskCleanupHook) -> Self {
+        self.on_task_cancelled = Some(hook);
+        self
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
@@ -507,6 +519,10 @@ impl<S: HostStore> TaskManager<S> {
                 now_ms,
             )
             .await?;
+
+        if let Some(hook) = &self.on_task_cancelled {
+            hook(&task_id);
+        }
 
         Ok(TaskCommandOutcome::TaskCancelled {
             task_id,

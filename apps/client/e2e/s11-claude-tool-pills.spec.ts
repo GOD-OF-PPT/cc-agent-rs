@@ -90,7 +90,7 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertZeroFutureStubControls(page: Page) {
-  const forbiddenTexts = ['终端 PTY', '团队与监督', '设计稿', '全局看板', '外部会话', '审批待办', '额度条'];
+  const forbiddenTexts = ['团队与监督', '设计稿', '全局看板', '外部会话', '审批待办', '额度条'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

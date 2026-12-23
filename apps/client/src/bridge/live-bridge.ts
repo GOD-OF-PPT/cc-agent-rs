@@ -18,13 +18,14 @@ import type {
   PairingHostEvent,
   ProjectPathPreflight,
   ProjectSummary,
+  PtyControlFrame,
   SearchHit,
   SlashCommandItem,
   TaskDetail,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
-import type { ClientBridge } from './types';
+import type { ClientBridge, OpenPtyOptions, PtySessionHandle } from './types';
 
 const MAILBOX_QUOTA_BYTES = 8 * 1024 * 1024;
 const LIVE_HOSTS_STORAGE_KEY = 'cc-agent-live-hosts-v2';
@@ -33,6 +34,8 @@ const LIVE_QUEUE_STORAGE_PREFIX = 'cc-agent-live-offline-queue-v2:';
 interface TauriInternalsWindow {
   __TAURI_INTERNALS__?: {
     invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+    transformCallback?: (callback: (payload: unknown) => void, once?: boolean) => number;
+    unregisterCallback?: (id: number) => void;
   };
   __CC_WASM_RUNTIME__?: PwaWasmCryptoRuntime;
 }
@@ -42,6 +45,11 @@ interface TauriInternalsWindow {
  */
 export interface PwaWasmSessionCipherHandle {
   decode_relay_packet_and_open_event(packetBytes: Uint8Array): string;
+  seal_pty_relay_packet?(
+    targetEd25519Hex: string,
+    seqOrReqId: number,
+    ptyFrameJson: string,
+  ): Uint8Array;
 }
 
 export interface PwaWasmCryptoRuntime {
@@ -71,6 +79,7 @@ export interface StoredLiveHostRecord {
 type DecodedRelayStreamPacket =
   | { kind: 'subscribe_client_ack'; hostOnline: boolean; replayedFrames: number }
   | { kind: 'event'; event: EventEnvelope }
+  | { kind: 'pty'; pty: PtyControlFrame }
   | {
       kind: 'mailbox_revoke_ack';
       cmdId: string;
@@ -370,6 +379,14 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
   const eventSubscribers = new Map<string, Set<(events: EventEnvelope[]) => void>>();
   const activeSockets = new Map<string, WebSocket>();
+  const activeCiphers = new Map<string, PwaWasmSessionCipherHandle>();
+  const ptyFrameListeners = new Map<string, Set<(frame: PtyControlFrame) => void>>();
+  let ptyOutboundSeq = 0;
+  const mobilePwaClientId = `mobile-pwa-${
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10)
+  }`;
   const liveSnapshots = new Map<string, HostConnectionSnapshot>();
   const liveDoctorReports = new Map<string, HostDoctorReport>();
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
@@ -419,6 +436,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
 
   function closeHostSocket(hostId: string): void {
     const prev = activeSockets.get(hostId);
+    activeCiphers.delete(hostId);
     if (!prev) return;
     activeSockets.delete(hostId);
     try {
@@ -517,6 +535,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         const ws = new WebSocket(wsUrl);
         ws.binaryType = 'arraybuffer';
         activeSockets.set(hostId, ws);
+        activeCiphers.set(hostId, cipher);
 
         ws.onopen = () => {
           try {
@@ -558,6 +577,19 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               liveSnapshots.set(hostId, snap);
               emitConnectionEvent({ type: 'snapshot_updated', snapshot: snap });
               settleHandshake(snap);
+              return;
+            }
+
+            if (decoded.kind === 'pty') {
+              const ptyTaskId = 'task_id' in decoded.pty ? decoded.pty.task_id : null;
+              if (ptyTaskId) {
+                const listeners = ptyFrameListeners.get(`${hostId}:${ptyTaskId}`);
+                if (listeners) {
+                  for (const listener of listeners) {
+                    listener(decoded.pty);
+                  }
+                }
+              }
               return;
             }
 
@@ -727,6 +759,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         ws.onerror = () => {
           if (activeSockets.get(hostId) === ws) {
             activeSockets.delete(hostId);
+            activeCiphers.delete(hostId);
           }
           failOffline();
         };
@@ -734,6 +767,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         ws.onclose = () => {
           if (activeSockets.get(hostId) === ws) {
             activeSockets.delete(hostId);
+            activeCiphers.delete(hostId);
             failOffline();
           }
         };
@@ -1537,15 +1571,421 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         hostId,
       );
     },
+    async openExternalUrl(url: string): Promise<void> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        await tauriInvoke<void>('cc_open_external_url', { url });
+        return;
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        const opened = window.open(url, '_blank', 'noopener,noreferrer');
+        if (!opened) {
+          throw new Error('Browser blocked popup window');
+        }
+        return;
+      }
+      throw new Error('No external browser opener available');
+    },
     async previewWorktreeGc(): Promise<WorktreeGcCandidate[]> {
       return [];
     },
-    async openPty() {
-      return {
-        write() {},
-        resize() {},
-        close() {},
-      };
+    async openPty(
+      hostId: string,
+      taskId: string,
+      onData: (bytes: Uint8Array) => void,
+      options?: OpenPtyOptions,
+    ): Promise<PtySessionHandle> {
+      const tauriInvoke = getTauriInvoke();
+      const hostAlias = findStoredHost(hostId)?.summary.alias ?? hostId;
+      const cols = Math.max(10, Math.floor(options?.cols ?? 80));
+      const rows = Math.max(4, Math.floor(options?.rows ?? 24));
+      if (tauriInvoke) {
+        const internals =
+          typeof window !== 'undefined'
+            ? (window as unknown as TauriInternalsWindow).__TAURI_INTERNALS__
+            : undefined;
+        let channelCallbackId: number | null = null;
+        let readyDispatched = false;
+        const preReadyPayloads: unknown[] = [];
+        const dispatchChannelPayload = (raw: unknown) => {
+          if (raw instanceof Uint8Array) {
+            onData(raw);
+            return;
+          }
+          if (raw instanceof ArrayBuffer) {
+            onData(new Uint8Array(raw));
+            return;
+          }
+          if (typeof raw !== 'object' || raw === null) return;
+          const msg = raw as {
+            kind?: string;
+            bytes?: Uint8Array | ArrayBuffer | number[];
+            droppedBytes?: number;
+            sharedClientCount?: number;
+            exitCode?: number | null;
+            error?: AppError;
+          };
+          if (msg.kind === 'data' && msg.bytes) {
+            const bytes =
+              msg.bytes instanceof Uint8Array
+                ? msg.bytes
+                : msg.bytes instanceof ArrayBuffer
+                  ? new Uint8Array(msg.bytes)
+                  : new Uint8Array(msg.bytes);
+            if (msg.droppedBytes && msg.droppedBytes > 0) {
+              options?.onControl?.({
+                type: 'backpressure',
+                droppedBytes: msg.droppedBytes,
+                active: true,
+              });
+            }
+            if (msg.sharedClientCount && msg.sharedClientCount >= 1) {
+              options?.onControl?.({
+                type: 'shared_clients',
+                count: msg.sharedClientCount,
+              });
+            }
+            onData(bytes);
+          } else if (msg.kind === 'exited') {
+            options?.onControl?.({
+              type: 'exited',
+              exitCode: msg.exitCode ?? null,
+            });
+          } else if (msg.kind === 'spawn_failed' || msg.kind === 'spawnFailed') {
+            options?.onControl?.({
+              type: 'error',
+              error:
+                msg.error && isStructuredAppError(msg.error)
+                  ? msg.error
+                  : makeAppError(
+                      'PTY_SPAWN_FAILED',
+                      '工作区终端启动失败，请确认任务目录存在或重试',
+                      'restart_pty',
+                      '重启终端',
+                      hostAlias,
+                    ),
+            });
+          }
+        };
+        const onChannelPayload = (raw: unknown) => {
+          if (!readyDispatched) {
+            preReadyPayloads.push(raw);
+            return;
+          }
+          dispatchChannelPayload(raw);
+        };
+
+        if (typeof internals?.transformCallback === 'function') {
+          channelCallbackId = internals.transformCallback(onChannelPayload, false);
+        }
+
+        try {
+          const opened = await tauriInvoke<{
+            sessionToken: string;
+            cwd: string;
+            sharedClientCount: number;
+            replayBytes?: Uint8Array | number[];
+          }>('cc_open_pty', {
+            hostId,
+            taskId,
+            cols,
+            rows,
+            restart: Boolean(options?.restart),
+            onEvent: channelCallbackId !== null ? `__CHANNEL__:${channelCallbackId}` : undefined,
+          });
+          options?.onControl?.({
+            type: 'ready',
+            cwd: opened.cwd,
+            sharedClientCount: opened.sharedClientCount,
+            replayedBytes: opened.replayBytes?.length ?? 0,
+          });
+          if (opened.replayBytes && opened.replayBytes.length > 0) {
+            onData(
+              opened.replayBytes instanceof Uint8Array
+                ? opened.replayBytes
+                : new Uint8Array(opened.replayBytes),
+            );
+          }
+          readyDispatched = true;
+          for (const queued of preReadyPayloads.splice(0)) {
+            dispatchChannelPayload(queued);
+          }
+          const token = opened.sessionToken;
+          return {
+            write(data: Uint8Array) {
+              void tauriInvoke('cc_write_pty', {
+                hostId,
+                taskId,
+                sessionToken: token,
+                bytes: data,
+              }).catch(() => {});
+            },
+            resize(nextCols: number, nextRows: number) {
+              if (nextCols < 10 || nextRows < 4) return;
+              void tauriInvoke('cc_resize_pty', {
+                hostId,
+                taskId,
+                sessionToken: token,
+                cols: Math.floor(nextCols),
+                rows: Math.floor(nextRows),
+              }).catch(() => {});
+            },
+            setPaused(paused: boolean) {
+              void tauriInvoke('cc_pause_pty', {
+                hostId,
+                taskId,
+                sessionToken: token,
+                paused,
+              }).catch(() => {});
+            },
+            close(opts?: { terminateProcess?: boolean }) {
+              if (channelCallbackId !== null) {
+                internals?.unregisterCallback?.(channelCallbackId);
+                channelCallbackId = null;
+              }
+              void tauriInvoke('cc_close_pty', {
+                hostId,
+                taskId,
+                sessionToken: token,
+                terminateProcess: Boolean(opts?.terminateProcess),
+              }).catch(() => {});
+            },
+          };
+        } catch (err) {
+          preReadyPayloads.length = 0;
+          if (channelCallbackId !== null) {
+            internals?.unregisterCallback?.(channelCallbackId);
+          }
+          if (isStructuredAppError(err)) throw err;
+          throw makeAppError(
+            'PTY_SPAWN_FAILED',
+            '工作区终端启动失败，请确认任务目录存在或重试',
+            'restart_pty',
+            '重启终端',
+            hostAlias,
+          );
+        }
+      }
+      // Mobile PWA / Browser Tier-3 E2EE binary WebSocket `StreamKind::Pty = 3` path (`S-15` §一 #2)
+      const storedRec = findStoredHost(hostId);
+      if (storedRec && storedRec.relayWsUrl && storedRec.hostEd25519PubHex) {
+        if (!activeSockets.has(hostId)) {
+          await connectBrowserRelayStream(storedRec);
+        }
+        const ws = activeSockets.get(hostId);
+        const cipher = activeCiphers.get(hostId);
+        const hostEd25519Hex = storedRec.hostEd25519PubHex;
+        if (ws && ws.readyState === WebSocket.OPEN && cipher?.seal_pty_relay_packet) {
+          const sendPtyFrame = (frame: PtyControlFrame) => {
+            if (ws.readyState !== WebSocket.OPEN || !cipher.seal_pty_relay_packet) return;
+            try {
+              ptyOutboundSeq += 1;
+              const packet = cipher.seal_pty_relay_packet(
+                hostEd25519Hex,
+                ptyOutboundSeq,
+                JSON.stringify(frame),
+              );
+              ws.send(packet);
+            } catch {
+              // Ignore transient close races on background socket drop
+            }
+          };
+
+          const scopeKey = `${hostId}:${taskId}`;
+          let scopeSet = ptyFrameListeners.get(scopeKey);
+          if (!scopeSet) {
+            scopeSet = new Set();
+            ptyFrameListeners.set(scopeKey, scopeSet);
+          }
+
+          const taskSummary = (liveTasks.get(hostId) ?? []).find((t) => t.taskId === taskId);
+          const resolvedCwd = taskSummary?.worktreePath ?? taskSummary?.branchName ?? taskId;
+
+          const handle: PtySessionHandle = {
+            write(data: Uint8Array) {
+              sendPtyFrame({
+                kind: 'input',
+                task_id: taskId,
+                bytes: Array.from(data),
+              });
+            },
+            resize(nextCols: number, nextRows: number) {
+              if (nextCols < 10 || nextRows < 4) return;
+              sendPtyFrame({
+                kind: 'resize',
+                task_id: taskId,
+                cols: Math.floor(nextCols),
+                rows: Math.floor(nextRows),
+              });
+            },
+            setPaused(paused: boolean) {
+              sendPtyFrame({
+                kind: 'set_paused',
+                task_id: taskId,
+                paused,
+              });
+            },
+            close(opts?: { terminateProcess?: boolean }) {
+              scopeSet?.delete(listener);
+              if (scopeSet && scopeSet.size === 0) {
+                ptyFrameListeners.delete(scopeKey);
+              }
+              if (opts?.terminateProcess) {
+                sendPtyFrame({ kind: 'close', task_id: taskId });
+              }
+            },
+          };
+
+          let openSettled = false;
+          let settleResolve: ((h: PtySessionHandle) => void) | null = null;
+          let settleReject: ((err: AppError) => void) | null = null;
+          let openTimer: number | null = null;
+
+          const onEarlySocketClose = () => {
+            if (openSettled) return;
+            openSettled = true;
+            clearOpenWait();
+            scopeSet?.delete(listener);
+            if (scopeSet && scopeSet.size === 0) {
+              ptyFrameListeners.delete(scopeKey);
+            }
+            settleReject?.(
+              makeAppError(
+                'PTY_SPAWN_FAILED',
+                '宿主机中继连接在终端启动前已断开，请恢复在线后重试',
+                'restart_pty',
+                '重启终端',
+                hostAlias,
+              ),
+            );
+          };
+
+          const clearOpenWait = () => {
+            if (openTimer !== null) {
+              window.clearTimeout(openTimer);
+              openTimer = null;
+            }
+            ws.removeEventListener('close', onEarlySocketClose);
+          };
+
+          const listener = (frame: PtyControlFrame) => {
+            if (frame.kind === 'output') {
+              const outBytes = new Uint8Array(frame.bytes);
+              if (!openSettled) {
+                openSettled = true;
+                clearOpenWait();
+                options?.onControl?.({
+                  type: 'ready',
+                  cwd: resolvedCwd,
+                  sharedClientCount: Math.max(1, frame.shared_client_count ?? 1),
+                  replayedBytes: frame.is_replay ? outBytes.byteLength : 0,
+                });
+                onData(outBytes);
+                settleResolve?.(handle);
+                return;
+              }
+              if (frame.dropped_bytes && frame.dropped_bytes > 0) {
+                options?.onControl?.({
+                  type: 'backpressure',
+                  droppedBytes: frame.dropped_bytes,
+                  active: true,
+                });
+              }
+              if (frame.shared_client_count && frame.shared_client_count >= 1) {
+                options?.onControl?.({
+                  type: 'shared_clients',
+                  count: frame.shared_client_count,
+                });
+              }
+              onData(outBytes);
+            } else if (frame.kind === 'spawn_failed') {
+              const spawnErr = isStructuredAppError(frame.error)
+                ? frame.error
+                : makeAppError(
+                    'PTY_SPAWN_FAILED',
+                    '工作区终端启动失败，请确认任务目录存在或重试',
+                    'restart_pty',
+                    '重启终端',
+                    hostAlias,
+                  );
+              if (!openSettled) {
+                openSettled = true;
+                clearOpenWait();
+                scopeSet?.delete(listener);
+                if (scopeSet && scopeSet.size === 0) {
+                  ptyFrameListeners.delete(scopeKey);
+                }
+                settleReject?.(spawnErr);
+                return;
+              }
+              options?.onControl?.({
+                type: 'error',
+                error: spawnErr,
+              });
+            } else if (frame.kind === 'exited') {
+              if (!openSettled) {
+                openSettled = true;
+                clearOpenWait();
+                options?.onControl?.({
+                  type: 'ready',
+                  cwd: resolvedCwd,
+                  sharedClientCount: 1,
+                  replayedBytes: 0,
+                });
+                settleResolve?.(handle);
+              }
+              options?.onControl?.({
+                type: 'exited',
+                exitCode: frame.exit_code ?? null,
+              });
+            }
+          };
+          scopeSet.add(listener);
+
+          return await new Promise<PtySessionHandle>((resolve, reject) => {
+            settleResolve = resolve;
+            settleReject = reject;
+            ws.addEventListener('close', onEarlySocketClose);
+            openTimer = window.setTimeout(() => {
+              if (openSettled) return;
+              openSettled = true;
+              clearOpenWait();
+              scopeSet?.delete(listener);
+              if (scopeSet && scopeSet.size === 0) {
+                ptyFrameListeners.delete(scopeKey);
+              }
+              reject(
+                makeAppError(
+                  'PTY_SPAWN_FAILED',
+                  '工作区终端启动超时，请确认宿主机在线并重试',
+                  'restart_pty',
+                  '重启终端',
+                  hostAlias,
+                ),
+              );
+            }, 8_000);
+
+            if (options?.restart) {
+              sendPtyFrame({ kind: 'close', task_id: taskId });
+            }
+            sendPtyFrame({
+              kind: 'open',
+              task_id: taskId,
+              cols,
+              rows,
+              client_id: mobilePwaClientId,
+            });
+          });
+        }
+      }
+
+      throw makeAppError(
+        'PTY_SPAWN_FAILED',
+        '工作区终端启动失败，请确认任务目录存在或重试',
+        'restart_pty',
+        '重启终端',
+        hostAlias,
+      );
     },
   };
 }

@@ -28,8 +28,8 @@ pub use frame::{
     AEAD_NONCE_LEN, AEAD_TAG_LEN, ASSET_CHUNK_BYTES, AssetChunkAssembler, AssetChunkFrame,
     COMPRESS_THRESHOLD_BYTES, FLAG_SEALED_OFFLINE, FLAG_ZSTD_COMPRESSED, FrameCodec,
     MAX_ASSET_BYTES, MAX_DECOMPRESSED_PAYLOAD_LEN, MAX_FRAME_CIPHERTEXT_LEN, ProtocolError,
-    ROUTING_HEADER_LEN, RoutingHeader, StreamKind, WIRE_MAGIC, WIRE_PROTOCOL_MAJOR,
-    WIRE_PROTOCOL_MINOR, WireFrame, chunk_asset_bytes,
+    PtyControlFrame, ROUTING_HEADER_LEN, RoutingHeader, StreamKind, WIRE_MAGIC,
+    WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR, WireFrame, chunk_asset_bytes,
 };
 pub use relay::{
     RELAY_MAILBOX_QUOTA_BYTES, RELAY_MAILBOX_TTL_MS, RelayPacket, RelayPulledItem,
@@ -230,6 +230,7 @@ mod tests {
         PinnedDraft::export_all(&cfg).expect("export PinnedDraft");
         ProjectPathPreflight::export_all(&cfg).expect("export ProjectPathPreflight");
         ProjectSummary::export_all(&cfg).expect("export ProjectSummary");
+        PtyControlFrame::export_all(&cfg).expect("export PtyControlFrame");
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
         RouteTier::export_all(&cfg).expect("export RouteTier");
         SearchHit::export_all(&cfg).expect("export SearchHit");
@@ -583,5 +584,107 @@ mod tests {
         let ide_err = AppError::from_code(ErrorCode::ExternalIdeNotFound, None, None);
         assert_eq!(ide_err.recovery.kind, "open_ide_settings");
         assert_eq!(ide_err.recovery.label, "前往设置更换 IDE");
+    }
+
+    #[test]
+    fn pty_control_frame_and_spawn_failed_error_roundtrip_and_compat() {
+        let spawn_err = AppError::from_code(
+            ErrorCode::PtySpawnFailed,
+            Some("MacBook-Pro".into()),
+            None,
+        );
+        assert_eq!(
+            spawn_err.summary,
+            "工作区终端启动失败，请确认任务目录存在或重试"
+        );
+        assert_eq!(spawn_err.recovery.kind, "restart_pty");
+        assert_eq!(spawn_err.recovery.label, "重启终端");
+
+        let frames = [
+            PtyControlFrame::Open {
+                task_id: "task-15".into(),
+                cols: 120,
+                rows: 32,
+                client_id: Some("desktop-1".into()),
+            },
+            PtyControlFrame::Input {
+                task_id: Some("task-15".into()),
+                bytes: b"pnpm dev\r".to_vec(),
+            },
+            PtyControlFrame::Resize {
+                task_id: Some("task-15".into()),
+                cols: 100,
+                rows: 28,
+            },
+            PtyControlFrame::SetPaused {
+                task_id: Some("task-15".into()),
+                paused: true,
+            },
+            PtyControlFrame::Close {
+                task_id: Some("task-15".into()),
+            },
+            PtyControlFrame::Output {
+                task_id: "task-15".into(),
+                bytes: b"Local: http://localhost:5173/\r\n".to_vec(),
+                dropped_bytes: 16_384,
+                shared_client_count: 2,
+                is_replay: true,
+            },
+            PtyControlFrame::Exited {
+                task_id: "task-15".into(),
+                exit_code: Some(130),
+            },
+            PtyControlFrame::SpawnFailed {
+                task_id: "task-15".into(),
+                error: spawn_err,
+            },
+        ];
+
+        for frame in frames {
+            let json = serde_json::to_string(&frame).expect("json pty frame");
+            let from_json: PtyControlFrame =
+                serde_json::from_str(&json).expect("decode json pty frame");
+            assert_eq!(from_json, frame);
+
+            let (bytes, compressed) = FrameCodec::encode_named(&frame).expect("rmp pty frame");
+            let header = RoutingHeader::new(
+                if compressed { FLAG_ZSTD_COMPRESSED } else { 0 },
+                StreamKind::Pty,
+                [0x15; 16],
+                7,
+                bytes.len() as u32,
+            )
+            .expect("pty routing header");
+            let wire = WireFrame {
+                header,
+                nonce: [3u8; AEAD_NONCE_LEN],
+                ciphertext: bytes,
+            }
+            .encode_wire()
+            .expect("encode pty wire");
+            let decoded_wire = WireFrame::decode_wire(&wire).expect("decode pty wire");
+            assert_eq!(decoded_wire.header.stream_kind, StreamKind::Pty);
+            let from_rmp: PtyControlFrame = FrameCodec::decode_named(
+                &decoded_wire.ciphertext,
+                decoded_wire.header.is_compressed(),
+            )
+            .expect("decode rmp pty frame");
+            assert_eq!(from_rmp, frame);
+        }
+
+        // Backward-compat: older PtyControlFrame without optional fields decodes with clean defaults.
+        let minimal_output: PtyControlFrame =
+            serde_json::from_str(r#"{"kind":"output","task_id":"task-15","bytes":[65,66]}"#)
+                .expect("decode minimal pty output");
+        assert_eq!(
+            minimal_output,
+            PtyControlFrame::Output {
+                task_id: "task-15".into(),
+                bytes: vec![65, 66],
+                dropped_bytes: 0,
+                shared_client_count: 0,
+                is_replay: false,
+            }
+        );
     }
 }

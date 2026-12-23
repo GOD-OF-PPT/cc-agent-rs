@@ -16,6 +16,7 @@ import type {
   OfflineQueueItem,
   SessionTrustRule,
 } from './generated';
+import type { OpenPtyOptions, PtyLifecycleEvent, PtySessionHandle } from './types';
 
 export type S06ScenarioId =
   | 'scenario-06-happy-stream'
@@ -35,7 +36,10 @@ export type S06ScenarioId =
   | 'scenario-13-hibernated-and-offline-approval'
   | 'scenario-14-10k-line-diff-and-collapse'
   | 'scenario-14-inline-comments-batch-rework'
-  | 'scenario-14-external-ide-and-responsive';
+  | 'scenario-14-external-ide-and-responsive'
+  | 'scenario-15-pty-interactive-and-url-link'
+  | 'scenario-15-pty-60fps-flood-no-jank'
+  | 'scenario-15-pty-offline-and-exit-recovery';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -54,6 +58,12 @@ export interface StreamFixtureStats {
   lastMentions: ContextMention[];
   lastAssetHashes: string[];
   openedIdeRequests: Array<{ worktreePath: string; relPath?: string; lineNo?: number }>;
+  openedExternalUrls: string[];
+  ptyOpenCount: number;
+  ptyCloseProcessCount: number;
+  ptyResizeEvents: Array<{ taskId: string; cols: number; rows: number }>;
+  ptyWrittenTexts: string[];
+  ptyPausedEvents: boolean[];
 }
 
 export interface StreamFixtureController {
@@ -89,6 +99,13 @@ export interface StreamFixtureController {
   simulateWorkspaceDiffUpdated(taskId?: string): void;
   setExternalIdeMissing(missing: boolean): void;
   setHostOffline(offline: boolean): void;
+  startPtyFlood(taskId?: string, durationMs?: number): void;
+  triggerConcurrentApprovalDuringPtyFlood(taskId?: string): void;
+  simulatePtyExit(exitCode: number | null, taskId?: string): void;
+  simulatePtySharedClientCount(count: number, taskId?: string): void;
+  setNextPtySpawnFail(fail: boolean): void;
+  setPtyStartLatencyMs(ms: number): void;
+  setFailNextExternalUrlOpen(fail: boolean): void;
   getStats(): StreamFixtureStats;
   resetStream(): void;
 }
@@ -232,6 +249,37 @@ export class S06StreamScenarioEngine {
   private diffCommentCounter = 1;
   private simulateIdeMissing = false;
   private openedIdeRequests: Array<{ worktreePath: string; relPath?: string; lineNo?: number }> = [];
+
+  /** S-15 deterministic per-task PTY sessions, 64 KiB replay ring buffer & flood controls. */
+  private ptySessionsByTask = new Map<
+    string,
+    {
+      taskId: string;
+      cwd: string;
+      ringText: string;
+      lineBuffer: string;
+      sharedClientCount: number;
+      exited: boolean;
+      exitCode: number | null;
+      subscribers: Set<{
+        onData: (bytes: Uint8Array) => void;
+        onControl?: (ev: PtyLifecycleEvent) => void;
+        paused: boolean;
+      }>;
+    }
+  >();
+  private ptyStartLatencyMs = 20;
+  private failNextPtySpawn = false;
+  private failNextExternalUrlOpen = false;
+  private openedExternalUrls: string[] = [];
+  private ptyOpenCount = 0;
+  private ptyCloseProcessCount = 0;
+  private ptyResizeEvents: Array<{ taskId: string; cols: number; rows: number }> = [];
+  private ptyWrittenTexts: string[] = [];
+  private ptyPausedEvents: boolean[] = [];
+  private ptyFloodIntervals: number[] = [];
+  private readonly ptyTextEncoder = new TextEncoder();
+  private readonly ptyTextDecoder = new TextDecoder('utf-8', { fatal: false });
 
   private buildTenThousandLineRustViewport(
     relPath: string,
@@ -424,6 +472,242 @@ export class S06StreamScenarioEngine {
     void hostId;
   }
 
+  public openExternalUrl(url: string): void {
+    if (this.failNextExternalUrlOpen) {
+      this.failNextExternalUrlOpen = false;
+      throw new Error('Simulated native browser launch failure');
+    }
+    this.openedExternalUrls.push(url);
+  }
+
+  private appendPtyOutput(
+    taskId: string,
+    text: string,
+    opts?: { droppedBytes?: number; activeBackpressure?: boolean },
+  ): void {
+    const sess = this.ptySessionsByTask.get(taskId);
+    if (!sess || sess.exited) return;
+    sess.ringText = (sess.ringText + text).slice(-65_536);
+    const bytes = this.ptyTextEncoder.encode(text);
+    for (const sub of sess.subscribers) {
+      if (sub.paused) continue;
+      if (opts?.droppedBytes || opts?.activeBackpressure) {
+        sub.onControl?.({
+          type: 'backpressure',
+          droppedBytes: opts.droppedBytes ?? 0,
+          active: Boolean(opts.activeBackpressure),
+        });
+      }
+      sub.onData(bytes);
+    }
+  }
+
+  private handlePtyCommandLine(taskId: string, commandLine: string): void {
+    const trimmed = commandLine.trim();
+    const sess = this.ptySessionsByTask.get(taskId);
+    if (!sess || sess.exited) return;
+    const prompt = `\x1b[32mcc-agent-rs\x1b[0m \x1b[36m(${taskId})\x1b[0m % `;
+
+    if (!trimmed) {
+      this.appendPtyOutput(taskId, `\r\n${prompt}`);
+      return;
+    }
+
+    if (trimmed === 'pnpm dev' || trimmed === 'npm run dev') {
+      this.appendPtyOutput(
+        taskId,
+        `\r\n\x1b[32m  VITE v6.4.6\x1b[0m  ready in 142 ms\r\n` +
+          `  ➜  Local:   \x1b[36mhttp://localhost:5173/\x1b[0m\r\n` +
+          `  ➜  Network: \x1b[36mhttp://192.168.1.42:5173/\x1b[0m\r\n${prompt}`,
+      );
+      return;
+    }
+
+    if (trimmed === 'pwd') {
+      this.appendPtyOutput(taskId, `\r\n${sess.cwd}\r\n${prompt}`);
+      return;
+    }
+
+    const exitMatch = /^exit(?:\s+(-?\d+))?$/.exec(trimmed);
+    if (exitMatch) {
+      const code = exitMatch[1] ? Number(exitMatch[1]) : 0;
+      this.emitPtyExit(taskId, code);
+      return;
+    }
+
+    this.appendPtyOutput(taskId, `\r\n${trimmed}\r\n${prompt}`);
+  }
+
+  public emitPtyExit(taskId: string, exitCode: number | null): void {
+    const sess = this.ptySessionsByTask.get(taskId);
+    if (!sess) return;
+    sess.exited = true;
+    sess.exitCode = exitCode;
+    for (const sub of sess.subscribers) {
+      sub.onControl?.({ type: 'exited', exitCode });
+    }
+  }
+
+  public terminateTaskPty(taskId: string): void {
+    const sess = this.ptySessionsByTask.get(taskId);
+    if (!sess) return;
+    this.ptyCloseProcessCount += 1;
+    sess.exited = true;
+    sess.subscribers.clear();
+    this.ptySessionsByTask.delete(taskId);
+  }
+
+  public async openPty(
+    hostId: string,
+    taskId: string,
+    onData: (bytes: Uint8Array) => void,
+    options?: OpenPtyOptions,
+    cwdFallback = '/Users/gordon/.cc-agent-rs/worktrees/proj-01/task-001',
+  ): Promise<PtySessionHandle> {
+    this.ptyOpenCount += 1;
+    const delay = Math.max(0, this.ptyStartLatencyMs);
+    if (delay > 0) {
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, delay);
+      });
+    }
+
+    if (this.failNextPtySpawn) {
+      this.failNextPtySpawn = false;
+      throw makeAppError(
+        'PTY_SPAWN_FAILED',
+        '工作区终端启动失败，请确认任务目录存在或重试',
+        'restart_pty',
+        '重启终端',
+        this.hooks.defaultHostAlias,
+        null,
+      );
+    }
+
+    if (options?.restart) {
+      this.terminateTaskPty(taskId);
+    }
+
+    let sess = this.ptySessionsByTask.get(taskId);
+    let isFresh = false;
+    if (!sess || sess.exited) {
+      isFresh = true;
+      const welcome =
+        `\x1b[32mcc-agent-rs\x1b[0m 隔离 Worktree 应急终端已就绪 (${cwdFallback})\r\n` +
+        `\x1b[32mcc-agent-rs\x1b[0m \x1b[36m(${taskId})\x1b[0m % `;
+      sess = {
+        taskId,
+        cwd: cwdFallback,
+        ringText: welcome,
+        lineBuffer: '',
+        sharedClientCount: 1,
+        exited: false,
+        exitCode: null,
+        subscribers: new Set(),
+      };
+      this.ptySessionsByTask.set(taskId, sess);
+    }
+
+    const sub = {
+      onData,
+      onControl: options?.onControl,
+      paused: false,
+    };
+    sess.subscribers.add(sub);
+    const effectiveShared = Math.max(sess.sharedClientCount, sess.subscribers.size);
+
+    const replayBytes = this.ptyTextEncoder.encode(sess.ringText);
+    options?.onControl?.({
+      type: 'ready',
+      cwd: sess.cwd,
+      sharedClientCount: effectiveShared,
+      replayedBytes: isFresh ? 0 : replayBytes.byteLength,
+    });
+    if (replayBytes.byteLength > 0) {
+      onData(replayBytes);
+    }
+
+    const activeSess = sess;
+    void hostId;
+
+    return {
+      write: (data: Uint8Array) => {
+        if (activeSess.exited) return;
+        const text = this.ptyTextDecoder.decode(data);
+        this.ptyWrittenTexts.push(text);
+        if (text === '\x03') {
+          activeSess.lineBuffer = '';
+          this.appendPtyOutput(
+            taskId,
+            `^C\r\n\x1b[32mcc-agent-rs\x1b[0m \x1b[36m(${taskId})\x1b[0m % `,
+          );
+          return;
+        }
+        if (text === '\x1b') {
+          this.appendPtyOutput(taskId, '^[ ');
+          return;
+        }
+        if (text === '\t') {
+          this.appendPtyOutput(taskId, 'pnpm dev');
+          activeSess.lineBuffer += 'pnpm dev';
+          return;
+        }
+        if (text === '\x1b[A') {
+          this.appendPtyOutput(taskId, 'pnpm dev');
+          activeSess.lineBuffer = 'pnpm dev';
+          return;
+        }
+        if (text === '\x1b[B') {
+          activeSess.lineBuffer = '';
+          return;
+        }
+
+        for (const ch of text) {
+          if (ch === '\r' || ch === '\n') {
+            const cmd = activeSess.lineBuffer;
+            activeSess.lineBuffer = '';
+            this.handlePtyCommandLine(taskId, cmd);
+          } else if (ch === '\x7f' || ch === '\b') {
+            if (activeSess.lineBuffer.length > 0) {
+              activeSess.lineBuffer = activeSess.lineBuffer.slice(0, -1);
+              this.appendPtyOutput(taskId, '\b \b');
+            }
+          } else {
+            activeSess.lineBuffer += ch;
+            this.appendPtyOutput(taskId, ch);
+          }
+        }
+      },
+      resize: (cols: number, rows: number) => {
+        if (cols < 10 || rows < 4) return;
+        this.ptyResizeEvents.push({ taskId, cols, rows });
+      },
+      setPaused: (paused: boolean) => {
+        sub.paused = paused;
+        this.ptyPausedEvents.push(paused);
+        if (!paused && !activeSess.exited) {
+          const replay = this.ptyTextEncoder.encode(activeSess.ringText);
+          if (replay.byteLength > 0) {
+            sub.onData(replay);
+          }
+        }
+      },
+      close: (closeOpts?: { terminateProcess?: boolean }) => {
+        activeSess.subscribers.delete(sub);
+        if (closeOpts?.terminateProcess) {
+          this.terminateTaskPty(taskId);
+        }
+      },
+    };
+  }
+
+  private clearPtyFloodIntervals(): void {
+    for (const id of this.ptyFloodIntervals) {
+      window.clearInterval(id);
+    }
+    this.ptyFloodIntervals = [];
+  }
+
   constructor(hooks: StreamTheatreHostHooks) {
     this.hooks = hooks;
   }
@@ -433,6 +717,7 @@ export class S06StreamScenarioEngine {
       window.clearTimeout(id);
     }
     this.activeTimers = [];
+    this.clearPtyFloodIntervals();
   }
 
   private schedule(ms: number, fn: () => void): void {
@@ -1943,6 +2228,74 @@ export class S06StreamScenarioEngine {
           ]);
           return;
         }
+
+        if (
+          scenarioId === 'scenario-15-pty-interactive-and-url-link' ||
+          scenarioId === 'scenario-15-pty-60fps-flood-no-jank' ||
+          scenarioId === 'scenario-15-pty-offline-and-exit-recovery'
+        ) {
+          const files: ChangedFileSummary[] = [
+            {
+              relPath: 'crates/cc-adapters/src/pty.rs',
+              status: 'A',
+              additions: 520,
+              deletions: 0,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: '5'.repeat(64),
+            },
+            {
+              relPath: 'apps/client/src/features/terminal/TerminalPane.tsx',
+              status: 'A',
+              additions: 410,
+              deletions: 0,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: '6'.repeat(64),
+            },
+          ];
+          this.diffFilesByTask.set(taskId, files);
+          this.diffCommentsByTask.set(taskId, []);
+          this.turnSeq = 1;
+          this.activeTurnSeq = null;
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: 1,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '接入 portable-pty 拆线程应急终端与 60fps 背压通道',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'file_edited',
+              rel_path: 'crates/cc-adapters/src/pty.rs',
+              additions: 520,
+              deletions: 0,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'workspace_diff_updated',
+              changed_files: files,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text:
+                '已完成 `portable-pty` 拆线程引擎与 `终端 PTY` 面板接入。可切换至右栏 `终端 PTY`（移动端顶部分段 `终端`）运行 `pnpm dev` 验证本地开发服链接外跳与 60fps 洪流背压。',
+              tps: 84.2,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: 1,
+              token_in: 540,
+              token_out: 196,
+              context_usage_pct: 12.1,
+              duration_ms: 1120,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -2121,6 +2474,97 @@ export class S06StreamScenarioEngine {
         }
       },
 
+      startPtyFlood: (taskId?: string, durationMs = 3000) => {
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        this.clearPtyFloodIntervals();
+        const startedAt = Date.now();
+        let tick = 0;
+        const id = window.setInterval(() => {
+          tick += 1;
+          const elapsed = Date.now() - startedAt;
+          const batchLines = Array.from(
+            { length: 24 },
+            (_, idx) =>
+              `[60fps-flood #${String(tick).padStart(3, '0')}.${String(idx).padStart(2, '0')}] Compiling cc-adapters v0.1.0 (stream_kind=3 backpressure ok)\r\n`,
+          ).join('');
+          this.appendPtyOutput(targetTask, batchLines, {
+            droppedBytes: tick % 3 === 0 ? 16_384 : 0,
+            activeBackpressure: true,
+          });
+          if (elapsed >= durationMs) {
+            window.clearInterval(id);
+            this.ptyFloodIntervals = this.ptyFloodIntervals.filter((x) => x !== id);
+            this.appendPtyOutput(
+              targetTask,
+              `\x1b[32m✓ 60fps flood complete (ticks=${tick})\x1b[0m\r\n` +
+                `\x1b[32mcc-agent-rs\x1b[0m \x1b[36m(${targetTask})\x1b[0m % `,
+              { droppedBytes: 0, activeBackpressure: false },
+            );
+          }
+        }, 16);
+        this.ptyFloodIntervals.push(id);
+      },
+
+      triggerConcurrentApprovalDuringPtyFlood: (taskId?: string) => {
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        const apprId = 'appr-s15-during-flood';
+        const inputJson = JSON.stringify({
+          command: 'cargo test -p cc-adapters pty',
+          cwd: '/Users/gordon/.cc-agent-rs/worktrees/proj-01/task-001',
+        });
+        this.approvalsById.set(apprId, {
+          approvalId: apprId,
+          hostId,
+          taskId: targetTask,
+          toolName: 'Bash',
+          inputJson,
+          sessionTrustPrefix: 'cargo test',
+          hibernated: false,
+          status: 'pending',
+          decidedBy: null,
+        });
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'approval_requested',
+            approval_id: apprId,
+            risk: 'medium',
+            tool_name: 'Bash',
+            input_json: inputJson,
+            supports_updated_input: true,
+            session_trust_prefix: 'cargo test',
+            hibernated: false,
+          }),
+        ]);
+      },
+
+      simulatePtyExit: (exitCode: number | null, taskId?: string) => {
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        this.emitPtyExit(targetTask, exitCode);
+      },
+
+      simulatePtySharedClientCount: (count: number, taskId?: string) => {
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        const sess = this.ptySessionsByTask.get(targetTask);
+        if (!sess) return;
+        sess.sharedClientCount = Math.max(1, count);
+        for (const sub of sess.subscribers) {
+          sub.onControl?.({ type: 'shared_clients', count: sess.sharedClientCount });
+        }
+      },
+
+      setNextPtySpawnFail: (fail: boolean) => {
+        this.failNextPtySpawn = fail;
+      },
+
+      setPtyStartLatencyMs: (ms: number) => {
+        this.ptyStartLatencyMs = Math.max(0, ms);
+      },
+
+      setFailNextExternalUrlOpen: (fail: boolean) => {
+        this.failNextExternalUrlOpen = fail;
+      },
+
       getStats: (): StreamFixtureStats => ({
         sentTurnCount: this.sentTurnCount,
         steeredCount: this.steeredCount,
@@ -2131,6 +2575,12 @@ export class S06StreamScenarioEngine {
         lastMentions: [...this.lastMentions],
         lastAssetHashes: [...this.lastAssetHashes],
         openedIdeRequests: [...this.openedIdeRequests],
+        openedExternalUrls: [...this.openedExternalUrls],
+        ptyOpenCount: this.ptyOpenCount,
+        ptyCloseProcessCount: this.ptyCloseProcessCount,
+        ptyResizeEvents: [...this.ptyResizeEvents],
+        ptyWrittenTexts: [...this.ptyWrittenTexts],
+        ptyPausedEvents: [...this.ptyPausedEvents],
       }),
 
       resetStream: () => {
@@ -2303,5 +2753,16 @@ export class S06StreamScenarioEngine {
     this.diffCommentCounter = 1;
     this.simulateIdeMissing = false;
     this.openedIdeRequests = [];
+    this.clearPtyFloodIntervals();
+    this.ptySessionsByTask.clear();
+    this.ptyStartLatencyMs = 20;
+    this.failNextPtySpawn = false;
+    this.failNextExternalUrlOpen = false;
+    this.openedExternalUrls = [];
+    this.ptyOpenCount = 0;
+    this.ptyCloseProcessCount = 0;
+    this.ptyResizeEvents = [];
+    this.ptyWrittenTexts = [];
+    this.ptyPausedEvents = [];
   }
 }

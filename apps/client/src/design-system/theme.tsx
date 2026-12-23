@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useState,
   type ReactNode,
@@ -159,7 +160,7 @@ export function ThemeProvider({
 
   const theme: ThemeMode = themePreference === 'system' ? systemTheme : themePreference;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     applyThemeDomOnly(theme);
   }, [theme]);
 

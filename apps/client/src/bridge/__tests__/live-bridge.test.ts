@@ -217,4 +217,82 @@ describe('live-bridge PWA /ws/e2ee RelayPacket framing & signed MailboxRevoke (S
     });
     expect(await bridge.listOfflineQueue('host-pwa-01')).toHaveLength(0);
   });
+
+  it('dispatches Desktop Tauri PTY ready strictly before replayBytes and early __CHANNEL__ chunks (S-15)', async () => {
+    const callbacks = new Map<number, (payload: unknown) => void>();
+    const unregistered: number[] = [];
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+    const events: string[] = [];
+
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'cc_open_pty') {
+        const onEventToken = String(args?.onEvent ?? '');
+        const cbId = Number(onEventToken.replace('__CHANNEL__:', ''));
+        // Emit a live __CHANNEL__ chunk while cc_open_pty IPC is still resolving
+        callbacks.get(cbId)?.({
+          kind: 'data',
+          bytes: Array.from(encoder.encode('live-after-replay')),
+        });
+        return {
+          sessionToken: 'tok-desktop-1',
+          cwd: '/Users/gordon/workspace/cc-agent-rs',
+          sharedClientCount: 2,
+          replayBytes: Array.from(encoder.encode('replayed-64k-ring')),
+        };
+      }
+      return undefined;
+    });
+
+    const tauriWindow = window as unknown as {
+      __TAURI_INTERNALS__?: {
+        invoke?: typeof invoke;
+        transformCallback?: (cb: (payload: unknown) => void, once?: boolean) => number;
+        unregisterCallback?: (id: number) => void;
+      };
+    };
+    tauriWindow.__TAURI_INTERNALS__ = {
+      invoke,
+      transformCallback: (cb) => {
+        const id = callbacks.size + 1;
+        callbacks.set(id, cb);
+        return id;
+      },
+      unregisterCallback: (id) => {
+        unregistered.push(id);
+        callbacks.delete(id);
+      },
+    };
+
+    try {
+      const bridge = createLiveClientBridge();
+      const handle = await bridge.openPty(
+        'host-mac-01',
+        'task-s15',
+        (bytes) => {
+          events.push(`data:${decoder.decode(bytes)}`);
+        },
+        {
+          cols: 100,
+          rows: 30,
+          onControl: (ev) => {
+            if (ev.type === 'ready') {
+              events.push(`ready:${ev.replayedBytes}:${ev.sharedClientCount}`);
+            }
+          },
+        },
+      );
+
+      expect(events).toEqual([
+        `ready:${encoder.encode('replayed-64k-ring').byteLength}:2`,
+        'data:replayed-64k-ring',
+        'data:live-after-replay',
+      ]);
+
+      handle.close({ terminateProcess: false });
+      expect(unregistered).toEqual([1]);
+    } finally {
+      delete tauriWindow.__TAURI_INTERNALS__;
+    }
+  });
 });

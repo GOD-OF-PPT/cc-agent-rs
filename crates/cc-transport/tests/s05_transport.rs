@@ -645,3 +645,166 @@ async fn in_memory_transport_fake_seam_supports_continuous_stream_offline_queue_
         .expect("revoke race");
     assert!(revoke_ack.already_consumed);
 }
+
+#[tokio::test]
+async fn s15_relay_wss_forwards_stream_kind_pty_without_event_log_writes() {
+    use cc_crypto::{SessionCipher, SessionRole};
+    use cc_protocol::{FrameCodec, PtyControlFrame, WireFrame};
+
+    let relay = LoopbackBlindRelay::start().await;
+    let host_id = DeviceIdentity::from_seeds([0x81; 32], [0x82; 32]);
+    let client_id = DeviceIdentity::from_seeds([0x91; 32], [0x92; 32]);
+    let shared = host_id
+        .diffie_hellman(&client_id.x25519_pubkey_bytes())
+        .expect("ecdh");
+    let session_key = derive_session_key(&shared, &[0x55; 32]).expect("session key");
+    let prefix = host_id.target_key_prefix();
+
+    let host_state = Arc::new(
+        HostEndpointState::new(
+            "host-s15-wss",
+            "MacBook-WSS",
+            host_id.clone(),
+            make_caps(WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR),
+            Arc::new(|_| unreachable!("only StreamKind::Pty exercised here")),
+        )
+        .with_pty_handler(Arc::new(|frame, out_tx| match frame {
+            PtyControlFrame::Open { task_id, .. } => {
+                let _ = out_tx.try_send(PtyControlFrame::Output {
+                    task_id,
+                    bytes: b"wss-pty-ready\r\n".to_vec(),
+                    dropped_bytes: 0,
+                    shared_client_count: 1,
+                    is_replay: true,
+                });
+            }
+            PtyControlFrame::Input { task_id, bytes } => {
+                let mut echoed = b"echo:".to_vec();
+                echoed.extend_from_slice(&bytes);
+                let _ = out_tx.try_send(PtyControlFrame::Output {
+                    task_id: task_id.unwrap_or_else(|| "task-wss".into()),
+                    bytes: echoed,
+                    dropped_bytes: 0,
+                    shared_client_count: 1,
+                    is_replay: false,
+                });
+            }
+            _ => {}
+        })),
+    );
+
+    let wss_server = RelayWssHostServer::start(
+        &relay.ws_url,
+        None,
+        host_state.clone(),
+        session_key,
+        1_760_000_000_000,
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("start relay wss host server");
+
+    // Connect a PWA/WSS subscriber client to the loopback blind relay
+    let (mut client_ws, _) = tokio_tungstenite::connect_async(&relay.ws_url)
+        .await
+        .expect("connect client ws");
+    let sub_bytes = rmp_serde::to_vec_named(&RelayPacket::SubscribeClient {
+        target_key_prefix: prefix,
+        since_seq: 0,
+    })
+    .expect("encode subscribe");
+    client_ws
+        .send(Message::Binary(sub_bytes.into()))
+        .await
+        .expect("send subscribe");
+    let ack_msg = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+        .await
+        .expect("ack timeout")
+        .expect("ack item")
+        .expect("ack ok");
+    let Message::Binary(ack_bytes) = ack_msg else {
+        panic!("expected binary SubscribeClientAck");
+    };
+    let ack_pkt: RelayPacket = rmp_serde::from_slice(&ack_bytes).expect("decode ack");
+    assert!(matches!(
+        ack_pkt,
+        RelayPacket::SubscribeClientAck {
+            host_online: true,
+            ..
+        }
+    ));
+
+    let mut client_cipher = SessionCipher::from_raw_key(session_key, SessionRole::Client);
+
+    // Send E2EE StreamKind::Pty Open + Input frames over Relay WSS
+    for (seq, pty_frame) in [
+        (
+            1u64,
+            PtyControlFrame::Open {
+                task_id: "task-wss".into(),
+                cols: 80,
+                rows: 24,
+                client_id: Some("iphone-pwa".into()),
+            },
+        ),
+        (
+            2u64,
+            PtyControlFrame::Input {
+                task_id: Some("task-wss".into()),
+                bytes: b"pwd\n".to_vec(),
+            },
+        ),
+    ] {
+        let (payload, compressed) = FrameCodec::encode_named(&pty_frame).expect("encode pty");
+        let wf = client_cipher
+            .seal_frame(StreamKind::Pty, prefix, seq, &payload, compressed)
+            .expect("seal pty");
+        let pkt = RelayPacket::BlindWireFrame {
+            raw_wire_frame: wf.encode_wire().expect("wire"),
+        };
+        let raw_pkt = rmp_serde::to_vec_named(&pkt).expect("encode pkt");
+        client_ws
+            .send(Message::Binary(raw_pkt.into()))
+            .await
+            .expect("send pty frame");
+    }
+
+    // Receive both E2EE StreamKind::Pty Output replies
+    let mut received_outputs = Vec::new();
+    for _ in 0..2 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .expect("pty reply timeout")
+            .expect("pty reply item")
+            .expect("pty reply ok");
+        let Message::Binary(bytes) = msg else {
+            panic!("expected binary BlindWireFrame");
+        };
+        let RelayPacket::BlindWireFrame { raw_wire_frame } =
+            rmp_serde::from_slice(&bytes).expect("decode relay packet")
+        else {
+            panic!("expected BlindWireFrame");
+        };
+        let wf = WireFrame::decode_wire(&raw_wire_frame).expect("decode wire");
+        assert_eq!(wf.header.stream_kind, StreamKind::Pty);
+        let pt = client_cipher.open_frame(&wf).expect("decrypt pty");
+        let decoded: PtyControlFrame =
+            FrameCodec::decode_named(&pt, wf.header.is_compressed()).expect("decode pty frame");
+        match decoded {
+            PtyControlFrame::Output { bytes, .. } => {
+                received_outputs.push(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    assert_eq!(received_outputs, vec!["wss-pty-ready\r\n", "echo:pwd\n"]);
+    assert!(
+        host_state.events.lock().await.is_empty(),
+        "StreamKind::Pty frames over WSS must NEVER write into HostEndpointState::events"
+    );
+
+    let _ = client_ws.close(None).await;
+    wss_server.shutdown().await;
+    relay.shutdown().await;
+}

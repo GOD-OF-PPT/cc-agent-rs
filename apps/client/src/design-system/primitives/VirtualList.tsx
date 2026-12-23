@@ -106,9 +106,12 @@ export function VirtualList<T>({
   );
   const reachedTopRef = useRef<boolean>(false);
 
-  const heightCacheRef = useRef<Map<string, number>>(new Map());
-  const rowElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const rowRefCallbacksRef = useRef<Map<string, (node: HTMLDivElement | null) => void>>(new Map());
+  const heightCacheRef = useRef<Map<string | number, number>>(new Map());
+  const rowElementsRef = useRef<Map<string | number, HTMLDivElement>>(new Map());
+  const rowKeyByElRef = useRef<WeakMap<HTMLDivElement, string | number>>(new WeakMap());
+  const rowRefCallbacksRef = useRef<Map<string | number, (node: HTMLDivElement | null) => void>>(
+    new Map(),
+  );
   const resizeObserverRef = useRef<ResizeObserver | null>(null);
 
   const [scrollTop, setScrollTop] = useState(initialScrollTop ?? 0);
@@ -123,16 +126,22 @@ export function VirtualList<T>({
     [getItemKey],
   );
 
-  // Prefix-sum offsets for dynamic mode (O(N) Float64Array build takes < 0.05 ms for 10k items)
+  // Prefix-sum offsets for dynamic mode (O(N) Float64Array build with zero string allocations)
   const dynamicOffsets = useMemo(() => {
     if (!dynamicRowHeight) return null;
     const offsets = new Float64Array(items.length + 1);
     const cache = heightCacheRef.current;
+    if (cache.size === 0) {
+      for (let i = 0; i <= items.length; i += 1) {
+        offsets[i] = i * estimateItemHeight;
+      }
+      return offsets;
+    }
     let acc = 0;
     for (let i = 0; i < items.length; i += 1) {
       offsets[i] = acc;
       const item = items[i] as T;
-      const k = String(keyFor(item, i));
+      const k = keyFor(item, i);
       acc += cache.get(k) ?? estimateItemHeight;
     }
     offsets[items.length] = acc;
@@ -191,13 +200,13 @@ export function VirtualList<T>({
       let changed = false;
       for (const entry of entries) {
         const el = entry.target as HTMLDivElement;
-        const rawKey = el.dataset.vlistKey;
-        if (rawKey === undefined) continue;
+        const rowKey = rowKeyByElRef.current.get(el) ?? el.dataset.vlistKey;
+        if (rowKey === undefined) continue;
         const nextH = Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
         if (nextH <= 0) continue;
-        const prevH = heightCacheRef.current.get(rawKey);
+        const prevH = heightCacheRef.current.get(rowKey);
         if (prevH === undefined || Math.abs(prevH - nextH) >= 1) {
-          heightCacheRef.current.set(rawKey, nextH);
+          heightCacheRef.current.set(rowKey, nextH);
           changed = true;
         }
       }
@@ -224,24 +233,24 @@ export function VirtualList<T>({
 
   const getRowRefCallback = useCallback(
     (key: string | number): ((node: HTMLDivElement | null) => void) => {
-      const mapKey = String(key);
-      const existing = rowRefCallbacksRef.current.get(mapKey);
+      const existing = rowRefCallbacksRef.current.get(key);
       if (existing) return existing;
       const cb = (node: HTMLDivElement | null) => {
-        const prev = rowElementsRef.current.get(mapKey);
+        const prev = rowElementsRef.current.get(key);
         if (prev && prev !== node) {
           resizeObserverRef.current?.unobserve(prev);
-          rowElementsRef.current.delete(mapKey);
+          rowElementsRef.current.delete(key);
         }
         if (node) {
-          node.dataset.vlistKey = mapKey;
-          rowElementsRef.current.set(mapKey, node);
+          node.dataset.vlistKey = String(key);
+          rowKeyByElRef.current.set(node, key);
+          rowElementsRef.current.set(key, node);
           resizeObserverRef.current?.observe(node);
         } else {
-          rowRefCallbacksRef.current.delete(mapKey);
+          rowRefCallbacksRef.current.delete(key);
         }
       };
-      rowRefCallbacksRef.current.set(mapKey, cb);
+      rowRefCallbacksRef.current.set(key, cb);
       return cb;
     },
     [],

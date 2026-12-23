@@ -5,6 +5,7 @@ export {
   type ThemeMode,
   type ThemePreference,
 } from './theme';
+export { resolveTerminalTheme } from './terminalTheme';
 export { Button, type ButtonProps, type ArmToConfirmConfig } from './primitives/Button';
 export { IconButton, type IconButtonProps } from './primitives/IconButton';
 export { Badge, type BadgeProps, type BadgeTone } from './primitives/Badge';

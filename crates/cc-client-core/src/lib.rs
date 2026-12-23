@@ -3,12 +3,18 @@
 
 pub mod connection;
 pub mod pairing;
+pub mod pty;
 pub mod syntax;
 
 pub use connection::{
     DesktopConnectionController, OfflineRevokeUiOutcome, list_pending_upgrade_capabilities,
 };
 pub use pairing::{ClientPairingError, DesktopPairingController};
+pub use pty::{
+    DESKTOP_PTY_FRAME_INTERVAL, DESKTOP_PTY_MAX_BATCH_BYTES, DesktopPtyChannelBridge,
+    DesktopPtyChannelEvent, DesktopPtyChannelSink, SR10_IDLE_RSS_LIMIT_BYTES,
+    current_process_rss_bytes,
+};
 pub use syntax::WarmedSyntaxHighlighter;
 
 use cc_crypto::sas_domain_tag;

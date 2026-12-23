@@ -46,6 +46,7 @@ pub enum ErrorCode {
     InvalidApprovalInputJson,
     ApprovalAlreadyResolved,
     ExternalIdeNotFound,
+    PtySpawnFailed,
     InternalError,
 }
 
@@ -274,6 +275,11 @@ impl AppError {
                 "未在本机找到已配置的外部编辑器，请检查安装状态或更换偏好",
                 "open_ide_settings",
                 "前往设置更换 IDE",
+            ),
+            ErrorCode::PtySpawnFailed => (
+                "工作区终端启动失败，请确认任务目录存在或重试",
+                "restart_pty",
+                "重启终端",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

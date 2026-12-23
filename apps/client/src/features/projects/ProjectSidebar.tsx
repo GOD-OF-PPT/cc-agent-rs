@@ -1,4 +1,4 @@
-import { useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { memo, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type { AppError, ProjectSummary, TaskDetail, WorkMode } from '../../bridge/generated';
 import {
   Badge,
@@ -54,7 +54,7 @@ export interface ProjectSidebarProps {
   onRetryLoadProjects: () => void;
 }
 
-export function ProjectSidebar({
+export const ProjectSidebar = memo(function ProjectSidebar({
   hostAlias,
   projects,
   projectsLoading,
@@ -440,4 +440,4 @@ export function ProjectSidebar({
       </div>
     </aside>
   );
-}
+});

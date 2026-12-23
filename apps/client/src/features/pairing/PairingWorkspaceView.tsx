@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
   AuthorizedClientSummary,
@@ -68,6 +68,7 @@ import {
   readStoredInspectorCollapsed,
   writeStoredInspectorCollapsed,
 } from '../diff';
+import { TerminalPane } from '../terminal';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -160,7 +161,10 @@ export function PairingWorkspaceView() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(readStoredInspectorCollapsed);
   const [narrowInspectorDrawerOpen, setNarrowInspectorDrawerOpen] = useState<boolean>(false);
-  const [mobileActivePane, setMobileActivePane] = useState<'stream' | 'diff'>('stream');
+  const [inspectorTab, setInspectorTab] = useState<'diff' | 'pty'>('diff');
+  const [ptyActivatedByScope, setPtyActivatedByScope] = useState<Record<string, boolean>>({});
+  const [ptyRunningByScope, setPtyRunningByScope] = useState<Record<string, boolean>>({});
+  const [mobileActivePane, setMobileActivePane] = useState<'stream' | 'diff' | 'pty'>('stream');
   const [focusedDiffTarget, setFocusedDiffTarget] = useState<{
     hostId: string;
     taskId: string;
@@ -1034,6 +1038,7 @@ export function PairingWorkspaceView() {
         setMobileActivePane('diff');
         return;
       }
+      setInspectorTab('diff');
       if (isNarrowDesktopRef.current) {
         setNarrowInspectorDrawerOpen(true);
         return;
@@ -1774,6 +1779,51 @@ export function PairingWorkspaceView() {
       ? skippedNotice
       : null;
 
+  const handleSidebarOpenCreateTask = useCallback(
+    (projectId: string) => handleOpenCreateTask(projectId),
+    [handleOpenCreateTask],
+  );
+  const handleSidebarRevokeOfflineTask = useCallback(
+    (clientCmdId: string) => {
+      void handleRevokeOfflineItem(clientCmdId);
+    },
+    [handleRevokeOfflineItem],
+  );
+  const handleSidebarOpenAddProject = useCallback(
+    () => handleOpenAddProject(),
+    [handleOpenAddProject],
+  );
+  const handleSidebarCancelClone = useCallback(
+    (cloneJobId: string) => {
+      void handleCancelCloneProject(cloneJobId);
+    },
+    [handleCancelCloneProject],
+  );
+  const handleSidebarOpenHostDoctor = useCallback(() => {
+    setMobileProjectsOpen(false);
+    handleOpenDoctorSettings('doctor');
+  }, [handleOpenDoctorSettings]);
+  const handleSidebarRetryLoadProjects = useCallback(() => {
+    const targetHost = selectedHostIdRef.current;
+    if (targetHost) refreshProjectsForHost(targetHost);
+  }, [refreshProjectsForHost]);
+  const handleOpenIdeSettingsForDiff = useCallback(() => {
+    handleOpenDoctorSettings('settings');
+  }, [handleOpenDoctorSettings]);
+  const handleDiffReworkSubmitted = useCallback(() => {
+    if (isMobileRef.current) {
+      setMobileActivePane('stream');
+    } else if (isNarrowDesktopRef.current) {
+      setNarrowInspectorDrawerOpen(false);
+    }
+  }, []);
+  const handleOpenOfflineQueueModal = useCallback(() => {
+    setMailboxOpen(true);
+  }, []);
+  const handleOpenHostDoctorModal = useCallback(() => {
+    handleOpenDoctorSettings('doctor');
+  }, [handleOpenDoctorSettings]);
+
   const projectSidebarNode = activeHost ? (
     <ProjectSidebar
       hostAlias={activeHost.alias}
@@ -1788,24 +1838,15 @@ export function PairingWorkspaceView() {
       cloneJobs={activeCloneJobs}
       onSelectProject={handleSelectProject}
       onSelectTask={handleSelectTask}
-      onOpenCreateTask={(projectId) => handleOpenCreateTask(projectId)}
-      onRevokeOfflineTask={(clientCmdId) => {
-        void handleRevokeOfflineItem(clientCmdId);
-      }}
-      onOpenAddProject={() => handleOpenAddProject()}
+      onOpenCreateTask={handleSidebarOpenCreateTask}
+      onRevokeOfflineTask={handleSidebarRevokeOfflineTask}
+      onOpenAddProject={handleSidebarOpenAddProject}
       onOpenProjectSettings={handleOpenProjectSettings}
-      onCancelClone={(cloneJobId) => {
-        void handleCancelCloneProject(cloneJobId);
-      }}
+      onCancelClone={handleSidebarCancelClone}
       onRetryClone={handleRetryClone}
       onDismissFailedClone={handleDismissFailedClone}
-      onOpenHostDoctor={() => {
-        setMobileProjectsOpen(false);
-        handleOpenDoctorSettings('doctor');
-      }}
-      onRetryLoadProjects={() => {
-        if (activeHost) refreshProjectsForHost(activeHost.hostId);
-      }}
+      onOpenHostDoctor={handleSidebarOpenHostDoctor}
+      onRetryLoadProjects={handleSidebarRetryLoadProjects}
     />
   ) : null;
 
@@ -1823,6 +1864,60 @@ export function PairingWorkspaceView() {
   const activeLiveDiffComments = activeTaskScopeKey
     ? (liveDiffCommentsByScope[activeTaskScopeKey] ?? null)
     : null;
+  const activePtyActivated = activeTaskScopeKey
+    ? Boolean(ptyActivatedByScope[activeTaskScopeKey])
+    : false;
+  const activePtyRunning = activeTaskScopeKey
+    ? Boolean(ptyRunningByScope[activeTaskScopeKey])
+    : false;
+
+  // Prevent blank void when switching to a task whose PTY has not been lazily activated (`CS-03`/`CS-07`).
+  const effectiveInspectorTab: 'diff' | 'pty' =
+    inspectorTab === 'pty' && activePtyActivated ? 'pty' : 'diff';
+  const effectiveMobileActivePane: 'stream' | 'diff' | 'pty' =
+    mobileActivePane === 'pty' && !activePtyActivated ? 'stream' : mobileActivePane;
+
+  useEffect(() => {
+    if (!activeTaskScopeKey) return;
+    if (!ptyActivatedByScope[activeTaskScopeKey]) {
+      setInspectorTab((prev) => (prev === 'pty' ? 'diff' : prev));
+      setMobileActivePane((prev) => (prev === 'pty' ? 'stream' : prev));
+    }
+  }, [activeTaskScopeKey, ptyActivatedByScope]);
+
+  const handleSelectInspectorTab = useCallback(
+    (nextTab: 'diff' | 'pty') => {
+      setInspectorTab(nextTab);
+      if (nextTab === 'pty' && activeTaskScopeKey) {
+        setPtyActivatedByScope((prev) =>
+          prev[activeTaskScopeKey] ? prev : { ...prev, [activeTaskScopeKey]: true },
+        );
+      }
+    },
+    [activeTaskScopeKey],
+  );
+
+  const handleSelectMobilePane = useCallback(
+    (nextPane: 'stream' | 'diff' | 'pty') => {
+      setMobileActivePane(nextPane);
+      if (nextPane === 'pty' && activeTaskScopeKey) {
+        setPtyActivatedByScope((prev) =>
+          prev[activeTaskScopeKey] ? prev : { ...prev, [activeTaskScopeKey]: true },
+        );
+      }
+    },
+    [activeTaskScopeKey],
+  );
+
+  const handleActivePtyStateChange = useCallback(
+    (running: boolean) => {
+      if (!activeTaskScopeKey) return;
+      setPtyRunningByScope((prev) =>
+        prev[activeTaskScopeKey] === running ? prev : { ...prev, [activeTaskScopeKey]: running },
+      );
+    },
+    [activeTaskScopeKey],
+  );
 
   const handleActiveDiffFilesLoaded = useCallback(
     (loadedFiles: ChangedFileSummary[]) => {
@@ -1848,14 +1943,19 @@ export function PairingWorkspaceView() {
     [activeTaskScopeKey],
   );
 
-  const scopedFocusedDiffTarget =
-    focusedDiffTarget &&
-    activeHost &&
-    activeTask &&
-    focusedDiffTarget.hostId === activeHost.hostId &&
-    focusedDiffTarget.taskId === activeTask.taskId
-      ? { relPath: focusedDiffTarget.relPath, seq: focusedDiffTarget.seq }
-      : null;
+  const activeHostIdForMemo = activeHost?.hostId ?? null;
+  const activeTaskIdForMemo = activeTask?.taskId ?? null;
+  const scopedFocusedDiffTarget = useMemo(
+    () =>
+      focusedDiffTarget &&
+      activeHostIdForMemo &&
+      activeTaskIdForMemo &&
+      focusedDiffTarget.hostId === activeHostIdForMemo &&
+      focusedDiffTarget.taskId === activeTaskIdForMemo
+        ? { relPath: focusedDiffTarget.relPath, seq: focusedDiffTarget.seq }
+        : null,
+    [focusedDiffTarget, activeHostIdForMemo, activeTaskIdForMemo],
+  );
 
   const diffInspectorNode =
     activeHost && activeProject && activeTask ? (
@@ -1867,14 +1967,8 @@ export function PairingWorkspaceView() {
         focusedTarget={scopedFocusedDiffTarget}
         workspaceDiffRev={activeDiffRev}
         liveComments={activeLiveDiffComments}
-        onOpenIdeSettings={() => handleOpenDoctorSettings('settings')}
-        onReworkSubmitted={() => {
-          if (isMobileRef.current) {
-            setMobileActivePane('stream');
-          } else if (isNarrowDesktopRef.current) {
-            setNarrowInspectorDrawerOpen(false);
-          }
-        }}
+        onOpenIdeSettings={handleOpenIdeSettingsForDiff}
+        onReworkSubmitted={handleDiffReworkSubmitted}
         onChangedFilesLoaded={handleActiveDiffFilesLoaded}
         onCommentsCountChange={handleActiveDiffDraftCountChange}
         onEditorDirtyChange={setActiveDiffEditorDirty}
@@ -1887,6 +1981,104 @@ export function PairingWorkspaceView() {
   const diffInspectorOpenForHeader = isNarrowDesktop
     ? narrowInspectorDrawerOpen
     : !inspectorCollapsed;
+
+  const terminalVisible = isMobile
+    ? effectiveMobileActivePane === 'pty'
+    : showDesktopSideBySideInspector
+      ? !inspectorCollapsed && effectiveInspectorTab === 'pty'
+      : narrowInspectorDrawerOpen && effectiveInspectorTab === 'pty';
+
+  const terminalPaneNode =
+    activeHost && activeProject && activeTask && activePtyActivated ? (
+      <TerminalPane
+        host={activeHost}
+        snapshot={activeSnapshot}
+        task={activeTask}
+        isMobile={isMobile}
+        visible={terminalVisible}
+        onReconnectHost={handleReconnectNow}
+        onActiveStateChange={handleActivePtyStateChange}
+      />
+    ) : null;
+
+  const contextInspectorNode =
+    activeHost && activeProject && activeTask && diffInspectorNode ? (
+      <div className="cc-inspector-shell" data-testid="context-inspector-shell">
+        <div
+          className="cc-inspector-tablist"
+          role="tablist"
+          aria-label="上下文检查器切换"
+          data-testid="context-inspector-tablist"
+        >
+          <Button
+            variant={effectiveInspectorTab === 'diff' ? 'secondary' : 'ghost'}
+            size="sm"
+            role="tab"
+            aria-selected={effectiveInspectorTab === 'diff'}
+            className="cc-inspector-tab"
+            onClick={() => handleSelectInspectorTab('diff')}
+            data-testid="inspector-tab-diff"
+          >
+            <span className="cc-inspector-tab-inner">
+              <span>Diff 审阅</span>
+              {activeDiffFileCount > 0 ? (
+                <Badge tone="neutral" numeric>
+                  {activeDiffFileCount}
+                </Badge>
+              ) : null}
+              {activeDiffDraftCount > 0 ? (
+                <Badge tone="warning" numeric>
+                  {activeDiffDraftCount}
+                </Badge>
+              ) : null}
+            </span>
+          </Button>
+          <Button
+            variant={effectiveInspectorTab === 'pty' ? 'secondary' : 'ghost'}
+            size="sm"
+            role="tab"
+            aria-selected={effectiveInspectorTab === 'pty'}
+            className="cc-inspector-tab"
+            onClick={() => handleSelectInspectorTab('pty')}
+            data-testid="inspector-tab-pty"
+          >
+            <span className="cc-inspector-tab-inner">
+              <span>终端 PTY</span>
+              {activePtyRunning ? (
+                <span
+                  className="cc-pty-tab-live-dot"
+                  aria-label="终端运行中"
+                  data-testid="pty-tab-live-dot"
+                />
+              ) : null}
+            </span>
+          </Button>
+        </div>
+
+        <div className="cc-inspector-body">
+          <div
+            className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'diff' ? ' cc-inspector-tabpanel--inactive' : ''}`}
+            role="tabpanel"
+            aria-label="Diff 审阅面板"
+            aria-hidden={effectiveInspectorTab !== 'diff' || undefined}
+            data-testid="inspector-panel-diff"
+          >
+            {diffInspectorNode}
+          </div>
+          {activePtyActivated ? (
+            <div
+              className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'pty' ? ' cc-inspector-tabpanel--inactive' : ''}`}
+              role="tabpanel"
+              aria-label="终端 PTY 面板"
+              aria-hidden={effectiveInspectorTab !== 'pty' || undefined}
+              data-testid="inspector-panel-pty"
+            >
+              {terminalPaneNode}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    ) : null;
 
   const centerTaskColumn = activeHost ? (
     <div className="cc-workspace-stream-col">
@@ -1998,16 +2190,17 @@ export function PairingWorkspaceView() {
               });
             }}
             isMobile={isMobile}
-            mobileActivePane={mobileActivePane}
-            onSelectMobilePane={setMobileActivePane}
+            mobileActivePane={effectiveMobileActivePane}
+            onSelectMobilePane={handleSelectMobilePane}
             diffInspectorOpen={diffInspectorOpenForHeader}
             onToggleDiffInspector={handleToggleDiffInspector}
             diffChangedFileCount={activeDiffFileCount}
             diffDraftCommentCount={activeDiffDraftCount}
+            ptyActive={activePtyRunning}
           />
-          {isMobile && mobileActivePane === 'diff' ? (
+          {isMobile && effectiveMobileActivePane === 'diff' ? (
             <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
-          ) : (
+          ) : !isMobile || effectiveMobileActivePane === 'stream' ? (
             <EngineeringStreamView
               key={activeHost.hostId}
               host={activeHost}
@@ -2020,11 +2213,24 @@ export function PairingWorkspaceView() {
               onCopyDraftToNewTask={handleCopyDraftToNewTask}
               onRevokeOfflineCmd={handleRevokeOfflineItem}
               onReconnectHost={handleReconnectNow}
-              onOpenOfflineQueue={() => setMailboxOpen(true)}
-              onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
+              onOpenOfflineQueue={handleOpenOfflineQueueModal}
+              onOpenHostDoctor={handleOpenHostDoctorModal}
               onOpenDiffFile={handleOpenDiffFile}
             />
-          )}
+          ) : null}
+          {isMobile && activePtyActivated ? (
+            <div
+              className={
+                effectiveMobileActivePane === 'pty'
+                  ? 'cc-mobile-diff-host'
+                  : 'cc-inspector-tabpanel--hidden'
+              }
+              aria-hidden={effectiveMobileActivePane !== 'pty' || undefined}
+              data-testid="mobile-pty-host"
+            >
+              {terminalPaneNode}
+            </div>
+          ) : null}
         </>
       ) : activeProject ? (
         <div className="cc-project-tasks-empty-wrap">
@@ -2067,7 +2273,7 @@ export function PairingWorkspaceView() {
     </div>
   ) : null;
 
-  const streamWorkspaceColumn = showDesktopSideBySideInspector && diffInspectorNode ? (
+  const streamWorkspaceColumn = showDesktopSideBySideInspector && contextInspectorNode ? (
     <SplitPane
       storageKey="cc-agent-right-inspector-w"
       defaultSize={380}
@@ -2076,7 +2282,7 @@ export function PairingWorkspaceView() {
       side="right"
       variant="workspace"
       collapsed={inspectorCollapsed}
-      primary={diffInspectorNode}
+      primary={contextInspectorNode}
       secondary={centerTaskColumn}
       data-testid="workspace-right-split"
     />
@@ -2240,17 +2446,17 @@ export function PairingWorkspaceView() {
         </ResponsiveOverlay>
       ) : null}
 
-      {isNarrowDesktop && diffInspectorNode ? (
+      {isNarrowDesktop && contextInspectorNode ? (
         <ResponsiveOverlay
           open={narrowInspectorDrawerOpen}
           onClose={() => {
             setActiveDiffEditorDirty(false);
             setNarrowInspectorDrawerOpen(false);
           }}
-          title="Diff 审阅"
+          title={effectiveInspectorTab === 'pty' ? '终端 PTY' : 'Diff 审阅'}
           altitude="overlay"
           desktopVariant="drawer"
-          isDirty={activeDiffEditorDirty}
+          isDirty={effectiveInspectorTab === 'diff' && activeDiffEditorDirty}
           dirtyConfirm={{
             message: '当前批注尚未保存，确认放弃？',
             discardLabel: '放弃批注',
@@ -2258,7 +2464,7 @@ export function PairingWorkspaceView() {
           }}
           data-testid="narrow-diff-inspector-drawer"
         >
-          <div className="cc-narrow-diff-drawer-body">{diffInspectorNode}</div>
+          <div className="cc-narrow-diff-drawer-body">{contextInspectorNode}</div>
         </ResponsiveOverlay>
       ) : null}
 

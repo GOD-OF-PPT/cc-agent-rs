@@ -589,21 +589,25 @@
   gap: var(--space-2);
 }
 
-/* Mobile Segmented Switcher (`会话流 | Diff 审阅`) */
+/* Mobile Segmented Switcher (`会话流 | Diff 审阅 | 终端`) */
 .cc-mobile-pane-switcher {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-1);
   padding: var(--space-1);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
   background-color: var(--bg-subtle);
   width: 100%;
+  min-width: 0;
 }
 
 .cc-mobile-pane-tab {
   width: 100%;
+  min-width: 0;
   min-height: var(--control-h-sm);
+  padding-left: var(--space-1);
+  padding-right: var(--space-1);
 }
 
 .cc-mobile-pane-tab-inner {

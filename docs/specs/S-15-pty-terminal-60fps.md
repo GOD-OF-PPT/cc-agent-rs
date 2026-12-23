@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`（闭环 **`SR-10` Tauri 60fps 洪流压测 & 空闲 `< 80 MB` RSS**）
 - **前置依赖切片**：`S-10`, `S-14`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`Signed-Off (Auto /goal)`
 - **预计代码增量**：`~700 LoC`（`crates/cc-adapters/src/pty.rs`、`crates/cc-client-core/` `tauri::ipc::Channel`、`apps/client/src/features/terminal/`）
 - **涉及包与目录**：`crates/cc-adapters/src/pty.rs`、`crates/cc-transport/`、`crates/cc-client-core/`、`apps/client/src/features/terminal/`、`apps/client/e2e/s15-pty-terminal-60fps.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -92,22 +92,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-15-pty-interactive-and-url-link`：演示打开 `终端 PTY` Tab、执行命令输出 `http://localhost:5173` 可点击链接、主题暗/浅联动切换、`[清屏]` 与 `[重启终端]`；
-- [ ] `scenario-15-pty-60fps-flood-no-jank`：连续 3 秒向终端灌入 `60fps` 高频日志洪流，同时触发主栏 `ApprovalCard` 到达，验证无主线程长任务阻塞且审批帧瞬时响应；
-- [ ] `scenario-15-pty-offline-and-exit-recovery`：模拟进程非零退出 `exit 130` 呈现 `<ErrorBanner />` 与 `[重启终端]`；宿主机离线时切换为只读保留缓冲与 `[立即重连]`。
+- [x] `scenario-15-pty-interactive-and-url-link`：演示打开 `终端 PTY` Tab、执行命令输出 `http://localhost:5173` 可点击链接、主题暗/浅联动切换、`[清屏]` 与 `[重启终端]`；
+- [x] `scenario-15-pty-60fps-flood-no-jank`：连续 3 秒向终端灌入 `60fps` 高频日志洪流，同时触发主栏 `ApprovalCard` 到达，验证无主线程长任务阻塞且审批帧瞬时响应；
+- [x] `scenario-15-pty-offline-and-exit-recovery`：模拟进程非零退出 `exit 130` 呈现 `<ErrorBanner />` 与 `[重启终端]`；宿主机离线时切换为只读保留缓冲与 `[立即重连]`。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-adapters -p cc-transport -p cc-client-core` 100% 通过（验证 `portable-pty` 读写/`resize` 并发 100 次无死锁、关闭 PTY 触发 `ProcessTreeGuard` 孙进程 `0` 残留、`16 ms` 背压合并器高洪流下 `stream_kind = 1` P99 `< 5 ms`）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] 桌面 Tauri 性能与 Playwright 四象限门禁（闭环 **`SR-10`**）：
-  - [ ] 持续 PTY 刷屏 + 万行 Diff 滚动长任务 `> 16 ms` 次数 `== 0`，桌面空闲 RSS `< 80 MB`
-  - [ ] 零横向溢出、零 `console.error`、iOS 5 枚快捷辅助键热区 `>= 44×44px` 且无 `团队与监督`/`设计稿` 假 Tab
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（验证 `portable-pty` 读写/`resize` 并发 100 次无死锁、关闭 PTY 触发 `ProcessTreeGuard` 孙进程 `0` 残留、`16 ms` 背压合并器高洪流下 `stream_kind = 1` P99 `< 5 ms`、WSS `StreamKind::Pty` 零 `event_log` 写入）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm --release` `gzip -9 = 383.1 KiB < 400 KiB` + 生产包零泄漏（`PrimitivesLab` / `/__lab` / `__CC_PTY_FLUSH_STATS__` 0 残留）
+- [x] 桌面 Tauri 性能与 Playwright 四象限门禁（闭环 **`SR-10`**）：
+  - [x] 持续 PTY 刷屏 + 万行 Diff 滚动长任务 `> 16 ms` 次数 `== 0`（`longTasks == []`, `over16MsCount == 0`），桌面空闲 RSS `< 80 MB`
+  - [x] 零横向溢出、零 `console.error`、iOS 5 枚快捷辅助键热区 `>= 44×44px` 且无 `团队与监督`/`设计稿` 假 Tab
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`cbc337d` -> `S-15` 提交（`/goal` 自动签收）
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round 6 独立 `research` 评审员 `4c5d882d`，`0` 规格缺陷）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round 6 独立 `research` 评审员 `04955400`，`0` 硬违规）
+- **视觉截图抽检结论（4 象限）**：`PASS`（8 张 `@2x` Desktop/iOS × Dark/Light 实机截图已逐张核验，0 裁切/重叠，暗浅语义配色与 5 键移动辅助条完整在屏，详见 `s15-pty-terminal-60fps-review.md`）

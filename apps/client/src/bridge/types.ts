@@ -1,4 +1,5 @@
 import type {
+  AppError,
   AuthorizedClientSummary,
   ChangedFileSummary,
   ClientCommand,
@@ -45,6 +46,49 @@ export type {
  * source of truth). Implemented by Desktop `TauriBridge`, iOS PWA `PwaWasmBridge`, and deterministic
  * `PlaywrightFixtureBridge`.
  */
+/** Structured lifecycle events surfaced alongside raw PTY bytes (`S-15`). */
+export type PtyLifecycleEvent =
+  | {
+      type: 'ready';
+      cwd: string;
+      sharedClientCount: number;
+      replayedBytes: number;
+    }
+  | {
+      type: 'backpressure';
+      droppedBytes: number;
+      active: boolean;
+    }
+  | {
+      type: 'shared_clients';
+      count: number;
+    }
+  | {
+      type: 'exited';
+      exitCode: number | null;
+    }
+  | {
+      type: 'error';
+      error: AppError;
+    };
+
+export interface OpenPtyOptions {
+  cols?: number;
+  rows?: number;
+  /** When true, closes any existing Host PTY for this task and spawns a fresh shell. */
+  restart?: boolean;
+  onControl?: (event: PtyLifecycleEvent) => void;
+}
+
+export interface PtySessionHandle {
+  write(data: Uint8Array): void;
+  resize(cols: number, rows: number): void;
+  /** Suspends/resumes live PTY pushes when mobile PWA enters/leaves background (`S-15` §4.1). */
+  setPaused?(paused: boolean): void;
+  /** Closes the underlying Host PTY process tree (`ProcessTreeGuard`) or detaches gracefully. */
+  close(opts?: { terminateProcess?: boolean }): void;
+}
+
 export interface ClientBridge {
   readonly mode: 'desktop_tauri' | 'mobile_pwa';
 
@@ -140,13 +184,14 @@ export interface ClientBridge {
     hostId?: string,
   ): Promise<{ hits: SearchHit[]; offlinePartial: boolean }>;
 
-  /** External IDE handoff & safe Worktree GC preview (`B-01` / `B-07`). */
+  /** External IDE handoff, OS native browser URL handoff (`B-06`), & safe Worktree GC preview. */
   openInExternalIde(
     hostId: string,
     worktreePath: string,
     relPath?: string,
     lineNo?: number,
   ): Promise<void>;
+  openExternalUrl?(url: string): Promise<void>;
   previewWorktreeGc(hostId: string): Promise<WorktreeGcCandidate[]>;
 
   /** Bidirectional PTY terminal stream (`S-15`). */
@@ -154,9 +199,6 @@ export interface ClientBridge {
     hostId: string,
     taskId: string,
     onData: (bytes: Uint8Array) => void,
-  ): Promise<{
-    write(data: Uint8Array): void;
-    resize(cols: number, rows: number): void;
-    close(): void;
-  }>;
+    options?: OpenPtyOptions,
+  ): Promise<PtySessionHandle>;
 }

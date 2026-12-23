@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
   ChangedFileSummary,
@@ -42,6 +42,27 @@ const STAGE2_CHUNK_LINES = 160;
 const LOADING_SKELETON_DELAY_MS = 150;
 const SUBMIT_PHASE_DELAY_MS = 150;
 const SUBMIT_SLOW_DELAY_MS = 5_000;
+
+const EMPTY_ROW_SPANS: DiffViewportRowModel['spans'] = [];
+const EMPTY_ROW_COMMENTS: readonly DiffCommentItem[] = [];
+const unloadedRowPool: DiffViewportRowModel[] = [];
+
+function getUnloadedDiffRow(index: number): DiffViewportRowModel {
+  let row = unloadedRowPool[index];
+  if (!row) {
+    row = {
+      index,
+      rawLine: '',
+      kind: 'ctx',
+      oldLineNo: null,
+      newLineNo: null,
+      spans: EMPTY_ROW_SPANS,
+      loaded: false,
+    };
+    unloadedRowPool[index] = row;
+  }
+  return row;
+}
 
 export interface DiffInspectorPanelProps {
   host: HostSummary;
@@ -164,7 +185,7 @@ function mergeViewportIntoCache(
  * with `pinned_vault` persistence, batch rework submission, and Desktop-only external IDE handoff
  * (`S-14` / `SR-08` / `UC-07` / `B-01`).
  */
-export function DiffInspectorPanel({
+function DiffInspectorPanelInner({
   host,
   snapshot,
   task,
@@ -593,6 +614,7 @@ export function DiffInspectorPanel({
         !isRangeCovered(activeCache.loadedRanges, chunkStart, chunkEnd)
       ) {
         void fetchViewportRange(activeFile, chunkStart, STAGE2_CHUNK_LINES, false);
+        return;
       }
 
       const nextStart = chunkStart + STAGE2_CHUNK_LINES;
@@ -606,26 +628,27 @@ export function DiffInspectorPanel({
     [activeCache, activeFile, fetchViewportRange, isFileCollapsed],
   );
 
-  // Build virtualized row models (`O(totalLines)` lightweight descriptors; DOM renders only visible slice)
+  // Build virtualized row models reusing pooled unloaded placeholders (zero per-scroll placeholder allocations)
   const virtualRows = useMemo<DiffViewportRowModel[]>(() => {
     if (!activeCache || activeCache.totalLines === 0) return [];
     const total = activeCache.totalLines;
     const arr = new Array<DiffViewportRowModel>(total);
     for (let i = 0; i < total; i += 1) {
-      const cached = activeCache.rowsByIndex.get(i);
-      arr[i] =
-        cached ?? {
-          index: i,
-          rawLine: '',
-          kind: 'ctx',
-          oldLineNo: null,
-          newLineNo: null,
-          spans: [],
-          loaded: false,
-        };
+      arr[i] = activeCache.rowsByIndex.get(i) ?? getUnloadedDiffRow(i);
     }
     return arr;
   }, [activeCache]);
+
+  const getDiffRowKey = useCallback((row: DiffViewportRowModel) => row.index, []);
+  const handleCancelComment = useCallback(() => {
+    setEditingTarget(null);
+    setEditingCommentId(null);
+    setDraftBody('');
+    setCommentError(null);
+  }, []);
+  const handleClearCommentError = useCallback(() => {
+    setCommentError(null);
+  }, []);
 
   const commentsByLineKey = useMemo(() => {
     const map = new Map<string, DiffCommentItem[]>();
@@ -1312,17 +1335,17 @@ export function DiffInspectorPanel({
                 dynamicRowHeight
                 onViewportRangeChange={handleViewportRangeChange}
                 scrollToIndexRef={scrollToIndexRef}
-                getItemKey={(row) => `${activeFile.relPath}:${row.index}`}
+                getItemKey={getDiffRowKey}
                 className="cc-diff-vlist"
                 data-testid="diff-virtual-list"
                 renderItem={(row) => {
-                  const rowComments: DiffCommentItem[] = [];
+                  let rowComments: readonly DiffCommentItem[] = EMPTY_ROW_COMMENTS;
                   if (row.kind === 'del' && row.oldLineNo !== null) {
                     const list = commentsByLineKey.get(`old:${row.oldLineNo}`);
-                    if (list) rowComments.push(...list);
+                    if (list && list.length > 0) rowComments = list;
                   } else if (row.newLineNo !== null) {
                     const list = commentsByLineKey.get(`new:${row.newLineNo}`);
-                    if (list) rowComments.push(...list);
+                    if (list && list.length > 0) rowComments = list;
                   }
                   return (
                     <DiffCodeRow
@@ -1341,13 +1364,8 @@ export function DiffInspectorPanel({
                       onEditComment={handleEditComment}
                       onDraftBodyChange={setDraftBody}
                       onSaveComment={handleSaveComment}
-                      onCancelComment={() => {
-                        setEditingTarget(null);
-                        setEditingCommentId(null);
-                        setDraftBody('');
-                        setCommentError(null);
-                      }}
-                      onClearCommentError={() => setCommentError(null)}
+                      onCancelComment={handleCancelComment}
+                      onClearCommentError={handleClearCommentError}
                       onDeleteComment={handleDeleteComment}
                     />
                   );
@@ -1521,16 +1539,41 @@ export function DiffInspectorPanel({
             value={draftBody}
             onChange={setDraftBody}
             onSave={handleSaveComment}
-            onCancel={() => {
-              setEditingTarget(null);
-              setEditingCommentId(null);
-              setDraftBody('');
-              setCommentError(null);
-            }}
-            onRetryClearError={() => setCommentError(null)}
+            onCancel={handleCancelComment}
+            onRetryClearError={handleClearCommentError}
           />
         ) : null}
       </ResponsiveOverlay>
     </aside>
   );
 }
+
+function areDiffInspectorPropsEqual(
+  prev: DiffInspectorPanelProps,
+  next: DiffInspectorPanelProps,
+): boolean {
+  return (
+    prev.host.hostId === next.host.hostId &&
+    prev.host.alias === next.host.alias &&
+    prev.host.online === next.host.online &&
+    prev.host.osKind === next.host.osKind &&
+    prev.host.routeTier === next.host.routeTier &&
+    prev.host.rttMs === next.host.rttMs &&
+    (prev.snapshot?.phase ?? null) === (next.snapshot?.phase ?? null) &&
+    (prev.snapshot?.routeTier ?? null) === (next.snapshot?.routeTier ?? null) &&
+    prev.task.taskId === next.task.taskId &&
+    prev.task.worktreePath === next.task.worktreePath &&
+    prev.isMobile === next.isMobile &&
+    prev.workspaceDiffRev === next.workspaceDiffRev &&
+    prev.liveComments === next.liveComments &&
+    (prev.focusedTarget?.relPath ?? null) === (next.focusedTarget?.relPath ?? null) &&
+    (prev.focusedTarget?.seq ?? null) === (next.focusedTarget?.seq ?? null) &&
+    prev.onOpenIdeSettings === next.onOpenIdeSettings &&
+    prev.onReworkSubmitted === next.onReworkSubmitted &&
+    prev.onChangedFilesLoaded === next.onChangedFilesLoaded &&
+    prev.onCommentsCountChange === next.onCommentsCountChange &&
+    prev.onEditorDirtyChange === next.onEditorDirtyChange
+  );
+}
+
+export const DiffInspectorPanel = memo(DiffInspectorPanelInner, areDiffInspectorPropsEqual);

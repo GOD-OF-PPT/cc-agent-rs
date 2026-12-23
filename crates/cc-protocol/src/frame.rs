@@ -518,3 +518,110 @@ impl AssetChunkAssembler {
         Ok(out)
     }
 }
+
+mod msgpack_bytes {
+    use serde::{Deserializer, Serializer, de};
+
+    pub fn serialize<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if serializer.is_human_readable() {
+            use serde::Serialize;
+            bytes.serialize(serializer)
+        } else {
+            serializer.serialize_bytes(bytes)
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct BytesOrSeqVisitor;
+
+        impl<'de> de::Visitor<'de> for BytesOrSeqVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a byte buffer or sequence of u8")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                Ok(v.to_vec())
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                Ok(v)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(b) = seq.next_element::<u8>()? {
+                    out.push(b);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_any(BytesOrSeqVisitor)
+    }
+}
+
+/// Interactive emergency PTY control and coalesced data frame transmitted exclusively over
+/// `StreamKind::Pty` (`stream_kind = 3`, zero SQLite `event_log` persistence, `S-15` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PtyControlFrame {
+    Open {
+        task_id: String,
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        client_id: Option<String>,
+    },
+    Input {
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(with = "msgpack_bytes")]
+        #[ts(as = "Vec<u8>")]
+        bytes: Vec<u8>,
+    },
+    Resize {
+        #[serde(default)]
+        task_id: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    SetPaused {
+        #[serde(default)]
+        task_id: Option<String>,
+        paused: bool,
+    },
+    Close {
+        #[serde(default)]
+        task_id: Option<String>,
+    },
+    Output {
+        task_id: String,
+        #[serde(with = "msgpack_bytes")]
+        #[ts(as = "Vec<u8>")]
+        bytes: Vec<u8>,
+        #[serde(default)]
+        dropped_bytes: u64,
+        #[serde(default)]
+        shared_client_count: u32,
+        #[serde(default)]
+        is_replay: bool,
+    },
+    Exited {
+        task_id: String,
+        #[serde(default)]
+        exit_code: Option<i32>,
+    },
+    SpawnFailed {
+        task_id: String,
+        error: AppError,
+    },
+}

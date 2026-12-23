@@ -49,7 +49,7 @@ import type {
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
-import type { ClientBridge } from './types';
+import type { ClientBridge, OpenPtyOptions, PtySessionHandle } from './types';
 
 export type S05TierScenarioStep =
   | 'tier0'
@@ -107,6 +107,8 @@ export interface PairingFixtureController {
   // S-12 context mentions, slash commands & 256 KiB chunked image upload controls
   setAssetUploadChunkDelayMs(ms: number): void;
   setFailNextAssetUpload(fail: boolean): void;
+  // S-15 emergency PTY workspace cleaned guard simulation
+  setTaskWorktreeCleaned(taskId: string, cleaned: boolean, hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -2021,6 +2023,7 @@ export function createFixtureBridge(): ClientBridge {
           t.taskId === target.taskId ? { ...t, status: 'cancelled' as const, updatedAtMs: now } : t,
         );
         tasksByHost.set(hostId, nextTasks);
+        streamEngine.terminateTaskPty(target.taskId);
         const clientCmdId = nextCmdId();
         emitEventBatch(hostId, [
           {
@@ -2380,16 +2383,24 @@ export function createFixtureBridge(): ClientBridge {
       streamEngine.openInExternalIde(hostId, worktreePath, relPath, lineNo);
     },
 
+    async openExternalUrl(url: string): Promise<void> {
+      streamEngine.openExternalUrl(url);
+    },
+
     async previewWorktreeGc(): Promise<WorktreeGcCandidate[]> {
       return [];
     },
 
-    async openPty() {
-      return {
-        write() {},
-        resize() {},
-        close() {},
-      };
+    async openPty(
+      hostId: string,
+      taskId: string,
+      onData: (bytes: Uint8Array) => void,
+      options?: OpenPtyOptions,
+    ): Promise<PtySessionHandle> {
+      const targetTask = (tasksByHost.get(hostId) ?? []).find((t) => t.taskId === taskId);
+      const cwd =
+        targetTask?.worktreePath ?? `/Users/gordon/.cc-agent-rs/worktrees/proj-01/${taskId}`;
+      return streamEngine.openPty(hostId, taskId, onData, options, cwd);
     },
   };
 
@@ -3007,6 +3018,44 @@ export function createFixtureBridge(): ClientBridge {
 
     setFailNextAssetUpload(fail: boolean) {
       failNextAssetUpload = fail;
+    },
+
+    setTaskWorktreeCleaned(taskId: string, cleaned: boolean, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const list = tasksByHost.get(targetHostId) ?? [];
+      const target = list.find((t) => t.taskId === taskId);
+      if (!target) return;
+      const now = Date.now();
+      const updatedTask: TaskDetail = {
+        ...target,
+        worktreePath: cleaned
+          ? null
+          : `/Users/gordon/.cc-agent-rs/worktrees/${target.projectId}/${target.taskId}`,
+        status: cleaned ? 'cancelled' : target.status === 'cancelled' ? 'queued' : target.status,
+        updatedAtMs: now,
+      };
+      tasksByHost.set(
+        targetHostId,
+        list.map((t) => (t.taskId === taskId ? updatedTask : t)),
+      );
+      if (cleaned) {
+        streamEngine.terminateTaskPty(taskId);
+      }
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: updatedTask.projectId,
+          taskId: updatedTask.taskId,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_created',
+            task: { ...updatedTask, defaultTriple: { ...updatedTask.defaultTriple } },
+          },
+        },
+      ]);
     },
   };
 

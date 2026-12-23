@@ -7,7 +7,7 @@ use crate::types::{
 use cc_crypto::{DeviceIdentity, SessionCipher, SessionRole, decode_hex_array};
 use cc_protocol::{
     AppError, ClientCommandEnvelope, ConnectionPhase, EventEnvelope, FrameCodec, HostCapabilities,
-    RouteTier, StreamKind, WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR, WireFrame,
+    PtyControlFrame, RouteTier, StreamKind, WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR, WireFrame,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -23,6 +23,13 @@ pub type HostCommandHandler = Arc<
         + Sync,
 >;
 
+/// Optional Host callback handling bidirectional `StreamKind::Pty = 3` control/data frames (`S-15`).
+///
+/// Receives each decrypted `PtyControlFrame` plus a bounded low-priority outbound channel back to
+/// the same client connection. PTY frames are never appended to `HostEndpointState::events`.
+pub type PtyFrameHandler =
+    Arc<dyn Fn(PtyControlFrame, mpsc::Sender<PtyControlFrame>) + Send + Sync>;
+
 /// Shared in-process Host fixture/daemon state served over Tier-0 IPC, Tier-1/2 `iroh` QUIC,
 /// and Tier-3 online WSS.
 pub struct HostEndpointState {
@@ -33,6 +40,7 @@ pub struct HostEndpointState {
     pub events: Mutex<Vec<EventEnvelope>>,
     event_bcast: broadcast::Sender<EventEnvelope>,
     pub on_command: HostCommandHandler,
+    pub on_pty_frame: Option<PtyFrameHandler>,
 }
 
 impl HostEndpointState {
@@ -52,7 +60,13 @@ impl HostEndpointState {
             events: Mutex::new(Vec::new()),
             event_bcast,
             on_command,
+            on_pty_frame: None,
         }
+    }
+
+    pub fn with_pty_handler(mut self, handler: PtyFrameHandler) -> Self {
+        self.on_pty_frame = Some(handler);
+        self
     }
 
     pub async fn push_event(&self, event: EventEnvelope) {
@@ -121,7 +135,7 @@ pub(crate) async fn serve_host_stream<S>(
     state: Arc<HostEndpointState>,
 ) -> Result<(), TransportError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let hello_bytes = read_packet(&mut stream, 64 * 1024).await?;
     let hello: TransportHandshakeHello = rmp_serde::from_slice(&hello_bytes)
@@ -202,14 +216,48 @@ where
     }
 
     let (mut reader, mut writer) = tokio::io::split(stream);
+    let (pty_out_tx, mut pty_out_rx) = mpsc::channel::<PtyControlFrame>(4);
+    let mut pty_out_seq = 1u64;
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    // Cancel-safe inbound frame pump: `read_packet` uses non-cancel-safe `read_exact`, so we
+    // isolate reading into a dedicated task and multiplex only cancel-safe `mpsc::Receiver::recv`
+    // against 60fps `pty_out_rx` inside `tokio::select!` (`S-15` framing integrity).
+    let (in_tx, mut in_rx) = mpsc::channel::<Result<Vec<u8>, TransportError>>(32);
+    let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+        loop {
+            let res = read_packet(&mut reader, 5 * 1024 * 1024).await;
+            let is_err = res.is_err();
+            if in_tx.send(res).await.is_err() || is_err {
+                break;
+            }
+        }
+    }));
 
     if streaming_events {
         loop {
+            // Strict priority scheduling (`S-15` §4.2): Rpc commands & Event broadcasts always
+            // preempt low-priority `StreamKind::Pty` chunks so approval cards never stall.
             tokio::select! {
-                incoming = read_packet(&mut reader, 5 * 1024 * 1024) => {
-                    let Ok(raw_frame) = incoming else { break };
+                biased;
+                incoming = in_rx.recv() => {
+                    let Some(Ok(raw_frame)) = incoming else { break };
                     let wf = WireFrame::decode_wire(&raw_frame)?;
                     let plaintext = cipher.open_frame(&wf)?;
+                    if wf.header.stream_kind == StreamKind::Pty {
+                        let pty_frame: PtyControlFrame =
+                            FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
+                        if let Some(handler) = &state.on_pty_frame {
+                            (handler)(pty_frame, pty_out_tx.clone());
+                        }
+                        continue;
+                    }
                     let cmd: ClientCommandEnvelope =
                         FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
                     let reply = match (state.on_command)(cmd) {
@@ -279,41 +327,83 @@ where
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
+                Some(pty_out) = pty_out_rx.recv() => {
+                    let (pty_payload, pty_comp) = FrameCodec::encode_named(&pty_out)?;
+                    let pty_wf = cipher.seal_frame(
+                        StreamKind::Pty,
+                        prefix,
+                        pty_out_seq,
+                        &pty_payload,
+                        pty_comp,
+                    )?;
+                    pty_out_seq = pty_out_seq.wrapping_add(1);
+                    if write_packet(&mut writer, &pty_wf.encode_wire()?).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     } else {
-        while let Ok(raw_frame) = read_packet(&mut reader, 5 * 1024 * 1024).await {
-            let wf = WireFrame::decode_wire(&raw_frame)?;
-            let plaintext = cipher.open_frame(&wf)?;
-            let cmd: ClientCommandEnvelope =
-                FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
-            let reply = match (state.on_command)(cmd) {
-                Ok((ack, emitted)) => {
-                    for ev in emitted {
-                        state.push_event(ev.clone()).await;
-                        let (ev_payload, ev_comp) = FrameCodec::encode_named(&ev)?;
-                        let ev_wf = cipher.seal_frame(
-                            StreamKind::Event,
-                            prefix,
-                            ev.event_seq,
-                            &ev_payload,
-                            ev_comp,
-                        )?;
-                        write_packet(&mut writer, &ev_wf.encode_wire()?).await?;
+        loop {
+            tokio::select! {
+                biased;
+                incoming = in_rx.recv() => {
+                    let Some(Ok(raw_frame)) = incoming else { break };
+                    let wf = WireFrame::decode_wire(&raw_frame)?;
+                    let plaintext = cipher.open_frame(&wf)?;
+                    if wf.header.stream_kind == StreamKind::Pty {
+                        let pty_frame: PtyControlFrame =
+                            FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
+                        if let Some(handler) = &state.on_pty_frame {
+                            (handler)(pty_frame, pty_out_tx.clone());
+                        }
+                        continue;
                     }
-                    TransportRpcReply::Ack(ack)
+                    let cmd: ClientCommandEnvelope =
+                        FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
+                    let reply = match (state.on_command)(cmd) {
+                        Ok((ack, emitted)) => {
+                            for ev in emitted {
+                                state.push_event(ev.clone()).await;
+                                let (ev_payload, ev_comp) = FrameCodec::encode_named(&ev)?;
+                                let ev_wf = cipher.seal_frame(
+                                    StreamKind::Event,
+                                    prefix,
+                                    ev.event_seq,
+                                    &ev_payload,
+                                    ev_comp,
+                                )?;
+                                write_packet(&mut writer, &ev_wf.encode_wire()?).await?;
+                            }
+                            TransportRpcReply::Ack(ack)
+                        }
+                        Err(app_err) => TransportRpcReply::Err(app_err),
+                    };
+                    let (rep_payload, rep_comp) = FrameCodec::encode_named(&reply)?;
+                    let rep_wf = cipher.seal_frame(
+                        StreamKind::Rpc,
+                        prefix,
+                        wf.header.seq_or_req_id,
+                        &rep_payload,
+                        rep_comp,
+                    )?;
+                    write_packet(&mut writer, &rep_wf.encode_wire()?).await?;
                 }
-                Err(app_err) => TransportRpcReply::Err(app_err),
-            };
-            let (rep_payload, rep_comp) = FrameCodec::encode_named(&reply)?;
-            let rep_wf = cipher.seal_frame(
-                StreamKind::Rpc,
-                prefix,
-                wf.header.seq_or_req_id,
-                &rep_payload,
-                rep_comp,
-            )?;
-            write_packet(&mut writer, &rep_wf.encode_wire()?).await?;
+                Some(pty_out) = pty_out_rx.recv() => {
+                    let (pty_payload, pty_comp) = FrameCodec::encode_named(&pty_out)?;
+                    let pty_wf = cipher.seal_frame(
+                        StreamKind::Pty,
+                        prefix,
+                        pty_out_seq,
+                        &pty_payload,
+                        pty_comp,
+                    )?;
+                    pty_out_seq = pty_out_seq.wrapping_add(1);
+                    if write_packet(&mut writer, &pty_wf.encode_wire()?).await.is_err() {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -330,7 +420,7 @@ pub(crate) async fn client_handshake_stream<S>(
     since_seq: u64,
 ) -> Result<(TransportHandshakeWelcome, SessionCipher, u32), TransportError>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let t0 = Instant::now();
     let hello = TransportHandshakeHello {
@@ -696,5 +786,192 @@ pub(crate) fn map_app_error_to_transport(err: AppError) -> TransportError {
         }
         cc_protocol::ErrorCode::DeviceRevoked => TransportError::DeviceRevoked,
         _ => TransportError::Protocol(err.summary),
+    }
+}
+
+#[cfg(test)]
+mod pty_multiplex_tests {
+    use super::*;
+    use cc_protocol::{ApprovalResolution, ClientCommand, DomainEvent};
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn s15_stream_kind_pty_flood_never_blocks_rpc_approval_p99_under_5ms() {
+        let host_id_obj = DeviceIdentity::generate().expect("host identity");
+        let client_id_obj = DeviceIdentity::generate().expect("client identity");
+        let host_x_pub = host_id_obj.x25519_pubkey_bytes();
+        let prefix = host_id_obj.target_key_prefix();
+
+        let caps = HostCapabilities {
+            protocol_major: WIRE_PROTOCOL_MAJOR,
+            protocol_minor: WIRE_PROTOCOL_MINOR,
+            supports_turn_rollback: true,
+            supports_remote_clone: true,
+            supports_rmcp_team: true,
+            supports_str0m_lan: false,
+        };
+
+        let on_cmd: HostCommandHandler = Arc::new(|env| {
+            let ack = CommandAck {
+                client_cmd_id: env.client_cmd_id,
+                queued_offline: false,
+                result_seq: Some(1),
+                already_consumed: false,
+            };
+            let ev = EventEnvelope {
+                host_id: env.host_id,
+                event_seq: 1,
+                project_id: Some("proj-1".into()),
+                task_id: Some("task-15".into()),
+                session_id: None,
+                ts_ms: env.issued_at_ms,
+                causality_cmd_id: Some(env.client_cmd_id),
+                event: DomainEvent::ApprovalResolved {
+                    approval_id: "appr-s15".into(),
+                    decision: ApprovalResolution::AllowOnce,
+                    decided_by: "Desktop".into(),
+                    updated_input_json: None,
+                },
+            };
+            Ok((ack, vec![ev]))
+        });
+
+        let flood_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flood_stop_handler = Arc::clone(&flood_stop);
+        let pty_handler: PtyFrameHandler = Arc::new(move |frame, out_tx| {
+            if let PtyControlFrame::Open { task_id, .. } = frame {
+                let stop = Arc::clone(&flood_stop_handler);
+                tokio::spawn(async move {
+                    // Models a `10 MB/s` raw flood after the `16 ms` / `32 KiB` coalescer (`S-15` §一 #2).
+                    let payload = vec![b'y'; 32 * 1024];
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let chunk = PtyControlFrame::Output {
+                            task_id: task_id.clone(),
+                            bytes: payload.clone(),
+                            dropped_bytes: 128 * 1024,
+                            shared_client_count: 1,
+                            is_replay: false,
+                        };
+                        let _ = out_tx.try_send(chunk);
+                        tokio::time::sleep(Duration::from_millis(16)).await;
+                    }
+                });
+            }
+        });
+
+        let state = Arc::new(
+            HostEndpointState::new("host-s15", "MacBook-Pro", host_id_obj, caps, on_cmd)
+                .with_pty_handler(pty_handler),
+        );
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "cc-s15-pty-mux-{}.sock",
+            Uuid::now_v7().simple()
+        ));
+        let server = Tier0IpcServer::bind(&sock_path, Arc::clone(&state))
+            .await
+            .expect("bind tier0 ipc");
+
+        let mut stream = connect_tier0_stream(&sock_path).await.expect("connect ipc");
+        let (_welcome, mut cipher, _rtt) = client_handshake_stream(
+            &mut stream,
+            &client_id_obj,
+            &host_x_pub,
+            WIRE_PROTOCOL_MAJOR,
+            WIRE_PROTOCOL_MINOR,
+            u64::MAX,
+        )
+        .await
+        .expect("handshake");
+
+        // Trigger high-rate StreamKind::Pty flood on the same multiplexed E2EE stream.
+        let open_frame = PtyControlFrame::Open {
+            task_id: "task-15".into(),
+            cols: 120,
+            rows: 32,
+            client_id: Some("desktop-1".into()),
+        };
+        let (pty_payload, pty_comp) = FrameCodec::encode_named(&open_frame).unwrap();
+        let pty_wf = cipher
+            .seal_frame(StreamKind::Pty, prefix, 1, &pty_payload, pty_comp)
+            .unwrap();
+        write_packet(&mut stream, &pty_wf.encode_wire().unwrap())
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        // Measure 25 back-to-back StreamKind::Rpc approval commands while PTY flood is active.
+        let mut latencies_us = Vec::with_capacity(25);
+        let mut received_pty_frames = 0usize;
+        for req_seq in 1u64..=25 {
+            let cmd = ClientCommandEnvelope {
+                client_cmd_id: Uuid::now_v7(),
+                host_id: "host-s15".into(),
+                client_pubkey_hex: client_id_obj.ed25519_pubkey_hex(),
+                issued_at_ms: 1_760_000_000_000,
+                command: ClientCommand::ResolveApproval {
+                    approval_id: format!("appr-{req_seq}"),
+                    decision: ApprovalResolution::AllowOnce,
+                    updated_input_json: None,
+                    trust_prefix: None,
+                },
+                ed25519_sig_hex: None,
+            };
+            let (payload, comp) = FrameCodec::encode_named(&cmd).unwrap();
+            let wf = cipher
+                .seal_frame(StreamKind::Rpc, prefix, req_seq, &payload, comp)
+                .unwrap();
+
+            let t0 = Instant::now();
+            write_packet(&mut stream, &wf.encode_wire().unwrap())
+                .await
+                .unwrap();
+
+            loop {
+                let raw = read_packet(&mut stream, 5 * 1024 * 1024).await.unwrap();
+                let resp_wf = WireFrame::decode_wire(&raw).unwrap();
+                let pt = cipher.open_frame(&resp_wf).unwrap();
+                if resp_wf.header.stream_kind == StreamKind::Pty {
+                    received_pty_frames += 1;
+                    continue;
+                }
+                if resp_wf.header.stream_kind == StreamKind::Event {
+                    continue;
+                }
+                assert_eq!(resp_wf.header.stream_kind, StreamKind::Rpc);
+                let reply: TransportRpcReply =
+                    FrameCodec::decode_named(&pt, resp_wf.header.is_compressed()).unwrap();
+                assert!(matches!(reply, TransportRpcReply::Ack(_)));
+                latencies_us.push(t0.elapsed().as_micros() as u64);
+                break;
+            }
+        }
+
+        flood_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        latencies_us.sort_unstable();
+        let p99_idx = ((latencies_us.len() as f64) * 0.99).ceil() as usize - 1;
+        let p99_us = latencies_us[p99_idx.min(latencies_us.len() - 1)];
+
+        assert!(
+            received_pty_frames > 0,
+            "expected concurrent StreamKind::Pty flood frames during RPC measurement"
+        );
+        assert!(
+            p99_us < 5_000,
+            "StreamKind::Rpc P99 latency during PTY flood was {p99_us} us (>= 5000 us)"
+        );
+
+        // Verify PTY bytes NEVER polluted HostEndpointState.events (`S-15` §五 zero DB/event writes).
+        let recorded_events = state.events.lock().await;
+        assert_eq!(
+            recorded_events.len(),
+            25,
+            "only the 25 ApprovalResolved events should be recorded; 0 PTY frames allowed"
+        );
+
+        drop(stream);
+        server.shutdown().await;
     }
 }

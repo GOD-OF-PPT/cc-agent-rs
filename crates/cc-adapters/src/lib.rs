@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod harness;
 pub mod mock;
 pub mod process_guard;
+pub mod pty;
 pub mod safe_cmd_ast;
 pub mod safety_guard;
 
@@ -36,6 +37,13 @@ pub use process_guard::{
     OrphanPgidRecord, OrphanReapReport, ProcessTreeGuard, configure_std_command_process_group,
     configure_tokio_command_process_group, create_native_process_tree_guard,
     default_daemon_pids_dir, is_pid_alive, reap_orphan_process_groups,
+};
+pub use pty::{
+    DEFAULT_PTY_IDLE_TTL, MAX_PTY_COALESCED_CHUNK_BYTES, MAX_PTY_INPUT_CHUNK_BYTES, MIN_PTY_COLS,
+    MIN_PTY_ROWS, PTY_COALESCE_INTERVAL, PTY_REPLAY_RING_BYTES, PTY_SUBSCRIBER_QUEUE_CAPACITY,
+    PTY_WRITER_QUEUE_CAPACITY, PortablePtySpawner, PtyAttachedClient, PtyChildWaiter, PtyKiller,
+    PtyResizer, PtyRingBuffer, PtySessionManager, PtySpawnRequest, PtySpawner, ScriptedPtyControl,
+    ScriptedPtySpawner, SpawnedPtyParts, resolve_default_user_shell,
 };
 pub use safe_cmd_ast::{
     AstCommandVerdict, AstFileEditVerdict, SafeCommandAstEvaluator, TRUST_KIND_FILE_EDIT,

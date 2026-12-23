@@ -11,8 +11,8 @@ use cc_crypto::{
     sign_relay_host_register,
 };
 use cc_protocol::{
-    AppError, ClientCommandEnvelope, ConnectionPhase, EventEnvelope, FrameCodec, RelayPacket,
-    RelayPulledItem, RouteTier, StreamKind, WireFrame,
+    AppError, ClientCommandEnvelope, ConnectionPhase, EventEnvelope, FrameCodec, PtyControlFrame,
+    RelayPacket, RelayPulledItem, RouteTier, StreamKind, WireFrame,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -519,9 +519,12 @@ impl RelayWssHostServer {
         }
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (pty_out_tx, mut pty_out_rx) = mpsc::channel::<PtyControlFrame>(4);
+        let mut pty_out_seq = 1u64;
         let join = tokio::spawn(async move {
             loop {
                 tokio::select! {
+                    biased;
                     _ = &mut shutdown_rx => {
                         let _ = ws.close(None).await;
                         break;
@@ -554,6 +557,20 @@ impl RelayWssHostServer {
                             continue;
                         };
                         let Ok(wf) = WireFrame::decode_wire(&raw_wire_frame) else { continue };
+                        if wf.header.stream_kind == StreamKind::Pty {
+                            let pt_res = if wf.header.is_sealed_offline() {
+                                open_offline_frame(&state.identity.x25519_seed(), &wf)
+                            } else {
+                                cipher.open_frame(&wf)
+                            };
+                            if let Ok(pt) = pt_res
+                                && let Ok(pty_frame) = FrameCodec::decode_named::<PtyControlFrame>(&pt, wf.header.is_compressed())
+                                && let Some(handler) = &state.on_pty_frame
+                            {
+                                (handler)(pty_frame, pty_out_tx.clone());
+                            }
+                            continue;
+                        }
                         if !wf.header.is_sealed_offline() {
                             continue;
                         }
@@ -641,6 +658,27 @@ impl RelayWssHostServer {
                                     let _ = send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await;
                                 }
                             }
+                        }
+                    }
+                    Some(pty_out) = pty_out_rx.recv() => {
+                        if let Ok((payload, compressed)) = FrameCodec::encode_named(&pty_out)
+                            && let Ok(wf) = cipher.seal_frame(
+                                StreamKind::Pty,
+                                prefix,
+                                pty_out_seq,
+                                &payload,
+                                compressed,
+                            )
+                            && let Ok(raw) = wf.encode_wire()
+                        {
+                            pty_out_seq = pty_out_seq.saturating_add(1);
+                            let _ = send_relay_packet(
+                                &mut ws,
+                                &RelayPacket::BlindWireFrame {
+                                    raw_wire_frame: raw,
+                                },
+                            )
+                            .await;
                         }
                     }
                 }

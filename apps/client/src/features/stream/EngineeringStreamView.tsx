@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
   ContextMention,
@@ -262,7 +262,7 @@ export interface EngineeringStreamViewProps {
  * - Q3 `< 32px` sticky-bottom lock + unread pill + `userToggled = true` permanent manual-expand immunity.
  * - Q4 `hostId:taskId` scoped draft & scroll persistence + upward `fetchEventsBefore` zero-jump backfill.
  */
-export function EngineeringStreamView({
+export const EngineeringStreamView = memo(function EngineeringStreamView({
   host,
   snapshot,
   offlineQueue = [],
@@ -2429,4 +2429,4 @@ export function EngineeringStreamView({
       />
     </section>
   );
-}
+});

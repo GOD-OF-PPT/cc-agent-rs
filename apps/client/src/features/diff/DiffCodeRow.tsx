@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { DiffCommentItem, DiffSide } from '../../bridge/generated';
 import { Badge, Button, IconButton } from '../../design-system';
 import {
@@ -32,7 +33,7 @@ export interface DiffCodeRowProps {
  * Single virtualized unified-diff code line row with dual `tabular-nums` line numbers,
  * semantic `--syn-*` syntax highlight spans, `+` comment anchor, and attached inline comments.
  */
-export function DiffCodeRow({
+export const DiffCodeRow = memo(function DiffCodeRow({
   row,
   relPath,
   hostAlias,
@@ -217,4 +218,4 @@ export function DiffCodeRow({
       ) : null}
     </div>
   );
-}
+});

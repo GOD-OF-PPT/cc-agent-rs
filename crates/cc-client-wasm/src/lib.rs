@@ -14,8 +14,8 @@ use cc_crypto::{
 };
 use cc_protocol::{
     AppError, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope, FrameCodec,
-    GeneratedDeviceIdentity, ProtocolError, RelayPacket, StreamKind, WIRE_PROTOCOL_MAJOR,
-    WireFrame,
+    GeneratedDeviceIdentity, ProtocolError, PtyControlFrame, RelayPacket, StreamKind,
+    WIRE_PROTOCOL_MAJOR, WireFrame,
 };
 use std::sync::OnceLock;
 use wasm_bindgen::prelude::*;
@@ -369,10 +369,9 @@ impl WasmSessionCipher {
             RelayPacket::BlindWireFrame { raw_wire_frame } => {
                 let frame =
                     WireFrame::decode_wire(&raw_wire_frame).map_err(|e| e.to_app_error(None))?;
-                if frame.header.stream_kind != StreamKind::Event || frame.header.is_sealed_offline()
-                {
+                if frame.header.is_sealed_offline() {
                     serde_json::json!({ "kind": "ignored" })
-                } else {
+                } else if frame.header.stream_kind == StreamKind::Event {
                     let plaintext = self
                         .inner
                         .open_frame(&frame)
@@ -385,6 +384,23 @@ impl WasmSessionCipher {
                         "kind": "event",
                         "event": env,
                     })
+                } else if frame.header.stream_kind == StreamKind::Pty {
+                    let plaintext = self
+                        .inner
+                        .open_frame(&frame)
+                        .map_err(|e| e.to_app_error(None))?;
+                    let mut pty: PtyControlFrame =
+                        FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
+                            .map_err(|e| e.to_app_error(None))?;
+                    if let PtyControlFrame::SpawnFailed { ref mut error, .. } = pty {
+                        redact_in_place(&mut error.summary, shared_redactor());
+                    }
+                    serde_json::json!({
+                        "kind": "pty",
+                        "pty": pty,
+                    })
+                } else {
+                    serde_json::json!({ "kind": "ignored" })
                 }
             }
             RelayPacket::MailboxRevokeAck {
@@ -404,6 +420,31 @@ impl WasmSessionCipher {
             _ => serde_json::json!({ "kind": "ignored" }),
         };
         serde_json::to_string(&val)
+            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+    }
+
+    /// Pure-Rust core sealing a `PtyControlFrame` onto `StreamKind::Pty = 3` wrapped in
+    /// `RelayPacket::BlindWireFrame` for mobile E2EE binary WSS delivery (`S-15`).
+    pub fn seal_pty_relay_packet_bytes(
+        &mut self,
+        target_ed25519_hex: &str,
+        seq_or_req_id: u64,
+        pty_frame_json: &str,
+    ) -> Result<Vec<u8>, AppError> {
+        let target_ed: [u8; 32] =
+            decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
+        let pty_frame: PtyControlFrame = serde_json::from_str(pty_frame_json)
+            .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
+        let (payload, compressed) =
+            FrameCodec::encode_named(&pty_frame).map_err(|e| e.to_app_error(None))?;
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&target_ed[..16]);
+        let wf = self
+            .inner
+            .seal_frame(StreamKind::Pty, prefix, seq_or_req_id, &payload, compressed)
+            .map_err(|e| e.to_app_error(None))?;
+        let raw_wire_frame = wf.encode_wire().map_err(|e| e.to_app_error(None))?;
+        rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame { raw_wire_frame })
             .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
     }
 }
@@ -445,12 +486,28 @@ impl WasmSessionCipher {
         self.open_event_frame_json(wire_bytes).map_err(app_error_js)
     }
 
-    /// Decodes a binary `RelayPacket` from `cc-relay` `/ws/e2ee` and decrypts event frames in one step.
+    /// Decodes a binary `RelayPacket` from `cc-relay` `/ws/e2ee` and decrypts event / PTY frames in one step.
     pub fn decode_relay_packet_and_open_event(
         &mut self,
         packet_bytes: &[u8],
     ) -> Result<String, JsValue> {
         self.decode_relay_packet_and_open_event_json(packet_bytes)
+            .map_err(app_error_js)
+    }
+
+    /// Seals an outbound `PtyControlFrame` (`StreamKind::Pty = 3`) inside a binary `RelayPacket::BlindWireFrame`.
+    pub fn seal_pty_relay_packet(
+        &mut self,
+        target_ed25519_hex: &str,
+        seq_or_req_id: f64,
+        pty_frame_json: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let seq = if seq_or_req_id.is_finite() && seq_or_req_id >= 0.0 {
+            seq_or_req_id as u64
+        } else {
+            1
+        };
+        self.seal_pty_relay_packet_bytes(target_ed25519_hex, seq, pty_frame_json)
             .map_err(app_error_js)
     }
 }
@@ -905,5 +962,68 @@ mod tests {
                 t0.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn wasm_session_cipher_roundtrips_e2ee_stream_kind_pty_relay_packets() {
+        let host = DeviceIdentity::from_seeds([0x61; 32], [0x62; 32]);
+        let client = DeviceIdentity::from_seeds([0x71; 32], [0x72; 32]);
+        let shared = host
+            .diffie_hellman(&client.x25519_pubkey_bytes())
+            .expect("ecdh");
+        let key = derive_session_key(&shared, &[0x99; 32]).expect("key");
+        let prefix = host.target_key_prefix();
+
+        let mut host_cipher = SessionCipher::from_raw_key(key, SessionRole::Host);
+        let mut wasm_client = WasmSessionCipher {
+            inner: SessionCipher::from_raw_key(key, SessionRole::Client),
+        };
+
+        // Client seals outbound PtyControlFrame::Input into binary RelayPacket::BlindWireFrame
+        let input_frame = PtyControlFrame::Input {
+            task_id: Some("task-s15-mobile".into()),
+            bytes: b"pnpm dev\n".to_vec(),
+        };
+        let input_json = serde_json::to_string(&input_frame).expect("json");
+        let relay_pkt_bytes = wasm_client
+            .seal_pty_relay_packet_bytes(&host.ed25519_pubkey_hex(), 1, &input_json)
+            .expect("seal pty relay packet");
+
+        let RelayPacket::BlindWireFrame { raw_wire_frame } =
+            rmp_serde::from_slice(&relay_pkt_bytes).expect("decode relay pkt")
+        else {
+            panic!("expected BlindWireFrame");
+        };
+        let wf = WireFrame::decode_wire(&raw_wire_frame).expect("decode wire");
+        assert_eq!(wf.header.stream_kind, StreamKind::Pty);
+        let pt = host_cipher.open_frame(&wf).expect("host open pty");
+        let decoded_in: PtyControlFrame =
+            FrameCodec::decode_named(&pt, wf.header.is_compressed()).expect("decode input");
+        assert_eq!(decoded_in, input_frame);
+
+        // Host replies with StreamKind::Pty Output + a subsequent StreamKind::Event (anti-replay stays intact)
+        let out_frame = PtyControlFrame::Output {
+            task_id: "task-s15-mobile".into(),
+            bytes: b"Local: http://localhost:5173/\r\n".to_vec(),
+            dropped_bytes: 0,
+            shared_client_count: 2,
+            is_replay: false,
+        };
+        let (op, oc) = FrameCodec::encode_named(&out_frame).expect("encode out");
+        let owf = host_cipher
+            .seal_frame(StreamKind::Pty, prefix, 1, &op, oc)
+            .expect("seal out");
+        let out_pkt_bytes = rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame {
+            raw_wire_frame: owf.encode_wire().expect("wire"),
+        })
+        .expect("encode out pkt");
+        let opened_pty_json = wasm_client
+            .decode_relay_packet_and_open_event_json(&out_pkt_bytes)
+            .expect("wasm open pty");
+        let parsed_pty: serde_json::Value =
+            serde_json::from_str(&opened_pty_json).expect("parse pty json");
+        assert_eq!(parsed_pty["kind"], "pty");
+        assert_eq!(parsed_pty["pty"]["kind"], "output");
+        assert_eq!(parsed_pty["pty"]["shared_client_count"], 2);
     }
 }

@@ -24,12 +24,13 @@ export interface TaskWorkspaceHeaderProps {
   onOpenHostDoctor?: () => void;
   onRevokeSessionTrust?: (ruleId: string | null) => Promise<void>;
   isMobile?: boolean;
-  mobileActivePane?: 'stream' | 'diff';
-  onSelectMobilePane?: (pane: 'stream' | 'diff') => void;
+  mobileActivePane?: 'stream' | 'diff' | 'pty';
+  onSelectMobilePane?: (pane: 'stream' | 'diff' | 'pty') => void;
   diffInspectorOpen?: boolean;
   onToggleDiffInspector?: () => void;
   diffChangedFileCount?: number;
   diffDraftCommentCount?: number;
+  ptyActive?: boolean;
 }
 
 export function TaskWorkspaceHeader({
@@ -49,6 +50,7 @@ export function TaskWorkspaceHeader({
   onToggleDiffInspector,
   diffChangedFileCount = 0,
   diffDraftCommentCount = 0,
+  ptyActive = false,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
   const trustAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -213,6 +215,26 @@ export function TaskWorkspaceHeader({
                 <Badge tone="warning" numeric>
                   {diffDraftCommentCount}
                 </Badge>
+              ) : null}
+            </span>
+          </Button>
+          <Button
+            variant={mobileActivePane === 'pty' ? 'secondary' : 'ghost'}
+            size="sm"
+            className="cc-mobile-pane-tab"
+            aria-selected={mobileActivePane === 'pty'}
+            role="tab"
+            onClick={() => onSelectMobilePane('pty')}
+            data-testid="mobile-pane-tab-pty"
+          >
+            <span className="cc-mobile-pane-tab-inner">
+              <span>终端</span>
+              {ptyActive ? (
+                <span
+                  className="cc-pty-tab-live-dot"
+                  aria-label="终端运行中"
+                  data-testid="pty-tab-live-dot"
+                />
               ) : null}
             </span>
           </Button>
