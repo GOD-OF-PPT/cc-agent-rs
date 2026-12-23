@@ -1,4 +1,4 @@
-use crate::domain::HarnessKind;
+use crate::domain::{DriftConflictDetail, HarnessKind};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -47,6 +47,8 @@ pub enum ErrorCode {
     ApprovalAlreadyResolved,
     ExternalIdeNotFound,
     PtySpawnFailed,
+    RollbackCheckpointExpired,
+    DisposalDeployFailed,
     InternalError,
 }
 
@@ -71,6 +73,12 @@ pub struct AppError {
     pub harness: Option<HarnessKind>,
     pub summary: String,
     pub recovery: RecoveryAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub drift_conflict: Option<Box<DriftConflictDetail>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub conflict_files: Option<Box<Vec<String>>>,
 }
 
 impl AppError {
@@ -281,6 +289,16 @@ impl AppError {
                 "restart_pty",
                 "重启终端",
             ),
+            ErrorCode::RollbackCheckpointExpired => (
+                "仅保留最近 10 轮文件快照，该轮检查点已过期",
+                "view_available_checkpoints",
+                "查看可用检查点",
+            ),
+            ErrorCode::DisposalDeployFailed => (
+                "代码已合并并推送，但部署命令执行失败，请查看输出日志",
+                "retry_deploy_command",
+                "重试部署命令",
+            ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",
                 "retry_operation",
@@ -297,7 +315,31 @@ impl AppError {
                 kind: action_kind.to_owned(),
                 label: action_label.to_owned(),
             },
+            drift_conflict: None,
+            conflict_files: None,
         }
+    }
+
+    /// Replaces the user-facing summary while keeping canonical code and recovery metadata.
+    pub fn with_summary(mut self, summary: impl Into<String>) -> Self {
+        self.summary = summary.into();
+        self
+    }
+
+    /// Attaches structured external-drift file details for `ROLLBACK_EXTERNAL_DRIFT` (`S-16` §五).
+    pub fn with_drift_conflict(mut self, detail: DriftConflictDetail) -> Self {
+        self.drift_conflict = Some(Box::new(detail));
+        self
+    }
+
+    /// Attaches conflicting relative file paths for `DISPOSAL_MERGE_CONFLICT` (`S-16` §五).
+    pub fn with_conflict_files(mut self, files: Vec<String>) -> Self {
+        self.conflict_files = if files.is_empty() {
+            None
+        } else {
+            Some(Box::new(files))
+        };
+        self
     }
 
     /// Builds a `PROTOCOL_MAJOR_MISMATCH` error embedding concrete client & host version numbers (`S-05` §2).
@@ -319,6 +361,8 @@ impl AppError {
                 kind: "open_upgrade_guide".to_owned(),
                 label: "查看升级指引".to_owned(),
             },
+            drift_conflict: None,
+            conflict_files: None,
         }
     }
 }

@@ -1,0 +1,370 @@
+/* ==========================================================================
+   S-16 Task Disposal Overlay & Rollback Cards
+   100% Layer-2/3 semantic tokens declared in design-system/tokens.css
+   ========================================================================== */
+
+.cc-disposal-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.cc-disposal-header-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  min-width: 0;
+}
+
+.cc-disposal-branch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+}
+
+.cc-disposal-inheritance {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+}
+
+.cc-disposal-policy-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-disposal-policy-option {
+  width: 100%;
+  min-height: 52px;
+  padding: var(--space-2) var(--space-3);
+  height: auto;
+  justify-content: flex-start;
+  text-align: left;
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  border-radius: var(--radius-md);
+}
+
+.cc-disposal-policy-option--selected {
+  border-color: var(--accent-primary-border);
+  background-color: var(--accent-primary-tint);
+}
+
+.cc-disposal-policy-option > span {
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-disposal-policy-inner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-disposal-policy-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-disposal-policy-title {
+  font-size: var(--text-body-sm);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cc-disposal-policy-code {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+}
+
+.cc-disposal-policy-desc {
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  white-space: normal;
+  line-height: 1.45;
+}
+
+.cc-disposal-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-elevated);
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+}
+
+.cc-disposal-notice--warning {
+  border-color: var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  color: var(--status-warning);
+}
+
+.cc-disposal-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-success-border);
+  background-color: var(--status-success-tint);
+  min-width: 0;
+}
+
+.cc-disposal-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.cc-disposal-result-title {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cc-disposal-url-box {
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+  min-width: 0;
+}
+
+.cc-disposal-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cc-disposal-conflict-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-disposal-file-list {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  max-height: 160px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.cc-disposal-file-item {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+  min-width: 0;
+}
+
+.cc-disposal-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cc-disposal-deploy-log {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cc-disposal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-hairline);
+}
+
+/* Rollback Confirmation Card & Rolled-Back Timeline Group */
+.cc-rollback-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--bg-elevated);
+  min-width: 0;
+}
+
+.cc-rollback-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.cc-rollback-card-title {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cc-rollback-b05-note {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  color: var(--fg-secondary);
+}
+
+.cc-rollback-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cc-rolled-back-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-strong);
+  background-color: var(--bg-subtle);
+  padding: var(--space-2) var(--space-3);
+  min-width: 0;
+}
+
+.cc-rolled-back-toggle {
+  width: 100%;
+  height: auto;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  text-align: left;
+  white-space: normal;
+  padding-top: var(--space-1);
+  padding-bottom: var(--space-1);
+  color: var(--fg-muted);
+}
+
+.cc-rolled-back-toggle-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cc-rolled-back-meta {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-rolled-back-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-left: var(--space-3);
+  border-left: 2px solid var(--border-strong);
+  opacity: 0.72;
+  min-width: 0;
+}
+
+.cc-rollback-dirty-draft-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent-primary-border);
+  background-color: var(--accent-primary-tint);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+  min-width: 0;
+}
+
+.cc-rollback-dirty-draft-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-disposal-policy-option {
+    min-height: 54px;
+  }
+
+  .cc-disposal-conflict-actions,
+  .cc-disposal-result-actions,
+  .cc-disposal-footer,
+  .cc-rollback-card-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cc-disposal-conflict-actions > .cc-btn-wrap,
+  .cc-disposal-result-actions > .cc-btn-wrap,
+  .cc-disposal-footer > .cc-btn-wrap,
+  .cc-rollback-card-actions > .cc-btn-wrap {
+    width: 100%;
+  }
+
+  .cc-disposal-conflict-actions button,
+  .cc-disposal-result-actions button,
+  .cc-disposal-footer button,
+  .cc-rollback-card-actions button {
+    width: 100%;
+    min-height: 48px;
+    height: auto;
+    white-space: normal;
+    text-align: center;
+    padding-top: var(--space-2);
+    padding-bottom: var(--space-2);
+  }
+}

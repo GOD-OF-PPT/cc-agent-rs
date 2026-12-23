@@ -4,9 +4,10 @@ import type { ExecutorTriple } from "./ExecutorTriple";
 import type { PermissionLevel } from "./PermissionLevel";
 import type { SessionTrustRule } from "./SessionTrustRule";
 import type { TaskStatus } from "./TaskStatus";
+import type { TurnCheckpointSummary } from "./TurnCheckpointSummary";
 import type { WorkMode } from "./WorkMode";
 
 /**
  * Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五, `S-13` §五).
  */
-export type TaskDetail = { hostId: string, taskId: string, projectId: string, title: string, workMode: WorkMode, status: TaskStatus, lastTurnSeq: number, permissionLevel: PermissionLevel, defaultTriple: ExecutorTriple, disposalPolicy: DisposalPolicy, branchName: string | null, baseBranch: string | null, worktreePath: string | null, pendingApprovalCount: number, sessionTrustRules: Array<SessionTrustRule>, createdAtMs: number, updatedAtMs: number, };
+export type TaskDetail = { hostId: string, taskId: string, projectId: string, title: string, workMode: WorkMode, status: TaskStatus, lastTurnSeq: number, permissionLevel: PermissionLevel, defaultTriple: ExecutorTriple, disposalPolicy: DisposalPolicy, branchName: string | null, baseBranch: string | null, worktreePath: string | null, pendingApprovalCount: number, sessionTrustRules: Array<SessionTrustRule>, checkpoints?: Array<TurnCheckpointSummary>, createdAtMs: number, updatedAtMs: number, };

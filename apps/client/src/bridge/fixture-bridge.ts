@@ -803,6 +803,29 @@ export function createFixtureBridge(): ClientBridge {
     clearBufferedEvents,
     emitEvents: emitEventBatch,
     nextCmdId,
+    getTaskMeta: (hostId: string, taskId: string) => {
+      const task = (tasksByHost.get(hostId) ?? []).find((t) => t.taskId === taskId);
+      if (!task) return null;
+      const project = (projectsByHost.get(hostId) ?? []).find(
+        (p) => p.projectId === task.projectId,
+      );
+      return {
+        title: task.title,
+        branchName: task.branchName ?? task.baseBranch ?? 'main',
+        baseBranch: task.baseBranch ?? project?.defaultBranch ?? 'main',
+        repoSlug: project?.githubRepo ?? 'GOD-OF-PPT/cc-agent-rs',
+        deployCommand: project?.deployCommand ?? null,
+      };
+    },
+    markTaskCompleted: (hostId: string, taskId: string) => {
+      const list = tasksByHost.get(hostId) ?? [];
+      if (!list.some((t) => t.taskId === taskId)) return;
+      const now = Date.now();
+      tasksByHost.set(
+        hostId,
+        list.map((t) => (t.taskId === taskId ? { ...t, status: 'completed' as const, updatedAtMs: now } : t)),
+      );
+    },
   });
 
   const bridge: ClientBridge = {
@@ -2158,7 +2181,9 @@ export function createFixtureBridge(): ClientBridge {
             : taskId.includes('droid')
               ? 'droid'
               : 'claude');
-      // Strictly S-12 closed-loop Group 1 builtins (zero /undo, /handoff, /goal per CS-02)
+      // Group 1 builtins: `/doctor`, `/new`, plus `/undo` when `supportsTurnRollback !== false` (`FD-6` §6.3; zero `/handoff`, `/goal`)
+      const supportsTurnRollback =
+        snapshotsByHost.get(hostId)?.capabilities.supportsTurnRollback !== false;
       const items: SlashCommandItem[] = [
         {
           name: '/doctor',
@@ -2172,6 +2197,16 @@ export function createFixtureBridge(): ClientBridge {
           scope: 'builtin',
           template: null,
         },
+        ...(supportsTurnRollback
+          ? [
+              {
+                name: '/undo',
+                description: '回滚至上一轮文件快照，并将原指令与附件退回输入框',
+                scope: 'builtin' as const,
+                template: null,
+              },
+            ]
+          : []),
         {
           name: '/tdd',
           description: '仓库技能：按红绿重构顺序驱动垂直切片测试',

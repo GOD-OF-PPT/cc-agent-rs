@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type {
   AppError,
   ContextMention,
@@ -7,6 +7,7 @@ import type {
   HostConnectionSnapshot,
   HostSummary,
   OfflineQueueItem,
+  RollbackStrategy,
   SlashCommandItem,
   TaskDetail,
   WorkspaceFileMatch,
@@ -52,6 +53,7 @@ import '../composer/ComposerContext.css';
 import { FileEditRow } from './FileEditRow';
 import { MarkdownMessage } from './MarkdownMessage';
 import { ReadOnlyToolGroupCapsule } from './ReadOnlyToolGroupCapsule';
+import { RollbackConfirmCard } from './RollbackConfirmCard';
 import { ShellExecRow } from './ShellExecRow';
 import { ThinkingBlock } from './ThinkingBlock';
 import { LAB_MOCK_ENABLED, MOCK_DEV_MODEL_ID } from '../tasks/taskValidation';
@@ -67,6 +69,7 @@ import {
   reconcileOfflineQueuedApprovals,
   reconcileOfflineQueuedPrompts,
   removeOfflineQueuedPrompt,
+  toggleRolledBackBlock,
   toggleThinkingBlock,
   toggleToolBlock,
   type StreamBlock,
@@ -85,6 +88,7 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'turn_completed',
   'turn_failed',
   'turn_steered',
+  'turn_rolled_back',
   'thinking_delta',
   'thinking_completed',
   'tool_call_started',
@@ -239,6 +243,12 @@ export interface RestoredDraftInjection {
   targetTaskId?: string;
 }
 
+export interface AutoSubmitTurnInjection {
+  token: number;
+  prompt: string;
+  targetTaskId: string;
+}
+
 export interface EngineeringStreamViewProps {
   host: HostSummary;
   snapshot: HostConnectionSnapshot | null;
@@ -247,6 +257,8 @@ export interface EngineeringStreamViewProps {
   task?: TaskDetail | null;
   hostCache?: StreamHostCache;
   restoredDraftInjection?: RestoredDraftInjection | null;
+  autoSubmitTurnInjection?: AutoSubmitTurnInjection | null;
+  onRunningChange?: (running: boolean) => void;
   onCopyDraftToNewTask?: (draftText: string) => void;
   onRevokeOfflineCmd?: (clientCmdId: string) => Promise<InlineOfflineRevokeOutcome>;
   onReconnectHost?: () => Promise<void>;
@@ -270,6 +282,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   task = null,
   hostCache,
   restoredDraftInjection,
+  autoSubmitTurnInjection,
+  onRunningChange,
   onCopyDraftToNewTask,
   onRevokeOfflineCmd,
   onReconnectHost,
@@ -293,6 +307,16 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const [menuActiveIndex, setMenuActiveIndex] = useState(0);
   const [previewTarget, setPreviewTarget] = useState<AssetPreviewTarget | null>(null);
   const [sessionResetNotice, setSessionResetNotice] = useState<string | null>(null);
+  const [pendingRollbackTurnSeq, setPendingRollbackTurnSeq] = useState<number | null>(null);
+  const [rollingBack, setRollingBack] = useState(false);
+  const [rollbackDriftError, setRollbackDriftError] = useState<AppError | null>(null);
+  const [rollbackGeneralError, setRollbackGeneralError] = useState<AppError | null>(null);
+  const [rollbackRestoredBanner, setRollbackRestoredBanner] = useState<string | null>(null);
+  const [pendingRollbackDraftRestore, setPendingRollbackDraftRestore] = useState<{
+    prompt: string;
+    mentions: ContextMention[];
+    assetHashes: string[];
+  } | null>(null);
   const [resolvedThumbUrls, setResolvedThumbUrls] = useState<Record<string, string>>({});
   const [viewportRange, setViewportRange] = useState<VirtualListViewportRange>({
     firstVisibleIndex: 0,
@@ -303,6 +327,16 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const highlightTimerRef = useRef<number | null>(null);
 
   const imeComposingRef = useRef(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const setDraftRef = useRef(setDraft);
+  setDraftRef.current = setDraft;
+  const setMentionsRef = useRef(setMentions);
+  setMentionsRef.current = setMentions;
+  const setAttachmentsRef = useRef(setAttachments);
+  setAttachmentsRef.current = setAttachments;
+  const taskIdRef = useRef(taskId);
+  taskIdRef.current = taskId;
   const mentionsRef = useRef<ContextMention[]>(mentions);
   mentionsRef.current = mentions;
   const attachmentsRef = useRef<DraftImageAttachment[]>(attachments);
@@ -358,6 +392,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const composerFileInputRef = useRef<HTMLInputElement | null>(null);
   const sendAttemptIdRef = useRef(0);
+  const rollbackAttemptRef = useRef(0);
   const scopeGenRef = useRef(0);
   const inFlightDraftRef = useRef('');
   const lastFailedActionRef = useRef<
@@ -439,6 +474,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       coldLoadTimerRef.current = null;
     }
     sendAttemptIdRef.current += 1;
+    rollbackAttemptRef.current += 1;
     const gen = ++scopeGenRef.current;
     lastFailedActionRef.current = null;
     inFlightDraftRef.current = '';
@@ -457,6 +493,12 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setMenuActiveIndex(0);
     setPreviewTarget(null);
     setSessionResetNotice(null);
+    setPendingRollbackTurnSeq(null);
+    setRollingBack(false);
+    setRollbackDriftError(null);
+    setRollbackGeneralError(null);
+    setRollbackRestoredBanner(null);
+    setPendingRollbackDraftRestore(null);
 
     const cached = streamCacheRef.current.get(scopeKey);
     if (cached) {
@@ -587,6 +629,49 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         commitScopeStream(targetScope, (prev) =>
           applyLiveEventBatch(prev, group, hostAliasRef.current),
         );
+        if (evTaskId === taskIdRef.current) {
+          for (const ev of group) {
+            if (ev.event.kind === 'turn_rolled_back') {
+              const rb = ev.event;
+              rollbackAttemptRef.current += 1;
+              setPendingRollbackTurnSeq(null);
+              setRollingBack(false);
+              setRollbackDriftError(null);
+              setRollbackGeneralError(null);
+              setRollbackRestoredBanner(
+                `已回滚至第 ${rb.target_turn_seq} 轮前（还原 ${rb.restored_files} 个文件），原指令已退回输入框`,
+              );
+              const restoredPrompt = rb.restored_prompt ?? '';
+              const restoredMentions = rb.restored_mentions ?? [];
+              const restoredHashes = rb.restored_asset_hashes ?? [];
+              if (
+                restoredPrompt.length > 0 ||
+                restoredMentions.length > 0 ||
+                restoredHashes.length > 0
+              ) {
+                const hasDirtyComposer =
+                  draftRef.current.trim().length > 0 ||
+                  mentionsRef.current.length > 0 ||
+                  attachmentsRef.current.length > 0;
+                if (hasDirtyComposer) {
+                  setPendingRollbackDraftRestore({
+                    prompt: restoredPrompt,
+                    mentions: restoredMentions,
+                    assetHashes: restoredHashes,
+                  });
+                } else {
+                  setDraftRef.current(restoredPrompt);
+                  setMentionsRef.current(restoredMentions);
+                  setAttachmentsRef.current(
+                    restoredHashes.length > 0
+                      ? reconstructReadyAttachments(restoredHashes, resolvedThumbUrlsRef.current)
+                      : [],
+                  );
+                }
+              }
+            }
+          }
+        }
       }
       for (const termTaskId of terminatedTaskIds) {
         const targetScope = `${host.hostId}:${termTaskId}`;
@@ -610,6 +695,10 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       setInterrupting(false);
     }
   }, [stream.running, interrupting, clearInterruptTimer]);
+
+  useEffect(() => {
+    onRunningChange?.(stream.running);
+  }, [scopeKey, stream.running, onRunningChange]);
 
   // Measure available vertical stream container height responsively
   useEffect(() => {
@@ -697,9 +786,32 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   }, [bridge, host.hostId, taskId, commitScopeStream]);
 
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
+  const supportsTurnRollback = snapshot?.capabilities.supportsTurnRollback !== false;
   const isTaskCancelled = task?.status === 'cancelled';
   const activeHarness = task?.defaultTriple.harness ?? 'claude';
   const activeHarnessLabel = HARNESS_LABEL[activeHarness];
+
+  const activeSettledTurnSeqs = useMemo(() => {
+    const seqs: number[] = [];
+    for (const block of stream.blocks) {
+      if (block.kind === 'user_prompt' && block.turnSeq !== null && !block.offlineQueued) {
+        seqs.push(block.turnSeq);
+      }
+    }
+    return seqs;
+  }, [stream.blocks]);
+
+  const rollbackWindowSet = useMemo(() => {
+    const recent = new Set(activeSettledTurnSeqs.slice(-10));
+    if (task?.checkpoints) {
+      for (const ckpt of task.checkpoints) {
+        if (!ckpt.available) {
+          recent.delete(ckpt.turnSeq);
+        }
+      }
+    }
+    return recent;
+  }, [activeSettledTurnSeqs, task?.checkpoints]);
 
   // Hydrate thumbnail URLs for sent user prompt image hashes (`S-12` §15)
   useEffect(() => {
@@ -807,14 +919,17 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       .listSlashCommands(host.hostId, taskId)
       .then((all) => {
         if (cancelled) return;
+        const capFiltered = supportsTurnRollback
+          ? all
+          : all.filter((item) => item.name !== '/undo');
         const q = slashQueryKey.trim().toLowerCase();
         const filtered = q
-          ? all.filter(
+          ? capFiltered.filter(
               (item) =>
                 item.name.replace(/^\//, '').toLowerCase().includes(q) ||
                 item.description.toLowerCase().includes(q),
             )
-          : all;
+          : capFiltered;
         const ordered = [
           ...filtered.filter((item) => item.scope === 'builtin'),
           ...filtered.filter((item) => item.scope !== 'builtin'),
@@ -828,7 +943,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     return () => {
       cancelled = true;
     };
-  }, [slashQueryKey, bridge, host.hostId, taskId]);
+  }, [slashQueryKey, supportsTurnRollback, bridge, host.hostId, taskId]);
 
   const startSingleImageUpload = useCallback(
     (attId: string, file: File, mime: 'image/png' | 'image/jpeg' | 'image/webp', targetScope: string) => {
@@ -1138,6 +1253,51 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         return;
       }
 
+      if (item.name === '/undo') {
+        if (!supportsTurnRollback || isTaskCancelled) return;
+        const { nextText } = replaceComposerTriggerRange(draft, activeTrigger, '');
+        setDraft(nextText);
+        if (isOffline) {
+          setStreamActionError({
+            code: 'PAIRING_HOST_UNREACHABLE',
+            hostId: host.alias,
+            harness: null,
+            summary: '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
+            recovery: { kind: 'reconnect_now', label: '立即重连' },
+          });
+          return;
+        }
+        if (stream.running) {
+          setStreamActionError({
+            code: 'TURN_EXECUTION_FAILED',
+            hostId: host.alias,
+            harness: activeHarness,
+            summary: '任务正在执行中，请先中断后再回滚或交付',
+            recovery: { kind: 'dismiss', label: '我知道了' },
+          });
+          return;
+        }
+        const latestTurnSeq = activeSettledTurnSeqs[activeSettledTurnSeqs.length - 1];
+        if (latestTurnSeq === undefined || !rollbackWindowSet.has(latestTurnSeq)) {
+          setStreamActionError({
+            code: 'ROLLBACK_CHECKPOINT_EXPIRED',
+            hostId: host.alias,
+            harness: null,
+            summary:
+              latestTurnSeq === undefined
+                ? '当前任务尚无可回滚的已完成轮次检查点'
+                : '仅保留最近 10 轮文件快照，该轮检查点已过期',
+            recovery: { kind: 'view_available_checkpoints', label: '查看可用检查点' },
+          });
+          return;
+        }
+        rollbackAttemptRef.current += 1;
+        setPendingRollbackTurnSeq(latestTurnSeq);
+        setRollbackDriftError(null);
+        setRollbackGeneralError(null);
+        return;
+      }
+
       const replacement = item.template ?? `${item.name} `;
       const { nextText, nextCaret } = replaceComposerTriggerRange(draft, activeTrigger, replacement);
       setDraft(nextText);
@@ -1151,7 +1311,21 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         });
       }
     },
-    [activeTrigger, draft, setDraft, onOpenHostDoctor, isTaskCancelled, executeResetTaskSession],
+    [
+      activeTrigger,
+      draft,
+      setDraft,
+      onOpenHostDoctor,
+      isTaskCancelled,
+      executeResetTaskSession,
+      supportsTurnRollback,
+      isOffline,
+      host.alias,
+      stream.running,
+      activeHarness,
+      activeSettledTurnSeqs,
+      rollbackWindowSet,
+    ],
   );
 
   const handleClosePopover = useCallback(() => {
@@ -1422,6 +1596,121 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       }
     },
     [isTaskCancelled, stream.running, dispatchSteer, dispatchTurnPrompt],
+  );
+
+  // Externally dispatched turn (e.g. `TaskDisposalOverlay` -> `[派当前执行器自动解冲突并跑测试]`)
+  const lastAutoSubmitTokenRef = useRef<number>(0);
+  useEffect(() => {
+    if (!autoSubmitTurnInjection) return;
+    if (autoSubmitTurnInjection.targetTaskId !== taskId) return;
+    if (autoSubmitTurnInjection.token === lastAutoSubmitTokenRef.current) return;
+    lastAutoSubmitTokenRef.current = autoSubmitTurnInjection.token;
+    void dispatchTurnPrompt(autoSubmitTurnInjection.prompt, false);
+  }, [autoSubmitTurnInjection, taskId, dispatchTurnPrompt]);
+
+  const handleConfirmRollbackStrategy = useCallback(
+    async (strategy: RollbackStrategy) => {
+      if (pendingRollbackTurnSeq === null || rollingBack) return;
+      const gen = scopeGenRef.current;
+      const attemptId = ++rollbackAttemptRef.current;
+      setRollingBack(true);
+      setRollbackGeneralError(null);
+      if (strategy !== 'clean') {
+        setRollbackDriftError(null);
+      }
+      try {
+        await bridge.sendCommand(host.hostId, {
+          type: 'rollback_turn',
+          task_id: taskId,
+          target_turn_seq: pendingRollbackTurnSeq,
+          strategy,
+        });
+        if (scopeGenRef.current !== gen || rollbackAttemptRef.current !== attemptId) return;
+        setRollingBack(false);
+        setPendingRollbackTurnSeq(null);
+        setRollbackDriftError(null);
+      } catch (err) {
+        if (scopeGenRef.current !== gen || rollbackAttemptRef.current !== attemptId) return;
+        setRollingBack(false);
+        const mapped: AppError = isStructuredAppError(err)
+          ? err
+          : {
+              code: 'TURN_EXECUTION_FAILED',
+              hostId: host.alias,
+              harness: null,
+              summary: '单轮检查点回滚失败，当前工作区文件保持原样',
+              recovery: { kind: 'retry_operation', label: '重试回滚' },
+            };
+        if (mapped.code === 'ROLLBACK_EXTERNAL_DRIFT') {
+          setRollbackDriftError(mapped);
+          setRollbackGeneralError(null);
+        } else {
+          setRollbackGeneralError(mapped);
+        }
+      }
+    },
+    [pendingRollbackTurnSeq, rollingBack, bridge, host.hostId, host.alias, taskId],
+  );
+
+  const handleApplyRollbackDraftRestore = useCallback(
+    (mode: 'overwrite' | 'append') => {
+      if (!pendingRollbackDraftRestore) return;
+      const { prompt: restoredPrompt, mentions: restoredMentions, assetHashes: restoredHashes } =
+        pendingRollbackDraftRestore;
+      if (mode === 'overwrite') {
+        setDraft(restoredPrompt);
+        setMentions(restoredMentions);
+        setAttachments(
+          restoredHashes.length > 0
+            ? reconstructReadyAttachments(restoredHashes, resolvedThumbUrlsRef.current)
+            : [],
+        );
+      } else {
+        const current = draftRef.current;
+        const merged =
+          current.trim().length > 0 && restoredPrompt.trim().length > 0
+            ? `${current}\n\n${restoredPrompt}`
+            : current || restoredPrompt;
+        setDraft(merged);
+        if (restoredMentions.length > 0) {
+          setMentions((prev) => {
+            const keys = new Set(prev.map(mentionIdentityKey));
+            const next = [...prev];
+            for (const m of restoredMentions) {
+              const k = mentionIdentityKey(m);
+              if (!keys.has(k) && next.length < MAX_MENTIONS) {
+                keys.add(k);
+                next.push(m);
+              }
+            }
+            return next;
+          });
+        }
+        if (restoredHashes.length > 0) {
+          const rebuilt = reconstructReadyAttachments(
+            restoredHashes,
+            resolvedThumbUrlsRef.current,
+          );
+          setAttachments((prev) => {
+            const seen = new Set(prev.map((a) => a.blake3Hex).filter(Boolean));
+            const next = [...prev];
+            for (const item of rebuilt) {
+              if (!seen.has(item.blake3Hex) && next.length < MAX_IMAGE_ATTACHMENTS) {
+                next.push(item);
+              }
+            }
+            return next;
+          });
+        }
+      }
+      setPendingRollbackDraftRestore(null);
+      if (!isCoarseOrMobile()) {
+        window.requestAnimationFrame(() => {
+          composerTextareaRef.current?.focus();
+        });
+      }
+    },
+    [pendingRollbackDraftRestore, setDraft, setMentions, setAttachments],
   );
 
   const handleCancelRestoreEscape = useCallback(() => {
@@ -1770,13 +2059,24 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       const targetScope = scopeKeyRef.current;
       const prev = streamCacheRef.current.get(targetScope) ?? createEmptyStreamState();
       const next = updater(prev);
-      const toggled = next.blocks.find((b) => b.id === blockId);
+      const findBlockById = (list: StreamBlock[]): StreamBlock | undefined => {
+        for (const b of list) {
+          if (b.id === blockId) return b;
+          if (b.kind === 'rolled_back_group') {
+            const nested = findBlockById(b.originalBlocks);
+            if (nested) return nested;
+          }
+        }
+        return undefined;
+      };
+      const toggled = findBlockById(next.blocks);
       if (
         toggled &&
         (toggled.kind === 'thinking' ||
           toggled.kind === 'readonly_tool_group' ||
           toggled.kind === 'file_edit_row' ||
-          toggled.kind === 'shell_exec_row')
+          toggled.kind === 'shell_exec_row' ||
+          toggled.kind === 'rolled_back_group')
       ) {
         let scopeMap = toggledBlocksRef.current.get(targetScope);
         if (!scopeMap) {
@@ -1803,6 +2103,13 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const handleToggleToolBlock = useCallback(
     (blockId: string) => {
       recordToggleAndCommit(blockId, (prev) => toggleToolBlock(prev, blockId));
+    },
+    [recordToggleAndCommit],
+  );
+
+  const handleToggleRolledBackBlock = useCallback(
+    (blockId: string) => {
+      recordToggleAndCommit(blockId, (prev) => toggleRolledBackBlock(prev, blockId));
     },
     [recordToggleAndCommit],
   );
@@ -1922,6 +2229,38 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                     <Badge tone="warning" dot data-testid="stream-offline-badge">
                       已入离线信箱
                     </Badge>
+                  ) : null}
+                  {supportsTurnRollback &&
+                  !isTaskCancelled &&
+                  !block.offlineQueued &&
+                  block.turnSeq !== null ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={
+                        isOffline ||
+                        stream.running ||
+                        !rollbackWindowSet.has(block.turnSeq)
+                      }
+                      disabledReason={
+                        isOffline
+                          ? '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付'
+                          : stream.running
+                            ? '任务正在执行中，请先中断后再回滚或交付'
+                            : !rollbackWindowSet.has(block.turnSeq)
+                              ? '仅保留最近 10 轮文件快照，更早轮次不可回滚'
+                              : undefined
+                      }
+                      onClick={() => {
+                        rollbackAttemptRef.current += 1;
+                        setPendingRollbackTurnSeq(block.turnSeq);
+                        setRollbackDriftError(null);
+                        setRollbackGeneralError(null);
+                      }}
+                      data-testid={`turn-rollback-btn-${block.turnSeq}`}
+                    >
+                      回滚至此轮前
+                    </Button>
                   ) : null}
                 </div>
               </div>
@@ -2088,6 +2427,144 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         );
       }
 
+      if (block.kind === 'rolled_back_group') {
+        const renderRolledBackGroup = (group: Extract<StreamBlock, { kind: 'rolled_back_group' }>): ReactNode => (
+          <section
+            key={group.id}
+            className="cc-rolled-back-group"
+            data-testid={`rolled-back-group-${group.targetTurnSeq}`}
+          >
+            <Button
+              variant="ghost"
+              size="sm"
+              className="cc-rolled-back-toggle"
+              aria-expanded={group.expanded}
+              onClick={() => handleToggleRolledBackBlock(group.id)}
+              data-testid={`rolled-back-attempt-toggle-${group.targetTurnSeq}`}
+            >
+              <span className="cc-rolled-back-toggle-main">
+                <Badge tone="neutral">{`第 ${group.targetTurnSeq} 轮`}</Badge>
+                <span>已回滚的尝试（点击展开原记录）</span>
+              </span>
+              <span className="cc-rolled-back-meta">
+                {`还原 ${group.restoredFilesCount} 个文件${
+                  group.keptExternalFilesCount > 0
+                    ? ` · 保留 ${group.keptExternalFilesCount} 个手改`
+                    : ''
+                } ${group.expanded ? '▴' : '▾'}`}
+              </span>
+            </Button>
+            {group.expanded ? (
+              <div
+                className="cc-rolled-back-body"
+                data-testid={`rolled-back-attempt-body-${group.targetTurnSeq}`}
+              >
+                {group.originalBlocks.map((child): ReactNode => {
+                  if (child.kind === 'user_prompt') {
+                    return (
+                      <article key={child.id} className="cc-user-anchor">
+                        <div className="cc-user-anchor-head">
+                          <span className="cc-user-anchor-role">原用户指令（已回滚）</span>
+                          <span className="cc-user-anchor-meta" translate="no">
+                            {formatClockTime(child.tsMs)}
+                          </span>
+                        </div>
+                        <div className="cc-user-anchor-body">{child.prompt}</div>
+                      </article>
+                    );
+                  }
+                  if (child.kind === 'assistant_message') {
+                    return <MarkdownMessage key={child.id} block={child} />;
+                  }
+                  if (child.kind === 'readonly_tool_group') {
+                    return (
+                      <ReadOnlyToolGroupCapsule
+                        key={child.id}
+                        block={child}
+                        onToggle={handleToggleToolBlock}
+                      />
+                    );
+                  }
+                  if (child.kind === 'file_edit_row') {
+                    return (
+                      <FileEditRow
+                        key={child.id}
+                        block={child}
+                        onToggle={handleToggleToolBlock}
+                        onOpenDiff={onOpenDiffFile}
+                      />
+                    );
+                  }
+                  if (child.kind === 'shell_exec_row') {
+                    return (
+                      <ShellExecRow
+                        key={child.id}
+                        block={child}
+                        onToggle={handleToggleToolBlock}
+                      />
+                    );
+                  }
+                  if (child.kind === 'thinking') {
+                    return (
+                      <ThinkingBlock
+                        key={child.id}
+                        block={child}
+                        onToggle={handleToggleThinking}
+                      />
+                    );
+                  }
+                  if (child.kind === 'approval_card') {
+                    const decisionLabel =
+                      child.decision === 'allow_once'
+                        ? '曾允许本次'
+                        : child.decision === 'allow_session'
+                          ? '曾本会话信任'
+                          : child.decision === 'reject'
+                            ? '曾拒绝'
+                            : '原待审批';
+                    return (
+                      <div
+                        key={child.id}
+                        className="cc-user-anchor-missing-note"
+                        role="status"
+                        data-testid={`rolled-back-approval-${child.approvalId}`}
+                      >
+                        <Badge tone={child.risk === 'high' ? 'danger' : 'warning'}>
+                          {decisionLabel}
+                        </Badge>
+                        <span>{`原审批记录：${child.toolName}`}</span>
+                      </div>
+                    );
+                  }
+                  if (child.kind === 'steer') {
+                    const prefix =
+                      child.mode === 'native_live' ? '⚡ 已实时注入引导' : '⏳ 已排队引导';
+                    return (
+                      <div key={child.id} className="cc-steer-row" role="status">
+                        <span className="cc-steer-prefix">{prefix}</span>
+                        <span className="cc-steer-text">{child.text}</span>
+                      </div>
+                    );
+                  }
+                  if (child.kind === 'turn_error') {
+                    return (
+                      <div key={child.id} className="cc-user-anchor-missing-note" role="status">
+                        {`原轮次错误记录：${child.error.summary}`}
+                      </div>
+                    );
+                  }
+                  if (child.kind === 'rolled_back_group') {
+                    return renderRolledBackGroup(child);
+                  }
+                  return null;
+                })}
+              </div>
+            ) : null}
+          </section>
+        );
+        return <div className="cc-stream-row-pad">{renderRolledBackGroup(block)}</div>;
+      }
+
       // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06 & S-11 §2 row 6)
       const isDoctorRecovery = block.error.recovery.kind === 'open_host_doctor';
       const canRetryPrompt =
@@ -2174,16 +2651,22 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       host.alias,
       taskId,
       isOffline,
+      isTaskCancelled,
+      supportsTurnRollback,
+      stream.running,
+      rollbackWindowSet,
       highlightedApprovalId,
       task?.defaultTriple.harness,
       resolvedThumbUrls,
       handleRevokeInlineOffline,
       handleToggleThinking,
       handleToggleToolBlock,
+      handleToggleRolledBackBlock,
       handleSubmitApprovalDecision,
       handleRevokeOfflineApproval,
       handleSyncLatestApprovalState,
       onOpenHostDoctor,
+      onOpenDiffFile,
       dispatchTurnPrompt,
       setDraft,
       setMentions,
@@ -2369,6 +2852,83 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             >
               知道了
             </Button>
+          </div>
+        ) : null}
+
+        {pendingRollbackTurnSeq !== null ? (
+          <RollbackConfirmCard
+            targetTurnSeq={pendingRollbackTurnSeq}
+            hostAlias={host.alias}
+            rollingBack={rollingBack}
+            driftError={rollbackDriftError}
+            generalError={rollbackGeneralError}
+            onConfirmStrategy={(strategy) => {
+              void handleConfirmRollbackStrategy(strategy);
+            }}
+            onCancel={() => {
+              rollbackAttemptRef.current += 1;
+              setRollingBack(false);
+              setPendingRollbackTurnSeq(null);
+              setRollbackDriftError(null);
+              setRollbackGeneralError(null);
+            }}
+          />
+        ) : null}
+
+        {rollbackRestoredBanner ? (
+          <div
+            className="cc-task-cancelled-banner"
+            role="status"
+            data-testid="rollback-restored-banner"
+          >
+            <div className="cc-task-cancelled-banner-copy">
+              <Badge tone="success">已回滚</Badge>
+              <span>{rollbackRestoredBanner}</span>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setRollbackRestoredBanner(null)}
+              data-testid="rollback-restored-dismiss-btn"
+            >
+              知道了
+            </Button>
+          </div>
+        ) : null}
+
+        {pendingRollbackDraftRestore ? (
+          <div
+            className="cc-rollback-dirty-draft-bar"
+            role="status"
+            data-testid="rollback-dirty-draft-guard"
+          >
+            <span>检测到输入框已有未发新草稿，如何处理已回滚轮次的原指令与附件？</span>
+            <div className="cc-rollback-dirty-draft-actions">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => handleApplyRollbackDraftRestore('overwrite')}
+                data-testid="rollback-draft-overwrite-btn"
+              >
+                覆盖输入框
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => handleApplyRollbackDraftRestore('append')}
+                data-testid="rollback-draft-append-btn"
+              >
+                追加到当前草稿后
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setPendingRollbackDraftRestore(null)}
+                data-testid="rollback-draft-ignore-btn"
+              >
+                保留当前草稿
+              </Button>
+            </div>
           </div>
         ) : null}
 

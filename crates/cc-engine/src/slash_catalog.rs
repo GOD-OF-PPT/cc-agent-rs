@@ -1,8 +1,9 @@
-//! Two-level strictly scoped `/` slash command catalog (`S-12` & `FD-2` §2.4 / `CS-02`).
+//! Two-level strictly scoped `/` slash command catalog (`S-12` / `S-16` & `FD-2` §2.4 / `CS-02`).
 //!
-//! - **Group 1 (`scope = "builtin"`)**: ONLY platform built-ins that are 100% closed-loop in `S-12`:
-//!   `/doctor` (Host Doctor & Settings) and `/new` (reset session thread in same Worktree).
-//!   NEVER includes `/undo` (`S-16`), `/handoff` (`S-21`), or `/goal` (`S-23`) in `S-12`!
+//! - **Group 1 (`scope = "builtin"`)**: ONLY platform built-ins that are 100% closed-loop:
+//!   `/doctor` (Host Doctor & Settings), `/new` (reset session thread in same Worktree),
+//!   and `/undo` (rollback last turn checkpoint & restore prompt, unlocked in `S-16`).
+//!   NEVER includes `/handoff` (`S-21`) or `/goal` (`S-23`) until those slices land!
 //! - **Group 2 (`scope = "skill"` & `scope = "harness"`)**:
 //!   - Workspace universal skills from `.agents/skills/*/SKILL.md` (`scope = "skill"`)
 //!   - Active-Harness-ONLY commands (`scope = "harness"`):
@@ -34,6 +35,12 @@ pub fn list_scoped_slash_commands(
         SlashCommandItem {
             name: "/new".to_owned(),
             description: "在当前隔离 Worktree 开启干净新会话（保留全部代码改动）".to_owned(),
+            scope: "builtin".to_owned(),
+            template: None,
+        },
+        SlashCommandItem {
+            name: "/undo".to_owned(),
+            description: "回滚最近一轮文件改动并原样退回指令草稿".to_owned(),
             scope: "builtin".to_owned(),
             template: None,
         },

@@ -39,7 +39,10 @@ export type S06ScenarioId =
   | 'scenario-14-external-ide-and-responsive'
   | 'scenario-15-pty-interactive-and-url-link'
   | 'scenario-15-pty-60fps-flood-no-jank'
-  | 'scenario-15-pty-offline-and-exit-recovery';
+  | 'scenario-15-pty-offline-and-exit-recovery'
+  | 'scenario-16-rollback-clean-and-external-drift'
+  | 'scenario-16-create-pr-and-compare-fallback'
+  | 'scenario-16-merge-conflict-auto-resolve';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -106,6 +109,10 @@ export interface StreamFixtureController {
   setNextPtySpawnFail(fail: boolean): void;
   setPtyStartLatencyMs(ms: number): void;
   setFailNextExternalUrlOpen(fail: boolean): void;
+  setExternalDriftFiles(files: string[], taskId?: string): void;
+  setGhAuthAvailable(available: boolean): void;
+  setNextMergeConflictFiles(files: string[], taskId?: string): void;
+  setNextDisposalError(code: 'GIT_AUTH_FAILED' | 'DISPOSAL_DEPLOY_FAILED' | null): void;
   getStats(): StreamFixtureStats;
   resetStream(): void;
 }
@@ -131,6 +138,17 @@ export interface StreamTheatreHostHooks {
   clearBufferedEvents(hostId?: string): void;
   emitEvents(hostId: string, batch: EventEnvelope[]): void;
   nextCmdId(): string;
+  getTaskMeta?(
+    hostId: string,
+    taskId: string,
+  ): {
+    title: string;
+    branchName: string;
+    baseBranch: string;
+    repoSlug: string;
+    deployCommand: string | null;
+  } | null;
+  markTaskCompleted?(hostId: string, taskId: string): void;
 }
 
 const CLAUDE_TRIPLE: ExecutorTriple = {
@@ -248,6 +266,22 @@ export class S06StreamScenarioEngine {
   >();
   private diffCommentCounter = 1;
   private simulateIdeMissing = false;
+
+  /** S-16 per-task turn checkpoints, external drift mock state & 5-policy disposal controls. */
+  private checkpointsByTask = new Map<
+    string,
+    Array<{
+      turnSeq: number;
+      prompt: string;
+      mentions: ContextMention[];
+      assetHashes: string[];
+      modifiedFiles: string[];
+    }>
+  >();
+  private externalDriftByTask = new Map<string, string[]>();
+  private ghAuthAvailable = true;
+  private nextMergeConflictByTask = new Map<string, string[]>();
+  private nextDisposalError: 'GIT_AUTH_FAILED' | 'DISPOSAL_DEPLOY_FAILED' | null = null;
   private openedIdeRequests: Array<{ worktreePath: string; relPath?: string; lineNo?: number }> = [];
 
   /** S-15 deterministic per-task PTY sessions, 64 KiB replay ring buffer & flood controls. */
@@ -894,6 +928,9 @@ export class S06StreamScenarioEngine {
         window.setTimeout(resolve, 25);
       });
 
+      // Resolving a conflict turn clears any simulated merge conflict for subsequent retry
+      this.nextMergeConflictByTask.delete(taskId);
+
       this.startTurnExecution(
         hostId,
         taskId,
@@ -1392,6 +1429,417 @@ export class S06StreamScenarioEngine {
       return { clientCmdId, queuedOffline: false };
     }
 
+    if (command.type === 'rollback_turn') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      if (isOffline) {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
+          'reconnect_now',
+          '立即重连',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+      if (this.activeTurnSeq !== null) {
+        throw makeAppError(
+          'TURN_EXECUTION_FAILED',
+          '任务正在执行中，请先中断后再回滚或交付',
+          'retry_operation',
+          '我知道了',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 25);
+      });
+
+      const list = this.checkpointsByTask.get(taskId) ?? [];
+      const windowList = list.slice(-10);
+      const target = windowList.find((c) => c.turnSeq === command.target_turn_seq);
+      if (!target) {
+        throw makeAppError(
+          'ROLLBACK_CHECKPOINT_EXPIRED',
+          '仅保留最近 10 轮文件快照，该轮检查点已过期',
+          'view_available_checkpoints',
+          '查看可用检查点',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+
+      const driftedFiles = this.externalDriftByTask.get(taskId) ?? [];
+      if (command.strategy === 'clean' && driftedFiles.length > 0) {
+        const driftErr: AppError = {
+          code: 'ROLLBACK_EXTERNAL_DRIFT',
+          hostId: this.hooks.defaultHostAlias,
+          harness: null,
+          summary: `检测到你在外部编辑器修改了 ${driftedFiles.length} 个文件，已暂停自动覆盖`,
+          recovery: { kind: 'choose_rollback_strategy', label: '选择回滚策略' },
+          driftConflict: {
+            targetTurnSeq: command.target_turn_seq,
+            driftedFiles: [...driftedFiles],
+          },
+        };
+        throw driftErr;
+      }
+
+      const keptExternalFiles =
+        command.strategy === 'keep_external_edits' ? [...driftedFiles] : [];
+      const allTouched = new Set<string>();
+      for (const item of list) {
+        if (item.turnSeq >= command.target_turn_seq) {
+          for (const f of item.modifiedFiles) allTouched.add(f);
+        }
+      }
+      const restoredFiles = Array.from(allTouched).filter(
+        (f) => !keptExternalFiles.includes(f),
+      );
+      if (restoredFiles.length === 0) {
+        restoredFiles.push('crates/cc-engine/src/checkpoint.rs');
+      }
+
+      this.checkpointsByTask.set(
+        taskId,
+        list.filter((c) => c.turnSeq < command.target_turn_seq),
+      );
+      this.externalDriftByTask.delete(taskId);
+      this.turnSeq = Math.max(this.turnSeq, command.target_turn_seq) + 1;
+
+      const clientCmdId = this.hooks.nextCmdId();
+      this.emitSingle(
+        hostId,
+        taskId,
+        {
+          kind: 'turn_rolled_back',
+          target_turn_seq: command.target_turn_seq,
+          strategy: command.strategy,
+          restored_files: restoredFiles.length,
+          kept_external_files: keptExternalFiles.length,
+          restored_prompt: target.prompt,
+          restored_mentions: [...target.mentions],
+          restored_asset_hashes: [...target.assetHashes],
+        },
+        clientCmdId,
+      );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'dispose_task') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      if (isOffline) {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
+          'reconnect_now',
+          '立即重连',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+      if (this.activeTurnSeq !== null) {
+        throw makeAppError(
+          'TURN_EXECUTION_FAILED',
+          '任务正在执行中，请先中断后再回滚或交付',
+          'retry_operation',
+          '我知道了',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 35);
+      });
+
+      const clientCmdId = this.hooks.nextCmdId();
+      const meta = this.hooks.getTaskMeta?.(hostId, taskId) ?? {
+        title: '实现 Turn 私有快照回滚与 5 策略交付收尾',
+        branchName: `cc/s16-${taskId}`,
+        baseBranch: 'main',
+        repoSlug: 'GOD-OF-PPT/cc-agent-rs',
+        deployCommand: 'pnpm run deploy:staging',
+      };
+
+      if (this.nextDisposalError === 'GIT_AUTH_FAILED') {
+        this.nextDisposalError = null;
+        throw makeAppError(
+          'GIT_AUTH_FAILED',
+          '推送分支鉴权失败，请检查本机 Git 凭证或 SSH 密钥配置',
+          'open_host_doctor',
+          '打开环境体检',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+
+      if (
+        this.nextDisposalError === 'DISPOSAL_DEPLOY_FAILED' &&
+        command.policy === 'merge_push_deploy'
+      ) {
+        this.nextDisposalError = null;
+        const deployCmd = meta.deployCommand ?? 'pnpm run deploy';
+        const callId = `deploy-${clientCmdId}`;
+        this.emitSingle(
+          hostId,
+          taskId,
+          {
+            kind: 'tool_call_started',
+            call_id: callId,
+            category: 'shell_exec',
+            title: 'Deploy',
+            summary: deployCmd,
+          },
+          clientCmdId,
+        );
+        this.emitSingle(
+          hostId,
+          taskId,
+          {
+            kind: 'tool_call_output_delta',
+            call_id: callId,
+            chunk: `$ ${deployCmd}\nerror: remote healthcheck returned HTTP 503 (exit 1)\n`,
+          },
+          clientCmdId,
+        );
+        this.emitSingle(
+          hostId,
+          taskId,
+          {
+            kind: 'tool_call_completed',
+            call_id: callId,
+            ok: false,
+            duration_ms: 420,
+            exit_code: 1,
+            output_truncated: false,
+          },
+          clientCmdId,
+        );
+        const deployErr = makeAppError(
+          'DISPOSAL_DEPLOY_FAILED',
+          '代码已合并并推送，但部署命令执行失败，请查看输出日志',
+          'retry_deploy_command',
+          '重试部署命令',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+        this.emitSingle(
+          hostId,
+          taskId,
+          {
+            kind: 'task_disposed',
+            policy: command.policy,
+            pr_url: null,
+            compare_url: null,
+            conflict_files: [],
+            deploy_output: `$ ${deployCmd}\nerror: remote healthcheck returned HTTP 503 (exit 1)`,
+            error: deployErr,
+          },
+          clientCmdId,
+        );
+        throw deployErr;
+      }
+
+      if (command.policy === 'create_pr') {
+        const prUrl = this.ghAuthAvailable
+          ? `https://github.com/${meta.repoSlug}/pull/116`
+          : null;
+        const compareUrl = this.ghAuthAvailable
+          ? null
+          : `https://github.com/${meta.repoSlug}/compare/${encodeURIComponent(meta.baseBranch)}...${encodeURIComponent(meta.branchName)}?expand=1&title=${encodeURIComponent(meta.title)}`;
+        this.hooks.markTaskCompleted?.(hostId, taskId);
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'task_disposed',
+              policy: command.policy,
+              pr_url: prUrl,
+              compare_url: compareUrl,
+              conflict_files: [],
+              deploy_output: null,
+              error: null,
+            },
+            clientCmdId,
+          ),
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'task_status_changed',
+              status: 'completed',
+              reason: prUrl ? 'Pull Request 已创建' : '分支已推送，可一键打开预填 Compare PR 页',
+            },
+            clientCmdId,
+          ),
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (
+        command.policy === 'merge' ||
+        command.policy === 'merge_and_push' ||
+        command.policy === 'merge_push_deploy'
+      ) {
+        const conflicts = this.nextMergeConflictByTask.get(taskId) ?? [];
+        if (conflicts.length > 0) {
+          const conflictErr: AppError = {
+            code: 'DISPOSAL_MERGE_CONFLICT',
+            hostId: this.hooks.defaultHostAlias,
+            harness: null,
+            summary: `合并至 ${meta.baseBranch} 存在冲突，已安全中止合并保持工作区干净`,
+            recovery: {
+              kind: 'resolve_merge_conflict',
+              label: '派当前执行器自动解冲突并跑测试',
+            },
+            conflictFiles: [...conflicts],
+          };
+          this.emitSingle(
+            hostId,
+            taskId,
+            {
+              kind: 'task_disposed',
+              policy: command.policy,
+              pr_url: null,
+              compare_url: null,
+              conflict_files: [...conflicts],
+              deploy_output: null,
+              error: conflictErr,
+            },
+            clientCmdId,
+          );
+          throw conflictErr;
+        }
+
+        const deployOutput =
+          command.policy === 'merge_push_deploy'
+            ? `$ ${meta.deployCommand ?? 'pnpm run deploy'}\n✓ 构建与部署健康检查全部通过（exit 0）`
+            : null;
+        if (command.policy === 'merge_push_deploy') {
+          const deployCallId = `deploy-${clientCmdId}`;
+          const cmdText = meta.deployCommand ?? 'pnpm run deploy';
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(
+              hostId,
+              taskId,
+              {
+                kind: 'tool_call_started',
+                call_id: deployCallId,
+                category: 'shell_exec',
+                title: 'Deploy',
+                summary: cmdText,
+              },
+              clientCmdId,
+            ),
+            this.makeEnvelope(
+              hostId,
+              taskId,
+              {
+                kind: 'tool_call_output_delta',
+                call_id: deployCallId,
+                chunk: `$ ${cmdText}\n`,
+              },
+              clientCmdId,
+            ),
+            this.makeEnvelope(
+              hostId,
+              taskId,
+              {
+                kind: 'tool_call_output_delta',
+                call_id: deployCallId,
+                chunk: '✓ 构建与部署健康检查全部通过（exit 0）\n',
+              },
+              clientCmdId,
+            ),
+            this.makeEnvelope(
+              hostId,
+              taskId,
+              {
+                kind: 'tool_call_completed',
+                call_id: deployCallId,
+                ok: true,
+                duration_ms: 420,
+                exit_code: 0,
+                output_truncated: false,
+              },
+              clientCmdId,
+            ),
+          ]);
+        }
+        this.hooks.markTaskCompleted?.(hostId, taskId);
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'task_disposed',
+              policy: command.policy,
+              pr_url: null,
+              compare_url: null,
+              conflict_files: [],
+              deploy_output: deployOutput,
+              error: null,
+            },
+            clientCmdId,
+          ),
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'task_status_changed',
+              status: 'completed',
+              reason: `已完成 ${command.policy} 交付收尾`,
+            },
+            clientCmdId,
+          ),
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      // keep_worktree
+      this.hooks.markTaskCompleted?.(hostId, taskId);
+      this.hooks.emitEvents(hostId, [
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'task_disposed',
+            policy: command.policy,
+            pr_url: null,
+            compare_url: null,
+            conflict_files: [],
+            deploy_output: null,
+            error: null,
+          },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'task_status_changed',
+            status: 'completed',
+            reason: '任务已完成，保留独立 Worktree 供手工验证',
+          },
+          clientCmdId,
+        ),
+      ]);
+      return { clientCmdId, queuedOffline: false };
+    }
+
     return null;
   }
 
@@ -1409,6 +1857,18 @@ export class S06StreamScenarioEngine {
     this.activeTurnSeq = turnSeq;
     this.activeTurnThinkingOpen = true;
     this.activeTurnPrompt = prompt;
+
+    const prevCkpts = this.checkpointsByTask.get(taskId) ?? [];
+    this.checkpointsByTask.set(taskId, [
+      ...prevCkpts,
+      {
+        turnSeq,
+        prompt,
+        mentions: [...mentions],
+        assetHashes: [...assetHashes],
+        modifiedFiles: ['crates/cc-engine/src/checkpoint.rs', 'crates/cc-engine/src/disposal.rs'],
+      },
+    ]);
 
     const missingMentions = mentions
       .map((m) => m.relPath)
@@ -2296,6 +2756,221 @@ export class S06StreamScenarioEngine {
           ]);
           return;
         }
+
+        if (scenarioId === 'scenario-16-rollback-clean-and-external-drift') {
+          const files: ChangedFileSummary[] = [
+            {
+              relPath: 'crates/cc-engine/src/checkpoint.rs',
+              status: 'A',
+              additions: 180,
+              deletions: 0,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: '7'.repeat(64),
+            },
+            {
+              relPath: 'crates/cc-engine/src/disposal.rs',
+              status: 'A',
+              additions: 240,
+              deletions: 12,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: '8'.repeat(64),
+            },
+          ];
+          const turn1Mentions: ContextMention[] = [
+            {
+              relPath: 'crates/cc-engine/src/checkpoint.rs',
+              isDir: false,
+              startLine: 1,
+              endLine: 40,
+            },
+          ];
+          const turn2Mentions: ContextMention[] = [
+            {
+              relPath: 'crates/cc-engine/src/disposal.rs',
+              isDir: false,
+              startLine: 1,
+              endLine: 60,
+            },
+          ];
+          const turn2AssetHash = 'b'.repeat(64);
+          this.diffFilesByTask.set(taskId, files);
+          this.diffCommentsByTask.set(taskId, []);
+          this.checkpointsByTask.set(taskId, [
+            {
+              turnSeq: 1,
+              prompt: '初始化私有 Git Tree 检查点模块并落盘元数据',
+              mentions: turn1Mentions,
+              assetHashes: [],
+              modifiedFiles: ['crates/cc-engine/src/checkpoint.rs'],
+            },
+            {
+              turnSeq: 2,
+              prompt: '补齐 External Drift Guard 与 5 策略交付收尾逻辑',
+              mentions: turn2Mentions,
+              assetHashes: [turn2AssetHash],
+              modifiedFiles: [
+                'crates/cc-engine/src/disposal.rs',
+                'apps/client/src/features/disposal/TaskDisposalOverlay.tsx',
+              ],
+            },
+          ]);
+          this.externalDriftByTask.delete(taskId);
+          this.turnSeq = 2;
+          this.activeTurnSeq = null;
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: 1,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '初始化私有 Git Tree 检查点模块并落盘元数据',
+              mentions: turn1Mentions,
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'file_edited',
+              rel_path: 'crates/cc-engine/src/checkpoint.rs',
+              additions: 180,
+              deletions: 0,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text: '已完成第 1 轮私有 Git Tree 检查点建树与 10 轮滑动窗口裁剪实现。',
+              tps: 76.4,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: 1,
+              token_in: 420,
+              token_out: 165,
+              context_usage_pct: 10.4,
+              duration_ms: 920,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: 2,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '补齐 External Drift Guard 与 5 策略交付收尾逻辑',
+              mentions: turn2Mentions,
+              asset_hashes: [turn2AssetHash],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'file_edited',
+              rel_path: 'crates/cc-engine/src/disposal.rs',
+              additions: 240,
+              deletions: 12,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'workspace_diff_updated',
+              changed_files: files,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text:
+                '已完成第 2 轮 BLAKE3 外部漂移检测与 5 策略交付收尾逻辑，可随时点击单轮回滚或顶栏交付收尾验证。',
+              tps: 81.2,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: 2,
+              token_in: 510,
+              token_out: 192,
+              context_usage_pct: 13.6,
+              duration_ms: 1180,
+            }),
+          ]);
+          return;
+        }
+
+        if (
+          scenarioId === 'scenario-16-create-pr-and-compare-fallback' ||
+          scenarioId === 'scenario-16-merge-conflict-auto-resolve'
+        ) {
+          const files: ChangedFileSummary[] = [
+            {
+              relPath: 'crates/cc-engine/src/stream_pump.rs',
+              status: 'M',
+              additions: 145,
+              deletions: 18,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: '9'.repeat(64),
+            },
+            {
+              relPath: 'apps/client/src/features/stream/EngineeringStreamView.tsx',
+              status: 'M',
+              additions: 132,
+              deletions: 9,
+              isBinary: false,
+              collapsedByDefault: false,
+              blake3Hex: 'a'.repeat(64),
+            },
+          ];
+          this.diffFilesByTask.set(taskId, files);
+          this.diffCommentsByTask.set(taskId, []);
+          this.checkpointsByTask.set(taskId, [
+            {
+              turnSeq: 1,
+              prompt: '完成单轮检查点与 5 策略交付收尾闭环',
+              mentions: [],
+              assetHashes: [],
+              modifiedFiles: files.map((f) => f.relPath),
+            },
+          ]);
+          this.ghAuthAvailable = true;
+          if (scenarioId === 'scenario-16-merge-conflict-auto-resolve') {
+            this.nextMergeConflictByTask.set(taskId, [
+              'crates/cc-engine/src/stream_pump.rs',
+              'apps/client/src/features/stream/EngineeringStreamView.tsx',
+            ]);
+          } else {
+            this.nextMergeConflictByTask.delete(taskId);
+          }
+          this.turnSeq = 1;
+          this.activeTurnSeq = null;
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: 1,
+              role: 'implementer',
+              triple: CLAUDE_TRIPLE,
+              prompt: '完成单轮检查点与 5 策略交付收尾闭环',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'file_edited',
+              rel_path: 'crates/cc-engine/src/stream_pump.rs',
+              additions: 145,
+              deletions: 18,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'workspace_diff_updated',
+              changed_files: files,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text:
+                '已完成本任务核心改动并全量通过单测，点击任务顶栏「交付收尾」即可创建 PR 或合并回基线分支。',
+              tps: 83.0,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: 1,
+              token_in: 480,
+              token_out: 175,
+              context_usage_pct: 12.2,
+              duration_ms: 980,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -2565,6 +3240,32 @@ export class S06StreamScenarioEngine {
         this.failNextExternalUrlOpen = fail;
       },
 
+      setExternalDriftFiles: (files: string[], taskId?: string) => {
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        if (files.length === 0) {
+          this.externalDriftByTask.delete(targetTask);
+        } else {
+          this.externalDriftByTask.set(targetTask, [...files]);
+        }
+      },
+
+      setGhAuthAvailable: (available: boolean) => {
+        this.ghAuthAvailable = available;
+      },
+
+      setNextMergeConflictFiles: (files: string[], taskId?: string) => {
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        if (files.length === 0) {
+          this.nextMergeConflictByTask.delete(targetTask);
+        } else {
+          this.nextMergeConflictByTask.set(targetTask, [...files]);
+        }
+      },
+
+      setNextDisposalError: (code: 'GIT_AUTH_FAILED' | 'DISPOSAL_DEPLOY_FAILED' | null) => {
+        this.nextDisposalError = code;
+      },
+
       getStats: (): StreamFixtureStats => ({
         sentTurnCount: this.sentTurnCount,
         steeredCount: this.steeredCount,
@@ -2764,5 +3465,10 @@ export class S06StreamScenarioEngine {
     this.ptyResizeEvents = [];
     this.ptyWrittenTexts = [];
     this.ptyPausedEvents = [];
+    this.checkpointsByTask.clear();
+    this.externalDriftByTask.clear();
+    this.ghAuthAvailable = true;
+    this.nextMergeConflictByTask.clear();
+    this.nextDisposalError = null;
   }
 }

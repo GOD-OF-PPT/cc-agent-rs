@@ -195,6 +195,23 @@ impl ScriptedMockHarness {
         self.redactor.redact_cow(input).into_owned()
     }
 
+    fn redact_app_error(&self, err: &mut AppError) {
+        err.summary = self.redact(&err.summary);
+        if let Some(host) = &mut err.host_id {
+            *host = self.redact(host);
+        }
+        if let Some(drift) = &mut err.drift_conflict {
+            for file in &mut drift.drifted_files {
+                *file = self.redact(file);
+            }
+        }
+        if let Some(files) = &mut err.conflict_files {
+            for file in files.iter_mut() {
+                *file = self.redact(file);
+            }
+        }
+    }
+
     async fn emit_redacted(&self, sink: &EventSink, mut event: DomainEvent) -> bool {
         match &mut event {
             DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
@@ -227,10 +244,7 @@ impl ScriptedMockHarness {
                 *full_text = self.redact(full_text);
             }
             DomainEvent::TurnFailed { error, .. } => {
-                error.summary = self.redact(&error.summary);
-                if let Some(host) = &mut error.host_id {
-                    *host = self.redact(host);
-                }
+                self.redact_app_error(error);
             }
             DomainEvent::ToolCallStarted { title, summary, .. } => {
                 *title = self.redact(title);
@@ -321,7 +335,7 @@ impl ScriptedMockHarness {
                 *repo_url = self.redact(repo_url);
                 *phase = self.redact(phase);
                 if let Some(err) = error {
-                    err.summary = self.redact(&err.summary);
+                    self.redact_app_error(err);
                 }
             }
             DomainEvent::HostDoctorUpdated { tools_json, .. } => {
@@ -348,6 +362,8 @@ impl ScriptedMockHarness {
                 pr_url,
                 compare_url,
                 conflict_files,
+                deploy_output,
+                error,
                 ..
             } => {
                 if let Some(url) = pr_url {
@@ -358,6 +374,12 @@ impl ScriptedMockHarness {
                 }
                 for file in conflict_files {
                     *file = self.redact(file);
+                }
+                if let Some(out) = deploy_output {
+                    *out = self.redact(out);
+                }
+                if let Some(err) = error {
+                    self.redact_app_error(err);
                 }
             }
             DomainEvent::FileEdited { rel_path, .. } => {
@@ -401,8 +423,23 @@ impl ScriptedMockHarness {
                     comment.status = self.redact(&comment.status);
                 }
             }
+            DomainEvent::TurnRolledBack {
+                restored_prompt,
+                restored_mentions,
+                restored_asset_hashes,
+                ..
+            } => {
+                if let Some(p) = restored_prompt {
+                    *p = self.redact(p);
+                }
+                for m in restored_mentions {
+                    m.rel_path = self.redact(&m.rel_path);
+                }
+                for h in restored_asset_hashes {
+                    *h = self.redact(h);
+                }
+            }
             DomainEvent::TurnCompleted { .. }
-            | DomainEvent::TurnRolledBack { .. }
             | DomainEvent::ThinkingCompleted { .. }
             | DomainEvent::ToolCallCompleted { .. }
             | DomainEvent::QuotaUpdated { .. }
@@ -568,6 +605,8 @@ impl HarnessAdapter for ScriptedMockHarness {
                         kind: "retry_turn".to_owned(),
                         label: "重试本轮".to_owned(),
                     },
+                    drift_conflict: None,
+                    conflict_files: None,
                 },
                 retryable: true,
             });
@@ -591,6 +630,8 @@ impl HarnessAdapter for ScriptedMockHarness {
                         kind: "open_host_doctor".to_owned(),
                         label: "打开环境体检".to_owned(),
                     },
+                    drift_conflict: None,
+                    conflict_files: None,
                 },
                 retryable: true,
             });

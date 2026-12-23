@@ -9,7 +9,13 @@ use crate::approval_manager::{
     ApprovalManager, ApprovalResolveOutcome, build_hibernated_wakeup_prompt,
 };
 use crate::asset_store::{MAX_ASSETS_PER_TURN, TaskAssetStore};
+use crate::checkpoint::{
+    MAX_CHECKPOINT_WINDOW, capture_post_turn_tree, capture_pre_turn_tree, execute_turn_rollback,
+    prune_checkpoint_refs, resolve_git_dir,
+};
+use crate::disposal::{DeployLogEvent, GhPrProvider, SystemGhPrProvider, execute_task_disposal};
 use crate::file_index::{MAX_MENTIONS_PER_TURN, expand_context_mentions};
+use crate::lease::WorktreeLeaseManager;
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
 };
@@ -18,11 +24,14 @@ use cc_adapters::{
     TurnSpec,
 };
 use cc_crypto::SecretRedactor;
-use cc_db::{CommitOutcome, HostMutation, HostStore, NewHostEvent, StoredSessionRecord};
+use cc_db::{
+    CommitOutcome, HostMutation, HostStore, NewHostEvent, StoredSessionRecord,
+    StoredTurnCheckpointRecord,
+};
 use cc_protocol::{
     AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
-    DiffCommentItem, DiffSide, DomainEvent, EffortLevel, ErrorCode, EventEnvelope, ExecutorTriple,
-    OfflineSkipReason, PermissionLevel, RoleSlot, TaskStatus,
+    DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope,
+    ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot, RollbackStrategy, TaskStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -81,6 +90,24 @@ pub enum StreamCommandOutcome {
         event_seq: u64,
         rework_turn_seq: Option<u32>,
     },
+    TurnRolledBack {
+        target_turn_seq: u32,
+        strategy: RollbackStrategy,
+        restored_files: u32,
+        kept_external_files: u32,
+        restored_prompt: Option<String>,
+        restored_mentions: Vec<ContextMention>,
+        restored_asset_hashes: Vec<String>,
+        event_seq: u64,
+    },
+    TaskDisposed {
+        policy: DisposalPolicy,
+        pr_url: Option<String>,
+        compare_url: Option<String>,
+        conflict_files: Vec<String>,
+        deploy_output: Option<String>,
+        event_seq: u64,
+    },
 }
 
 struct ActiveTurnHandle {
@@ -104,6 +131,10 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     store: Arc<S>,
     adapter: Arc<A>,
     approvals: Arc<ApprovalManager<S>>,
+    leases: Arc<WorktreeLeaseManager>,
+    git_bin: PathBuf,
+    gh_provider: Arc<dyn GhPrProvider>,
+    remote_url_override: Option<String>,
     redactor: Arc<SecretRedactor>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -133,6 +164,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             store,
             adapter,
             approvals,
+            leases: Arc::new(WorktreeLeaseManager::new()),
+            git_bin: PathBuf::from("git"),
+            gh_provider: Arc::new(SystemGhPrProvider::default()),
+            remote_url_override: None,
             redactor: Arc::new(SecretRedactor::new()),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -141,6 +176,26 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
     pub fn with_default_triple(mut self, triple: ExecutorTriple) -> Self {
         self.default_triple = triple;
+        self
+    }
+
+    pub fn with_leases(mut self, leases: Arc<WorktreeLeaseManager>) -> Self {
+        self.leases = leases;
+        self
+    }
+
+    pub fn with_git_bin(mut self, git_bin: impl Into<PathBuf>) -> Self {
+        self.git_bin = git_bin.into();
+        self
+    }
+
+    pub fn with_gh_provider(mut self, gh_provider: Arc<dyn GhPrProvider>) -> Self {
+        self.gh_provider = gh_provider;
+        self
+    }
+
+    pub fn with_remote_url_override(mut self, remote_url: impl Into<String>) -> Self {
+        self.remote_url_override = Some(remote_url.into());
         self
     }
 
@@ -307,6 +362,31 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 )
                 .await
             }
+            ClientCommand::RollbackTurn {
+                task_id,
+                target_turn_seq,
+                strategy,
+            } => {
+                self.handle_rollback_turn(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    target_turn_seq,
+                    strategy,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::DisposeTask { task_id, policy } => {
+                self.handle_dispose_task(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    policy,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -331,8 +411,48 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let (steer_tx, steer_rx) = mpsc::channel::<MidTurnSteerSignal>(16);
         let cancel = AdapterCancelToken::new();
 
-        // Hydrate durable task & session metadata before reserving the turn slot (`S-11`)
+        // Idempotent dedup MUST precede the active-turn busy check so retried deliveries
+        // of the same `client_cmd_id` while the turn is running return `DuplicateIgnored`.
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        // Fast non-mutating busy check so a second SendTurn while a turn is already actively
+        // running fails immediately without blocking behind the running turn's worktree lease.
+        {
+            let guard = self.tasks.lock().await;
+            if guard.get(&task_id).and_then(|s| s.active.as_ref()).is_some() {
+                let mut err = AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    Some(self.default_triple.harness),
+                );
+                err.summary = "当前任务仍在执行中，请使用插入引导或先中断当前轮次".to_owned();
+                return Err(err);
+            }
+        }
+
+        // Serialize `SendTurn`, `RollbackTurn`, and `DisposeTask` via `WorktreeAccessLease`
+        // BEFORE reading `last_turn_seq`, checking terminal status, or reading worktree files (`S-16` §4.2).
+        let write_lease = self.leases.acquire_exclusive_writer(&task_id).await;
+
+        // Hydrate durable task & session metadata while holding the exclusive write lease.
         let task_detail = self.store.get_task(&task_id).await.ok().flatten();
+        if let Some(ref task) = task_detail
+            && matches!(task.status, TaskStatus::Cancelled | TaskStatus::Completed)
+        {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(task.default_triple.harness),
+            )
+            .with_summary("当前任务已处于终态，无法继续发送指令"));
+        }
         let stored_session = self
             .store
             .get_active_session(&task_id, RoleSlot::Implementer)
@@ -415,8 +535,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             redact_in_place(h, &self.redactor);
         }
 
-        // Atomically check stale causality (`FD-6` §6.2), prevent concurrent active-turn clobbering,
-        // and reserve the active turn slot under one lock acquisition.
+        // Atomically check stale causality (`FD-6` §6.2 & `S-16` §4.2) while holding `write_lease`,
+        // prevent concurrent active-turn clobbering, and reserve the active turn slot.
         let reservation = {
             let mut guard = self.tasks.lock().await;
             let entry = guard.entry(task_id.clone()).or_default();
@@ -506,6 +626,43 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         };
 
         let triple = resolved_triple;
+        // Capture zero-pollution private Git tree snapshot BEFORE turn mutates worktree (`FD-4` §4.1).
+        let pre_checkpoint: Option<StoredTurnCheckpointRecord> = if task_detail.is_some()
+            && resolve_git_dir(&self.git_bin, &resolved_worktree)
+                .await
+                .is_some()
+        {
+            match capture_pre_turn_tree(
+                &self.git_bin,
+                &resolved_worktree,
+                &task_id,
+                next_turn_seq,
+                Some(&self.host_id),
+            )
+            .await
+            {
+                Ok(captured) => {
+                    let rec = StoredTurnCheckpointRecord {
+                        task_id: task_id.clone(),
+                        turn_seq: next_turn_seq,
+                        pre_tree_oid: captured.pre_tree_oid,
+                        post_tree_oid: None,
+                        post_files_blake3: std::collections::BTreeMap::new(),
+                        oversized_untracked: captured.oversized_untracked,
+                        user_prompt: redacted_prompt.clone(),
+                        mentions: redacted_mentions.clone(),
+                        asset_hashes: redacted_asset_hashes.clone(),
+                        created_at_ms: now_ms,
+                    };
+                    let _ = self.store.upsert_turn_checkpoint(rec.clone()).await;
+                    Some(rec)
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
         let commit_res = self
             .store
             .commit_idempotent(
@@ -610,8 +767,11 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let tasks = Arc::clone(&self.tasks);
         let broadcast_tx = self.broadcast_tx.clone();
         let host_id = self.host_id.clone();
+        let git_bin = self.git_bin.clone();
+        let ckpt_worktree = spec.worktree_path.clone();
 
         tokio::spawn(async move {
+            let _write_lease_guard = write_lease;
             let (event_tx, mut event_rx) = mpsc::channel::<DomainEvent>(128);
             let adapter_task = tokio::spawn({
                 let adapter = Arc::clone(&adapter);
@@ -717,6 +877,35 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 }
             };
 
+            // Finalize post-turn private Git tree snapshot & prune sliding 10-turn window (`FD-4` §4.1)
+            // BEFORE clearing `state.active` so an immediate follow-up `RollbackTurn` sees `post_files_blake3`.
+            if let Some(mut ckpt) = pre_checkpoint
+                && let Ok(post) = capture_post_turn_tree(
+                    &git_bin,
+                    &ckpt_worktree,
+                    &task_id,
+                    next_turn_seq,
+                    &ckpt.pre_tree_oid,
+                    Some(&host_id),
+                )
+                .await
+            {
+                ckpt.post_tree_oid = Some(post.post_tree_oid);
+                ckpt.post_files_blake3 = post.post_files_blake3;
+                for big in post.oversized_untracked {
+                    if !ckpt.oversized_untracked.contains(&big) {
+                        ckpt.oversized_untracked.push(big);
+                    }
+                }
+                let _ = store.upsert_turn_checkpoint(ckpt).await;
+                if let Ok(pruned_seqs) = store
+                    .prune_turn_checkpoints_keep_latest(&task_id, MAX_CHECKPOINT_WINDOW)
+                    .await
+                {
+                    prune_checkpoint_refs(&git_bin, &ckpt_worktree, &task_id, &pruned_seqs).await;
+                }
+            }
+
             // Persist returned `external_thread_id` & `context_usage_pct` BEFORE clearing active
             // and broadcasting `TurnCompleted` so immediate follow-up turns or hibernated wakeups inherit `--resume`.
             let persisted_ext_thread = {
@@ -780,6 +969,420 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         Ok(StreamCommandOutcome::TurnStarted {
             turn_seq: next_turn_seq,
             event_seq: started_seq,
+        })
+    }
+
+    async fn handle_rollback_turn(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        target_turn_seq: u32,
+        strategy: RollbackStrategy,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        // Guard: reject rollback while any turn is actively running (`S-16` §二 row 7 & §4.2).
+        {
+            let guard = self.tasks.lock().await;
+            if guard.get(&task_id).and_then(|s| s.active.as_ref()).is_some() {
+                return Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+                .with_summary("任务正在执行中，请先中断后再回滚或交付"));
+            }
+        }
+
+        let _write_lease = self.leases.acquire_exclusive_writer(&task_id).await;
+
+        // Re-check active turn after acquiring lease to prevent race with concurrent `SendTurn` (`S-16` §4.2).
+        {
+            let guard = self.tasks.lock().await;
+            if guard.get(&task_id).and_then(|s| s.active.as_ref()).is_some() {
+                return Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+                .with_summary("任务正在执行中，请先中断后再回滚或交付"));
+            }
+        }
+
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，无法执行回滚"));
+        };
+        if matches!(task.status, TaskStatus::Running | TaskStatus::Planning) {
+            return Err(AppError::from_code(
+                ErrorCode::TurnExecutionFailed,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("任务正在执行中，请先中断后再回滚或交付"));
+        }
+        if task.status == TaskStatus::Cancelled {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("已取消的任务无法执行回滚"));
+        }
+
+        let project = self
+            .store
+            .get_project(&task.project_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let worktree = task
+            .worktree_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(expand_tilde_path)
+            .or_else(|| {
+                project
+                    .as_ref()
+                    .map(|p| expand_tilde_path(p.repo_path.trim()))
+            })
+            .ok_or_else(|| {
+                AppError::from_code(
+                    ErrorCode::RollbackCheckpointExpired,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+            })?;
+
+        let checkpoints = self
+            .store
+            .list_turn_checkpoints(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        let summary = execute_turn_rollback(
+            &self.git_bin,
+            &worktree,
+            &self.redactor,
+            Some(&self.host_id),
+            &task_id,
+            target_turn_seq,
+            strategy,
+            &checkpoints,
+        )
+        .await
+        .map_err(|mut err| {
+            redact_app_error(&mut err, &self.redactor);
+            err
+        })?;
+
+        let safe_prompt = Some(self.redactor.redact_cow(&summary.restored_prompt).into_owned());
+        let mut safe_mentions = summary.restored_mentions.clone();
+        for m in &mut safe_mentions {
+            redact_in_place(&mut m.rel_path, &self.redactor);
+        }
+        let mut safe_hashes = summary.restored_asset_hashes.clone();
+        for h in &mut safe_hashes {
+            redact_in_place(h, &self.redactor);
+        }
+
+        // Clear CLI external thread anchor so the next rewritten turn starts fresh against restored files.
+        let _ = self
+            .store
+            .reset_active_session(&task_id, RoleSlot::Implementer, now_ms)
+            .await;
+
+        let outcome = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                client_pubkey,
+                HostMutation::RollbackTurn {
+                    project_id: Some(task.project_id.clone()),
+                    task_id: task_id.clone(),
+                    session_id: None,
+                    target_turn_seq: summary.target_turn_seq,
+                    strategy: summary.strategy,
+                    restored_files: summary.restored_files,
+                    kept_external_files: summary.kept_external_files,
+                    restored_prompt: safe_prompt.clone(),
+                    restored_mentions: safe_mentions.clone(),
+                    restored_asset_hashes: safe_hashes.clone(),
+                    rolled_back_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match outcome {
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            CommitOutcome::Applied { envelope } => {
+                {
+                    let mut guard = self.tasks.lock().await;
+                    let entry = guard.entry(task_id.clone()).or_default();
+                    entry.last_turn_seq =
+                        entry.last_turn_seq.max(task.last_turn_seq).max(target_turn_seq) + 1;
+                    entry.external_thread_id = None;
+                }
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::TurnRolledBack {
+                    target_turn_seq: summary.target_turn_seq,
+                    strategy: summary.strategy,
+                    restored_files: summary.restored_files,
+                    kept_external_files: summary.kept_external_files,
+                    restored_prompt: safe_prompt,
+                    restored_mentions: safe_mentions,
+                    restored_asset_hashes: safe_hashes,
+                    event_seq,
+                })
+            }
+        }
+    }
+
+    async fn handle_dispose_task(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        policy: DisposalPolicy,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        {
+            let guard = self.tasks.lock().await;
+            if guard.get(&task_id).and_then(|s| s.active.as_ref()).is_some() {
+                return Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+                .with_summary("任务正在执行中，请先中断后再回滚或交付"));
+            }
+        }
+
+        let _write_lease = self.leases.acquire_exclusive_writer(&task_id).await;
+
+        // Re-check active turn after acquiring lease to prevent race with concurrent `SendTurn` (`S-16` §4.2).
+        {
+            let guard = self.tasks.lock().await;
+            if guard.get(&task_id).and_then(|s| s.active.as_ref()).is_some() {
+                return Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+                .with_summary("任务正在执行中，请先中断后再回滚或交付"));
+            }
+        }
+
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，无法执行交付收尾"));
+        };
+        if matches!(task.status, TaskStatus::Running | TaskStatus::Planning) {
+            return Err(AppError::from_code(
+                ErrorCode::TurnExecutionFailed,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("任务正在执行中，请先中断后再回滚或交付"));
+        }
+        if task.status == TaskStatus::Cancelled {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("已取消的任务无法执行交付收尾"));
+        }
+        let Some(project) = self
+            .store
+            .get_project(&task.project_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("所属项目不存在，无法执行交付收尾"));
+        };
+
+        // Stream live deploy output into `event_log` + live subscribers while `merge_push_deploy` runs (`S-16` §一.2).
+        let (deploy_tx, deploy_stream_task) = if policy == DisposalPolicy::MergePushDeploy {
+            let (tx, mut rx) = mpsc::channel::<DeployLogEvent>(32);
+            let store_c = Arc::clone(&self.store);
+            let broadcast_c = self.broadcast_tx.clone();
+            let redactor_c = Arc::clone(&self.redactor);
+            let proj_id = task.project_id.clone();
+            let t_id = task_id.clone();
+            let call_id = format!("deploy-{cmd_id}");
+            let handle = tokio::spawn(async move {
+                let mut ts = now_ms;
+                while let Some(ev) = rx.recv().await {
+                    ts += 1;
+                    let mut domain = match ev {
+                        DeployLogEvent::Started { command } => DomainEvent::ToolCallStarted {
+                            call_id: call_id.clone(),
+                            category: cc_protocol::ToolCategory::ShellExec,
+                            title: "Deploy".to_owned(),
+                            summary: command,
+                        },
+                        DeployLogEvent::Chunk { text } => DomainEvent::ToolCallOutputDelta {
+                            call_id: call_id.clone(),
+                            chunk: text,
+                        },
+                        DeployLogEvent::Finished {
+                            ok,
+                            exit_code,
+                            duration_ms,
+                        } => DomainEvent::ToolCallCompleted {
+                            call_id: call_id.clone(),
+                            ok,
+                            duration_ms,
+                            exit_code,
+                            output_truncated: false,
+                        },
+                    };
+                    redact_stream_event(&mut domain, &redactor_c);
+                    if let Ok(committed) = store_c
+                        .append_system_events(vec![NewHostEvent {
+                            project_id: Some(proj_id.clone()),
+                            task_id: Some(t_id.clone()),
+                            session_id: None,
+                            ts_ms: ts,
+                            causality_cmd_id: Some(cmd_id),
+                            event: domain,
+                        }])
+                        .await
+                    {
+                        for env in committed {
+                            let _ = broadcast_c.send(env);
+                        }
+                    }
+                }
+            });
+            (Some(tx), Some(handle))
+        } else {
+            (None, None)
+        };
+
+        let result_res = execute_task_disposal(
+            &self.git_bin,
+            self.gh_provider.as_ref(),
+            &self.redactor,
+            &self.host_id,
+            &project,
+            &task,
+            policy,
+            self.remote_url_override.as_deref(),
+            deploy_tx,
+        )
+        .await;
+        if let Some(handle) = deploy_stream_task {
+            let _ = handle.await;
+        }
+        let mut result = result_res.map_err(|mut err| {
+            redact_app_error(&mut err, &self.redactor);
+            err
+        })?;
+        if let Some(ref mut pr) = result.pr_url {
+            redact_in_place(pr, &self.redactor);
+        }
+        if let Some(ref mut cmp) = result.compare_url {
+            redact_in_place(cmp, &self.redactor);
+        }
+        if let Some(ref mut deploy_out) = result.deploy_output {
+            redact_in_place(deploy_out, &self.redactor);
+        }
+        for f in &mut result.conflict_files {
+            redact_in_place(f, &self.redactor);
+        }
+        if let Some(ref mut err) = result.error {
+            redact_app_error(err, &self.redactor);
+        }
+
+        let outcome = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                client_pubkey,
+                HostMutation::CompleteTaskDisposal {
+                    project_id: Some(task.project_id.clone()),
+                    task_id: task_id.clone(),
+                    policy: result.policy,
+                    mark_completed: result.mark_completed,
+                    pr_url: result.pr_url.clone(),
+                    compare_url: result.compare_url.clone(),
+                    conflict_files: result.conflict_files.clone(),
+                    deploy_output: result.deploy_output.clone(),
+                    error: result.error.clone(),
+                    disposed_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        let event_seq = match outcome {
+            CommitOutcome::Duplicate { result_seq } => {
+                return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+            }
+            CommitOutcome::Applied { envelope } => {
+                let seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                seq
+            }
+        };
+
+        if let Some(err) = result.error {
+            return Err(err);
+        }
+
+        Ok(StreamCommandOutcome::TaskDisposed {
+            policy: result.policy,
+            pr_url: result.pr_url,
+            compare_url: result.compare_url,
+            conflict_files: result.conflict_files,
+            deploy_output: result.deploy_output,
+            event_seq,
         })
     }
 
@@ -1332,6 +1935,23 @@ fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
     }
 }
 
+fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
+    redact_in_place(&mut err.summary, redactor);
+    if let Some(host) = &mut err.host_id {
+        redact_in_place(host, redactor);
+    }
+    if let Some(drift) = &mut err.drift_conflict {
+        for f in &mut drift.drifted_files {
+            redact_in_place(f, redactor);
+        }
+    }
+    if let Some(files) = &mut err.conflict_files {
+        for f in files.iter_mut() {
+            redact_in_place(f, redactor);
+        }
+    }
+}
+
 /// Exhaustively redacts every free-form string across all `DomainEvent` variants before SQLite WAL
 /// persistence, FTS5 indexing, or wire broadcast (`CODING_STANDARDS.md#CS-10`).
 fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
@@ -1357,8 +1977,23 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(missing, redactor);
             }
         }
+        DomainEvent::TurnRolledBack {
+            restored_prompt,
+            restored_mentions,
+            restored_asset_hashes,
+            ..
+        } => {
+            if let Some(p) = restored_prompt {
+                redact_in_place(p, redactor);
+            }
+            for m in restored_mentions {
+                redact_in_place(&mut m.rel_path, redactor);
+            }
+            for h in restored_asset_hashes {
+                redact_in_place(h, redactor);
+            }
+        }
         DomainEvent::TurnCompleted { .. }
-        | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
         | DomainEvent::QuotaUpdated { .. }
@@ -1408,10 +2043,7 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
         }
         DomainEvent::TurnFailed { error, .. } => {
-            redact_in_place(&mut error.summary, redactor);
-            if let Some(host) = &mut error.host_id {
-                redact_in_place(host, redactor);
-            }
+            redact_app_error(error, redactor);
         }
         DomainEvent::TurnSteered { text, .. }
         | DomainEvent::ThinkingDelta { text }
@@ -1509,7 +2141,7 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(repo_url, redactor);
             redact_in_place(phase, redactor);
             if let Some(err) = error {
-                redact_in_place(&mut err.summary, redactor);
+                redact_app_error(err, redactor);
             }
         }
         DomainEvent::HostDoctorUpdated { tools_json, .. } => {
@@ -1536,6 +2168,8 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             pr_url,
             compare_url,
             conflict_files,
+            deploy_output,
+            error,
             ..
         } => {
             if let Some(url) = pr_url {
@@ -1546,6 +2180,12 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             for file in conflict_files {
                 redact_in_place(file, redactor);
+            }
+            if let Some(out) = deploy_output {
+                redact_in_place(out, redactor);
+            }
+            if let Some(err) = error {
+                redact_app_error(err, redactor);
             }
         }
     }

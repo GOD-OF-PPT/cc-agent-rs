@@ -1120,6 +1120,26 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         );
       }
 
+      if (command.type === 'rollback_turn' || command.type === 'dispose_task') {
+        const rec = findStoredHost(hostId);
+        const hostAlias = rec?.summary.alias ?? hostId;
+        const prevSnap = liveSnapshots.get(hostId);
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          !prevSnap ||
+          prevSnap.routeTier === 'offline' ||
+          prevSnap.phase === 'offline';
+        if (isOffline) {
+          throw makeAppError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          );
+        }
+      }
+
       if (
         command.type === 'send_turn' ||
         command.type === 'update_host_settings' ||
@@ -1306,7 +1326,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           // Fallback to S-12 safe platform builtins when daemon RPC is unavailable
         }
       }
-      return [
+      const supportsTurnRollback = liveSnapshots.get(hostId)?.capabilities.supportsTurnRollback !== false;
+      const fallbackItems: SlashCommandItem[] = [
         {
           name: '/doctor',
           description: '打开宿主机环境体检与统一设置中心',
@@ -1320,6 +1341,15 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           template: null,
         },
       ];
+      if (supportsTurnRollback) {
+        fallbackItems.push({
+          name: '/undo',
+          description: '回滚至上一轮文件快照，并将原指令与附件退回输入框',
+          scope: 'builtin',
+          template: null,
+        });
+      }
+      return fallbackItems;
     },
     async uploadAsset(
       hostId: string,

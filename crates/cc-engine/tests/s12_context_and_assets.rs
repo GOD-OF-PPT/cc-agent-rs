@@ -376,11 +376,15 @@ fn slash_catalog_strictly_isolates_active_harness_and_excludes_future_stubs() {
         !claude_names.contains(&"/codex-only"),
         "Codex command must never appear under Claude"
     );
+    assert!(
+        claude_names.contains(&"/undo"),
+        "S-16 unlocks /undo in Group 1 builtins"
+    );
     // CS-02 Zero-Stub: no future slice commands
-    for forbidden in ["/undo", "/handoff", "/goal"] {
+    for forbidden in ["/handoff", "/goal"] {
         assert!(
             !claude_names.contains(&forbidden),
-            "Future unimplemented command {forbidden} must not appear in S-12"
+            "Future unimplemented command {forbidden} must not appear yet"
         );
     }
 
@@ -469,6 +473,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         worktree_path: Some(worktree.display().to_string()),
                         pending_approval_count: 0,
                         session_trust_rules: Vec::new(),
+                        checkpoints: None,
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },

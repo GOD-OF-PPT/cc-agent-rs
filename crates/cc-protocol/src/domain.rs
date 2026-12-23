@@ -566,10 +566,35 @@ pub struct TaskDetail {
     pub pending_approval_count: u32,
     #[serde(default)]
     pub session_trust_rules: Vec<SessionTrustRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub checkpoints: Option<Vec<TurnCheckpointSummary>>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
     pub updated_at_ms: i64,
+}
+
+/// Summary of a private Git tree checkpoint stored in `turn_checkpoints` (`S-16` §五 / `FD-4`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnCheckpointSummary {
+    pub turn_seq: u32,
+    pub available: bool,
+    #[serde(default)]
+    pub oversized_skipped_count: u32,
+    pub created_at_ms: i64,
+}
+
+/// Structured external-editor drift conflict detail carried with `ROLLBACK_EXTERNAL_DRIFT` (`S-16` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct DriftConflictDetail {
+    pub target_turn_seq: u32,
+    #[serde(default)]
+    pub drifted_files: Vec<String>,
 }
 
 /// Semantic syntax highlight token category mapped 1:1 to Design System `--syn-*` tokens (`S-14`).

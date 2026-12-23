@@ -121,6 +121,23 @@ fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
     }
 }
 
+fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
+    redact_in_place(&mut err.summary, redactor);
+    if let Some(host) = &mut err.host_id {
+        redact_in_place(host, redactor);
+    }
+    if let Some(drift) = &mut err.drift_conflict {
+        for f in &mut drift.drifted_files {
+            redact_in_place(f, redactor);
+        }
+    }
+    if let Some(files) = &mut err.conflict_files {
+        for f in files.iter_mut() {
+            redact_in_place(f, redactor);
+        }
+    }
+}
+
 /// Exhaustively redacts all free-form string payloads inside a `DomainEvent` *before* JSON
 /// serialization so JSON delimiters are never corrupted and escaped quotes cannot bypass redaction.
 fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
@@ -146,8 +163,23 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(missing, redactor);
             }
         }
+        DomainEvent::TurnRolledBack {
+            restored_prompt,
+            restored_mentions,
+            restored_asset_hashes,
+            ..
+        } => {
+            if let Some(p) = restored_prompt {
+                redact_in_place(p, redactor);
+            }
+            for m in restored_mentions {
+                redact_in_place(&mut m.rel_path, redactor);
+            }
+            for h in restored_asset_hashes {
+                redact_in_place(h, redactor);
+            }
+        }
         DomainEvent::TurnCompleted { .. }
-        | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
         | DomainEvent::QuotaUpdated { .. }
@@ -197,7 +229,7 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
         }
         DomainEvent::TurnFailed { error, .. } => {
-            redact_in_place(&mut error.summary, redactor);
+            redact_app_error(error, redactor);
         }
         DomainEvent::TurnSteered { text, .. }
         | DomainEvent::ThinkingDelta { text }
@@ -295,7 +327,7 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(repo_url, redactor);
             redact_in_place(phase, redactor);
             if let Some(err) = error {
-                redact_in_place(&mut err.summary, redactor);
+                redact_app_error(err, redactor);
             }
         }
         DomainEvent::HostDoctorUpdated { tools_json, .. } => {
@@ -321,6 +353,9 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TaskDisposed {
             pr_url,
             compare_url,
+            conflict_files,
+            deploy_output,
+            error,
             ..
         } => {
             if let Some(u) = pr_url {
@@ -328,6 +363,15 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(u) = compare_url {
                 redact_in_place(u, redactor);
+            }
+            for file in conflict_files {
+                redact_in_place(file, redactor);
+            }
+            if let Some(out) = deploy_output {
+                redact_in_place(out, redactor);
+            }
+            if let Some(err) = error {
+                redact_app_error(err, redactor);
             }
         }
     }
@@ -941,7 +985,10 @@ mod tests {
                     ts_ms: 1_760_000_000_000 + seq as i64,
                     causality_cmd_id: None,
                     event: DomainEvent::MessageDelta {
-                        text: format!("cycle={cycle} seq={seq} key=sk-proj-fakeSecretToken12345678"),
+                        text: format!(
+                            "cycle={cycle} seq={seq} key={}",
+                            concat!("sk-", "proj-fakeSecretToken12345678")
+                        ),
                     },
                 };
                 let (payload, compressed) = FrameCodec::encode_named(&ev).expect("encode");

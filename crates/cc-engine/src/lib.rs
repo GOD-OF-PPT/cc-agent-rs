@@ -3,6 +3,8 @@
 
 pub mod approval_manager;
 pub mod asset_store;
+pub mod checkpoint;
+pub mod disposal;
 pub mod file_index;
 pub mod lease;
 pub mod offline_guard;
@@ -22,6 +24,18 @@ pub use approval_manager::{
 };
 pub use asset_store::{
     AssetChunkIngestOutcome, MAX_ASSETS_PER_TURN, TaskAssetStore, is_valid_blake3_hex, mime_to_ext,
+};
+pub use checkpoint::{
+    CapturedPostTurnTree, CapturedPreTurnTree, DELETED_FILE_SENTINEL,
+    MAX_CHECKPOINT_UNTRACKED_BYTES, MAX_CHECKPOINT_WINDOW, RollbackExecutionSummary,
+    capture_post_turn_tree, capture_pre_turn_tree, checkpoint_ref_name, execute_turn_rollback,
+    prune_checkpoint_refs, purge_task_checkpoint_namespace, resolve_git_dir,
+    sanitize_checkpoint_task_id,
+};
+pub use disposal::{
+    DisposalExecutionOutcome, GhPrAttemptOutcome, GhPrCreateRequest, GhPrProvider,
+    ScriptedGhPrProvider, SystemGhPrProvider, build_compare_pr_url,
+    build_merge_conflict_resolution_prompt, execute_task_disposal,
 };
 pub use cc_adapters::{
     ClaudeAdapter, ClaudeAdapterConfig, HostDoctorProber, TurnImageAttachment,

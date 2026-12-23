@@ -914,6 +914,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         worktree_path: None,
         pending_approval_count: 0,
         session_trust_rules: Vec::new(),
+        checkpoints: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1637,6 +1638,46 @@ fn apply_replica_projection(
                      SET status = 'paused_standby', updated_at_ms = ?3
                      WHERE host_id = ?1 AND task_id = ?2 AND status = 'running'",
                     params![host_id, task_id, env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::TurnRolledBack {
+            target_turn_seq, ..
+        } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET last_turn_seq = MAX(last_turn_seq, ?3) + 1,
+                         status = CASE WHEN status = 'failed' THEN 'paused_standby' ELSE status END,
+                         updated_at_ms = ?4
+                     WHERE host_id = ?1 AND task_id = ?2",
+                    params![host_id, task_id, i64::from(*target_turn_seq), env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::TaskDisposed {
+            policy,
+            conflict_files,
+            error,
+            ..
+        } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                let completed = conflict_files.is_empty() && error.is_none();
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET disposal_policy = ?3,
+                         status = CASE WHEN ?4 != 0 THEN 'completed' ELSE status END,
+                         updated_at_ms = ?5
+                     WHERE host_id = ?1 AND task_id = ?2",
+                    params![
+                        host_id,
+                        task_id,
+                        disposal_policy_str(*policy),
+                        i64::from(completed),
+                        env.ts_ms
+                    ],
                 )
                 .map_err(map_rusqlite_error)?;
             }

@@ -973,6 +973,8 @@ fn classify_claude_error(
                     kind: "open_host_doctor".to_owned(),
                     label: "打开环境体检".to_owned(),
                 },
+                drift_conflict: None,
+                conflict_files: None,
             },
             true,
         );
@@ -1109,6 +1111,23 @@ fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
     }
 }
 
+fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
+    redact_in_place(&mut err.summary, redactor);
+    if let Some(host) = &mut err.host_id {
+        redact_in_place(host, redactor);
+    }
+    if let Some(drift) = &mut err.drift_conflict {
+        for f in &mut drift.drifted_files {
+            redact_in_place(f, redactor);
+        }
+    }
+    if let Some(files) = &mut err.conflict_files {
+        for f in files.iter_mut() {
+            redact_in_place(f, redactor);
+        }
+    }
+}
+
 fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
     match event {
         DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
@@ -1143,10 +1162,7 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::ToolCallOutputDelta { chunk, .. } => redact_in_place(chunk, redactor),
         DomainEvent::FileEdited { rel_path, .. } => redact_in_place(rel_path, redactor),
         DomainEvent::TurnFailed { error, .. } => {
-            redact_in_place(&mut error.summary, redactor);
-            if let Some(host) = &mut error.host_id {
-                redact_in_place(host, redactor);
-            }
+            redact_app_error(error, redactor);
         }
         DomainEvent::ApprovalRequested {
             tool_name,
@@ -1225,10 +1241,7 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(repo_url, redactor);
             redact_in_place(phase, redactor);
             if let Some(err) = error {
-                redact_in_place(&mut err.summary, redactor);
-                if let Some(host) = &mut err.host_id {
-                    redact_in_place(host, redactor);
-                }
+                redact_app_error(err, redactor);
             }
         }
         DomainEvent::HostDoctorUpdated { tools_json, .. } => redact_in_place(tools_json, redactor),
@@ -1253,6 +1266,8 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             pr_url,
             compare_url,
             conflict_files,
+            deploy_output,
+            error,
             ..
         } => {
             if let Some(url) = pr_url {
@@ -1263,6 +1278,12 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             for file in conflict_files {
                 redact_in_place(file, redactor);
+            }
+            if let Some(out) = deploy_output {
+                redact_in_place(out, redactor);
+            }
+            if let Some(err) = error {
+                redact_app_error(err, redactor);
             }
         }
         DomainEvent::ApprovalResolved {
@@ -1303,8 +1324,23 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(&mut comment.status, redactor);
             }
         }
+        DomainEvent::TurnRolledBack {
+            restored_prompt,
+            restored_mentions,
+            restored_asset_hashes,
+            ..
+        } => {
+            if let Some(p) = restored_prompt {
+                redact_in_place(p, redactor);
+            }
+            for m in restored_mentions {
+                redact_in_place(&mut m.rel_path, redactor);
+            }
+            for h in restored_asset_hashes {
+                redact_in_place(h, redactor);
+            }
+        }
         DomainEvent::TurnCompleted { .. }
-        | DomainEvent::TurnRolledBack { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
         | DomainEvent::QuotaUpdated { .. }
@@ -1361,6 +1397,8 @@ fn readonly_violation_outcome(
                 kind: "view_guard_detail".to_owned(),
                 label: "查看拦截详情".to_owned(),
             },
+            drift_conflict: None,
+            conflict_files: None,
         },
         retryable: false,
     }

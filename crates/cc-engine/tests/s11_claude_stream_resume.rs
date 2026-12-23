@@ -116,6 +116,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-persis
             worktree_path: Some(worktree.to_string_lossy().into_owned()),
             pending_approval_count: 0,
             session_trust_rules: Vec::new(),
+            checkpoints: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };

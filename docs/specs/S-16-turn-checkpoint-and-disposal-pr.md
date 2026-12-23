@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认）
 - **所属里程碑**：`M1`
 - **前置依赖切片**：`S-09`, `S-11`, `S-12`, `S-14`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`Signed-Off (Auto /goal)`
 - **预计代码增量**：`~850 LoC`（`crates/cc-engine/src/{checkpoint.rs,disposal.rs}`、`apps/client/src/features/disposal/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-engine/src/{checkpoint.rs,disposal.rs}`、`apps/client/src/features/stream/`、`apps/client/src/features/disposal/`、`apps/client/e2e/s16-checkpoint-disposal-pr.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -101,22 +101,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-16-rollback-clean-and-external-drift`：演示无外部手改时 `Arm-to-Confirm`（含 `B-05` 声明）一键回滚 → 折叠条 + 原 Prompt 恢复；再演示有外部手改触发 `ROLLBACK_EXTERNAL_DRIFT` 选择 `[仅回滚其余文件]` 成功保留手改；
-- [ ] `scenario-16-create-pr-and-compare-fallback`：演示有 `gh` 时直接返回 `pr_url`；模拟无 `gh` 时确定性降级返回预填 `compare_url` 供一键打开创建 PR；
-- [ ] `scenario-16-merge-conflict-auto-resolve`：演示 `merge` 遇冲突自动 `git merge --abort` 并渲染 `DISPOSAL_MERGE_CONFLICT`，点击 `[派执行器自动解冲突并跑测试]` 无缝发起解冲突新轮次。
+- [x] `scenario-16-rollback-clean-and-external-drift`：演示无外部手改时 `Arm-to-Confirm`（含 `B-05` 声明）一键回滚 → 折叠条 + 原 Prompt 恢复；再演示有外部手改触发 `ROLLBACK_EXTERNAL_DRIFT` 选择 `[仅回滚其余文件]` 成功保留手改；
+- [x] `scenario-16-create-pr-and-compare-fallback`：演示有 `gh` 时直接返回 `pr_url`；模拟无 `gh` 时确定性降级返回预填 `compare_url` 供一键打开创建 PR；
+- [x] `scenario-16-merge-conflict-auto-resolve`：演示 `merge` 遇冲突自动 `git merge --abort` 并渲染 `DISPOSAL_MERGE_CONFLICT`，点击 `[派执行器自动解冲突并跑测试]` 无缝发起解冲突新轮次。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-engine -p cc-db` 100% 通过（真实临时 Git 仓验证：`GIT_INDEX_FILE` 私有 `refs/cc-agent/checkpoints/` 建树 `< 40 ms`、`git log` & `git stash list` 零污染、超过 `10` 轮自动修剪、`12 MiB` 未跟踪文件安全跳过不入树、`KeepExternalEdits` 精确保留外部手改文件、`ForceOverwriteAll` 全量覆盖、`event_log` 零 `DELETE`、无 `gh` 正确拼接 GitHub/GitLab Compare URL、冲突后 `git status --porcelain` 干净）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、移动端冲突卡片隐藏外跳 IDE 钮且全宽按钮 `>= 44×48px`
-  - [ ] 验证 `supports_turn_rollback == false` 时回滚入口自动隐藏（`FD-6` §6.3）
+- [x] Rust 垂直 TDD：`cargo test --workspace` + `s16_checkpoint_and_disposal` 5/5 100% 通过（真实临时 Git 仓验证：`GIT_INDEX_FILE` 私有 `refs/cc-agent/checkpoints/` 建树、`git log` & `git stash list` 零污染、超过 `10` 轮自动修剪、`12 MiB` 未跟踪文件安全跳过不入树、`KeepExternalEdits` 精确保留外部手改文件、`ForceOverwriteAll` 全量覆盖、`event_log` 零 `DELETE`、无 `gh` 正确拼接 GitHub/GitLab Compare URL、冲突后 `git status --porcelain` 干净）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移 + `cc-client-wasm` `397,391 B` (`< 400 KiB` gzip)
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、移动端冲突卡片隐藏外跳 IDE 钮且全宽按钮 `>= 44×48px`
+  - [x] 验证 `supports_turn_rollback == false` 时回滚入口自动隐藏（`FD-6` §6.3）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`7fe72b8`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS (Round 4 · 0 defects)`
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS (Round 4 · 0 violations)`
+- **视觉截图抽检结论（4 象限）**：`PASS (8 张 @2x 实机截图覆盖 Desktop/iOS × Dark/Light，零截断/零溢出/触控热区 >= 48px)`

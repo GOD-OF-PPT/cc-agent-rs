@@ -40,10 +40,12 @@ import {
 import {
   EngineeringStreamView,
   createStreamHostCache,
+  type AutoSubmitTurnInjection,
   type InlineOfflineRevokeOutcome,
   type RestoredDraftInjection,
   type StreamHostCache,
 } from '../stream';
+import { TaskDisposalOverlay } from '../disposal';
 import {
   HostDoctorSettingsOverlay,
   hasDoctorEnvironmentWarning,
@@ -203,6 +205,11 @@ export function PairingWorkspaceView() {
   const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
   const [mailboxOpen, setMailboxOpen] = useState(false);
   const [upgradeGuideOpen, setUpgradeGuideOpen] = useState(false);
+  const [disposalOpen, setDisposalOpen] = useState(false);
+  const [activeStreamRunning, setActiveStreamRunning] = useState(false);
+  const [autoSubmitTurnInjection, setAutoSubmitTurnInjection] =
+    useState<AutoSubmitTurnInjection | null>(null);
+  const autoSubmitSeqRef = useRef(0);
   const [reconnecting, setReconnecting] = useState(false);
   const [revokingPubkeys, setRevokingPubkeys] = useState<ReadonlySet<string>>(() => new Set());
   const [revokingOfflineIds, setRevokingOfflineIds] = useState<ReadonlySet<string>>(
@@ -252,7 +259,8 @@ export function PairingWorkspaceView() {
       wizardOpen ||
       devicesOpen ||
       mailboxOpen ||
-      upgradeGuideOpen,
+      upgradeGuideOpen ||
+      disposalOpen,
   );
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
@@ -577,6 +585,7 @@ export function PairingWorkspaceView() {
         setHostPopoverOpen(false);
         setMailboxOpen(false);
         setUpgradeGuideOpen(false);
+        setDisposalOpen(false);
         setRevokeError(null);
         setRevokedNotice(notice);
         void refreshHostState();
@@ -873,6 +882,50 @@ export function PairingWorkspaceView() {
             ...prev,
             [scopeKey]: nextComments.filter((c) => c.status === 'draft').length,
           }));
+        } else if (env.event.kind === 'turn_rolled_back' && env.taskId) {
+          const targetSeq = env.event.target_turn_seq;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      lastTurnSeq: Math.max(t.lastTurnSeq, targetSeq) + 1,
+                      status:
+                        t.status === 'running' || t.status === 'failed'
+                          ? 'paused_standby'
+                          : t.status,
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
+            };
+          });
+        } else if (env.event.kind === 'task_disposed' && env.taskId) {
+          const disposedPolicy = env.event.policy;
+          const disposedSucceeded = !env.event.error;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      disposalPolicy: disposedPolicy,
+                      status: disposedSucceeded ? ('completed' as const) : t.status,
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
+            };
+          });
         }
       }
     });
@@ -1943,8 +1996,41 @@ export function PairingWorkspaceView() {
     [activeTaskScopeKey],
   );
 
+  const handleOpenDisposeTask = useCallback(() => {
+    setDisposalOpen(true);
+  }, []);
+
+  const handleCloseDisposeTask = useCallback(() => {
+    setDisposalOpen(false);
+  }, []);
+
   const activeHostIdForMemo = activeHost?.hostId ?? null;
   const activeTaskIdForMemo = activeTask?.taskId ?? null;
+
+  useEffect(() => {
+    setDisposalOpen(false);
+    const cachedRunning =
+      activeHostIdForMemo && activeTaskScopeKey
+        ? Boolean(getHostStreamCache(activeHostIdForMemo).timelines.get(activeTaskScopeKey)?.running)
+        : false;
+    setActiveStreamRunning(cachedRunning);
+  }, [activeTaskScopeKey, activeHostIdForMemo, getHostStreamCache]);
+
+  const handleDispatchConflictResolutionTurn = useCallback(
+    (promptText: string) => {
+      if (!activeTaskIdForMemo) return;
+      if (isMobileRef.current) {
+        setMobileActivePane('stream');
+      }
+      autoSubmitSeqRef.current += 1;
+      setAutoSubmitTurnInjection({
+        token: autoSubmitSeqRef.current,
+        prompt: promptText,
+        targetTaskId: activeTaskIdForMemo,
+      });
+    },
+    [activeTaskIdForMemo],
+  );
   const scopedFocusedDiffTarget = useMemo(
     () =>
       focusedDiffTarget &&
@@ -2197,6 +2283,14 @@ export function PairingWorkspaceView() {
             diffChangedFileCount={activeDiffFileCount}
             diffDraftCommentCount={activeDiffDraftCount}
             ptyActive={activePtyRunning}
+            onOpenDisposeTask={handleOpenDisposeTask}
+            disposeDisabledReason={
+              activeStreamRunning ||
+              activeTask.status === 'running' ||
+              activeTask.status === 'planning'
+                ? '任务正在执行中，请先中断后再回滚或交付'
+                : undefined
+            }
           />
           {isMobile && effectiveMobileActivePane === 'diff' ? (
             <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
@@ -2210,6 +2304,8 @@ export function PairingWorkspaceView() {
               task={activeTask}
               hostCache={getHostStreamCache(activeHost.hostId)}
               restoredDraftInjection={restoredDraftInjection}
+              autoSubmitTurnInjection={autoSubmitTurnInjection}
+              onRunningChange={setActiveStreamRunning}
               onCopyDraftToNewTask={handleCopyDraftToNewTask}
               onRevokeOfflineCmd={handleRevokeOfflineItem}
               onReconnectHost={handleReconnectNow}
@@ -2536,6 +2632,25 @@ export function PairingWorkspaceView() {
         }}
         onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
       />
+
+      {activeHost && activeProject && activeTask ? (
+        <TaskDisposalOverlay
+          open={disposalOpen}
+          onClose={handleCloseDisposeTask}
+          hostId={activeHost.hostId}
+          hostAlias={activeHost.alias}
+          project={activeProject}
+          task={activeTask}
+          isOffline={
+            activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
+          }
+          isMobile={isMobile}
+          streamRunning={activeStreamRunning}
+          diffChangedFileCount={activeDiffFileCount}
+          onOpenHostDoctor={handleOpenHostDoctorModal}
+          onDispatchConflictResolutionTurn={handleDispatchConflictResolutionTurn}
+        />
+      ) : null}
 
       <PairingWizardOverlay open={wizardOpen} onClose={() => setWizardOpen(false)} />
 

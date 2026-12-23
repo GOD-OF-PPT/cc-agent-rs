@@ -31,6 +31,8 @@ export interface TaskWorkspaceHeaderProps {
   diffChangedFileCount?: number;
   diffDraftCommentCount?: number;
   ptyActive?: boolean;
+  onOpenDisposeTask?: () => void;
+  disposeDisabledReason?: string;
 }
 
 export function TaskWorkspaceHeader({
@@ -51,6 +53,8 @@ export function TaskWorkspaceHeader({
   diffChangedFileCount = 0,
   diffDraftCommentCount = 0,
   ptyActive = false,
+  onOpenDisposeTask,
+  disposeDisabledReason,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
   const trustAnchorRef = useRef<HTMLDivElement | null>(null);
@@ -152,6 +156,18 @@ export function TaskWorkspaceHeader({
               data-testid="task-header-open-doctor-btn"
             >
               打开环境体检
+            </Button>
+          ) : null}
+          {task.status !== 'cancelled' && onOpenDisposeTask ? (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={Boolean(disposeDisabledReason)}
+              disabledReason={disposeDisabledReason}
+              onClick={onOpenDisposeTask}
+              data-testid="task-header-dispose-btn"
+            >
+              交付收尾
             </Button>
           ) : null}
           {canCancel ? (

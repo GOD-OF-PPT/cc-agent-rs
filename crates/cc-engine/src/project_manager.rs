@@ -106,6 +106,8 @@ fn invalid_config_err(host_id: Option<&str>, summary: impl Into<String>) -> AppE
             kind: "edit_project_config".to_owned(),
             label: "检查项目配置".to_owned(),
         },
+        drift_conflict: None,
+        conflict_files: None,
     }
 }
 
@@ -1153,6 +1155,8 @@ impl<S: HostStore> ProjectManager<S> {
                     kind: "ack_cleanup_error".to_owned(),
                     label: "关闭提示".to_owned(),
                 },
+                drift_conflict: None,
+                conflict_files: None,
             }),
         }
     }
@@ -1512,6 +1516,8 @@ async fn finalize_cancelled_clone<S: HostStore>(ctx: &CloneJobContext<S>) {
                     kind: "ack_cleanup_error".to_owned(),
                     label: "关闭提示".to_owned(),
                 },
+                drift_conflict: None,
+                conflict_files: None,
             };
             emit_clone_progress(
                 &*ctx.store,

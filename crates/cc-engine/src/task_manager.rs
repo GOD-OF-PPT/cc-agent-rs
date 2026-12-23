@@ -91,6 +91,8 @@ fn validate_task_branch_name(raw: &str, host_id: Option<&str>) -> Result<String,
                 kind: "change_base_branch".to_owned(),
                 label: "更换基线分支重试".to_owned(),
             },
+            drift_conflict: None,
+            conflict_files: None,
         });
     }
     Ok(trimmed.to_owned())
@@ -206,6 +208,8 @@ impl<S: HostStore> TaskManager<S> {
                     kind: "retry_operation".to_owned(),
                     label: "重试操作".to_owned(),
                 },
+                drift_conflict: None,
+                conflict_files: None,
             }),
         }
     }
@@ -245,6 +249,8 @@ impl<S: HostStore> TaskManager<S> {
                         kind: "sync_latest_events".to_owned(),
                         label: "同步最新状态".to_owned(),
                     },
+                    drift_conflict: None,
+                    conflict_files: None,
                 },
                 other => other.to_app_error(Some(self.host_id.clone())),
             })?;
@@ -292,6 +298,8 @@ impl<S: HostStore> TaskManager<S> {
                     kind: "edit_task_form".to_owned(),
                     label: "补充任务标题".to_owned(),
                 },
+                drift_conflict: None,
+                conflict_files: None,
             });
         }
         // Redact title BEFORE deriving Git branch name so raw secrets never enter Git refs (`CS-10`)
@@ -323,6 +331,8 @@ impl<S: HostStore> TaskManager<S> {
                     kind: "sync_latest_events".to_owned(),
                     label: "同步最新状态".to_owned(),
                 },
+                drift_conflict: None,
+                conflict_files: None,
             });
         };
 
@@ -429,6 +439,7 @@ impl<S: HostStore> TaskManager<S> {
             worktree_path: normalized_wt.map(|w| self.redactor.redact(&w)),
             pending_approval_count: 0,
             session_trust_rules: Vec::new(),
+            checkpoints: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -509,6 +520,7 @@ impl<S: HostStore> TaskManager<S> {
             return Ok(TaskCommandOutcome::DuplicateIgnored { result_seq });
         }
 
+        let task_opt = self.store.get_task(&task_id).await.ok().flatten();
         let seq = self
             .transition_task_status(
                 client_cmd_id,
@@ -519,6 +531,34 @@ impl<S: HostStore> TaskManager<S> {
                 now_ms,
             )
             .await?;
+
+        if let Some(ref task) = task_opt {
+            let ckpt_root = task
+                .worktree_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            let resolved_root = match ckpt_root {
+                Some(p) => Some(p),
+                None => self
+                    .store
+                    .get_project(&task.project_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|p| PathBuf::from(p.repo_path.trim()))
+                    .filter(|p| !p.as_os_str().is_empty()),
+            };
+            if let Some(root) = resolved_root {
+                crate::checkpoint::purge_task_checkpoint_namespace(
+                    &self.config.git_bin,
+                    &root,
+                    &task_id,
+                )
+                .await;
+            }
+        }
 
         if let Some(hook) = &self.on_task_cancelled {
             hook(&task_id);

@@ -1,11 +1,13 @@
 export {
   EngineeringStreamView,
   createStreamHostCache,
+  type AutoSubmitTurnInjection,
   type EngineeringStreamViewProps,
   type InlineOfflineRevokeOutcome,
   type RestoredDraftInjection,
   type StreamHostCache,
 } from './EngineeringStreamView';
+export { RollbackConfirmCard, type RollbackConfirmCardProps } from './RollbackConfirmCard';
 export { ThinkingBlock, type ThinkingBlockProps } from './ThinkingBlock';
 export {
   ReadOnlyToolGroupCapsule,
@@ -32,6 +34,7 @@ export {
   reconcileOfflineQueuedPrompts,
   toggleThinkingBlock,
   toggleToolBlock,
+  toggleRolledBackBlock,
   type StreamBlock,
   type StreamTimelineState,
   type UserPromptBlock,
@@ -43,4 +46,5 @@ export {
   type SteerAnchorItem,
   type AssistantMessageBlock,
   type TurnErrorBlock,
+  type RolledBackAttemptBlock,
 } from './streamReducer';

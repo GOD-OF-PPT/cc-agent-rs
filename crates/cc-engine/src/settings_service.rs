@@ -42,6 +42,8 @@ fn invalid_settings_err(host_id: Option<&str>, summary: impl Into<String>) -> Ap
             kind: "focus_invalid_field".to_owned(),
             label: "定位错误字段".to_owned(),
         },
+        drift_conflict: None,
+        conflict_files: None,
     }
 }
 
@@ -310,6 +312,8 @@ fn layer0_guard_immutable_err(host_id: Option<&str>) -> AppError {
             kind: "focus_invalid_field".to_owned(),
             label: "移除高危命令条目".to_owned(),
         },
+        drift_conflict: None,
+        conflict_files: None,
     }
 }
 

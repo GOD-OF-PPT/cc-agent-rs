@@ -280,6 +280,12 @@ pub enum DomainEvent {
         strategy: RollbackStrategy,
         restored_files: u32,
         kept_external_files: u32,
+        #[serde(default)]
+        restored_prompt: Option<String>,
+        #[serde(default)]
+        restored_mentions: Vec<ContextMention>,
+        #[serde(default)]
+        restored_asset_hashes: Vec<String>,
     },
     ThinkingDelta {
         text: String,
@@ -451,6 +457,10 @@ pub enum DomainEvent {
         compare_url: Option<String>,
         #[serde(default)]
         conflict_files: Vec<String>,
+        #[serde(default)]
+        deploy_output: Option<String>,
+        #[serde(default)]
+        error: Option<AppError>,
     },
 }
 

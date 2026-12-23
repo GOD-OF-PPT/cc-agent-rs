@@ -164,6 +164,19 @@ export interface ApprovalCardBlock {
   tsMs: number;
 }
 
+export interface RolledBackAttemptBlock {
+  kind: 'rolled_back_group';
+  id: string;
+  eventSeq: number;
+  targetTurnSeq: number;
+  restoredFilesCount: number;
+  keptExternalFilesCount: number;
+  originalBlocks: StreamBlock[];
+  expanded: boolean;
+  userToggled: boolean;
+  tsMs: number;
+}
+
 export type StreamBlock =
   | UserPromptBlock
   | ThinkingBlockItem
@@ -173,7 +186,8 @@ export type StreamBlock =
   | ApprovalCardBlock
   | SteerAnchorItem
   | AssistantMessageBlock
-  | TurnErrorBlock;
+  | TurnErrorBlock
+  | RolledBackAttemptBlock;
 
 export interface StreamTimelineState {
   blocks: StreamBlock[];
@@ -827,6 +841,38 @@ function applySingleEnvelope(
       retryable: domain.retryable,
       tsMs: ev.tsMs,
     });
+    return;
+  }
+
+  if (domain.kind === 'turn_rolled_back') {
+    // Append-only monotonic causal barrier (`FD-4` §4.3): mirror Host `last_turn_seq + 1`
+    ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.target_turn_seq) + 1;
+    if (!ctx.isBackfill) {
+      ctx.running = false;
+      ctx.activeTurnSeq = null;
+    }
+
+    const firstRolledIdx = blocks.findIndex(
+      (b) =>
+        b.kind !== 'rolled_back_group' &&
+        b.turnSeq !== null &&
+        b.turnSeq >= domain.target_turn_seq,
+    );
+    const rolledSlice =
+      firstRolledIdx >= 0 ? blocks.splice(firstRolledIdx) : [];
+
+    blocks.push({
+      kind: 'rolled_back_group',
+      id: `rolled-back-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      targetTurnSeq: domain.target_turn_seq,
+      restoredFilesCount: domain.restored_files,
+      keptExternalFilesCount: domain.kept_external_files,
+      originalBlocks: rolledSlice,
+      expanded: false,
+      userToggled: false,
+      tsMs: ev.tsMs,
+    });
   }
 }
 
@@ -1079,22 +1125,62 @@ export function reconcileOfflineQueuedPrompts(
   };
 }
 
+function mapThinkingToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (block.kind === 'thinking' && block.id === blockId) {
+      const currentlyExpanded = block.completed
+        ? block.expanded
+        : block.userToggled
+          ? block.expanded
+          : false;
+      return {
+        ...block,
+        expanded: !currentlyExpanded,
+        userToggled: true,
+      };
+    }
+    if (block.kind === 'rolled_back_group') {
+      const nextChildren = mapThinkingToggle(block.originalBlocks, blockId);
+      if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+        return { ...block, originalBlocks: nextChildren };
+      }
+    }
+    return block;
+  });
+}
+
 export function toggleThinkingBlock(
   state: StreamTimelineState,
   blockId: string,
 ): StreamTimelineState {
   return {
     ...state,
-    blocks: state.blocks.map((block) => {
-      if (block.kind !== 'thinking' || block.id !== blockId) return block;
-      const currentlyExpanded = block.completed ? block.expanded : block.userToggled ? block.expanded : false;
+    blocks: mapThinkingToggle(state.blocks, blockId),
+  };
+}
+
+function mapToolToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (
+      block.id === blockId &&
+      (block.kind === 'readonly_tool_group' ||
+        block.kind === 'file_edit_row' ||
+        block.kind === 'shell_exec_row')
+    ) {
       return {
         ...block,
-        expanded: !currentlyExpanded,
+        expanded: !block.expanded,
         userToggled: true,
       };
-    }),
-  };
+    }
+    if (block.kind === 'rolled_back_group') {
+      const nextChildren = mapToolToggle(block.originalBlocks, blockId);
+      if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+        return { ...block, originalBlocks: nextChildren };
+      }
+    }
+    return block;
+  });
 }
 
 export function toggleToolBlock(
@@ -1103,21 +1189,35 @@ export function toggleToolBlock(
 ): StreamTimelineState {
   return {
     ...state,
-    blocks: state.blocks.map((block) => {
-      if (block.id !== blockId) return block;
-      if (
-        block.kind === 'readonly_tool_group' ||
-        block.kind === 'file_edit_row' ||
-        block.kind === 'shell_exec_row'
-      ) {
-        return {
-          ...block,
-          expanded: !block.expanded,
-          userToggled: true,
-        };
-      }
-      return block;
-    }),
+    blocks: mapToolToggle(state.blocks, blockId),
+  };
+}
+
+function mapRolledBackToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (block.kind !== 'rolled_back_group') return block;
+    if (block.id === blockId) {
+      return {
+        ...block,
+        expanded: !block.expanded,
+        userToggled: true,
+      };
+    }
+    const nextChildren = mapRolledBackToggle(block.originalBlocks, blockId);
+    if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+      return { ...block, originalBlocks: nextChildren };
+    }
+    return block;
+  });
+}
+
+export function toggleRolledBackBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: mapRolledBackToggle(state.blocks, blockId),
   };
 }
 
@@ -1150,30 +1250,47 @@ export function prunePreFailureShellToggles(
   }
 }
 
+function applySavedTogglesToList(
+  blocks: StreamBlock[],
+  toggles: ReadonlyMap<string, boolean>,
+): { blocks: StreamBlock[]; changed: boolean } {
+  let changed = false;
+  const nextBlocks = blocks.map((block) => {
+    let updated = block;
+    if (updated.kind === 'rolled_back_group') {
+      const childRes = applySavedTogglesToList(updated.originalBlocks, toggles);
+      if (childRes.changed) {
+        changed = true;
+        updated = { ...updated, originalBlocks: childRes.blocks };
+      }
+    }
+    const saved = toggles.get(updated.id);
+    if (saved === undefined) return updated;
+    if (
+      updated.kind === 'readonly_tool_group' ||
+      updated.kind === 'file_edit_row' ||
+      updated.kind === 'shell_exec_row' ||
+      updated.kind === 'thinking' ||
+      updated.kind === 'rolled_back_group'
+    ) {
+      if (updated.expanded === saved && updated.userToggled) return updated;
+      changed = true;
+      return {
+        ...updated,
+        expanded: saved,
+        userToggled: true,
+      };
+    }
+    return updated;
+  });
+  return { blocks: nextBlocks, changed };
+}
+
 export function applySavedBlockToggles(
   state: StreamTimelineState,
   toggles: ReadonlyMap<string, boolean>,
 ): StreamTimelineState {
   if (toggles.size === 0) return state;
-  let changed = false;
-  const nextBlocks = state.blocks.map((block) => {
-    const saved = toggles.get(block.id);
-    if (saved === undefined) return block;
-    if (
-      block.kind === 'readonly_tool_group' ||
-      block.kind === 'file_edit_row' ||
-      block.kind === 'shell_exec_row' ||
-      block.kind === 'thinking'
-    ) {
-      if (block.expanded === saved && block.userToggled) return block;
-      changed = true;
-      return {
-        ...block,
-        expanded: saved,
-        userToggled: true,
-      };
-    }
-    return block;
-  });
-  return changed ? { ...state, blocks: nextBlocks } : state;
+  const res = applySavedTogglesToList(state.blocks, toggles);
+  return res.changed ? { ...state, blocks: res.blocks } : state;
 }

@@ -11,16 +11,16 @@ pub mod relay;
 pub use domain::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, ChangedFileSummary, ClientForm,
     ConnectionHostEvent, ConnectionPhase, ContextMention, DiffCommentItem, DiffSide,
-    DiffSyntaxSpan, DiffViewport, DisposalPolicy, EffectiveSettings, EffortLevel, ExecutorTriple,
-    GeneratedDeviceIdentity, GoalControlAction, HarnessKind, HostCapabilities,
-    HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary, HostToolAuthState,
-    HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
-    OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
-    PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft, ProjectPathPreflight,
-    ProjectSummary, QuotaHealth, QuotaUsageSnapshot, RiskLevel, RoleSlot, RollbackStrategy,
-    RouteTier, SearchHit, SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger,
-    SyntaxTokenKind, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode,
-    WorkspaceFileMatch, WorktreeGcCandidate,
+    DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail, EffectiveSettings,
+    EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction, HarnessKind,
+    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
+    HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
+    OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
+    PairingHostEvent, PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft,
+    ProjectPathPreflight, ProjectSummary, QuotaHealth, QuotaUsageSnapshot, RiskLevel, RoleSlot,
+    RollbackStrategy, RouteTier, SearchHit, SessionTrustRule, SlashCommandItem, SteerMode,
+    SupervisorTrigger, SyntaxTokenKind, TaskDetail, TaskStatus, ToolCategory,
+    TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -208,6 +208,7 @@ mod tests {
         DiffCommentItem::export_all(&cfg).expect("export DiffCommentItem");
         DiffSyntaxSpan::export_all(&cfg).expect("export DiffSyntaxSpan");
         DiffViewport::export_all(&cfg).expect("export DiffViewport");
+        DriftConflictDetail::export_all(&cfg).expect("export DriftConflictDetail");
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
         EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
         GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
@@ -239,6 +240,7 @@ mod tests {
         StreamKind::export_all(&cfg).expect("export StreamKind");
         SyntaxTokenKind::export_all(&cfg).expect("export SyntaxTokenKind");
         TaskDetail::export_all(&cfg).expect("export TaskDetail");
+        TurnCheckpointSummary::export_all(&cfg).expect("export TurnCheckpointSummary");
         WorkspaceFileMatch::export_all(&cfg).expect("export WorkspaceFileMatch");
         WorktreeGcCandidate::export_all(&cfg).expect("export WorktreeGcCandidate");
 
@@ -426,6 +428,7 @@ mod tests {
             worktree_path: Some("/Users/gordon/.cc-agent-rs/worktrees/proj-01/task-01".into()),
             pending_approval_count: 0,
             session_trust_rules: Vec::new(),
+            checkpoints: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };

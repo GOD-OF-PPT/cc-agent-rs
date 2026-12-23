@@ -1,12 +1,14 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, DiffCommentItem, DiffSide,
-    DisposalPolicy, DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple,
-    HarnessKind, HostDoctorReport, PermissionLevel, ProjectSummary, RiskLevel, RoleSlot, SearchHit,
-    SessionTrustRule, TaskDetail, TaskStatus, WorkMode,
+    AppError, ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention,
+    DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffectiveSettings, EffortLevel,
+    EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel, ProjectSummary,
+    RiskLevel, RoleSlot, RollbackStrategy, SearchHit, SessionTrustRule, TaskDetail, TaskStatus,
+    TurnCheckpointSummary, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -146,6 +148,31 @@ pub enum HostMutation {
         comment_ids: Vec<String>,
         submitted_at_ms: i64,
     },
+    RollbackTurn {
+        project_id: Option<String>,
+        task_id: String,
+        session_id: Option<String>,
+        target_turn_seq: u32,
+        strategy: RollbackStrategy,
+        restored_files: u32,
+        kept_external_files: u32,
+        restored_prompt: Option<String>,
+        restored_mentions: Vec<ContextMention>,
+        restored_asset_hashes: Vec<String>,
+        rolled_back_at_ms: i64,
+    },
+    CompleteTaskDisposal {
+        project_id: Option<String>,
+        task_id: String,
+        policy: DisposalPolicy,
+        mark_completed: bool,
+        pr_url: Option<String>,
+        compare_url: Option<String>,
+        conflict_files: Vec<String>,
+        deploy_output: Option<String>,
+        error: Option<AppError>,
+        disposed_at_ms: i64,
+    },
 }
 
 /// System/streaming event appended by Host Engine without a client idempotency key.
@@ -191,6 +218,21 @@ pub struct StoredApprovalRecord {
     pub decided_by_client: Option<String>,
     pub created_at_ms: i64,
     pub resolved_at_ms: Option<i64>,
+}
+
+/// Durable private Git tree checkpoint record stored in existing `turn_checkpoints` (`S-16`, zero migration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredTurnCheckpointRecord {
+    pub task_id: String,
+    pub turn_seq: u32,
+    pub pre_tree_oid: String,
+    pub post_tree_oid: Option<String>,
+    pub post_files_blake3: BTreeMap<String, String>,
+    pub oversized_untracked: Vec<String>,
+    pub user_prompt: String,
+    pub mentions: Vec<ContextMention>,
+    pub asset_hashes: Vec<String>,
+    pub created_at_ms: i64,
 }
 
 /// Durable session anchor record stored in the existing `sessions` table (`S-11`, zero schema migration).
@@ -361,6 +403,28 @@ pub trait HostStore: Send + Sync + 'static {
         comment_ids: Vec<String>,
         submitted_at_ms: i64,
     ) -> impl Future<Output = Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>> + Send;
+
+    fn upsert_turn_checkpoint(
+        &self,
+        record: StoredTurnCheckpointRecord,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    fn prune_turn_checkpoints_keep_latest(
+        &self,
+        task_id: &str,
+        keep: usize,
+    ) -> impl Future<Output = Result<Vec<u32>, DbError>> + Send;
+
+    fn list_turn_checkpoints(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredTurnCheckpointRecord>, DbError>> + Send;
+
+    fn get_turn_checkpoint(
+        &self,
+        task_id: &str,
+        turn_seq: u32,
+    ) -> impl Future<Output = Result<Option<StoredTurnCheckpointRecord>, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -407,6 +471,15 @@ enum WriterCommand {
         submitted_at_ms: i64,
         reply: oneshot::Sender<Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>>,
     },
+    UpsertTurnCheckpoint {
+        record: Box<StoredTurnCheckpointRecord>,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    PruneTurnCheckpointsKeepLatest {
+        task_id: String,
+        keep: usize,
+        reply: oneshot::Sender<Result<Vec<u32>, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -449,6 +522,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>>,
         result: Result<(CommitOutcome, Vec<DiffCommentItem>), DbError>,
     },
+    UpsertTurnCheckpoint {
+        reply: oneshot::Sender<Result<bool, DbError>>,
+        result: Result<bool, DbError>,
+    },
+    PruneTurnCheckpointsKeepLatest {
+        reply: oneshot::Sender<Result<Vec<u32>, DbError>>,
+        result: Result<Vec<u32>, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -476,6 +557,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::SubmitDiffCommentsBatchIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertTurnCheckpoint { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::PruneTurnCheckpointsKeepLatest { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -533,6 +620,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::SubmitDiffCommentsBatchIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpsertTurnCheckpoint { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::PruneTurnCheckpointsKeepLatest { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1231,6 +1332,12 @@ impl HostStore for SqliteHostStore {
                     out.push(row.map_err(map_rusqlite_error)?);
                 }
             }
+            for task in &mut out {
+                let summaries = load_task_checkpoint_summaries_tx(&conn, &task.task_id)?;
+                if !summaries.is_empty() {
+                    task.checkpoints = Some(summaries);
+                }
+            }
             Ok(out)
         })
         .await
@@ -1250,7 +1357,13 @@ impl HostStore for SqliteHostStore {
                 )
                 .map_err(map_rusqlite_error)?;
             match stmt.query_row(params![task_id], |row| parse_task_row(&inner.host_id, row)) {
-                Ok(task) => Ok(Some(task)),
+                Ok(mut task) => {
+                    let summaries = load_task_checkpoint_summaries_tx(&conn, &task.task_id)?;
+                    if !summaries.is_empty() {
+                        task.checkpoints = Some(summaries);
+                    }
+                    Ok(Some(task))
+                }
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
                 Err(e) => Err(map_rusqlite_error(e)),
             }
@@ -1525,6 +1638,152 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn upsert_turn_checkpoint(
+        &self,
+        record: StoredTurnCheckpointRecord,
+    ) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertTurnCheckpoint {
+            record: Box::new(record),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn prune_turn_checkpoints_keep_latest(
+        &self,
+        task_id: &str,
+        keep: usize,
+    ) -> Result<Vec<u32>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::PruneTurnCheckpointsKeepLatest {
+            task_id: task_id.to_owned(),
+            keep,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_turn_checkpoints(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<StoredTurnCheckpointRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let tid = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            load_task_checkpoints_tx(&conn, &tid)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_turn_checkpoints join: {e}")))?
+    }
+
+    async fn get_turn_checkpoint(
+        &self,
+        task_id: &str,
+        turn_seq: u32,
+    ) -> Result<Option<StoredTurnCheckpointRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let tid = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, turn_seq, pre_tree_oid, post_tree_oid,
+                            post_files_blake3_json, oversized_untracked_json,
+                            user_prompt, attachments_json, created_at_ms
+                     FROM turn_checkpoints
+                     WHERE task_id = ?1 AND turn_seq = ?2
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(
+                params![tid, i64::from(turn_seq)],
+                parse_turn_checkpoint_row,
+            ) {
+                Ok(rec) => Ok(Some(rec)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_turn_checkpoint join: {e}")))?
+    }
+}
+
+fn parse_turn_checkpoint_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<StoredTurnCheckpointRecord> {
+    let seq_i64: i64 = row.get(1)?;
+    let blake3_json: String = row.get(4)?;
+    let oversized_json: String = row.get(5)?;
+    let attachments_json: String = row.get(7)?;
+    let post_files_blake3: BTreeMap<String, String> =
+        serde_json::from_str(&blake3_json).unwrap_or_default();
+    let oversized_untracked: Vec<String> =
+        serde_json::from_str(&oversized_json).unwrap_or_default();
+    let (mentions, asset_hashes): (Vec<ContextMention>, Vec<String>) =
+        serde_json::from_str::<(Vec<ContextMention>, Vec<String>)>(&attachments_json)
+            .unwrap_or_else(|_| {
+                let hashes: Vec<String> =
+                    serde_json::from_str(&attachments_json).unwrap_or_default();
+                (Vec::new(), hashes)
+            });
+    Ok(StoredTurnCheckpointRecord {
+        task_id: row.get(0)?,
+        turn_seq: u32::try_from(seq_i64).unwrap_or(0),
+        pre_tree_oid: row.get(2)?,
+        post_tree_oid: row.get(3)?,
+        post_files_blake3,
+        oversized_untracked,
+        user_prompt: row.get(6)?,
+        mentions,
+        asset_hashes,
+        created_at_ms: row.get(8)?,
+    })
+}
+
+fn load_task_checkpoints_tx(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Vec<StoredTurnCheckpointRecord>, DbError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT task_id, turn_seq, pre_tree_oid, post_tree_oid,
+                    post_files_blake3_json, oversized_untracked_json,
+                    user_prompt, attachments_json, created_at_ms
+             FROM turn_checkpoints
+             WHERE task_id = ?1
+             ORDER BY turn_seq ASC",
+        )
+        .map_err(map_rusqlite_error)?;
+    let rows = stmt
+        .query_map(params![task_id], parse_turn_checkpoint_row)
+        .map_err(map_rusqlite_error)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_rusqlite_error)?);
+    }
+    Ok(out)
+}
+
+fn load_task_checkpoint_summaries_tx(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Vec<TurnCheckpointSummary>, DbError> {
+    let records = load_task_checkpoints_tx(conn, task_id)?;
+    Ok(records
+        .into_iter()
+        .map(|rec| TurnCheckpointSummary {
+            turn_seq: rec.turn_seq,
+            available: !rec.pre_tree_oid.is_empty(),
+            oversized_skipped_count: rec.oversized_untracked.len() as u32,
+            created_at_ms: rec.created_at_ms,
+        })
+        .collect())
 }
 
 fn diff_side_str(side: DiffSide) -> &'static str {
@@ -1678,6 +1937,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         disposal_policy: parse_disposal_policy(&disposal_s),
         pending_approval_count: u32::try_from(pending_count_i64).unwrap_or(0),
         session_trust_rules,
+        checkpoints: None,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -1982,6 +2242,19 @@ fn execute_live_write_batch(
                     reply,
                     result,
                 });
+            }
+            WriterCommand::UpsertTurnCheckpoint { record, reply } => {
+                let result = upsert_turn_checkpoint_tx(&mut tx, &record);
+                pending_replies.push(PendingReply::UpsertTurnCheckpoint { reply, result });
+            }
+            WriterCommand::PruneTurnCheckpointsKeepLatest {
+                task_id,
+                keep,
+                reply,
+            } => {
+                let result = prune_turn_checkpoints_keep_latest_tx(&mut tx, &task_id, keep);
+                pending_replies
+                    .push(PendingReply::PruneTurnCheckpointsKeepLatest { reply, result });
             }
             _ => {}
         }
@@ -2902,6 +3175,112 @@ fn apply_mutation_inner(
             )?;
             Ok(envelope)
         }
+        HostMutation::RollbackTurn {
+            project_id,
+            task_id,
+            session_id,
+            target_turn_seq,
+            strategy,
+            restored_files,
+            kept_external_files,
+            restored_prompt,
+            restored_mentions,
+            restored_asset_hashes,
+            rolled_back_at_ms,
+        } => {
+            let resolved_project: Option<String> = conn
+                .query_row(
+                    "SELECT project_id FROM tasks WHERE task_id = ?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            // Remove rolled-back turn checkpoints (`K..=N`) while NEVER deleting rows from `event_log` (`FD-4` §4.3).
+            conn.execute(
+                "DELETE FROM turn_checkpoints WHERE task_id = ?1 AND turn_seq >= ?2",
+                params![task_id, i64::from(target_turn_seq)],
+            )
+            .map_err(map_rusqlite_error)?;
+            // Advance `last_turn_seq` by +1 as a monotonic causal barrier so concurrent stale `SendTurn` fails safely (`S-16` §4.2).
+            conn.execute(
+                "UPDATE tasks
+                 SET last_turn_seq = MAX(last_turn_seq, ?2) + 1,
+                     status = CASE WHEN status = 'failed' THEN 'paused_standby' ELSE status END,
+                     updated_at_ms = ?3
+                 WHERE task_id = ?1",
+                params![task_id, i64::from(target_turn_seq), rolled_back_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+            insert_event_row(
+                conn,
+                host_id,
+                project_id.or(resolved_project),
+                Some(task_id),
+                session_id,
+                rolled_back_at_ms,
+                Some(cmd_id),
+                DomainEvent::TurnRolledBack {
+                    target_turn_seq,
+                    strategy,
+                    restored_files,
+                    kept_external_files,
+                    restored_prompt,
+                    restored_mentions,
+                    restored_asset_hashes,
+                },
+            )
+        }
+        HostMutation::CompleteTaskDisposal {
+            project_id,
+            task_id,
+            policy,
+            mark_completed,
+            pr_url,
+            compare_url,
+            conflict_files,
+            deploy_output,
+            error,
+            disposed_at_ms,
+        } => {
+            let resolved_project: Option<String> = conn
+                .query_row(
+                    "SELECT project_id FROM tasks WHERE task_id = ?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .ok();
+            conn.execute(
+                "UPDATE tasks
+                 SET disposal_policy = ?2,
+                     status = CASE WHEN ?3 != 0 THEN 'completed' ELSE status END,
+                     updated_at_ms = ?4
+                 WHERE task_id = ?1",
+                params![
+                    task_id,
+                    disposal_policy_str(policy),
+                    i64::from(mark_completed),
+                    disposed_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+            insert_event_row(
+                conn,
+                host_id,
+                project_id.or(resolved_project),
+                Some(task_id),
+                None,
+                disposed_at_ms,
+                Some(cmd_id),
+                DomainEvent::TaskDisposed {
+                    policy,
+                    pr_url,
+                    compare_url,
+                    conflict_files,
+                    deploy_output,
+                    error,
+                },
+            )
+        }
     }
 }
 
@@ -3256,6 +3635,99 @@ fn hibernate_pending_approval_tx(
     Ok(Some(env))
 }
 
+fn upsert_turn_checkpoint_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    record: &StoredTurnCheckpointRecord,
+) -> Result<bool, DbError> {
+    let task_exists: bool = match tx.query_row(
+        "SELECT 1 FROM tasks WHERE task_id = ?1",
+        params![record.task_id],
+        |_| Ok(true),
+    ) {
+        Ok(exists) => exists,
+        Err(rusqlite::Error::QueryReturnedNoRows) => false,
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    if !task_exists {
+        return Ok(false);
+    }
+
+    let blake3_json = serde_json::to_string(&record.post_files_blake3)
+        .map_err(|e| DbError::WriteFailed(format!("encode checkpoint blake3: {e}")))?;
+    let oversized_json = serde_json::to_string(&record.oversized_untracked)
+        .map_err(|e| DbError::WriteFailed(format!("encode checkpoint oversized: {e}")))?;
+    let attachments_json = serde_json::to_string(&(&record.mentions, &record.asset_hashes))
+        .map_err(|e| DbError::WriteFailed(format!("encode checkpoint attachments: {e}")))?;
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    sp.execute(
+        "INSERT INTO turn_checkpoints(
+            task_id, turn_seq, pre_tree_oid, post_tree_oid, post_files_blake3_json,
+            oversized_untracked_json, user_prompt, attachments_json, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(task_id, turn_seq) DO UPDATE SET
+            pre_tree_oid = excluded.pre_tree_oid,
+            post_tree_oid = COALESCE(excluded.post_tree_oid, turn_checkpoints.post_tree_oid),
+            post_files_blake3_json = excluded.post_files_blake3_json,
+            oversized_untracked_json = excluded.oversized_untracked_json,
+            user_prompt = excluded.user_prompt,
+            attachments_json = excluded.attachments_json,
+            created_at_ms = excluded.created_at_ms",
+        params![
+            record.task_id,
+            i64::from(record.turn_seq),
+            record.pre_tree_oid,
+            record.post_tree_oid,
+            blake3_json,
+            oversized_json,
+            record.user_prompt,
+            attachments_json,
+            record.created_at_ms
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(true)
+}
+
+fn prune_turn_checkpoints_keep_latest_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    task_id: &str,
+    keep: usize,
+) -> Result<Vec<u32>, DbError> {
+    let mut all_seqs: Vec<u32> = Vec::new();
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "SELECT turn_seq FROM turn_checkpoints WHERE task_id = ?1 ORDER BY turn_seq DESC",
+            )
+            .map_err(map_rusqlite_error)?;
+        let rows = stmt
+            .query_map(params![task_id], |r| r.get::<_, i64>(0))
+            .map_err(map_rusqlite_error)?;
+        for row in rows {
+            let v = row.map_err(map_rusqlite_error)?;
+            all_seqs.push(u32::try_from(v).unwrap_or(0));
+        }
+    }
+    if all_seqs.len() <= keep {
+        return Ok(Vec::new());
+    }
+    let pruned: Vec<u32> = all_seqs.into_iter().skip(keep).collect();
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    {
+        let mut del = sp
+            .prepare_cached("DELETE FROM turn_checkpoints WHERE task_id = ?1 AND turn_seq = ?2")
+            .map_err(map_rusqlite_error)?;
+        for seq in &pruned {
+            del.execute(params![task_id, i64::from(*seq)])
+                .map_err(map_rusqlite_error)?;
+        }
+    }
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(pruned)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn insert_event_row(
     conn: &Connection,
@@ -3296,6 +3768,32 @@ fn insert_event_row(
     let event_seq_i64 = conn.last_insert_rowid();
     let event_seq = u64::try_from(event_seq_i64)
         .map_err(|_| DbError::Corrupted("negative event_seq rowid".into()))?;
+    if let (Some(tid), DomainEvent::TurnStarted { turn_seq, .. }) = (task_id.as_deref(), &event) {
+        let _ = conn.execute(
+            "UPDATE tasks
+             SET last_turn_seq = MAX(last_turn_seq, ?2),
+                 status = CASE WHEN status NOT IN ('completed', 'cancelled') THEN 'running' ELSE status END,
+                 updated_at_ms = ?3
+             WHERE task_id = ?1",
+            params![tid, i64::from(*turn_seq), ts_ms],
+        );
+    } else if let (Some(tid), DomainEvent::TurnCompleted { .. }) = (task_id.as_deref(), &event) {
+        let _ = conn.execute(
+            "UPDATE tasks
+             SET status = CASE WHEN status = 'running' THEN 'paused_standby' ELSE status END,
+                 updated_at_ms = ?2
+             WHERE task_id = ?1",
+            params![tid, ts_ms],
+        );
+    } else if let (Some(tid), DomainEvent::TurnFailed { .. }) = (task_id.as_deref(), &event) {
+        let _ = conn.execute(
+            "UPDATE tasks
+             SET status = CASE WHEN status NOT IN ('completed', 'cancelled') THEN 'failed' ELSE status END,
+                 updated_at_ms = ?2
+             WHERE task_id = ?1",
+            params![tid, ts_ms],
+        );
+    }
     {
         let mut meta_stmt = conn
             .prepare_cached(
@@ -3487,6 +3985,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::SubmitDiffCommentsBatchIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpsertTurnCheckpoint { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::PruneTurnCheckpointsKeepLatest { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::IndexFtsBatch {
