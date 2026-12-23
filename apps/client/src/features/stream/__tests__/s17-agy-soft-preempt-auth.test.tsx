@@ -115,6 +115,7 @@ function makeDoctorReport(opts: {
     serviceActive: true,
     checkedAtMs: 1_760_000_000_000,
     discoveredModels: opts.models ?? DYNAMIC_MODELS,
+    channels: [],
     toolsJson: JSON.stringify([
       {
         tool: 'claude',
@@ -149,6 +150,7 @@ function makeAgyTask(overrides: Partial<TaskDetail> = {}): TaskDetail {
     lastTurnSeq: 0,
     permissionLevel: 'supervised',
     defaultTriple: { harness: 'agy', modelId: 'claude-opus-4-6', effort: 'high' },
+    channelId: 'default',
     disposalPolicy: 'create_pr',
     branchName: 'cc/agy-acp-0017',
     baseBranch: 'main',
@@ -195,8 +197,11 @@ describe('S-17 AGY ACP selector, SoftPreempt steering & auth recovery', () => {
     const overlay = screen.getByTestId('create-task-overlay');
     expect(overlay.textContent).toContain('Claude Code');
     expect(overlay.textContent).toContain('Antigravity (AGY)');
-    expect(overlay.textContent).not.toContain('Codex');
-    expect(overlay.textContent).not.toContain('Droid');
+    // S-19 unlocks all 4 production Harnesses while keeping S-20+ stubs hidden (`CS-02`)
+    expect(overlay.textContent).toContain('Codex');
+    expect(overlay.textContent).toContain('Factory Droid');
+    expect(overlay.textContent).not.toContain('opus-5.5');
+    expect(overlay.textContent).not.toContain('额度条');
 
     // Switch to Antigravity (AGY) -> dynamically discovered `gemini-3-pro-exp` appears!
     fireEvent.click(screen.getByTestId('create-task-executor-agy'));

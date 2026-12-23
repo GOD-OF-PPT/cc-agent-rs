@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单）
 - **所属里程碑**：`M2`（闭环 **`SR-05` Droid ACP 实驱**，2/5）
 - **前置依赖切片**：`S-17`, `S-18`
-- **状态**：`Grilled`
+- **状态**：`Verified`（自动签收 `/goal`）
 - **预计代码增量**：`~1,050 LoC`（`crates/cc-adapters/src/droid_acp.rs`、`crates/cc-adapters/src/{lib.rs,doctor.rs}`、`crates/cc-engine/` Channel 路由与 4 执行器重登恢复、`apps/client/src/features/{tasks,stream}/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs}`、`crates/cc-adapters/src/{droid_acp.rs,lib.rs,doctor.rs,mock.rs}`、`crates/cc-engine/src/stream_pump.rs`、`apps/client/src/bridge/`、`apps/client/src/features/{tasks,stream}/`、`apps/client/e2e/s19-four-harnesses-droid-channel.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -91,22 +91,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-19-droid-slow-boot-and-four-harnesses`：演示全部 4 大执行器可选、Codex `gpt-6.2-sol · xhigh` 档位钳制、Droid 冷启动 `150 ms ~ 15 s` 非阻塞行内阶段文案（验证期间侧栏切换与滚动流畅不锁屏）与完成流式输出；
-- [ ] `scenario-19-dual-channel-zero-handoff-switch`：为 `Factory Droid` 配置 `default` 与 `sub-b` 双订阅 `Channel`，验证同执行器池内零 `/handoff` 直切与独立 `quota_snapshots` 记录；
-- [ ] `scenario-19-droid-boot-timeout-and-codex-auth-recovery`：验证 Droid 超 `15 s` 冷启动超时呈现 `<ErrorBanner />` 一键 `[重试启动]`，以及 Codex/Droid 登录过期联动桌面 PTY 预填 `codex login` / `droid login` 并原位恢复。
+- [x] `scenario-19-droid-slow-boot-and-four-harnesses`：演示全部 4 大执行器可选、Codex `gpt-6.2-sol · xhigh` 档位钳制、Droid 冷启动 `150 ms ~ 15 s` 非阻塞行内阶段文案（验证期间侧栏切换与滚动流畅不锁屏）与完成流式输出；
+- [x] `scenario-19-dual-channel-zero-handoff-switch`：为 `Factory Droid` 配置 `default` 与 `sub-b` 双订阅 `Channel`，验证同执行器池内零 `/handoff` 直切与独立 `quota_snapshots` 记录；
+- [x] `scenario-19-droid-boot-timeout-and-codex-auth-recovery`：验证 Droid 超 `15 s` 冷启动超时呈现 `<ErrorBanner />` 一键 `[重试启动]`，以及 Codex/Droid 登录过期联动桌面 PTY 预填 `codex login` / `droid login` 并原位恢复。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含可编程伪 `droid` ACP 测试验证 `>= 15 s` 预算、`_meta` 透传、双向别名、`SoftPreempt`、双 `Channel` 环境隔离与池内直切）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`
-  - [ ] 执行器列表准确呈现 4 大执行器，且 `S-20` 额度条、`S-21` 热切 Popover、`S-22` 外部会话区在 DOM 中 0% 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `s19_droid_acp_adapter` 5/5 与 `s19_dual_channel_switch` 2/2，覆盖 `>= 15 s` 预算、`_meta.quota` 透传、双向别名、`SoftPreempt`、双 `Channel` 非秘钥目录隔离与池内零交接直切）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 = 372,505 B < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，`20/20` 通过）：
+  - [x] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`
+  - [x] 执行器列表准确呈现 4 大执行器，且 `S-20` 额度条、`S-21` 热切 Popover、`S-22` 外部会话区在 DOM 中 0% 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`e9e9f9f`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（0 defects · Round-3 独立评审员 `60998dd1-a030-4ec2-9659-0f5cf3a6304c`；历经 R1/R2 问题全量清零闭环）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（0 violations · Round-3 独立评审员 `264cd3aa-4869-497a-a3c9-e6d20559a4de`；`CS-01`–`CS-12`、零违规 UI 门禁、零 `Value`/零禁库/零明文秘钥全通过）
+- **视觉截图抽检结论（4 象限）**：`PASS` — 已人工自检 `Desktop 1440×900`（Dark/Light）与 `iOS 390×844`（Dark/Light）`@2x` 实机截图（`s19-four-harnesses-droid-boot-*` 与 `s19-dual-channel-recovery-*`）：四执行器选择器、Droid 非阻塞行内冷启动阶段条、顶栏 `Factory Droid · claude-opus-5-5 · high` / `claude-sonnet-4-6 · high` 徽章间距与截断、双通道 `通道: sub-b ▾` 控件、`15s` 超时横幅及页脚联系方式均清晰无溢出，零未来切片占位元素。

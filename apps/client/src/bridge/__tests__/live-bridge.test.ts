@@ -295,4 +295,44 @@ describe('live-bridge PWA /ws/e2ee RelayPacket framing & signed MailboxRevoke (S
       delete tauriWindow.__TAURI_INTERNALS__;
     }
   });
+
+  it('queues switch_executor and resume_suspended_turn into the offline mailbox when offline or preferOfflineMailbox is set (S-19)', async () => {
+    seedHostAndQueue();
+    const bridge = createLiveClientBridge();
+
+    const switchAck = await bridge.sendCommand(
+      'host-pwa-01',
+      {
+        type: 'switch_executor',
+        task_id: 'task-s19-droid',
+        target: { harness: 'droid', modelId: 'claude-opus-5-5', effort: 'high' },
+        channel_id: 'sub-b',
+        enable_safe_switchback: false,
+      },
+      { preferOfflineMailbox: true },
+    );
+    expect(switchAck.queuedOffline).toBe(true);
+
+    const resumeAck = await bridge.sendCommand(
+      'host-pwa-01',
+      {
+        type: 'resume_suspended_turn',
+        task_id: 'task-s19-droid',
+      },
+      { preferOfflineMailbox: true },
+    );
+    expect(resumeAck.queuedOffline).toBe(true);
+
+    const queue = await bridge.listOfflineQueue('host-pwa-01');
+    const switchItem = queue.find((item) => item.clientCmdId === switchAck.clientCmdId);
+    const resumeItem = queue.find((item) => item.clientCmdId === resumeAck.clientCmdId);
+    expect(switchItem).toMatchObject({
+      taskId: 'task-s19-droid',
+      summaryLabel: '切换订阅通道至 sub-b',
+    });
+    expect(resumeItem).toMatchObject({
+      taskId: 'task-s19-droid',
+      summaryLabel: '恢复挂起轮次',
+    });
+  });
 });

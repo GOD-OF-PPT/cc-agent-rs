@@ -89,6 +89,7 @@ function makeTask(overrides: Partial<TaskDetail> = {}): TaskDetail {
     lastTurnSeq: 1,
     permissionLevel: 'supervised',
     defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+    channelId: 'default',
     disposalPolicy: 'create_pr',
     branchName: 'main',
     baseBranch: 'main',
@@ -162,7 +163,7 @@ describe('S-09 CreateTaskOverlay (Zero-Stub, main_dir mutex guard, WORKSPACE_MAI
     vi.useRealTimers();
   });
 
-  it('exposes strictly Claude + AGY executor options (zero Codex/Droid) and guards occupied main_dir with ReadOnly exemption', () => {
+  it('exposes all 4 unlocked production harnesses (zero S-20+ stubs) and guards occupied main_dir with ReadOnly exemption', () => {
     const onCreateTask = vi.fn().mockResolvedValue({ queuedOffline: false });
     const occupied = makeTask({ title: '修复构建', workMode: 'main_dir', status: 'running' });
 
@@ -181,11 +182,13 @@ describe('S-09 CreateTaskOverlay (Zero-Stub, main_dir mutex guard, WORKSPACE_MAI
     );
 
     const overlay = screen.getByTestId('create-task-overlay');
-    // Zero-Stub CS-02 redline (updated for S-17 M1 completion): strictly Claude + AGY, zero Codex/Droid
+    // Zero-Stub CS-02 redline (updated for S-19 full 4-Harness unlock): all 4 production Harnesses visible, zero S-20+ stubs
     expect(overlay.textContent).toContain('Claude');
     expect(overlay.textContent).toContain('AGY');
-    expect(overlay.textContent).not.toContain('Codex');
-    expect(overlay.textContent).not.toContain('Droid');
+    expect(overlay.textContent).toContain('Codex');
+    expect(overlay.textContent).toContain('Factory Droid');
+    expect(overlay.textContent).not.toContain('opus-5.5');
+    expect(overlay.textContent).not.toContain('额度条');
     // ARIA radiogroup contract for model selector
     expect(screen.getByTestId('create-task-model-radios').getAttribute('role')).toBe('radiogroup');
 

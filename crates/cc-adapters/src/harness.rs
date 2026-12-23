@@ -101,6 +101,81 @@ pub trait TurnApprovalHandler: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = ApprovalWaitOutcome> + Send + 'a>>;
 }
 
+/// Multi-subscription isolated CLI profile configuration (`S-19` §一 #2 / `UC-09` / `B-03`).
+/// Strictly passes official CLI config directory env vars only; never reads credential files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelProfileConfig {
+    pub harness: HarnessKind,
+    pub channel_id: String,
+    pub display_name: String,
+    pub is_default: bool,
+    pub config_dir: Option<PathBuf>,
+}
+
+/// Official CLI configuration directory environment variable per Harness (`B-03` isolation).
+pub fn env_var_for_harness(harness: HarnessKind) -> &'static str {
+    match harness {
+        HarnessKind::Droid => "FACTORY_CONFIG_DIR",
+        HarnessKind::Codex => "CODEX_HOME",
+        HarnessKind::Claude => "CLAUDE_CONFIG_DIR",
+        HarnessKind::Agy => "AGY_CONFIG_DIR",
+    }
+}
+
+/// Resolves the isolated CLI config directory for `(harness, channel_id)` (`S-19` §一 #2 / `B-03`).
+///
+/// Order:
+/// 1. Explicit adapter `channel_dirs` override (with empty `channel_id` normalized to `"default"`).
+/// 2. Auto-discovered host channel directory under `<home>/.cc-agent-rs/channels/{slug}/{channel_id}`
+///    (and `<home>/.factory/channels/{channel_id}` for `Droid`), strictly checking directory existence
+///    (`Path::is_dir`) without reading any files (`B-03`).
+pub fn resolve_channel_config_dir(
+    harness: HarnessKind,
+    channel_id: &str,
+    explicit_dirs: &std::collections::HashMap<String, PathBuf>,
+    home_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let trimmed = channel_id.trim();
+    let eff = if trimmed.is_empty() { "default" } else { trimmed };
+    if let Some(dir) = explicit_dirs.get(eff) {
+        return Some(dir.clone());
+    }
+    if eff == "default" {
+        return None;
+    }
+    // Single safe path segment guard (reject traversal / hidden / control characters)
+    if eff.starts_with('.')
+        || eff.contains('/')
+        || eff.contains('\\')
+        || eff.contains("..")
+        || eff.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return None;
+    }
+    let home = home_dir?;
+    let slug = match harness {
+        HarnessKind::Claude => "claude",
+        HarnessKind::Codex => "codex",
+        HarnessKind::Agy => "agy",
+        HarnessKind::Droid => "droid",
+    };
+    let primary = home
+        .join(".cc-agent-rs")
+        .join("channels")
+        .join(slug)
+        .join(eff);
+    if primary.is_dir() {
+        return Some(primary);
+    }
+    if harness == HarnessKind::Droid {
+        let factory_candidate = home.join(".factory").join("channels").join(eff);
+        if factory_candidate.is_dir() {
+            return Some(factory_candidate);
+        }
+    }
+    None
+}
+
 /// Immutable specification for executing one normalized turn inside a Harness adapter.
 #[derive(Clone)]
 pub struct TurnSpec {
@@ -110,6 +185,8 @@ pub struct TurnSpec {
     pub turn_seq: u32,
     pub role: RoleSlot,
     pub triple: ExecutorTriple,
+    /// Multi-subscription channel identifier (`"default"` or configured pool channel like `"sub-b"`, `S-19`).
+    pub channel_id: String,
     pub permission_level: PermissionLevel,
     pub worktree_path: PathBuf,
     pub prompt: String,
@@ -138,6 +215,7 @@ impl std::fmt::Debug for TurnSpec {
             .field("turn_seq", &self.turn_seq)
             .field("role", &self.role)
             .field("triple", &self.triple)
+            .field("channel_id", &self.channel_id)
             .field("permission_level", &self.permission_level)
             .field("worktree_path", &self.worktree_path)
             .field("external_thread_id", &self.external_thread_id)

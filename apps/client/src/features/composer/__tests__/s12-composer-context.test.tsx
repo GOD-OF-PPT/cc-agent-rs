@@ -67,6 +67,7 @@ function makeTask(taskId: string, harness: 'claude' | 'codex' = 'claude'): TaskD
       modelId: harness === 'claude' ? 'claude-sonnet-4-6' : 'gpt-5.4',
       effort: 'high',
     },
+    channelId: 'default',
     disposalPolicy: 'create_pr',
     branchName: `cc/${taskId}`,
     baseBranch: 'main',

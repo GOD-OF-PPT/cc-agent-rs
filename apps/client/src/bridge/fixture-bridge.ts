@@ -34,6 +34,8 @@ import type {
   EventEnvelope,
   HostConnectionSnapshot,
   HostDoctorReport,
+  HarnessChannelDescriptor,
+  HarnessKind,
   HarnessModelDescriptor,
   HostSettingsPatch,
   HostSummary,
@@ -111,14 +113,21 @@ export interface PairingFixtureController {
   setFailNextAssetUpload(fail: boolean): void;
   // S-15 emergency PTY workspace cleaned guard simulation
   setTaskWorktreeCleaned(taskId: string, cleaned: boolean, hostId?: string): void;
-  // S-17 AGY/Claude dynamic auth readiness & discovered model overrides
+  // S-17/S-19 4-Harness dynamic auth readiness, discovered models & multi-subscription channel pool controls
   setHarnessAuthState(
-    harness: 'claude' | 'agy',
+    harness: HarnessKind,
     authState: HostToolAuthState,
     installed?: boolean,
     hostId?: string,
   ): void;
   setDiscoveredModels(models: HarnessModelDescriptor[], hostId?: string): void;
+  setHarnessChannels(
+    harness: HarnessKind,
+    channels: HarnessChannelDescriptor[],
+    hostId?: string,
+  ): void;
+  setChannelSwitchLatencyMs(ms: number): void;
+  setFailNextChannelSwitch(fail: boolean): void;
 }
 
 interface PendingPairingState {
@@ -231,7 +240,7 @@ function makeHealthyDoctorTools(): HostToolProbeItem[] {
       tool: 'codex',
       installed: true,
       binaryPath: '/opt/homebrew/bin/codex',
-      version: '0.42.0',
+      version: '0.171.0',
       authState: 'ready',
       installHint: null,
       authHint: null,
@@ -249,7 +258,7 @@ function makeHealthyDoctorTools(): HostToolProbeItem[] {
       tool: 'droid',
       installed: true,
       binaryPath: '/Users/gordon/.local/bin/droid',
-      version: '0.28.4',
+      version: '0.228.0',
       authState: 'ready',
       installHint: null,
       authHint: null,
@@ -352,6 +361,62 @@ function makeDefaultDiscoveredModels(agyReady = true): HarnessModelDescriptor[] 
       supportedEfforts: ['low', 'medium', 'high', 'max'],
       supportsImages: true,
     },
+    {
+      harness: 'codex',
+      canonicalId: 'gpt-6.2-sol',
+      displayName: 'GPT-6.2 Sol',
+      aliases: ['gpt-6-2-sol', 'sol'],
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+      supportsImages: true,
+    },
+    {
+      harness: 'codex',
+      canonicalId: 'gpt-5.4',
+      displayName: 'GPT-5.4',
+      aliases: ['gpt-5-4'],
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+      supportsImages: true,
+    },
+    {
+      harness: 'codex',
+      canonicalId: 'o3',
+      displayName: 'o3',
+      aliases: ['openai-o3'],
+      supportedEfforts: ['low', 'medium', 'high'],
+      supportsImages: true,
+    },
+    {
+      harness: 'droid',
+      canonicalId: 'claude-opus-5-5',
+      displayName: 'Opus 5.5',
+      aliases: ['claude-opus'],
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      supportsImages: true,
+    },
+    {
+      harness: 'droid',
+      canonicalId: 'gpt-5.6-sol',
+      displayName: 'GPT-5.6 Sol',
+      aliases: ['gpt-5-6-sol'],
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+      supportsImages: true,
+    },
+    {
+      harness: 'droid',
+      canonicalId: 'claude-sonnet-4-6',
+      displayName: 'Sonnet 4.6',
+      aliases: ['sonnet-4.6'],
+      supportedEfforts: ['low', 'medium', 'high', 'max'],
+      supportsImages: true,
+    },
+    {
+      harness: 'droid',
+      canonicalId: 'gemini-3.1-pro-preview',
+      displayName: 'Gemini 3.1 Pro',
+      aliases: ['gemini-3.1-pro'],
+      supportedEfforts: ['low', 'medium', 'high'],
+      supportsImages: true,
+    },
   ];
   if (agyReady) {
     models.push(
@@ -382,6 +447,15 @@ function makeDefaultDiscoveredModels(agyReady = true): HarnessModelDescriptor[] 
     );
   }
   return models;
+}
+
+function makeDefaultChannels(): HarnessChannelDescriptor[] {
+  return (['claude', 'codex', 'agy', 'droid'] as const).map((harness) => ({
+    harness,
+    channelId: 'default',
+    displayName: '默认订阅 (default)',
+    isDefault: true,
+  }));
 }
 
 function makeDefaultEffectiveSettings(hostId: string): EffectiveSettings {
@@ -480,9 +554,34 @@ export function createFixtureBridge(): ClientBridge {
   let doctorRecheckResolvesHealthy = true;
   const harnessAuthOverrideByHost = new Map<
     string,
-    Partial<Record<'claude' | 'agy', { installed: boolean; authState: HostToolAuthState }>>
+    Partial<Record<HarnessKind, { installed: boolean; authState: HostToolAuthState }>>
   >();
   const discoveredModelsOverrideByHost = new Map<string, HarnessModelDescriptor[]>();
+  const channelsOverrideByHost = new Map<
+    string,
+    Partial<Record<HarnessKind, HarnessChannelDescriptor[]>>
+  >();
+  let channelSwitchLatencyMs = 40;
+  let failNextChannelSwitch = false;
+
+  const resolveChannelsForHost = (hostId: string): HarnessChannelDescriptor[] => {
+    const overrides = channelsOverrideByHost.get(hostId);
+    const out: HarnessChannelDescriptor[] = [];
+    for (const h of ['claude', 'codex', 'agy', 'droid'] as const) {
+      const custom = overrides?.[h];
+      if (custom && custom.length > 0) {
+        out.push(...custom.map((c) => ({ ...c, harness: h })));
+      } else {
+        out.push({
+          harness: h,
+          channelId: 'default',
+          displayName: '默认订阅 (default)',
+          isDefault: true,
+        });
+      }
+    }
+    return out;
+  };
   let cmdCounter = 1;
   let doctorEventSeq = 200;
 
@@ -918,17 +1017,68 @@ export function createFixtureBridge(): ClientBridge {
     },
     setHarnessAuthState: (
       hostId: string,
-      harness: 'claude' | 'agy',
+      harness: HarnessKind,
       authState: HostToolAuthState,
       installed = true,
     ) => {
       applyHarnessAuthOverride(hostId, harness, authState, installed);
     },
+    setHarnessChannels: (
+      hostId: string,
+      harness: HarnessKind,
+      channels: HarnessChannelDescriptor[],
+    ) => {
+      applyHarnessChannelsOverride(hostId, harness, channels);
+    },
   });
+
+  function applyHarnessChannelsOverride(
+    hostId: string,
+    harness: HarnessKind,
+    channels: HarnessChannelDescriptor[],
+  ): void {
+    const map = channelsOverrideByHost.get(hostId) ?? {};
+    map[harness] = channels.map((c) => ({ ...c, harness }));
+    channelsOverrideByHost.set(hostId, map);
+
+    const existing = doctorByHost.get(hostId);
+    const now = Date.now();
+    const resolvedChannels = resolveChannelsForHost(hostId);
+    const nextReport: HostDoctorReport = {
+      hostId,
+      serviceActive: existing?.serviceActive ?? true,
+      toolsJson: existing?.toolsJson ?? JSON.stringify(makeHealthyDoctorTools()),
+      checkedAtMs: now,
+      discoveredModels:
+        existing?.discoveredModels ??
+        discoveredModelsOverrideByHost.get(hostId) ??
+        makeDefaultDiscoveredModels(true),
+      channels: resolvedChannels,
+    };
+    doctorByHost.set(hostId, nextReport);
+    emitEventBatch(hostId, [
+      {
+        hostId,
+        eventSeq: ++doctorEventSeq,
+        projectId: null,
+        taskId: null,
+        sessionId: null,
+        tsMs: now,
+        causalityCmdId: null,
+        event: {
+          kind: 'host_doctor_updated',
+          tools_json: nextReport.toolsJson,
+          service_active: nextReport.serviceActive,
+          discovered_models: nextReport.discoveredModels,
+          channels: resolvedChannels,
+        },
+      },
+    ]);
+  }
 
   function applyHarnessAuthOverride(
     hostId: string,
-    harness: 'claude' | 'agy',
+    harness: HarnessKind,
     authState: HostToolAuthState,
     installed = true,
   ): void {
@@ -948,29 +1098,47 @@ export function createFixtureBridge(): ClientBridge {
       }
       return makeHealthyDoctorTools();
     })();
+    const binaryByHarness: Record<HarnessKind, string> = {
+      claude: '/opt/homebrew/bin/claude',
+      codex: '/opt/homebrew/bin/codex',
+      agy: '/usr/local/bin/agy',
+      droid: '/Users/gordon/.local/bin/droid',
+    };
+    const versionByHarness: Record<HarnessKind, string> = {
+      claude: '2.1.40',
+      codex: '0.171.0',
+      agy: '1.8.2',
+      droid: '0.228.0',
+    };
+    const installHintByHarness: Record<HarnessKind, string> = {
+      claude: 'npm install -g @anthropic-ai/claude-code',
+      codex: 'npm install -g @openai/codex',
+      agy: 'brew install --cask antigravity',
+      droid: 'curl -fsSL https://app.factory.ai/cli | sh',
+    };
+    const authHintByHarness: Record<HarnessKind, string> = {
+      claude: 'claude login',
+      codex: 'codex login',
+      agy: 'agy login',
+      droid: 'droid login',
+    };
     const updatedTools = baseTools.map((item) => {
       if (item.tool !== harness) return item;
       return {
         ...item,
         installed,
-        binaryPath: installed
-          ? item.binaryPath ?? (harness === 'agy' ? '/usr/local/bin/agy' : '/opt/homebrew/bin/claude')
-          : null,
-        version: installed ? item.version ?? (harness === 'agy' ? '1.8.2' : '2.1.40') : null,
+        binaryPath: installed ? item.binaryPath ?? binaryByHarness[harness] : null,
+        version: installed ? item.version ?? versionByHarness[harness] : null,
         authState,
-        installHint: installed
-          ? null
-          : harness === 'agy'
-            ? 'brew install --cask antigravity'
-            : 'npm install -g @anthropic-ai/claude-code',
-        authHint:
-          authState === 'ready' ? null : harness === 'agy' ? 'agy login' : 'claude login',
+        installHint: installed ? null : installHintByHarness[harness],
+        authHint: authState === 'ready' ? null : authHintByHarness[harness],
       };
     });
     const agyEntry = updatedTools.find((t) => t.tool === 'agy');
     const agyReady = Boolean(agyEntry?.installed && agyEntry.authState === 'ready');
     const discoveredModels =
       discoveredModelsOverrideByHost.get(hostId) ?? makeDefaultDiscoveredModels(agyReady);
+    const resolvedChannels = resolveChannelsForHost(hostId);
     const now = Date.now();
     const nextReport: HostDoctorReport = {
       hostId,
@@ -978,6 +1146,7 @@ export function createFixtureBridge(): ClientBridge {
       toolsJson: JSON.stringify(updatedTools),
       checkedAtMs: now,
       discoveredModels,
+      channels: resolvedChannels,
     };
     doctorByHost.set(hostId, nextReport);
     emitEventBatch(hostId, [
@@ -994,6 +1163,7 @@ export function createFixtureBridge(): ClientBridge {
           tools_json: nextReport.toolsJson,
           service_active: nextReport.serviceActive,
           discovered_models: discoveredModels,
+          channels: resolvedChannels,
         },
       },
     ]);
@@ -1016,6 +1186,7 @@ export function createFixtureBridge(): ClientBridge {
             aliases: [...m.aliases],
             supportedEfforts: [...m.supportedEfforts],
           })),
+          channels: (existing.channels ?? resolveChannelsForHost(hostId)).map((c) => ({ ...c })),
         };
       }
       const initial: HostDoctorReport = {
@@ -1024,6 +1195,7 @@ export function createFixtureBridge(): ClientBridge {
         toolsJson: JSON.stringify(makeHealthyDoctorTools()),
         checkedAtMs: Date.now() - 60_000,
         discoveredModels: discoveredModelsOverrideByHost.get(hostId) ?? makeDefaultDiscoveredModels(true),
+        channels: resolveChannelsForHost(hostId),
       };
       doctorByHost.set(hostId, initial);
       return { ...initial };
@@ -1427,7 +1599,11 @@ export function createFixtureBridge(): ClientBridge {
                     ? null
                     : item.tool === 'agy'
                       ? 'agy login'
-                      : 'claude login',
+                      : item.tool === 'codex'
+                        ? 'codex login'
+                        : item.tool === 'droid'
+                          ? 'droid login'
+                          : 'claude login',
               };
             })
           : baseTools;
@@ -1435,6 +1611,7 @@ export function createFixtureBridge(): ClientBridge {
         const agyReady = Boolean(agyEntry?.installed && agyEntry.authState === 'ready');
         const discoveredModels =
           discoveredModelsOverrideByHost.get(hostId) ?? makeDefaultDiscoveredModels(agyReady);
+        const resolvedChannels = resolveChannelsForHost(hostId);
         const now = Date.now();
         const nextReport: HostDoctorReport = {
           hostId,
@@ -1442,6 +1619,7 @@ export function createFixtureBridge(): ClientBridge {
           toolsJson: JSON.stringify(tools),
           checkedAtMs: now,
           discoveredModels,
+          channels: resolvedChannels,
         };
         doctorByHost.set(hostId, nextReport);
         const clientCmdId = nextCmdId();
@@ -1459,6 +1637,7 @@ export function createFixtureBridge(): ClientBridge {
               tools_json: nextReport.toolsJson,
               service_active: nextReport.serviceActive,
               discovered_models: discoveredModels,
+              channels: resolvedChannels,
             },
           },
         ]);
@@ -2196,6 +2375,7 @@ export function createFixtureBridge(): ClientBridge {
           lastTurnSeq: 0,
           permissionLevel: effectivePerm,
           defaultTriple: { ...command.triple },
+          channelId: command.channel_id?.trim() || 'default',
           disposalPolicy: effectiveSettings.disposalPolicy,
           branchName,
           baseBranch: resolvedBaseBranch,
@@ -2220,6 +2400,121 @@ export function createFixtureBridge(): ClientBridge {
             event: {
               kind: 'task_created',
               task: { ...detail, defaultTriple: { ...detail.defaultTriple } },
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'switch_executor') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '目标任务不存在，请刷新任务列表后重试',
+            'sync_latest_events',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+        const nextChannel = command.channel_id?.trim() || 'default';
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = 512;
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: `切换订阅通道至 ${nextChannel}`,
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(channelSwitchLatencyMs);
+        if (failNextChannelSwitch) {
+          failNextChannelSwitch = false;
+          throw makeError(
+            'TURN_EXECUTION_FAILED',
+            `切换至订阅通道 ${nextChannel} 失败，已回滚原通道，会话上下文未受影响`,
+            'retry_operation',
+            '重试切换',
+            hostAlias,
+          );
+        }
+        if (streamEngine.isTurnRunning()) {
+          throw makeError(
+            'TURN_EXECUTION_FAILED',
+            '当前任务正在执行中，请等待本轮完成或中断后再切换订阅通道',
+            'retry_operation',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        if (command.target.harness !== targetTask.defaultTriple.harness) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '跨执行器热切将在 S-21 启用，当前仅支持同执行器多订阅通道直切',
+            'retry_operation',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        const toTriple = { ...command.target };
+        const now = Date.now();
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) =>
+            t.taskId === command.task_id
+              ? { ...t, defaultTriple: toTriple, channelId: nextChannel, updatedAtMs: now }
+              : t,
+          ),
+        );
+        const clientCmdId = nextCmdId();
+        const sessionId = `sess-${targetTask.taskId}-implementer`;
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'executor_switched',
+              from_session_id: sessionId,
+              to_session_id: sessionId,
+              to: toTriple,
+              lineage_count: 0,
+              channel_id: nextChannel,
             },
           },
         ]);
@@ -2796,6 +3091,9 @@ export function createFixtureBridge(): ClientBridge {
       doctorRecheckResolvesHealthy = true;
       harnessAuthOverrideByHost.clear();
       discoveredModelsOverrideByHost.clear();
+      channelsOverrideByHost.clear();
+      channelSwitchLatencyMs = 40;
+      failNextChannelSwitch = false;
     },
 
     setLatencyMs(ms: number) {
@@ -3043,6 +3341,7 @@ export function createFixtureBridge(): ClientBridge {
         toolsJson: JSON.stringify(tools),
         checkedAtMs: now,
         discoveredModels,
+        channels: makeDefaultChannels(),
       };
       doctorByHost.set(DEFAULT_HOST_ID, report);
       doctorRecheckResolvesHealthy = true;
@@ -3060,6 +3359,7 @@ export function createFixtureBridge(): ClientBridge {
             tools_json: report.toolsJson,
             service_active: report.serviceActive,
             discovered_models: discoveredModels,
+            channels: report.channels,
           },
         },
       ]);
@@ -3074,6 +3374,7 @@ export function createFixtureBridge(): ClientBridge {
         toolsJson: '[]',
         checkedAtMs: 0,
         discoveredModels: [],
+        channels: [],
       };
       doctorByHost.set(DEFAULT_HOST_ID, report);
       doctorRecheckResolvesHealthy = true;
@@ -3091,6 +3392,7 @@ export function createFixtureBridge(): ClientBridge {
             tools_json: '[]',
             service_active: false,
             discovered_models: [],
+            channels: [],
           },
         },
       ]);
@@ -3228,6 +3530,7 @@ export function createFixtureBridge(): ClientBridge {
         lastTurnSeq: 1,
         permissionLevel: 'supervised',
         defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+        channelId: 'default',
         disposalPolicy: 'create_pr',
         branchName: project?.defaultBranch ?? 'main',
         baseBranch: project?.defaultBranch ?? 'main',
@@ -3311,7 +3614,7 @@ export function createFixtureBridge(): ClientBridge {
     },
 
     setHarnessAuthState(
-      harness: 'claude' | 'agy',
+      harness: HarnessKind,
       authState: HostToolAuthState,
       installed = true,
       hostId?: string,
@@ -3326,6 +3629,7 @@ export function createFixtureBridge(): ClientBridge {
       ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
       discoveredModelsOverrideByHost.set(targetHostId, models);
       const existing = doctorByHost.get(targetHostId);
+      const resolvedChannels = resolveChannelsForHost(targetHostId);
       const now = Date.now();
       const nextReport: HostDoctorReport = {
         hostId: targetHostId,
@@ -3333,6 +3637,7 @@ export function createFixtureBridge(): ClientBridge {
         toolsJson: existing?.toolsJson ?? JSON.stringify(makeHealthyDoctorTools()),
         checkedAtMs: now,
         discoveredModels: models,
+        channels: resolvedChannels,
       };
       doctorByHost.set(targetHostId, nextReport);
       emitEventBatch(targetHostId, [
@@ -3349,9 +3654,28 @@ export function createFixtureBridge(): ClientBridge {
             tools_json: nextReport.toolsJson,
             service_active: nextReport.serviceActive,
             discovered_models: models,
+            channels: resolvedChannels,
           },
         },
       ]);
+    },
+
+    setHarnessChannels(
+      harness: HarnessKind,
+      channels: HarnessChannelDescriptor[],
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
+      applyHarnessChannelsOverride(targetHostId, harness, channels);
+    },
+
+    setChannelSwitchLatencyMs(ms: number) {
+      channelSwitchLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextChannelSwitch(fail: boolean) {
+      failNextChannelSwitch = fail;
     },
   };
 

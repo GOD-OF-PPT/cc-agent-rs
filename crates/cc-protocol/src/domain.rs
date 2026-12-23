@@ -480,7 +480,19 @@ pub struct HarnessModelDescriptor {
     pub supports_images: bool,
 }
 
-/// Host environment doctor tool check item (`S-07` / `S-17` / `ClientBridge::getHostDoctor`).
+/// Multi-subscription isolated CLI profile channel for a local Harness (`S-19` §五 / `UC-09` / `B-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessChannelDescriptor {
+    pub harness: HarnessKind,
+    pub channel_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// Host environment doctor tool check item (`S-07` / `S-17` / `S-19` / `ClientBridge::getHostDoctor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -491,6 +503,8 @@ pub struct HostDoctorReport {
     pub checked_at_ms: i64,
     #[serde(default)]
     pub discovered_models: Vec<HarnessModelDescriptor>,
+    #[serde(default)]
+    pub channels: Vec<HarnessChannelDescriptor>,
 }
 
 /// Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `S-07` / `ClientBridge`).
@@ -574,6 +588,8 @@ pub struct TaskDetail {
     pub last_turn_seq: u32,
     pub permission_level: PermissionLevel,
     pub default_triple: ExecutorTriple,
+    #[serde(default)]
+    pub channel_id: Option<String>,
     pub disposal_policy: DisposalPolicy,
     #[serde(default)]
     pub branch_name: Option<String>,

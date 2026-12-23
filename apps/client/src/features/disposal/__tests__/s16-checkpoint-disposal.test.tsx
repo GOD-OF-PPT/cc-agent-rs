@@ -85,6 +85,7 @@ function makeTask(overrides?: Partial<TaskDetail>): TaskDetail {
     lastTurnSeq: 2,
     permissionLevel: 'supervised',
     defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+    channelId: 'default',
     disposalPolicy: 'create_pr',
     branchName: 'cc/s16-checkpoint-disposal',
     baseBranch: 'main',

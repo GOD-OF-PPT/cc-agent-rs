@@ -182,10 +182,15 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::ExecutorSwitched { to, channel_id, .. } => {
+            redact_in_place(&mut to.model_id, redactor);
+            if let Some(ch) = channel_id {
+                redact_in_place(ch, redactor);
+            }
+        }
         DomainEvent::QuotaUpdated { channel_id, .. } => {
             redact_in_place(channel_id, redactor);
         }
@@ -308,6 +313,9 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(&mut task.project_id, redactor);
             redact_in_place(&mut task.title, redactor);
             redact_in_place(&mut task.default_triple.model_id, redactor);
+            if let Some(ch) = &mut task.channel_id {
+                redact_in_place(ch, redactor);
+            }
             if let Some(branch) = &mut task.branch_name {
                 redact_in_place(branch, redactor);
             }
@@ -343,6 +351,7 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::HostDoctorUpdated {
             tools_json,
             discovered_models,
+            channels,
             ..
         } => {
             redact_in_place(tools_json, redactor);
@@ -352,6 +361,10 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 for alias in &mut model.aliases {
                     redact_in_place(alias, redactor);
                 }
+            }
+            for ch in channels {
+                redact_in_place(&mut ch.channel_id, redactor);
+                redact_in_place(&mut ch.display_name, redactor);
             }
         }
         DomainEvent::HostSettingsUpdated { settings } => {

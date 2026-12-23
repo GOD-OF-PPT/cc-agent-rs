@@ -277,6 +277,7 @@ async fn s18_codex_quota_persistence_live_steer_auth_resume_and_slash_isolation(
                 status: TaskStatus::Queued,
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple.clone(),
+                channel_id: None,
                 created_at_ms: 1_760_000_000_001,
                 event: DomainEvent::TaskCreated {
                     task: TaskDetail {
@@ -289,6 +290,7 @@ async fn s18_codex_quota_persistence_live_steer_auth_resume_and_slash_isolation(
                         last_turn_seq: 0,
                         permission_level: PermissionLevel::Supervised,
                         default_triple: triple.clone(),
+                        channel_id: None,
                         disposal_policy: cc_protocol::DisposalPolicy::CreatePr,
                         branch_name: Some("main".to_owned()),
                         base_branch: Some("main".to_owned()),
@@ -606,6 +608,7 @@ while True:
                 status: TaskStatus::Queued,
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple.clone(),
+                channel_id: None,
                 created_at_ms: 1_760_000_000_100,
                 event: DomainEvent::TaskCreated {
                     task: TaskDetail {
@@ -618,6 +621,7 @@ while True:
                         last_turn_seq: 0,
                         permission_level: PermissionLevel::Supervised,
                         default_triple: triple.clone(),
+                        channel_id: None,
                         disposal_policy: cc_protocol::DisposalPolicy::CreatePr,
                         branch_name: Some("main".to_owned()),
                         base_branch: Some("main".to_owned()),

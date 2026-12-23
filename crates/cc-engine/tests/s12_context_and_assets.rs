@@ -455,6 +455,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                 status: TaskStatus::Queued,
                 permission_level: PermissionLevel::FullAuto,
                 default_triple: default_claude_triple(),
+                channel_id: None,
                 created_at_ms: 1_760_000_000_001,
                 event: DomainEvent::TaskCreated {
                     task: TaskDetail {
@@ -467,6 +468,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         last_turn_seq: 0,
                         permission_level: PermissionLevel::FullAuto,
                         default_triple: default_claude_triple(),
+                        channel_id: None,
                         disposal_policy: cc_protocol::DisposalPolicy::CreatePr,
                         branch_name: Some("cc/s12".to_owned()),
                         base_branch: Some("main".to_owned()),

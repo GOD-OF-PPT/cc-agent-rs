@@ -108,6 +108,12 @@ pub enum StreamCommandOutcome {
         deploy_output: Option<String>,
         event_seq: u64,
     },
+    ExecutorSwitched {
+        task_id: String,
+        to: ExecutorTriple,
+        channel_id: String,
+        event_seq: u64,
+    },
 }
 
 struct ActiveTurnHandle {
@@ -435,6 +441,22 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 )
                 .await
             }
+            ClientCommand::SwitchExecutor {
+                task_id,
+                target,
+                channel_id,
+                enable_safe_switchback: _,
+            } => {
+                self.handle_switch_executor(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    target,
+                    channel_id,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -545,6 +567,19 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let mut project_id: Option<String> = None;
         let mut project_safe_commands: Vec<String> = Vec::new();
         let mut session_trust_rules = Vec::new();
+        let active_channel_id = stored_session
+            .as_ref()
+            .map(|s| s.channel_id.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                task_detail
+                    .as_ref()
+                    .and_then(|t| t.channel_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(|s| self.redactor.redact_cow(s).into_owned())
+            .unwrap_or_else(|| "default".to_owned());
 
         if let Some(ref task) = task_detail {
             project_id = Some(task.project_id.clone());
@@ -813,7 +848,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 role_slot: RoleSlot::Implementer,
                 session_kind: "managed".to_owned(),
                 triple: triple.clone(),
-                channel_id: "default".to_owned(),
+                channel_id: active_channel_id.clone(),
                 permission_level: resolved_permission,
                 external_thread_id: external_thread_id.clone(),
                 context_usage_pct: 0.0,
@@ -831,6 +866,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             turn_seq: next_turn_seq,
             role: RoleSlot::Implementer,
             triple: triple.clone(),
+            channel_id: active_channel_id.clone(),
             permission_level: resolved_permission,
             worktree_path: resolved_worktree,
             prompt: redacted_prompt,
@@ -1048,7 +1084,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     role_slot: RoleSlot::Implementer,
                     session_kind: "managed".to_owned(),
                     triple: triple.clone(),
-                    channel_id: "default".to_owned(),
+                    channel_id: active_channel_id.clone(),
                     permission_level: resolved_permission,
                     external_thread_id: persisted_ext_thread,
                     context_usage_pct: final_context_pct,
@@ -2096,6 +2132,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     && item.installed
                     && item.auth_state == cc_protocol::HostToolAuthState::Ready
             });
+            for ch in &mut report.channels {
+                redact_in_place(&mut ch.channel_id, &self.redactor);
+                redact_in_place(&mut ch.display_name, &self.redactor);
+            }
             if let Ok(CommitOutcome::Applied { envelope }) = self
                 .store
                 .commit_idempotent(
@@ -2105,6 +2145,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         tools_json: report.tools_json.clone(),
                         service_active: report.service_active,
                         discovered_models: report.discovered_models.clone(),
+                        channels: report.channels.clone(),
                         checked_at_ms: report.checked_at_ms,
                     },
                 )
@@ -2183,6 +2224,169 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             from_resume: true,
         })
         .await
+    }
+
+    async fn handle_switch_executor(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        mut target: ExecutorTriple,
+        channel_id: Option<String>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        // Fast non-mutating busy check so switching while a turn is actively running fails cleanly.
+        {
+            let guard = self.tasks.lock().await;
+            if guard
+                .get(&task_id)
+                .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+            {
+                return Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    Some(target.harness),
+                )
+                .with_summary("当前任务正在执行中，请等待本轮完成或中断后再切换订阅通道"));
+            }
+        }
+
+        // Serialize concurrent dual-device switches via per-task exclusive write lease (`S-19` §4.2)
+        let _write_lease = self.leases.acquire_exclusive_writer(&task_id).await;
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+        {
+            let guard = self.tasks.lock().await;
+            if guard
+                .get(&task_id)
+                .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+            {
+                return Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    Some(target.harness),
+                )
+                .with_summary("当前任务正在执行中，请等待本轮完成或中断后再切换订阅通道"));
+            }
+        }
+
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(target.harness),
+            )
+            .with_summary("目标任务不存在，请刷新任务列表后重试"));
+        };
+
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(task.default_triple.harness),
+            )
+            .with_summary("当前任务已处于终态，无法切换订阅通道"));
+        }
+
+        if target.harness != task.default_triple.harness {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(target.harness),
+            )
+            .with_summary("跨执行器热切将在 S-21 启用，当前仅支持同执行器多订阅通道直切"));
+        }
+
+        let raw_channel = channel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                AppError::from_code(
+                    ErrorCode::InvalidProjectConfig,
+                    Some(self.host_id.clone()),
+                    Some(target.harness),
+                )
+                .with_summary("请指定要切换的订阅通道名称")
+            })?;
+        let next_channel = self.redactor.redact_cow(raw_channel).into_owned();
+        if target.model_id.trim().is_empty() {
+            target.model_id = task.default_triple.model_id.clone();
+        } else {
+            target.model_id = self.redactor.redact_cow(target.model_id.trim()).into_owned();
+        }
+
+        // Validate channel existence against persisted Host Doctor channel catalog when available.
+        if let Ok(Some(report)) = self.store.get_host_doctor_report().await {
+            let harness_channels: Vec<&str> = report
+                .channels
+                .iter()
+                .filter(|c| c.harness == target.harness)
+                .map(|c| c.channel_id.as_str())
+                .collect();
+            if !harness_channels.is_empty()
+                && next_channel != "default"
+                && !harness_channels.contains(&next_channel.as_str())
+            {
+                return Err(AppError::from_code(
+                    ErrorCode::InvalidProjectConfig,
+                    Some(self.host_id.clone()),
+                    Some(target.harness),
+                )
+                .with_summary("宿主机未配置目标订阅通道，请先在环境体检中核对通道配置"));
+            }
+        }
+
+        let commit = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                client_pubkey,
+                HostMutation::SwitchSessionChannel {
+                    task_id: task_id.clone(),
+                    target: target.clone(),
+                    channel_id: next_channel.clone(),
+                    updated_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match commit {
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            CommitOutcome::Applied { envelope } => {
+                let seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::ExecutorSwitched {
+                    task_id,
+                    to: target,
+                    channel_id: next_channel,
+                    event_seq: seq,
+                })
+            }
+        }
     }
 
     async fn handle_reset_task_session(
@@ -2338,10 +2542,15 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(h, redactor);
             }
         }
+        DomainEvent::ExecutorSwitched { to, channel_id, .. } => {
+            redact_in_place(&mut to.model_id, redactor);
+            if let Some(ch) = channel_id {
+                redact_in_place(ch, redactor);
+            }
+        }
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
@@ -2467,6 +2676,9 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(&mut task.project_id, redactor);
             redact_in_place(&mut task.title, redactor);
             redact_in_place(&mut task.default_triple.model_id, redactor);
+            if let Some(ch) = &mut task.channel_id {
+                redact_in_place(ch, redactor);
+            }
             if let Some(branch) = &mut task.branch_name {
                 redact_in_place(branch, redactor);
             }
@@ -2502,6 +2714,7 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::HostDoctorUpdated {
             tools_json,
             discovered_models,
+            channels,
             ..
         } => {
             redact_in_place(tools_json, redactor);
@@ -2511,6 +2724,10 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 for alias in &mut model.aliases {
                     redact_in_place(alias, redactor);
                 }
+            }
+            for ch in channels {
+                redact_in_place(&mut ch.channel_id, redactor);
+                redact_in_place(&mut ch.display_name, redactor);
             }
         }
         DomainEvent::HostSettingsUpdated { settings } => {

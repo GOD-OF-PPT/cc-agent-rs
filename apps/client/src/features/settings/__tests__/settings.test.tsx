@@ -159,6 +159,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
       discoveredModels: [],
+      channels: [],
     };
     expect(hasDoctorEnvironmentWarning(partialWithClaudeReady)).toBe(false);
 
@@ -172,6 +173,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       ),
       checkedAtMs: Date.now(),
       discoveredModels: [],
+      channels: [],
     };
     expect(hasDoctorEnvironmentWarning(allHarnessesMissing)).toBe(true);
 
@@ -183,6 +185,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       ),
       checkedAtMs: Date.now(),
       discoveredModels: [],
+      channels: [],
     };
     expect(hasDoctorEnvironmentWarning(gitMissing)).toBe(true);
   });
@@ -211,6 +214,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
               toolsJson: '[]',
               checkedAtMs: 0,
               discoveredModels: [],
+      channels: [],
             }}
             doctorLoading={false}
             doctorError={null}
@@ -233,6 +237,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
       discoveredModels: [],
+      channels: [],
     };
     rerender(
       <ThemeProvider initialTheme="dark">
@@ -341,6 +346,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
       discoveredModels: [],
+      channels: [],
     };
 
     const { rerender } = render(
@@ -439,6 +445,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
       discoveredModels: [],
+      channels: [],
     };
 
     try {

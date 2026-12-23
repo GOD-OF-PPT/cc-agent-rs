@@ -61,6 +61,7 @@ function makeTask(overrides: Partial<TaskDetail> = {}): TaskDetail {
     lastTurnSeq: 1,
     permissionLevel: 'supervised',
     defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+    channelId: 'default',
     disposalPolicy: 'create_pr',
     branchName: 'cc/s15-pty',
     baseBranch: 'main',

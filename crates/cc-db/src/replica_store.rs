@@ -953,6 +953,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         last_turn_seq: u32::try_from(last_turn_i64).unwrap_or(0),
         permission_level: parse_permission_level(&perm_s),
         default_triple,
+        channel_id: Some("default".to_owned()),
         disposal_policy: parse_disposal_policy(&disposal_s),
         branch_name: None,
         base_branch: None,
@@ -995,6 +996,15 @@ fn enrich_replica_tasks_from_events(
              LIMIT 1",
         )
         .map_err(map_rusqlite_error)?;
+    let mut switch_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'executor_switched'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1005,6 +1015,11 @@ fn enrich_replica_tasks_from_events(
                     task.branch_name = created.branch_name;
                     task.base_branch = created.base_branch;
                     task.worktree_path = created.worktree_path;
+                    task.channel_id = created
+                        .channel_id
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some("default".to_owned()));
                     task.session_trust_rules = created.session_trust_rules;
                     task.created_at_ms = created.created_at_ms;
                 }
@@ -1025,6 +1040,22 @@ fn enrich_replica_tasks_from_events(
                     rmp_serde::from_slice::<DomainEvent>(&blob)
                 {
                     task.session_trust_rules = rules;
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        match switch_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
+            Ok(blob) => {
+                if let Ok(DomainEvent::ExecutorSwitched { to, channel_id, .. }) =
+                    rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    task.default_triple = to;
+                    task.channel_id = channel_id
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some("default".to_owned()));
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -1723,6 +1754,19 @@ fn apply_replica_projection(
                         i64::from(completed),
                         env.ts_ms
                     ],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::ExecutorSwitched { to, .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                let triple_json = serde_json::to_string(to)
+                    .map_err(|e| DbError::WriteFailed(e.to_string()))?;
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET default_triple_json = ?3, updated_at_ms = ?4
+                     WHERE host_id = ?1 AND task_id = ?2",
+                    params![host_id, task_id, triple_json, env.ts_ms],
                 )
                 .map_err(map_rusqlite_error)?;
             }

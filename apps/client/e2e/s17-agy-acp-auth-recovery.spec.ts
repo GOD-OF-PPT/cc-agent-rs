@@ -176,12 +176,14 @@ async function openPairedWorkspaceWithAgyTask(
   await page.getByTestId('project-new-task-btn-proj-001').click();
   await expect(page.getByTestId('create-task-overlay')).toBeVisible();
 
-  // Zero-Stub CS-02 assertion: strictly Claude Code + Antigravity (AGY), ZERO Codex/Droid!
+  // Zero-Stub CS-02 assertion (updated for S-19 full 4-Harness unlock): all 4 Harnesses visible, zero S-20+ stubs
   const overlayText = await page.getByTestId('create-task-overlay').innerText();
   expect(overlayText).toContain('Claude Code');
   expect(overlayText).toContain('Antigravity (AGY)');
-  expect(overlayText).not.toContain('Codex');
-  expect(overlayText).not.toContain('Droid');
+  expect(overlayText).toContain('Codex');
+  expect(overlayText).toContain('Factory Droid');
+  expect(overlayText).not.toContain('opus-5.5');
+  expect(overlayText).not.toContain('额度条');
 
   // Switch executor to Antigravity (AGY) and verify dynamic model catalog (Popover on Desktop / Sheet on Mobile)
   await page.getByTestId('create-task-executor-agy').click();

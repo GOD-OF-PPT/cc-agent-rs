@@ -174,6 +174,7 @@ impl<S: HostStore> TaskManager<S> {
                 work_mode,
                 base_branch,
                 triple,
+                channel_id,
                 permission_level,
                 team_template_id: _,
             } => {
@@ -185,6 +186,7 @@ impl<S: HostStore> TaskManager<S> {
                     work_mode,
                     base_branch,
                     triple,
+                    channel_id,
                     permission_level,
                     now_ms,
                 )
@@ -275,6 +277,7 @@ impl<S: HostStore> TaskManager<S> {
         work_mode: WorkMode,
         base_branch: Option<String>,
         mut triple: ExecutorTriple,
+        channel_id: Option<String>,
         permission_level: Option<PermissionLevel>,
         now_ms: i64,
     ) -> Result<TaskCommandOutcome, AppError> {
@@ -423,6 +426,12 @@ impl<S: HostStore> TaskManager<S> {
         });
 
         triple.model_id = self.redactor.redact(&triple.model_id);
+        let resolved_channel = channel_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| self.redactor.redact(s))
+            .unwrap_or_else(|| "default".to_owned());
         let detail = TaskDetail {
             host_id: self.host_id.clone(),
             task_id: task_id.clone(),
@@ -433,6 +442,7 @@ impl<S: HostStore> TaskManager<S> {
             last_turn_seq: 0,
             permission_level: resolved_permission,
             default_triple: triple.clone(),
+            channel_id: Some(resolved_channel.clone()),
             disposal_policy,
             branch_name: branch_name.clone(),
             base_branch: Some(resolved_base_branch),
@@ -460,6 +470,7 @@ impl<S: HostStore> TaskManager<S> {
                     status: detail.status,
                     permission_level: detail.permission_level,
                     default_triple: detail.default_triple.clone(),
+                    channel_id: Some(resolved_channel),
                     created_at_ms: detail.created_at_ms,
                     event: DomainEvent::TaskCreated {
                         task: detail.clone(),

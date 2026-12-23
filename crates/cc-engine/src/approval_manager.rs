@@ -392,6 +392,16 @@ impl<S: HostStore> TurnApprovalHandler for ApprovalManager<S> {
                 && !ext_id.trim().is_empty()
                 && let Some(ref task) = task_detail
             {
+                let preserved_channel = self
+                    .store
+                    .get_active_session(&req.task_id, RoleSlot::Implementer)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|s| s.channel_id)
+                    .filter(|c| !c.trim().is_empty())
+                    .or_else(|| task.channel_id.clone().filter(|c| !c.trim().is_empty()))
+                    .unwrap_or_else(|| "default".to_owned());
                 let _ = self
                     .store
                     .upsert_session(StoredSessionRecord {
@@ -400,7 +410,7 @@ impl<S: HostStore> TurnApprovalHandler for ApprovalManager<S> {
                         role_slot: RoleSlot::Implementer,
                         session_kind: "managed".to_owned(),
                         triple: task.default_triple.clone(),
-                        channel_id: "default".to_owned(),
+                        channel_id: preserved_channel,
                         permission_level: task.permission_level,
                         external_thread_id: Some(ext_id.trim().to_owned()),
                         context_usage_pct: 0.0,

@@ -733,6 +733,57 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Droid slow cold-boot non-blocking inline stage row (S-19 §二 State 2, zero full-screen mask) */
+.cc-droid-cold-boot-stage {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+}
+
+.cc-droid-cold-boot-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-droid-cold-boot-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--status-running);
+  flex-shrink: 0;
+  animation: cc-stream-thinking-pulse 1.4s ease-in-out infinite;
+}
+
+.cc-auth-resume-stalled-bar {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+}
+
+.cc-auth-resume-stalled-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
 /* Composer Container */
 .cc-stream-composer-dock {
   display: flex;
@@ -744,7 +795,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .cc-thinking-dot,
-  .cc-tool-status-dot--running {
+  .cc-tool-status-dot--running,
+  .cc-droid-cold-boot-dot {
     animation: none;
   }
 }
@@ -789,5 +841,10 @@
   .cc-auth-mobile-resume-btn {
     min-height: 48px;
     width: 100%;
+  }
+
+  .cc-droid-cold-boot-interrupt-btn {
+    min-height: 44px;
+    min-width: 44px;
   }
 }

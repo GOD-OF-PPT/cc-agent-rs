@@ -73,6 +73,12 @@ pub enum MockScenarioId {
     Scenario18CodexApprovalAndLayer0Block,
     /// `S-18` #3: Codex `RateLimitExhausted` vs `TransientNetwork` strict classification.
     Scenario18CodexRateLimitVsTransientNetwork,
+    /// `S-19` #1: All 4 production Harnesses + Codex effort clamp + Droid slow cold boot (`150ms–15s`).
+    Scenario19DroidSlowBootAndFourHarnesses,
+    /// `S-19` #2: Multi-subscription `Channel` pool (`default` / `sub-b`) & zero-handoff in-pool switch.
+    Scenario19DualChannelZeroHandoffSwitch,
+    /// `S-19` #3: Droid `> 15s` `HARNESS_BOOT_TIMEOUT` retry + Codex/Droid `HARNESS_AUTH_EXPIRED` PTY relogin.
+    Scenario19DroidBootTimeoutAndCodexAuthRecovery,
 }
 
 impl MockScenarioId {
@@ -106,6 +112,15 @@ impl MockScenarioId {
             }
             Self::Scenario18CodexRateLimitVsTransientNetwork => {
                 "scenario-18-codex-rate-limit-vs-transient-network"
+            }
+            Self::Scenario19DroidSlowBootAndFourHarnesses => {
+                "scenario-19-droid-slow-boot-and-four-harnesses"
+            }
+            Self::Scenario19DualChannelZeroHandoffSwitch => {
+                "scenario-19-dual-channel-zero-handoff-switch"
+            }
+            Self::Scenario19DroidBootTimeoutAndCodexAuthRecovery => {
+                "scenario-19-droid-boot-timeout-and-codex-auth-recovery"
             }
         }
     }
@@ -336,6 +351,9 @@ impl ScriptedMockHarness {
                 task.project_id = self.redact(&task.project_id);
                 task.title = self.redact(&task.title);
                 task.default_triple.model_id = self.redact(&task.default_triple.model_id);
+                if let Some(ch) = &mut task.channel_id {
+                    *ch = self.redact(ch);
+                }
                 if let Some(branch) = &mut task.branch_name {
                     *branch = self.redact(branch);
                 }
@@ -371,6 +389,7 @@ impl ScriptedMockHarness {
             DomainEvent::HostDoctorUpdated {
                 tools_json,
                 discovered_models,
+                channels,
                 ..
             } => {
                 *tools_json = self.redact(tools_json);
@@ -380,6 +399,10 @@ impl ScriptedMockHarness {
                     for alias in &mut model.aliases {
                         *alias = self.redact(alias);
                     }
+                }
+                for ch in channels {
+                    ch.channel_id = self.redact(&ch.channel_id);
+                    ch.display_name = self.redact(&ch.display_name);
                 }
             }
             DomainEvent::HostSettingsUpdated { settings } => {
@@ -480,10 +503,15 @@ impl ScriptedMockHarness {
                     *h = self.redact(h);
                 }
             }
+            DomainEvent::ExecutorSwitched { to, channel_id, .. } => {
+                to.model_id = self.redact(&to.model_id);
+                if let Some(ch) = channel_id {
+                    *ch = self.redact(ch);
+                }
+            }
             DomainEvent::TurnCompleted { .. }
             | DomainEvent::ThinkingCompleted { .. }
             | DomainEvent::ToolCallCompleted { .. }
-            | DomainEvent::ExecutorSwitched { .. }
             | DomainEvent::GoalIterated { .. }
             | DomainEvent::AssetProduced { .. }
             | DomainEvent::ExternalSessionSynced { .. } => {}
@@ -1511,6 +1539,171 @@ impl HarnessAdapter for ScriptedMockHarness {
             });
         }
 
+        if scenario == MockScenarioId::Scenario19DroidSlowBootAndFourHarnesses {
+            if self
+                .sleep_or_control(
+                    self.step_delay.max(Duration::from_millis(220)),
+                    &spec,
+                    &sink,
+                    &mut steer_rx,
+                    &cancel,
+                    &mut steered_notes,
+                )
+                .await
+            {
+                return Ok(TurnOutcome::Interrupted { duration_ms: 220 });
+            }
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ThinkingDelta {
+                        text: "Factory Droid ACP 会话冷启动完成，校验 15s 预算与四执行器调度…\n"
+                            .to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ThinkingCompleted {
+                        summary_lines: 1,
+                        duration_ms: 240,
+                    },
+                )
+                .await;
+            let reply = format!(
+                "Factory Droid ({} · {}) 已在 15s 冷启动预算内完成流式输出（通道 {}）。",
+                spec.triple.model_id,
+                format!("{:?}", spec.triple.effort).to_ascii_lowercase(),
+                if spec.channel_id.is_empty() {
+                    "default"
+                } else {
+                    spec.channel_id.as_str()
+                }
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 84.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 390,
+                token_out: 145,
+                context_usage_pct: 10.4,
+                duration_ms: 560,
+                external_thread_id: Some("droid-mock-sess-s19-01".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario19DualChannelZeroHandoffSwitch {
+            let eff_channel = if spec.channel_id.trim().is_empty() {
+                "default".to_owned()
+            } else {
+                spec.channel_id.trim().to_owned()
+            };
+            let usage_pct = if eff_channel == "sub-b" { 18.0 } else { 76.0 };
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::QuotaUpdated {
+                        harness: spec.triple.harness,
+                        channel_id: eff_channel.clone(),
+                        usage_pct,
+                        health: QuotaHealth::Healthy,
+                        resets_at_ms: Some(1_760_010_800_000),
+                    },
+                )
+                .await;
+            let anchor = spec
+                .external_thread_id
+                .clone()
+                .unwrap_or_else(|| "droid-mock-sess-s19-pool".to_owned());
+            let reply = format!(
+                "已在同执行器多订阅池通道 `{eff_channel}` 零交接直切执行，复用会话锚点 `{anchor}`。"
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 86.2,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 310,
+                token_out: 120,
+                context_usage_pct: 9.2,
+                duration_ms: 340,
+                external_thread_id: Some(anchor),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario19DroidBootTimeoutAndCodexAuthRecovery {
+            if spec.prompt.contains("[BOOT_TIMEOUT]") {
+                let mut err = AppError::from_code(
+                    ErrorCode::HarnessBootTimeout,
+                    Some(spec.host_id.clone()),
+                    Some(HarnessKind::Droid),
+                )
+                .with_summary("执行器启动超时（已超 15s 冷启动预算），本地工作区未受影响");
+                self.redact_app_error(&mut err);
+                return Ok(TurnOutcome::Failed {
+                    category: TurnErrorCategory::BootTimeout,
+                    error: err,
+                    retryable: true,
+                    external_thread_id: spec.external_thread_id.clone(),
+                });
+            }
+            if spec.external_thread_id.is_none() {
+                let mut err = AppError::from_code(
+                    ErrorCode::HarnessAuthExpired,
+                    Some(spec.host_id.clone()),
+                    Some(spec.triple.harness),
+                );
+                self.redact_app_error(&mut err);
+                return Ok(TurnOutcome::Failed {
+                    category: TurnErrorCategory::AuthExpired,
+                    error: err,
+                    retryable: true,
+                    external_thread_id: Some("s19-mock-auth-anchor".to_owned()),
+                });
+            }
+            let reply = format!(
+                "已完成 {:?} 重新登录验证并原位恢复本轮。",
+                spec.triple.harness
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 79.5,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 280,
+                token_out: 108,
+                context_usage_pct: 8.1,
+                duration_ms: 310,
+                external_thread_id: spec.external_thread_id.clone(),
+            });
+        }
+
         if matches!(
             scenario,
             MockScenarioId::Diff10kAndCollapse
@@ -1764,6 +1957,7 @@ mod tests {
                 model_id: "gpt-5.4".to_owned(),
                 effort: EffortLevel::High,
             },
+            channel_id: "default".to_owned(),
             permission_level: PermissionLevel::Supervised,
             worktree_path: PathBuf::from("/tmp/mock"),
             prompt: prompt.to_owned(),

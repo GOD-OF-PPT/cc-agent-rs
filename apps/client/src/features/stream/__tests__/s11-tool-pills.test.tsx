@@ -482,6 +482,7 @@ describe('S-11 Claude Code readiness guard in CreateTaskOverlay & TaskWorkspaceH
     serviceActive: true,
     checkedAtMs: 1_760_000_000_000,
     discoveredModels: [],
+    channels: [],
     toolsJson: JSON.stringify([
       {
         tool: 'claude',
@@ -538,6 +539,7 @@ describe('S-11 Claude Code readiness guard in CreateTaskOverlay & TaskWorkspaceH
       lastTurnSeq: 1,
       permissionLevel: 'supervised',
       defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+      channelId: 'default',
       disposalPolicy: 'create_pr',
       branchName: 'cc/s11-check',
       baseBranch: 'main',

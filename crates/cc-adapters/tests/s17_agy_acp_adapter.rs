@@ -457,6 +457,7 @@ while True:
                 model_id: model_id.to_owned(),
                 effort: EffortLevel::High,
             },
+            channel_id: "default".to_owned(),
             permission_level,
             worktree_path: worktree.to_path_buf(),
             prompt: "检查界面截图并修复布局".to_owned(),

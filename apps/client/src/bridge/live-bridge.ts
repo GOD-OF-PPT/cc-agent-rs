@@ -613,6 +613,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                   toolsJson: ev.event.tools_json,
                   checkedAtMs: ev.tsMs,
                   discoveredModels: ev.event.discovered_models ?? [],
+                  channels: ev.event.channels ?? [],
                 });
               } else if (ev.event.kind === 'host_settings_updated') {
                 liveEffectiveSettings.set(hostId, ev.event.settings);
@@ -636,6 +637,23 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                   ? prevList.map((t) => (t.taskId === created.taskId ? created : t))
                   : [created, ...prevList];
                 liveTasks.set(hostId, nextList);
+              } else if (ev.event.kind === 'executor_switched' && ev.taskId) {
+                const nextTriple = ev.event.to;
+                const nextChannel = ev.event.channel_id;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? {
+                          ...t,
+                          defaultTriple: nextTriple,
+                          channelId: nextChannel ?? t.channelId ?? 'default',
+                          updatedAtMs: ev.tsMs,
+                        }
+                      : t,
+                  ),
+                );
               } else if (ev.event.kind === 'task_status_changed' && ev.taskId) {
                 const nextStatus = ev.event.status;
                 const prevList = liveTasks.get(hostId) ?? [];
@@ -806,6 +824,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           toolsJson: '[]',
           checkedAtMs: 0,
           discoveredModels: [],
+          channels: [],
         }
       );
     },
@@ -1130,8 +1149,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
 
       if (
         command.type === 'rollback_turn' ||
-        command.type === 'dispose_task' ||
-        command.type === 'resume_suspended_turn'
+        command.type === 'dispose_task'
       ) {
         const rec = findStoredHost(hostId);
         const hostAlias = rec?.summary.alias ?? hostId;
@@ -1144,9 +1162,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         if (isOffline) {
           throw makeAppError(
             'PAIRING_HOST_UNREACHABLE',
-            command.type === 'resume_suspended_turn'
-              ? '宿主机离线，暂无法验证登录态并恢复挂起轮次'
-              : '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
+            '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
             'reconnect_now',
             '立即重连',
             hostAlias,
@@ -1161,6 +1177,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'update_project_settings' ||
         command.type === 'create_task' ||
         command.type === 'cancel_task' ||
+        command.type === 'resume_suspended_turn' ||
+        command.type === 'switch_executor' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1217,25 +1235,29 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                         ? `新建任务：${command.title}`
                         : command.type === 'cancel_task'
                           ? `取消任务（${command.task_id}）`
-                          : command.type === 'resolve_approval'
-                            ? `审批裁决：${
-                                command.decision === 'reject'
-                                  ? '拒绝执行'
-                                  : command.decision === 'allow_session'
-                                    ? '本会话信任'
-                                    : '允许本次'
-                              }（${command.approval_id}）`
-                            : command.type === 'revoke_session_trust'
-                              ? command.rule_id
-                                ? '撤销单条本会话临时信任规则'
-                                : '撤销全部本会话临时信任规则'
-                              : command.type === 'add_diff_comment'
-                                ? `保存 Diff 行内批注（${command.rel_path}:${command.line_no}）`
-                                : command.type === 'update_diff_comment'
-                                  ? '修改 Diff 草稿批注'
-                                  : command.type === 'delete_diff_comment'
-                                    ? '删除 Diff 草稿批注'
-                                    : `打包发送 ${command.comment_ids.length} 条审阅意见返工`;
+                          : command.type === 'resume_suspended_turn'
+                            ? '恢复挂起轮次'
+                            : command.type === 'switch_executor'
+                              ? `切换订阅通道至 ${command.channel_id?.trim() || 'default'}`
+                              : command.type === 'resolve_approval'
+                                ? `审批裁决：${
+                                    command.decision === 'reject'
+                                      ? '拒绝执行'
+                                      : command.decision === 'allow_session'
+                                        ? '本会话信任'
+                                        : '允许本次'
+                                  }（${command.approval_id}）`
+                                : command.type === 'revoke_session_trust'
+                                  ? command.rule_id
+                                    ? '撤销单条本会话临时信任规则'
+                                    : '撤销全部本会话临时信任规则'
+                                  : command.type === 'add_diff_comment'
+                                    ? `保存 Diff 行内批注（${command.rel_path}:${command.line_no}）`
+                                    : command.type === 'update_diff_comment'
+                                      ? '修改 Diff 草稿批注'
+                                      : command.type === 'delete_diff_comment'
+                                        ? '删除 Diff 草稿批注'
+                                        : `打包发送 ${command.comment_ids.length} 条审阅意见返工`;
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,
@@ -1246,6 +1268,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               taskId:
                 command.type === 'send_turn' ||
                 command.type === 'cancel_task' ||
+                command.type === 'resume_suspended_turn' ||
+                command.type === 'switch_executor' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||
@@ -1257,10 +1281,14 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             const nextQueue = [...existing, item];
             writeStoredQueue(hostId, nextQueue);
             emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue });
+            const wasOnline =
+              Boolean(prevSnap) &&
+              prevSnap?.routeTier !== 'offline' &&
+              prevSnap?.phase !== 'offline';
             const updatedSnap = buildSnapshot(hostId, rec.summary.alias, nextQueue, {
-              online: false,
+              online: wasOnline,
               relayReachable: prevSnap?.relayReachable ?? false,
-              rttUs: null,
+              rttUs: wasOnline ? (prevSnap?.rttUs ?? null) : null,
               lastEventSeq: prevSnap?.lastEventSeq ?? rec.lastEventSeq,
               statusError: null,
             });

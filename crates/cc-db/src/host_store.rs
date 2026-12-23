@@ -79,6 +79,7 @@ pub enum HostMutation {
         status: TaskStatus,
         permission_level: PermissionLevel,
         default_triple: ExecutorTriple,
+        channel_id: Option<String>,
         created_at_ms: i64,
         event: DomainEvent,
     },
@@ -93,6 +94,7 @@ pub enum HostMutation {
         tools_json: String,
         service_active: bool,
         discovered_models: Vec<cc_protocol::HarnessModelDescriptor>,
+        channels: Vec<cc_protocol::HarnessChannelDescriptor>,
         checked_at_ms: i64,
     },
     UpdateHostSettings {
@@ -173,6 +175,14 @@ pub enum HostMutation {
         deploy_output: Option<String>,
         error: Option<AppError>,
         disposed_at_ms: i64,
+    },
+    /// Same-harness in-pool subscription `Channel` switch (`S-19` §五) preserving
+    /// `session_id`, `external_thread_id`, and `worktree_path` with zero `/handoff` loss.
+    SwitchSessionChannel {
+        task_id: String,
+        target: ExecutorTriple,
+        channel_id: String,
+        updated_at_ms: i64,
     },
 }
 
@@ -1322,10 +1332,10 @@ impl HostStore for SqliteHostStore {
             if let Some(pid) = project_filter {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
-                         FROM tasks
-                         WHERE project_id = ?1
-                         ORDER BY created_at_ms DESC, task_id DESC",
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                     FROM tasks
+                     WHERE project_id = ?1
+                     ORDER BY created_at_ms DESC, task_id DESC",
                     )
                     .map_err(map_rusqlite_error)?;
                 let rows = stmt
@@ -1337,9 +1347,9 @@ impl HostStore for SqliteHostStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
-                         FROM tasks
-                         ORDER BY created_at_ms DESC, task_id DESC",
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                     FROM tasks
+                     ORDER BY created_at_ms DESC, task_id DESC",
                     )
                     .map_err(map_rusqlite_error)?;
                 let rows = stmt
@@ -1368,9 +1378,9 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
-                     FROM tasks
-                     WHERE task_id = ?1",
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                 FROM tasks
+                 WHERE task_id = ?1",
                 )
                 .map_err(map_rusqlite_error)?;
             match stmt.query_row(params![task_id], |row| parse_task_row(&inner.host_id, row)) {
@@ -1399,14 +1409,14 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms
-                     FROM tasks
-                     WHERE project_id = ?1
-                       AND work_mode = 'main_dir'
-                       AND permission_level != 'read_only'
-                       AND status NOT IN ('completed', 'cancelled', 'failed')
-                     ORDER BY created_at_ms DESC
-                     LIMIT 1",
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                 FROM tasks
+                 WHERE project_id = ?1
+                   AND work_mode = 'main_dir'
+                   AND permission_level != 'read_only'
+                   AND status NOT IN ('completed', 'cancelled', 'failed')
+                 ORDER BY created_at_ms DESC
+                 LIMIT 1",
                 )
                 .map_err(map_rusqlite_error)?;
             match stmt.query_row(params![project_id], |row| parse_task_row(&inner.host_id, row)) {
@@ -1975,6 +1985,11 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         });
     let session_trust_rules: Vec<SessionTrustRule> =
         serde_json::from_str(&trust_rules_json).unwrap_or_default();
+    let active_channel_id: Option<String> = row.get(16)?;
+    let channel_id = active_channel_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some("default".to_owned()));
     Ok(TaskDetail {
         host_id: host_id.to_owned(),
         task_id: row.get(0)?,
@@ -1988,6 +2003,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         last_turn_seq: u32::try_from(last_turn_i64).unwrap_or(0),
         permission_level: parse_permission_level(&perm_s),
         default_triple,
+        channel_id,
         disposal_policy: parse_disposal_policy(&disposal_s),
         pending_approval_count: u32::try_from(pending_count_i64).unwrap_or(0),
         session_trust_rules,
@@ -2644,6 +2660,7 @@ fn apply_mutation_inner(
             status,
             permission_level,
             default_triple,
+            channel_id,
             created_at_ms,
             event,
         } => {
@@ -2667,6 +2684,12 @@ fn apply_mutation_inner(
                 DomainEvent::TaskCreated { task } => task.disposal_policy,
                 _ => DisposalPolicy::CreatePr,
             };
+            let resolved_channel = channel_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("default")
+                .to_owned();
             let triple_json = serde_json::to_string(&default_triple)
                 .map_err(|e| DbError::WriteFailed(e.to_string()))?;
             conn.execute(
@@ -2684,6 +2707,24 @@ fn apply_mutation_inner(
                     permission_level_str(permission_level),
                     triple_json,
                     disposal_policy_str(disposal_policy),
+                    created_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+            let init_session_id = format!("sess-{task_id}-init");
+            conn.execute(
+                "INSERT OR IGNORE INTO sessions(
+                    session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+                    channel_id, permission_level, external_thread_id, context_usage_pct, status, updated_at_ms
+                 ) VALUES (?1, ?2, 'implementer', 'managed', ?3, ?4, ?5, ?6, ?7, NULL, 0.0, 'active', ?8)",
+                params![
+                    init_session_id,
+                    task_id,
+                    harness_kind_str(default_triple.harness),
+                    default_triple.model_id,
+                    effort_level_str(default_triple.effort),
+                    resolved_channel,
+                    permission_level_str(permission_level),
                     created_at_ms
                 ],
             )
@@ -2719,6 +2760,7 @@ fn apply_mutation_inner(
             tools_json,
             service_active,
             discovered_models,
+            channels,
             checked_at_ms,
         } => {
             let report = HostDoctorReport {
@@ -2727,6 +2769,7 @@ fn apply_mutation_inner(
                 tools_json: tools_json.clone(),
                 checked_at_ms,
                 discovered_models: discovered_models.clone(),
+                channels: channels.clone(),
             };
             let report_json = serde_json::to_string(&report)
                 .map_err(|e| DbError::WriteFailed(format!("encode doctor report: {e}")))?;
@@ -2743,6 +2786,7 @@ fn apply_mutation_inner(
                 tools_json,
                 service_active,
                 discovered_models,
+                channels,
             };
             insert_event_row(
                 conn,
@@ -3335,6 +3379,113 @@ fn apply_mutation_inner(
                     conflict_files,
                     deploy_output,
                     error,
+                },
+            )
+        }
+        HostMutation::SwitchSessionChannel {
+            task_id,
+            target,
+            channel_id,
+            updated_at_ms,
+        } => {
+            let task_row: Option<(String, String, String)> = match conn.query_row(
+                "SELECT project_id, status, permission_level FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+            let Some((project_id, status_s, perm_s)) = task_row else {
+                return Err(DbError::TaskNotFound(task_id));
+            };
+            if matches!(status_s.as_str(), "completed" | "cancelled") {
+                return Err(DbError::InvalidArgument(
+                    "终态任务不可切换订阅通道".to_owned(),
+                ));
+            }
+            let resolved_channel = {
+                let trimmed = channel_id.trim();
+                if trimmed.is_empty() {
+                    "default".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            let triple_json = serde_json::to_string(&target)
+                .map_err(|e| DbError::WriteFailed(e.to_string()))?;
+            conn.execute(
+                "UPDATE tasks SET default_triple_json = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+                params![task_id, triple_json, updated_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+
+            let existing_sid: Option<String> = match conn.query_row(
+                "SELECT session_id FROM sessions
+                 WHERE task_id = ?1 AND role_slot = 'implementer' AND status != 'switched_out'
+                 ORDER BY updated_at_ms DESC, session_id DESC
+                 LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            ) {
+                Ok(s) => Some(s),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+
+            let sid = if let Some(sid) = existing_sid {
+                conn.execute(
+                    "UPDATE sessions
+                     SET harness = ?2, model_id = ?3, effort_level = ?4, channel_id = ?5, updated_at_ms = ?6
+                     WHERE session_id = ?1",
+                    params![
+                        sid,
+                        harness_kind_str(target.harness),
+                        target.model_id,
+                        effort_level_str(target.effort),
+                        resolved_channel,
+                        updated_at_ms
+                    ],
+                )
+                .map_err(map_rusqlite_error)?;
+                sid
+            } else {
+                let new_sid = format!("sess-{}", Uuid::now_v7());
+                conn.execute(
+                    "INSERT INTO sessions(
+                        session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+                        channel_id, permission_level, external_thread_id, context_usage_pct, status, updated_at_ms
+                     ) VALUES (?1, ?2, 'implementer', 'managed', ?3, ?4, ?5, ?6, ?7, NULL, 0.0, 'active', ?8)",
+                    params![
+                        new_sid,
+                        task_id,
+                        harness_kind_str(target.harness),
+                        target.model_id,
+                        effort_level_str(target.effort),
+                        resolved_channel,
+                        perm_s,
+                        updated_at_ms
+                    ],
+                )
+                .map_err(map_rusqlite_error)?;
+                new_sid
+            };
+
+            insert_event_row(
+                conn,
+                host_id,
+                Some(project_id),
+                Some(task_id),
+                Some(sid.clone()),
+                updated_at_ms,
+                Some(cmd_id),
+                DomainEvent::ExecutorSwitched {
+                    from_session_id: sid.clone(),
+                    to_session_id: sid,
+                    to: target,
+                    channel_id: Some(resolved_channel),
+                    lineage_count: 0,
                 },
             )
         }

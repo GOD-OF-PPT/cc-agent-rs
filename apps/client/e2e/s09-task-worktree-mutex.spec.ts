@@ -240,12 +240,14 @@ test.describe('S-09 Task Lifecycle, Isolated Worktree & main_dir Write Mutex (4 
         await ensureProjectsVisible(page, q.isMobile);
         await page.getByTestId('project-new-task-btn-proj-001').click();
         await expect(page.getByTestId('create-task-overlay')).toBeVisible();
-        // Zero-Stub CS-02 (updated for S-17 M1 completion): strictly Claude + AGY, zero Codex/Droid
+        // Zero-Stub CS-02 (updated for S-19 full 4-Harness unlock): all 4 Harnesses visible, zero S-20+ stubs
         const overlayText = await page.getByTestId('create-task-overlay').innerText();
         expect(overlayText).toContain('Claude');
         expect(overlayText).toContain('AGY');
-        expect(overlayText).not.toContain('Codex');
-        expect(overlayText).not.toContain('Droid');
+        expect(overlayText).toContain('Codex');
+        expect(overlayText).toContain('Factory Droid');
+        expect(overlayText).not.toContain('opus-5.5');
+        expect(overlayText).not.toContain('额度条');
 
         await page.getByTestId('create-task-title-input').fill('实现 Worktree 写互斥');
         await page.getByTestId('create-task-submit-btn').click();

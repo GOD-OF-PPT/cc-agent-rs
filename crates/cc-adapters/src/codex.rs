@@ -93,6 +93,8 @@ pub struct CodexAdapterConfig {
     pub handoff_timeout: Duration,
     /// Optional isolated environment overrides (e.g. `CODEX_HOME` for multi-channel pools).
     pub extra_env: Vec<(String, String)>,
+    /// Per-subscription isolated `CODEX_HOME` mapping (`channel_id -> PathBuf`, `B-03`).
+    pub channel_dirs: HashMap<String, PathBuf>,
 }
 
 impl std::fmt::Debug for CodexAdapterConfig {
@@ -107,6 +109,7 @@ impl std::fmt::Debug for CodexAdapterConfig {
             .field("boot_timeout", &self.boot_timeout)
             .field("probe_timeout", &self.probe_timeout)
             .field("handoff_timeout", &self.handoff_timeout)
+            .field("channel_dirs_len", &self.channel_dirs.len())
             .finish()
     }
 }
@@ -126,6 +129,7 @@ impl CodexAdapterConfig {
             probe_timeout: DEFAULT_CODEX_PROBE_TIMEOUT,
             handoff_timeout: DEFAULT_CODEX_HANDOFF_TIMEOUT,
             extra_env: Vec::new(),
+            channel_dirs: HashMap::new(),
         }
     }
 
@@ -142,6 +146,7 @@ impl CodexAdapterConfig {
             probe_timeout: DEFAULT_CODEX_PROBE_TIMEOUT,
             handoff_timeout: DEFAULT_CODEX_HANDOFF_TIMEOUT,
             extra_env: Vec::new(),
+            channel_dirs: HashMap::new(),
         }
     }
 
@@ -189,6 +194,15 @@ impl CodexAdapterConfig {
         self.extra_env = extra_env;
         self
     }
+
+    /// Registers an isolated `CODEX_HOME` directory for a subscription `channel_id` (`S-19` / `B-03`).
+    pub fn with_channel_dir(mut self, channel_id: impl Into<String>, config_dir: PathBuf) -> Self {
+        let ch = channel_id.into();
+        if !ch.trim().is_empty() {
+            self.channel_dirs.insert(ch.trim().to_owned(), config_dir);
+        }
+        self
+    }
 }
 
 /// Production Codex `app-server` adapter implementing [`HarnessAdapter`] (`S-18`).
@@ -196,7 +210,7 @@ impl CodexAdapterConfig {
 pub struct CodexAdapter {
     config: CodexAdapterConfig,
     redactor: Arc<SecretRedactor>,
-    latest_quota: Arc<Mutex<Option<QuotaSample>>>,
+    latest_quota: Arc<Mutex<HashMap<String, QuotaSample>>>,
     discovered_models_cache: Arc<Mutex<Vec<HarnessModelDescriptor>>>,
 }
 
@@ -205,13 +219,23 @@ impl CodexAdapter {
         Self {
             config,
             redactor: Arc::new(SecretRedactor::new()),
-            latest_quota: Arc::new(Mutex::new(None)),
+            latest_quota: Arc::new(Mutex::new(HashMap::new())),
             discovered_models_cache: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
     pub fn system_default() -> Self {
         Self::new(CodexAdapterConfig::system_default())
+    }
+
+    pub fn with_channel_dir(mut self, channel_id: impl Into<String>, config_dir: PathBuf) -> Self {
+        let ch = channel_id.into();
+        if !ch.trim().is_empty() {
+            self.config
+                .channel_dirs
+                .insert(ch.trim().to_owned(), config_dir);
+        }
+        self
     }
 
     pub fn resolve_binary(&self) -> Option<PathBuf> {
@@ -224,15 +248,48 @@ impl CodexAdapter {
         resolve_binary_in_paths("codex", &self.config.search_paths)
     }
 
+    fn effective_channel_id(&self, spec_channel: &str) -> String {
+        let trimmed = spec_channel.trim();
+        if !trimmed.is_empty() && trimmed != "default" {
+            self.redactor.redact_cow(trimmed).into_owned()
+        } else if !self.config.channel_id.trim().is_empty() {
+            self.redactor
+                .redact_cow(self.config.channel_id.trim())
+                .into_owned()
+        } else {
+            "default".to_owned()
+        }
+    }
+
+    fn env_for_channel(&self, channel_id: &str) -> Vec<(String, String)> {
+        let mut env = self.config.extra_env.clone();
+        if let Some(dir) = crate::harness::resolve_channel_config_dir(
+            HarnessKind::Codex,
+            channel_id,
+            &self.config.channel_dirs,
+            self.config.home_dir.as_deref(),
+        ) {
+            env.push((
+                crate::harness::env_var_for_harness(HarnessKind::Codex).to_owned(),
+                dir.to_string_lossy().into_owned(),
+            ));
+        }
+        env
+    }
+
     /// Returns the most recently observed cached quota sample, if any.
     pub fn cached_quota(&self) -> Option<QuotaSample> {
-        self.latest_quota.lock().ok().and_then(|g| g.clone())
+        self.latest_quota.lock().ok().and_then(|g| {
+            g.get(&self.config.channel_id)
+                .cloned()
+                .or_else(|| g.values().next().cloned())
+        })
     }
 
     fn record_quota_sample(&self, mut sample: QuotaSample) {
         sample.channel_id = self.redactor.redact_cow(&sample.channel_id).into_owned();
         if let Ok(mut guard) = self.latest_quota.lock() {
-            *guard = Some(sample);
+            guard.insert(sample.channel_id.clone(), sample);
         }
     }
 
@@ -1679,6 +1736,7 @@ struct ActiveToolTrack {
 }
 
 struct CodexTurnRuntime {
+    channel_id: String,
     started_at: Instant,
     thinking_started_at: Option<Instant>,
     thinking_delta_seen: bool,
@@ -1696,8 +1754,9 @@ struct CodexTurnRuntime {
 }
 
 impl CodexTurnRuntime {
-    fn new(initial_trust: Vec<SessionTrustRule>) -> Self {
+    fn new(initial_trust: Vec<SessionTrustRule>, channel_id: String) -> Self {
         Self {
+            channel_id,
             started_at: Instant::now(),
             thinking_started_at: None,
             thinking_delta_seen: false,
@@ -1896,7 +1955,7 @@ impl CodexAdapter {
             "account/rateLimits/updated" => {
                 if let Ok(notif) = serde_json::from_str::<AccountRateLimitsUpdatedWire>(raw_str)
                     && let Some(sample) =
-                        parse_rate_limit_snapshot(&notif.rate_limits, &self.config.channel_id)
+                        parse_rate_limit_snapshot(&notif.rate_limits, &rt.channel_id)
                 {
                     if sample.health == QuotaHealth::Exhausted {
                         rt.quota_exhausted_emitted = true;
@@ -2784,16 +2843,19 @@ impl HarnessAdapter for CodexAdapter {
             return Ok(TurnOutcome::Interrupted { duration_ms: 0 });
         }
 
+        let turn_channel_id = self.effective_channel_id(&spec.channel_id);
+        let turn_env = self.env_for_channel(&turn_channel_id);
+
         let mut proc = LiveCodexProcess::spawn(
             &binary,
             &spec.worktree_path,
             self.config.home_dir.as_deref(),
             self.config.pids_dir.as_deref(),
-            &self.config.extra_env,
+            &turn_env,
             self.config.max_line_bytes,
         )?;
 
-        let mut rt = CodexTurnRuntime::new(spec.session_trust_rules.clone());
+        let mut rt = CodexTurnRuntime::new(spec.session_trust_rules.clone(), turn_channel_id);
         let cwd_str = spec.worktree_path.to_string_lossy().into_owned();
         let sandbox = sandbox_for_permission(spec.permission_level);
 
@@ -2979,7 +3041,7 @@ impl HarnessAdapter for CodexAdapter {
                 if cat == TurnErrorCategory::RateLimitExhausted && !rt.quota_exhausted_emitted {
                     let sample = QuotaSample {
                         harness: HarnessKind::Codex,
-                        channel_id: self.config.channel_id.clone(),
+                        channel_id: rt.channel_id.clone(),
                         usage_pct: 100.0,
                         health: QuotaHealth::Exhausted,
                         resets_at_ms: rt.last_quota_resets_at_ms,
@@ -3021,7 +3083,7 @@ impl HarnessAdapter for CodexAdapter {
                 if cat == TurnErrorCategory::RateLimitExhausted && !rt.quota_exhausted_emitted {
                     let sample = QuotaSample {
                         harness: HarnessKind::Codex,
-                        channel_id: self.config.channel_id.clone(),
+                        channel_id: rt.channel_id.clone(),
                         usage_pct: 100.0,
                         health: QuotaHealth::Exhausted,
                         resets_at_ms: rt.last_quota_resets_at_ms,
@@ -3285,7 +3347,7 @@ impl HarnessAdapter for CodexAdapter {
             if cat == TurnErrorCategory::RateLimitExhausted && !rt.quota_exhausted_emitted {
                 let sample = QuotaSample {
                     harness: HarnessKind::Codex,
-                    channel_id: self.config.channel_id.clone(),
+                    channel_id: rt.channel_id.clone(),
                     usage_pct: 100.0,
                     health: QuotaHealth::Exhausted,
                     resets_at_ms: rt.last_quota_resets_at_ms,
@@ -3371,7 +3433,7 @@ impl HarnessAdapter for CodexAdapter {
                     if cat == TurnErrorCategory::RateLimitExhausted && !rt.quota_exhausted_emitted {
                         let sample = QuotaSample {
                             harness: HarnessKind::Codex,
-                            channel_id: self.config.channel_id.clone(),
+                            channel_id: rt.channel_id.clone(),
                             usage_pct: 100.0,
                             health: QuotaHealth::Exhausted,
                             resets_at_ms: rt.last_quota_resets_at_ms,
@@ -3430,7 +3492,7 @@ impl HarnessAdapter for CodexAdapter {
         if cat == TurnErrorCategory::RateLimitExhausted && !rt.quota_exhausted_emitted {
             let sample = QuotaSample {
                 harness: HarnessKind::Codex,
-                channel_id: self.config.channel_id.clone(),
+                channel_id: rt.channel_id.clone(),
                 usage_pct: 100.0,
                 health: QuotaHealth::Exhausted,
                 resets_at_ms: rt.last_quota_resets_at_ms,
@@ -3662,83 +3724,104 @@ impl HarnessAdapter for CodexAdapter {
     }
 
     async fn probe_quota(&self) -> Result<Vec<QuotaSample>, AdapterError> {
-        let Some(binary) = self.resolve_binary() else {
-            return Ok(self.cached_quota().into_iter().collect());
+        let all_cached = || -> Vec<QuotaSample> {
+            self.latest_quota
+                .lock()
+                .map(|g| g.values().cloned().collect())
+                .unwrap_or_default()
         };
+        let Some(binary) = self.resolve_binary() else {
+            return Ok(all_cached());
+        };
+
+        let mut target_channels: Vec<String> = vec![self.config.channel_id.clone()];
+        for ch in self.config.channel_dirs.keys() {
+            if !target_channels.contains(ch) {
+                target_channels.push(ch.clone());
+            }
+        }
+        target_channels.sort();
 
         let cwd = std::env::temp_dir();
-        let Ok(mut proc) = LiveCodexProcess::spawn(
-            &binary,
-            &cwd,
-            self.config.home_dir.as_deref(),
-            None,
-            &self.config.extra_env,
-            self.config.max_line_bytes,
-        ) else {
-            return Ok(self.cached_quota().into_iter().collect());
-        };
+        let mut collected = Vec::new();
+        for ch in target_channels {
+            let env_for_ch = self.env_for_channel(&ch);
+            let Ok(mut proc) = LiveCodexProcess::spawn(
+                &binary,
+                &cwd,
+                self.config.home_dir.as_deref(),
+                None,
+                &env_for_ch,
+                self.config.max_line_bytes,
+            ) else {
+                continue;
+            };
 
-        let sampled = tokio::time::timeout(self.config.probe_timeout, async {
-            let init_id = proc
-                .send_request(
-                    "initialize",
-                    InitializeParams {
-                        client_info: ClientInfo {
-                            name: "cc-agent-rs",
-                            version: env!("CARGO_PKG_VERSION"),
+            let sampled = tokio::time::timeout(self.config.probe_timeout, async {
+                let init_id = proc
+                    .send_request(
+                        "initialize",
+                        InitializeParams {
+                            client_info: ClientInfo {
+                                name: "cc-agent-rs",
+                                version: env!("CARGO_PKG_VERSION"),
+                            },
+                            capabilities: EmptyObject {},
                         },
-                        capabilities: EmptyObject {},
-                    },
-                )
-                .await
-                .ok()?;
-            match read_reply_for_id(&mut proc.reader, init_id, None).await.ok()? {
-                RpcReply::Result(_) => {}
-                RpcReply::Error(_) => return None,
-            }
-            proc.send_initialized().await.ok()?;
-            let req_id = proc
-                .send_request("account/rateLimits/read", EmptyObject {})
-                .await
-                .ok()?;
-            match read_reply_for_id(&mut proc.reader, req_id, None).await.ok()? {
-                RpcReply::Result(raw) => {
-                    let parsed: GetAccountRateLimitsResponseWire =
-                        serde_json::from_str(raw.get()).ok()?;
-                    let safe_channel = self.redactor.redact_cow(&self.config.channel_id);
-                    let mut out = Vec::new();
-                    if let Some(ref primary_snap) = parsed.rate_limits
-                        && let Some(sample) =
-                            parse_rate_limit_snapshot(primary_snap, safe_channel.as_ref())
-                    {
-                        out.push(sample);
-                    } else if let Some(ref map) = parsed.rate_limits_by_limit_id {
-                        for snap in map.values() {
-                            if let Some(sample) =
-                                parse_rate_limit_snapshot(snap, safe_channel.as_ref())
-                            {
-                                out.push(sample);
-                                break;
+                    )
+                    .await
+                    .ok()?;
+                match read_reply_for_id(&mut proc.reader, init_id, None).await.ok()? {
+                    RpcReply::Result(_) => {}
+                    RpcReply::Error(_) => return None,
+                }
+                proc.send_initialized().await.ok()?;
+                let req_id = proc
+                    .send_request("account/rateLimits/read", EmptyObject {})
+                    .await
+                    .ok()?;
+                match read_reply_for_id(&mut proc.reader, req_id, None).await.ok()? {
+                    RpcReply::Result(raw) => {
+                        let parsed: GetAccountRateLimitsResponseWire =
+                            serde_json::from_str(raw.get()).ok()?;
+                        let safe_channel = self.redactor.redact_cow(&ch);
+                        let mut out = Vec::new();
+                        if let Some(ref primary_snap) = parsed.rate_limits
+                            && let Some(sample) =
+                                parse_rate_limit_snapshot(primary_snap, safe_channel.as_ref())
+                        {
+                            out.push(sample);
+                        } else if let Some(ref map) = parsed.rate_limits_by_limit_id {
+                            for snap in map.values() {
+                                if let Some(sample) =
+                                    parse_rate_limit_snapshot(snap, safe_channel.as_ref())
+                                {
+                                    out.push(sample);
+                                    break;
+                                }
                             }
                         }
+                        Some(out)
                     }
-                    Some(out)
+                    RpcReply::Error(_) => None,
                 }
-                RpcReply::Error(_) => None,
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+            let _ = proc.shutdown().await;
+            for sample in sampled {
+                self.record_quota_sample(sample.clone());
+                collected.push(sample);
             }
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-
-        let _ = proc.shutdown().await;
-
-        if let Some(first) = sampled.first() {
-            self.record_quota_sample(first.clone());
-            return Ok(sampled);
         }
-        Ok(self.cached_quota().into_iter().collect())
+
+        if !collected.is_empty() {
+            return Ok(collected);
+        }
+        Ok(all_cached())
     }
 }
 

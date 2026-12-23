@@ -76,6 +76,8 @@ pub struct ClaudeAdapterConfig {
     pub include_partial_messages: bool,
     /// Timeout for `probe_capabilities` (`claude --version`).
     pub probe_timeout: Duration,
+    /// Per-subscription isolated `CLAUDE_CONFIG_DIR` mapping (`channel_id -> PathBuf`, `S-19` / `B-03`).
+    pub channel_dirs: HashMap<String, PathBuf>,
 }
 
 impl std::fmt::Debug for ClaudeAdapterConfig {
@@ -87,6 +89,7 @@ impl std::fmt::Debug for ClaudeAdapterConfig {
             .field("pids_dir", &self.pids_dir)
             .field("max_line_bytes", &self.max_line_bytes)
             .field("include_partial_messages", &self.include_partial_messages)
+            .field("channel_dirs_len", &self.channel_dirs.len())
             .finish()
     }
 }
@@ -104,6 +107,7 @@ impl ClaudeAdapterConfig {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             include_partial_messages: true,
             probe_timeout: DEFAULT_CAPABILITY_PROBE_TIMEOUT,
+            channel_dirs: HashMap::new(),
         }
     }
 
@@ -118,6 +122,7 @@ impl ClaudeAdapterConfig {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             include_partial_messages: true,
             probe_timeout: DEFAULT_CAPABILITY_PROBE_TIMEOUT,
+            channel_dirs: HashMap::new(),
         }
     }
 
@@ -133,6 +138,15 @@ impl ClaudeAdapterConfig {
 
     pub fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
         self.max_line_bytes = max_line_bytes.max(1024);
+        self
+    }
+
+    /// Registers an isolated `CLAUDE_CONFIG_DIR` for a subscription `channel_id` (`S-19` / `B-03`).
+    pub fn with_channel_dir(mut self, channel_id: impl Into<String>, config_dir: PathBuf) -> Self {
+        let ch = channel_id.into();
+        if !ch.trim().is_empty() {
+            self.channel_dirs.insert(ch.trim().to_owned(), config_dir);
+        }
         self
     }
 }
@@ -1232,6 +1246,9 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
             redact_in_place(&mut task.project_id, redactor);
             redact_in_place(&mut task.title, redactor);
             redact_in_place(&mut task.default_triple.model_id, redactor);
+            if let Some(ch) = &mut task.channel_id {
+                redact_in_place(ch, redactor);
+            }
             if let Some(branch) = &mut task.branch_name {
                 redact_in_place(branch, redactor);
             }
@@ -1267,6 +1284,7 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
         DomainEvent::HostDoctorUpdated {
             tools_json,
             discovered_models,
+            channels,
             ..
         } => {
             redact_in_place(tools_json, redactor);
@@ -1276,6 +1294,10 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 for alias in &mut model.aliases {
                     redact_in_place(alias, redactor);
                 }
+            }
+            for ch in channels {
+                redact_in_place(&mut ch.channel_id, redactor);
+                redact_in_place(&mut ch.display_name, redactor);
             }
         }
         DomainEvent::HostSettingsUpdated { settings } => {
@@ -1376,10 +1398,15 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::ExecutorSwitched { to, channel_id, .. } => {
+            redact_in_place(&mut to.model_id, redactor);
+            if let Some(ch) = channel_id {
+                redact_in_place(ch, redactor);
+            }
+        }
         DomainEvent::QuotaUpdated { channel_id, .. } => {
             redact_in_place(channel_id, redactor);
         }
@@ -2276,6 +2303,17 @@ impl HarnessAdapter for ClaudeAdapter {
         if let Some(ref home) = self.config.home_dir {
             cmd.env("HOME", home);
             cmd.env("USERPROFILE", home);
+        }
+        if let Some(dir) = crate::harness::resolve_channel_config_dir(
+            HarnessKind::Claude,
+            &spec.channel_id,
+            &self.config.channel_dirs,
+            self.config.home_dir.as_deref(),
+        ) {
+            cmd.env(
+                crate::harness::env_var_for_harness(HarnessKind::Claude),
+                dir,
+            );
         }
         cmd.env("NO_COLOR", "1")
             .stdin(Stdio::piped())

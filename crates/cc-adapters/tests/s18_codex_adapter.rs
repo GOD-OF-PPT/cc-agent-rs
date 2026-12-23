@@ -52,6 +52,7 @@ fn base_spec(worktree: &Path, model_id: &str, effort: EffortLevel) -> TurnSpec {
             model_id: model_id.to_owned(),
             effort,
         },
+        channel_id: "default".to_owned(),
         permission_level: PermissionLevel::Supervised,
         worktree_path: worktree.to_path_buf(),
         prompt: "implement feature".to_owned(),

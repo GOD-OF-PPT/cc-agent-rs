@@ -12,6 +12,8 @@ import type {
   DomainEvent,
   EventEnvelope,
   ExecutorTriple,
+  HarnessChannelDescriptor,
+  HarnessKind,
   HostConnectionSnapshot,
   OfflineQueueItem,
   SessionTrustRule,
@@ -45,7 +47,10 @@ export type S06ScenarioId =
   | 'scenario-16-merge-conflict-auto-resolve'
   | 'scenario-17-agy-acp-happy-and-image'
   | 'scenario-17-soft-preempt-wait-and-force'
-  | 'scenario-17-auth-expired-pty-relogin-resume';
+  | 'scenario-17-auth-expired-pty-relogin-resume'
+  | 'scenario-19-droid-slow-boot-and-four-harnesses'
+  | 'scenario-19-dual-channel-zero-handoff-switch'
+  | 'scenario-19-droid-boot-timeout-and-codex-auth-recovery';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -87,7 +92,7 @@ export interface StreamFixtureController {
   setStreamMode(opts: StreamFixtureModeOptions): void;
   startThinkingStream(prompt?: string): void;
   burstMessageDeltas(count: number): void;
-  completeActiveTurn(opts?: { includeCodeBlock?: boolean; tps?: number }): void;
+  completeActiveTurn(opts?: { includeCodeBlock?: boolean; tps?: number; taskId?: string }): void;
   advanceS11ToolScenario(taskId?: string): void;
   triggerClaudeAuthExpired(prompt?: string, taskId?: string): void;
   triggerTurnFailed(prompt?: string): void;
@@ -121,6 +126,9 @@ export interface StreamFixtureController {
   startAgyMutatingToolTurn(taskId?: string, prompt?: string): void;
   triggerAgyBootTimeout(taskId?: string, prompt?: string): void;
   completeActiveMutatingTool(taskId?: string): void;
+  setDroidColdBootDelayMs(ms: number): void;
+  triggerHarnessBootTimeout(harness: HarnessKind, taskId?: string, prompt?: string): void;
+  triggerHarnessAuthExpired(harness: HarnessKind, prompt?: string, taskId?: string): void;
   getStats(): StreamFixtureStats;
   resetStream(): void;
 }
@@ -158,18 +166,35 @@ export interface StreamTheatreHostHooks {
   } | null;
   markTaskCompleted?(hostId: string, taskId: string): void;
   getTaskTriple?(hostId: string, taskId: string): ExecutorTriple | null;
-  isHarnessAuthReady?(hostId: string, harness: 'claude' | 'agy'): boolean;
+  isHarnessAuthReady?(hostId: string, harness: HarnessKind): boolean;
   setHarnessAuthState?(
     hostId: string,
-    harness: 'claude' | 'agy',
+    harness: HarnessKind,
     authState: import('./generated').HostToolAuthState,
     installed?: boolean,
+  ): void;
+  setHarnessChannels?(
+    hostId: string,
+    harness: HarnessKind,
+    channels: HarnessChannelDescriptor[],
   ): void;
 }
 
 const AGY_TRIPLE: ExecutorTriple = {
   harness: 'agy',
   modelId: 'claude-opus-4-6',
+  effort: 'high',
+};
+
+const CODEX_TRIPLE: ExecutorTriple = {
+  harness: 'codex',
+  modelId: 'gpt-6.2-sol',
+  effort: 'xhigh',
+};
+
+const DROID_TRIPLE: ExecutorTriple = {
+  harness: 'droid',
+  modelId: 'claude-opus-5-5',
   effort: 'high',
 };
 
@@ -233,10 +258,12 @@ export class S06StreamScenarioEngine {
   private eventSeq = 100;
   private turnSeq = 0;
   private activeTurnSeq: number | null = null;
+  private activeTurnTaskId: string | null = null;
   private activeTurnThinkingOpen = false;
   private activeTurnPrompt = '';
-  private activeTurnHarness: 'claude' | 'agy' | 'codex' = 'claude';
+  private activeTurnHarness: HarnessKind = 'claude';
   private activeMutatingToolCallId: string | null = null;
+  private droidColdBootDelayMs = 0;
   private activeTimers: number[] = [];
   private forcePreemptCount = 0;
   private resumedTurnCount = 0;
@@ -247,7 +274,7 @@ export class S06StreamScenarioEngine {
       prompt: string;
       mentions: ContextMention[];
       assetHashes: string[];
-      harness: 'claude' | 'agy';
+      harness: HarnessKind;
       modelId: string;
       reason: 'auth_expired' | 'boot_timeout';
     }
@@ -613,6 +640,24 @@ export class S06StreamScenarioEngine {
       return;
     }
 
+    if (trimmed === 'codex login') {
+      this.hooks.setHarnessAuthState?.(this.hooks.defaultHostId, 'codex', 'ready', true);
+      this.appendPtyOutput(
+        taskId,
+        `\r\n\x1b[32m✓ Codex 订阅 OAuth 登录成功，凭据已写入本机受保护存储\x1b[0m\r\n${prompt}`,
+      );
+      return;
+    }
+
+    if (trimmed === 'droid login') {
+      this.hooks.setHarnessAuthState?.(this.hooks.defaultHostId, 'droid', 'ready', true);
+      this.appendPtyOutput(
+        taskId,
+        `\r\n\x1b[32m✓ Factory Droid 订阅 OAuth 登录成功，凭据已写入本机受保护存储\x1b[0m\r\n${prompt}`,
+      );
+      return;
+    }
+
     if (trimmed === 'pwd') {
       this.appendPtyOutput(taskId, `\r\n${sess.cwd}\r\n${prompt}`);
       return;
@@ -626,6 +671,10 @@ export class S06StreamScenarioEngine {
     }
 
     this.appendPtyOutput(taskId, `\r\n${trimmed}\r\n${prompt}`);
+  }
+
+  public isTurnRunning(): boolean {
+    return this.activeTurnSeq !== null;
   }
 
   public emitPtyExit(taskId: string, exitCode: number | null): void {
@@ -1512,7 +1561,9 @@ export class S06StreamScenarioEngine {
       const activeTurn = this.activeTurnSeq;
       const isAgy =
         this.activeTurnHarness === 'agy' ||
-        this.hooks.getTaskTriple?.(hostId, taskId)?.harness === 'agy';
+        this.activeTurnHarness === 'droid' ||
+        this.hooks.getTaskTriple?.(hostId, taskId)?.harness === 'agy' ||
+        this.hooks.getTaskTriple?.(hostId, taskId)?.harness === 'droid';
 
       if (command.force_preempt) {
         if (this.activeMutatingToolCallId === null) {
@@ -1677,15 +1728,18 @@ export class S06StreamScenarioEngine {
     if (command.type === 'resume_suspended_turn') {
       const taskId = command.task_id || this.hooks.defaultTaskId;
       const snap = this.hooks.getSnapshot(hostId);
-      if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
-        throw makeAppError(
-          'PAIRING_HOST_UNREACHABLE',
-          '宿主机离线，暂无法验证登录态并恢复挂起轮次',
-          'reconnect_now',
-          '立即重连',
-          this.hooks.defaultHostAlias,
-          null,
+      const isOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        snap?.routeTier === 'offline' ||
+        snap?.phase === 'offline';
+      if (isOffline) {
+        const queued = this.hooks.enqueueOfflineCommand(
+          hostId,
+          taskId,
+          '恢复挂起轮次',
+          512,
         );
+        return { clientCmdId: queued.clientCmdId, queuedOffline: true };
       }
       if (this.activeTurnSeq !== null) {
         return { clientCmdId: this.hooks.nextCmdId(), queuedOffline: false };
@@ -1706,11 +1760,17 @@ export class S06StreamScenarioEngine {
         this.hooks.isHarnessAuthReady &&
         !this.hooks.isHarnessAuthReady(hostId, suspended.harness)
       ) {
-        throw makeAppError(
-          'HARNESS_AUTH_EXPIRED',
+        const notReadyMsg =
           suspended.harness === 'agy'
             ? '仍未检测到有效 AGY 登录态，请确认终端中已完成 agy login'
-            : '仍未检测到有效 Claude Code 登录态，请确认终端中已完成 claude login',
+            : suspended.harness === 'codex'
+              ? '仍未检测到有效 Codex 登录态，请确认终端中已完成 codex login'
+              : suspended.harness === 'droid'
+                ? '仍未检测到有效 Factory Droid 登录态，请确认终端中已完成 droid login'
+                : '仍未检测到有效 Claude Code 登录态，请确认终端中已完成 claude login';
+        throw makeAppError(
+          'HARNESS_AUTH_EXPIRED',
+          notReadyMsg,
           'open_host_doctor',
           '打开环境体检',
           this.hooks.defaultHostAlias,
@@ -1730,10 +1790,24 @@ export class S06StreamScenarioEngine {
       const triple: ExecutorTriple = {
         harness: suspended.harness,
         modelId: suspended.modelId,
-        effort: 'high',
+        effort: suspended.harness === 'codex' ? 'xhigh' : 'high',
       };
       this.activeTurnSeq = null;
       this.activeTurnHarness = suspended.harness;
+      const resumeThinkingCopy =
+        suspended.harness === 'agy'
+          ? '已检测到本机有效 AGY 登录态，正在通过 ACP session/load 恢复挂起会话…\n'
+          : suspended.harness === 'droid'
+            ? '已检测到本机有效 Factory Droid 登录态，正在通过 ACP session/load 恢复挂起会话…\n'
+            : suspended.harness === 'codex'
+              ? '已检测到本机有效 Codex 登录态，正在通过 thread/resume 恢复挂起会话…\n'
+              : '已检测到本机有效 Claude Code 登录态，正在通过 --resume 恢复挂起会话…\n';
+      const resumeCompletedCopy =
+        suspended.harness === 'agy' || suspended.harness === 'droid'
+          ? '已通过 `session/load` 原位恢复挂起会话并完整保留上下文与附件，本轮任务已顺利完成。'
+          : suspended.harness === 'codex'
+            ? '已通过 `thread/resume` 原位恢复 Codex 挂起会话并完成本轮任务。'
+            : '已通过 `--resume` 原位恢复挂起会话并完成本轮任务。';
       this.hooks.emitEvents(hostId, [
         this.makeEnvelope(
           hostId,
@@ -1755,10 +1829,7 @@ export class S06StreamScenarioEngine {
           taskId,
           {
             kind: 'thinking_delta',
-            text:
-              suspended.harness === 'agy'
-                ? '已检测到本机有效 AGY 登录态，正在通过 ACP session/load 恢复挂起会话…\n'
-                : '已检测到本机有效 Claude Code 登录态，正在通过 --resume 恢复挂起会话…\n',
+            text: resumeThinkingCopy,
           },
           clientCmdId,
         ),
@@ -1777,10 +1848,7 @@ export class S06StreamScenarioEngine {
           taskId,
           {
             kind: 'message_completed',
-            full_text:
-              suspended.harness === 'agy'
-                ? '已通过 `session/load` 原位恢复挂起会话并完整保留上下文与附件，本轮任务已顺利完成。'
-                : '已通过 `--resume` 原位恢复挂起会话并完成本轮任务。',
+            full_text: resumeCompletedCopy,
             tps: 82.1,
           },
           clientCmdId,
@@ -2265,6 +2333,7 @@ export class S06StreamScenarioEngine {
     this.turnSeq += 1;
     const turnSeq = this.turnSeq;
     this.activeTurnSeq = turnSeq;
+    this.activeTurnTaskId = taskId;
     this.activeTurnThinkingOpen = true;
     this.activeTurnPrompt = prompt;
 
@@ -2288,12 +2357,7 @@ export class S06StreamScenarioEngine {
     const resolvedTriple =
       taskTriple ??
       (mentions.length > 0 || assetHashes.length > 0 ? CLAUDE_TRIPLE : DEFAULT_TRIPLE);
-    this.activeTurnHarness =
-      resolvedTriple.harness === 'agy'
-        ? 'agy'
-        : resolvedTriple.harness === 'claude'
-          ? 'claude'
-          : 'codex';
+    this.activeTurnHarness = resolvedTriple.harness;
     this.activeMutatingToolCallId = null;
 
     this.emitSingle(
@@ -2343,9 +2407,14 @@ export class S06StreamScenarioEngine {
       return;
     }
 
+    const bootOffsetMs =
+      resolvedTriple.harness === 'droid' && this.droidColdBootDelayMs > 0
+        ? this.droidColdBootDelayMs
+        : 0;
+
     // Stream 8 lines of thinking (> 5 lines so 5-line fade preview activates immediately)
     THINKING_LINES.forEach((line, idx) => {
-      this.schedule(15 + idx * 18, () => {
+      this.schedule(bootOffsetMs + 15 + idx * 18, () => {
         if (this.activeTurnSeq !== turnSeq) return;
         this.emitSingle(hostId, taskId, {
           kind: 'thinking_delta',
@@ -2360,7 +2429,7 @@ export class S06StreamScenarioEngine {
     }
 
     // Auto completion path for happy-stream
-    this.schedule(240, () => {
+    this.schedule(bootOffsetMs + 240, () => {
       if (this.activeTurnSeq !== turnSeq) return;
       this.finishActiveTurn(hostId, taskId, turnSeq, { includeCodeBlock: true, tps: 74.6 });
     });
@@ -3546,6 +3615,154 @@ export class S06StreamScenarioEngine {
           ]);
           return;
         }
+
+        if (scenarioId === 'scenario-19-droid-slow-boot-and-four-harnesses') {
+          this.hooks.setHarnessAuthState?.(hostId, 'claude', 'ready', true);
+          this.hooks.setHarnessAuthState?.(hostId, 'agy', 'ready', true);
+          this.hooks.setHarnessAuthState?.(hostId, 'codex', 'ready', true);
+          this.hooks.setHarnessAuthState?.(hostId, 'droid', 'ready', true);
+          this.droidColdBootDelayMs = 450;
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = turnSeq;
+          this.activeTurnTaskId = taskId;
+          this.activeTurnHarness = 'droid';
+          this.activeTurnThinkingOpen = false;
+          this.activeMutatingToolCallId = null;
+          this.gated = Boolean(options?.gated);
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: DROID_TRIPLE,
+              prompt: '使用 Factory Droid ACP 核验 15s 冷启动预算与非阻塞流式渲染',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+          ]);
+          if (!this.gated) {
+            this.schedule(this.droidColdBootDelayMs, () => {
+              if (this.activeTurnSeq !== turnSeq) return;
+              this.activeTurnThinkingOpen = true;
+              this.emitSingle(hostId, taskId, {
+                kind: 'thinking_delta',
+                text: 'Factory Droid ACP 会话冷启动完成，开始流式输出…\n',
+              });
+            });
+            this.schedule(this.droidColdBootDelayMs + 140, () => {
+              if (this.activeTurnSeq !== turnSeq) return;
+              this.finishActiveTurn(hostId, taskId, turnSeq, {
+                includeCodeBlock: true,
+                tps: 84.2,
+              });
+            });
+          }
+          return;
+        }
+
+        if (scenarioId === 'scenario-19-dual-channel-zero-handoff-switch') {
+          this.hooks.setHarnessAuthState?.(hostId, 'droid', 'ready', true);
+          this.hooks.setHarnessChannels?.(hostId, 'droid', [
+            {
+              harness: 'droid',
+              channelId: 'default',
+              displayName: '默认订阅 (default)',
+              isDefault: true,
+            },
+            {
+              harness: 'droid',
+              channelId: 'sub-b',
+              displayName: '备用订阅 (sub-b)',
+              isDefault: false,
+            },
+          ]);
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = null;
+          this.activeTurnHarness = 'droid';
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: DROID_TRIPLE,
+              prompt: '验证同执行器双订阅 Channel 池独立配额与池内零交接直切',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'droid',
+              channel_id: 'default',
+              usage_pct: 76.0,
+              health: 'healthy',
+              resets_at_ms: Date.now() + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text: '当前已在 `default` 订阅通道完成首轮执行，可在顶栏零交接直切至 `sub-b`。',
+              tps: 82.4,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: turnSeq,
+              token_in: 340,
+              token_out: 118,
+              context_usage_pct: 9.8,
+              duration_ms: 520,
+            }),
+          ]);
+          return;
+        }
+
+        if (scenarioId === 'scenario-19-droid-boot-timeout-and-codex-auth-recovery') {
+          this.hooks.setHarnessAuthState?.(hostId, 'codex', 'auth_required', true);
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = null;
+          this.activeTurnHarness = 'codex';
+          this.activeMutatingToolCallId = null;
+          const originalPrompt = '使用 Codex gpt-6.2-sol 核验登录过期后 PTY 重登原位恢复';
+          this.suspendedTurnsByTask.set(taskId, {
+            turnSeq,
+            prompt: originalPrompt,
+            mentions: [],
+            assetHashes: [],
+            harness: 'codex',
+            modelId: CODEX_TRIPLE.modelId,
+            reason: 'auth_expired',
+          });
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: CODEX_TRIPLE,
+              prompt: originalPrompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_failed',
+              turn_seq: turnSeq,
+              category: 'auth_expired',
+              error: makeAppError(
+                'HARNESS_AUTH_EXPIRED',
+                `当前执行器订阅登录已过期，任务已安全挂起（${this.hooks.defaultHostAlias} · Codex）`,
+                'open_host_doctor',
+                '打开环境体检',
+                this.hooks.defaultHostAlias,
+                'codex',
+              ),
+              retryable: true,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -3623,14 +3840,14 @@ export class S06StreamScenarioEngine {
         }
       },
 
-      completeActiveTurn: (opts?: { includeCodeBlock?: boolean; tps?: number }) => {
+      completeActiveTurn: (opts?: { includeCodeBlock?: boolean; tps?: number; taskId?: string }) => {
         if (this.activeTurnSeq === null) return;
         this.finishActiveTurn(
           this.hooks.defaultHostId,
-          this.hooks.defaultTaskId,
+          opts?.taskId ?? this.activeTurnTaskId ?? this.hooks.defaultTaskId,
           this.activeTurnSeq,
           {
-            includeCodeBlock: opts?.includeCodeBlock ?? false,
+            includeCodeBlock: opts?.includeCodeBlock ?? true,
             tps: opts?.tps ?? 74.6,
           },
         );
@@ -3951,6 +4168,137 @@ export class S06StreamScenarioEngine {
               '重试启动',
               this.hooks.defaultHostAlias,
               'agy',
+            ),
+            retryable: true,
+          }),
+        ]);
+      },
+
+      setDroidColdBootDelayMs: (ms: number) => {
+        this.droidColdBootDelayMs = Math.max(0, ms);
+      },
+
+      triggerHarnessBootTimeout: (
+        harness: HarnessKind,
+        taskId?: string,
+        prompt = '冷启动执行器握手超时恢复演练',
+      ) => {
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        this.clearActiveTimers();
+        this.turnSeq += 1;
+        const turnSeq = this.turnSeq;
+        this.activeTurnSeq = null;
+        this.activeTurnHarness = harness;
+        this.activeMutatingToolCallId = null;
+        const triple: ExecutorTriple =
+          harness === 'droid'
+            ? DROID_TRIPLE
+            : harness === 'codex'
+              ? CODEX_TRIPLE
+              : harness === 'agy'
+                ? AGY_TRIPLE
+                : CLAUDE_TRIPLE;
+        this.suspendedTurnsByTask.set(targetTask, {
+          turnSeq,
+          prompt,
+          mentions: [],
+          assetHashes: [],
+          harness,
+          modelId: triple.modelId,
+          reason: 'boot_timeout',
+        });
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_started',
+            turn_seq: turnSeq,
+            role: 'implementer',
+            triple,
+            prompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_failed',
+            turn_seq: turnSeq,
+            category: 'boot_timeout',
+            error: makeAppError(
+              'HARNESS_BOOT_TIMEOUT',
+              harness === 'droid'
+                ? '执行器启动超时（已超 15s 冷启动预算），本地工作区未受影响'
+                : '执行器启动超时，本地工作区未受影响',
+              'retry_turn',
+              '重试启动',
+              this.hooks.defaultHostAlias,
+              harness,
+            ),
+            retryable: true,
+          }),
+        ]);
+      },
+
+      triggerHarnessAuthExpired: (
+        harness: HarnessKind,
+        prompt = '执行器订阅登录过期恢复演练',
+        taskId?: string,
+      ) => {
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        this.hooks.setHarnessAuthState?.(hostId, harness, 'auth_required', true);
+        this.clearActiveTimers();
+        this.turnSeq += 1;
+        const turnSeq = this.turnSeq;
+        this.activeTurnSeq = null;
+        this.activeTurnHarness = harness;
+        this.activeMutatingToolCallId = null;
+        const triple: ExecutorTriple =
+          harness === 'droid'
+            ? DROID_TRIPLE
+            : harness === 'codex'
+              ? CODEX_TRIPLE
+              : harness === 'agy'
+                ? AGY_TRIPLE
+                : CLAUDE_TRIPLE;
+        const tag =
+          harness === 'droid'
+            ? 'Droid'
+            : harness === 'codex'
+              ? 'Codex'
+              : harness === 'agy'
+                ? 'AGY'
+                : 'Claude';
+        this.suspendedTurnsByTask.set(targetTask, {
+          turnSeq,
+          prompt,
+          mentions: [],
+          assetHashes: [],
+          harness,
+          modelId: triple.modelId,
+          reason: 'auth_expired',
+        });
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_started',
+            turn_seq: turnSeq,
+            role: 'implementer',
+            triple,
+            prompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_failed',
+            turn_seq: turnSeq,
+            category: 'auth_expired',
+            error: makeAppError(
+              'HARNESS_AUTH_EXPIRED',
+              `当前执行器订阅登录已过期，任务已安全挂起（${this.hooks.defaultHostAlias} · ${tag}）`,
+              'open_host_doctor',
+              '打开环境体检',
+              this.hooks.defaultHostAlias,
+              harness,
             ),
             retryable: true,
           }),

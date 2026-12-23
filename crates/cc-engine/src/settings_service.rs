@@ -391,6 +391,7 @@ impl<S: HostStore> HostSettingsController<S> {
             tools_json: "[]".to_owned(),
             checked_at_ms: 0,
             discovered_models: Vec::new(),
+            channels: Vec::new(),
         }))
     }
 
@@ -427,6 +428,10 @@ impl<S: HostStore> HostSettingsController<S> {
                         *alias = self.redactor.redact(alias);
                     }
                 }
+                for ch in &mut report.channels {
+                    ch.channel_id = self.redactor.redact(&ch.channel_id);
+                    ch.display_name = self.redactor.redact(&ch.display_name);
+                }
                 let outcome = self
                     .store
                     .commit_idempotent(
@@ -436,6 +441,7 @@ impl<S: HostStore> HostSettingsController<S> {
                             tools_json: report.tools_json.clone(),
                             service_active: report.service_active,
                             discovered_models: report.discovered_models.clone(),
+                            channels: report.channels.clone(),
                             checked_at_ms: report.checked_at_ms,
                         },
                     )

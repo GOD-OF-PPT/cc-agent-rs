@@ -27,7 +27,7 @@ use crate::doctor::{DoctorProbeConfig, extract_semantic_version, resolve_binary_
 use crate::harness::{
     AdapterCancelToken, AdapterError, ApprovalWaitOutcome, EventSink, HarnessAdapter,
     HarnessCapabilities, MidTurnSteerSignal, PendingToolApprovalRequest, QuotaSample,
-    SteerReceiver, TurnImageAttachment, TurnOutcome, TurnSpec,
+    SteerReceiver, TurnImageAttachment, TurnOutcome, TurnSpec, env_var_for_harness,
 };
 use crate::process_guard::{
     ProcessTreeGuard, configure_tokio_command_process_group, create_native_process_tree_guard,
@@ -73,6 +73,11 @@ const DEFAULT_AGY_CONTEXT_WINDOW: f64 = 200_000.0;
 /// Default capability probe timeout (`agy --version` / lightweight ACP discovery).
 const DEFAULT_AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Default read-only authoritative `/handoff` extraction timeout (`S-19` / `S-21`).
+const DEFAULT_ACP_HANDOFF_TIMEOUT: Duration = Duration::from_secs(30);
+
+const ACP_AUTHORITATIVE_HANDOFF_PROMPT: &str = "请以只读模式总结当前会话的权威交接上下文：1) 已完成改动与验证结论；2) 未完成事项与明确下一步；3) 关键约束、踩坑与待注意文件。禁止调用任何写入或命令执行工具，仅输出简洁 Markdown 摘要。";
+
 /// Runtime configuration for [`AgyAcpAdapter`].
 #[derive(Clone)]
 pub struct AgyAcpAdapterConfig {
@@ -94,11 +99,24 @@ pub struct AgyAcpAdapterConfig {
     pub soft_preempt_wait_budget: Duration,
     /// Timeout for `probe_capabilities`.
     pub probe_timeout: Duration,
+    /// Timeout for read-only `extract_authoritative_handoff`.
+    pub(crate) handoff_timeout: Duration,
+    /// Concrete ACP harness kind (`HarnessKind::Agy` or `HarnessKind::Droid`).
+    pub(crate) harness_kind: HarnessKind,
+    /// Binary basename searched on PATH (`"agy"` or `"droid"`).
+    pub(crate) binary_name: &'static str,
+    /// CLI arguments launching stdio ACP 1.26 mode.
+    pub(crate) acp_args: &'static [&'static str],
+    /// Extra environment variables forwarded to the subprocess.
+    pub(crate) extra_env: Vec<(String, String)>,
+    /// Multi-subscription channel config directory map (`channel_id -> config_dir`, `B-03`).
+    pub(crate) channel_dirs: HashMap<String, PathBuf>,
 }
 
 impl std::fmt::Debug for AgyAcpAdapterConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgyAcpAdapterConfig")
+            .field("harness_kind", &self.harness_kind)
             .field("binary_override", &self.binary_override)
             .field("search_paths_len", &self.search_paths.len())
             .field("home_dir", &self.home_dir)
@@ -106,6 +124,7 @@ impl std::fmt::Debug for AgyAcpAdapterConfig {
             .field("max_line_bytes", &self.max_line_bytes)
             .field("boot_timeout", &self.boot_timeout)
             .field("soft_preempt_wait_budget", &self.soft_preempt_wait_budget)
+            .field("channel_dirs_len", &self.channel_dirs.len())
             .finish()
     }
 }
@@ -123,6 +142,12 @@ impl AgyAcpAdapterConfig {
             boot_timeout: DEFAULT_ACP_BOOT_TIMEOUT,
             soft_preempt_wait_budget: DEFAULT_SOFT_PREEMPT_WAIT_BUDGET,
             probe_timeout: DEFAULT_AGY_PROBE_TIMEOUT,
+            handoff_timeout: DEFAULT_ACP_HANDOFF_TIMEOUT,
+            harness_kind: HarnessKind::Agy,
+            binary_name: "agy",
+            acp_args: &["acp", "--stdio"],
+            extra_env: Vec::new(),
+            channel_dirs: HashMap::new(),
         }
     }
 
@@ -137,6 +162,12 @@ impl AgyAcpAdapterConfig {
             boot_timeout: DEFAULT_ACP_BOOT_TIMEOUT,
             soft_preempt_wait_budget: DEFAULT_SOFT_PREEMPT_WAIT_BUDGET,
             probe_timeout: DEFAULT_AGY_PROBE_TIMEOUT,
+            handoff_timeout: DEFAULT_ACP_HANDOFF_TIMEOUT,
+            harness_kind: HarnessKind::Agy,
+            binary_name: "agy",
+            acp_args: &["acp", "--stdio"],
+            extra_env: Vec::new(),
+            channel_dirs: HashMap::new(),
         }
     }
 
@@ -166,11 +197,13 @@ impl AgyAcpAdapterConfig {
     }
 }
 
-/// Production Antigravity ACP adapter implementing [`HarnessAdapter`] (`S-17`).
+/// Production Antigravity ACP adapter implementing [`HarnessAdapter`] (`S-17`),
+/// and shared ACP 1.26 transport engine powering [`crate::DroidAcpAdapter`] (`S-19`).
 #[derive(Clone)]
 pub struct AgyAcpAdapter {
     config: AgyAcpAdapterConfig,
     redactor: Arc<SecretRedactor>,
+    latest_quotas: Arc<std::sync::Mutex<HashMap<String, QuotaSample>>>,
 }
 
 impl AgyAcpAdapter {
@@ -178,11 +211,20 @@ impl AgyAcpAdapter {
         Self {
             config,
             redactor: Arc::new(SecretRedactor::new()),
+            latest_quotas: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
     pub fn system_default() -> Self {
         Self::new(AgyAcpAdapterConfig::system_default())
+    }
+
+    pub fn with_channel_dir(mut self, channel_id: impl Into<String>, config_dir: PathBuf) -> Self {
+        let ch = channel_id.into();
+        if !ch.trim().is_empty() {
+            self.config.channel_dirs.insert(ch.trim().to_owned(), config_dir);
+        }
+        self
     }
 
     pub fn resolve_binary(&self) -> Option<PathBuf> {
@@ -192,7 +234,31 @@ impl AgyAcpAdapter {
             }
             return None;
         }
-        resolve_binary_in_paths("agy", &self.config.search_paths)
+        resolve_binary_in_paths(self.config.binary_name, &self.config.search_paths)
+    }
+
+    fn display_harness_name(&self) -> &'static str {
+        match self.config.harness_kind {
+            HarnessKind::Droid => "Factory Droid ACP",
+            _ => "Antigravity ACP",
+        }
+    }
+
+    fn not_installed_detail(&self) -> String {
+        match self.config.harness_kind {
+            HarnessKind::Droid => {
+                "宿主机未检测到已安装的 Factory Droid CLI，请先前往环境体检查看安装与登录命令"
+                    .to_owned()
+            }
+            _ => "宿主机未检测到已安装的 AGY CLI，请先前往环境体检查看安装与登录命令".to_owned(),
+        }
+    }
+
+    fn record_quota_sample(&self, mut sample: QuotaSample) {
+        sample.channel_id = self.redactor.redact_cow(&sample.channel_id).into_owned();
+        if let Ok(mut guard) = self.latest_quotas.lock() {
+            guard.insert(sample.channel_id.clone(), sample);
+        }
     }
 
     async fn emit_redacted(&self, sink: &EventSink, mut event: DomainEvent) {
@@ -200,23 +266,33 @@ impl AgyAcpAdapter {
         let _ = sink.send(event).await;
     }
 
-    /// Probes dynamic models directly via ACP `initialize` + `session/new` (`S-17` §一 #1).
+    /// Probes dynamic models directly via ACP `initialize` + `session/new` (`S-17` / `S-19`).
     pub async fn probe_discovered_models(&self) -> Result<Vec<HarnessModelDescriptor>, AdapterError> {
         let Some(binary) = self.resolve_binary() else {
             return Err(AdapterError::NotInstalled {
-                detail: "宿主机未检测到已安装的 AGY CLI，请先前往环境体检查看安装与登录命令"
-                    .to_owned(),
+                detail: self.not_installed_detail(),
             });
         };
-        let models = probe_agy_models_fast(
+        let probe_timeout = if self.config.harness_kind == HarnessKind::Droid {
+            self.config.boot_timeout
+        } else {
+            self.config.boot_timeout.min(Duration::from_secs(5))
+        };
+        let models = probe_acp_models_fast(
+            self.config.harness_kind,
             &binary,
+            self.config.acp_args,
             self.config.home_dir.as_deref(),
-            self.config.boot_timeout.min(Duration::from_secs(5)),
+            &self.config.extra_env,
+            probe_timeout,
             &self.redactor,
         )
         .await;
         if models.is_empty() {
-            Ok(default_agy_fallback_models())
+            Ok(match self.config.harness_kind {
+                HarnessKind::Droid => crate::droid_acp::default_droid_fallback_models(),
+                _ => default_agy_fallback_models(),
+            })
         } else {
             Ok(models)
         }
@@ -359,9 +435,31 @@ pub async fn probe_agy_models_fast(
     timeout: Duration,
     redactor: &SecretRedactor,
 ) -> Vec<HarnessModelDescriptor> {
+    probe_acp_models_fast(
+        HarnessKind::Agy,
+        binary,
+        &["acp", "--stdio"],
+        home_dir,
+        &[],
+        timeout,
+        redactor,
+    )
+    .await
+}
+
+/// Shared bounded ACP 1.26 model discovery for both `Agy` and `Droid` (`S-17` / `S-19`).
+pub(crate) async fn probe_acp_models_fast(
+    harness: HarnessKind,
+    binary: &Path,
+    acp_args: &[&str],
+    home_dir: Option<&Path>,
+    extra_env: &[(String, String)],
+    timeout: Duration,
+    redactor: &SecretRedactor,
+) -> Vec<HarnessModelDescriptor> {
     let cwd = std::env::temp_dir();
     let mut cmd = Command::new(binary);
-    cmd.args(["acp", "--stdio"])
+    cmd.args(acp_args)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -372,6 +470,9 @@ pub async fn probe_agy_models_fast(
     if let Some(home) = home_dir {
         cmd.env("HOME", home);
         cmd.env("USERPROFILE", home);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
     }
     configure_tokio_command_process_group(&mut cmd);
     let mut child = match cmd.spawn() {
@@ -446,7 +547,12 @@ pub async fn probe_agy_models_fast(
             Ok(AcpRpcReply::Result(raw)) => {
                 serde_json::from_str::<AcpSessionNewResult>(raw.get())
                     .map(|res| {
-                        parse_discovered_models(res.models.as_ref(), res.meta.as_deref(), redactor)
+                        parse_discovered_models(
+                            harness,
+                            res.models.as_ref(),
+                            res.meta.as_deref(),
+                            redactor,
+                        )
                     })
                     .unwrap_or_default()
             }
@@ -869,7 +975,71 @@ async fn read_response_for_id(
     }
 }
 
+#[derive(Deserialize)]
+struct AcpMetaQuotaEnvelope {
+    #[serde(default)]
+    quota: Option<AcpMetaQuotaFields>,
+    #[serde(rename = "rateLimits", alias = "rate_limits", default)]
+    rate_limits: Option<AcpMetaRateLimitsFields>,
+}
+
+#[derive(Deserialize)]
+struct AcpMetaQuotaFields {
+    #[serde(rename = "usagePct", alias = "usedPercent", alias = "usage_pct", default)]
+    usage_pct: Option<f64>,
+    #[serde(rename = "resetsAtMs", alias = "resetsAt", alias = "resets_at_ms", default)]
+    resets_at_ms: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct AcpMetaRateLimitsFields {
+    #[serde(default)]
+    primary: Option<AcpMetaQuotaFields>,
+}
+
+fn parse_acp_meta_quota(
+    harness: HarnessKind,
+    channel_id: &str,
+    meta: Option<&RawValue>,
+) -> Option<QuotaSample> {
+    let raw = meta?;
+    let env: AcpMetaQuotaEnvelope = serde_json::from_str(raw.get()).ok()?;
+    let q = env
+        .quota
+        .or_else(|| env.rate_limits.and_then(|r| r.primary))?;
+    let pct_raw = q.usage_pct?;
+    let usage_pct = if pct_raw.is_finite() {
+        pct_raw.clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    };
+    let health = if usage_pct >= 100.0 {
+        QuotaHealth::Exhausted
+    } else if usage_pct >= 80.0 {
+        QuotaHealth::Warning
+    } else {
+        QuotaHealth::Healthy
+    };
+    let resets_at_ms = q.resets_at_ms.and_then(|ts| {
+        if ts <= 0 {
+            None
+        } else if ts < 10_000_000_000 {
+            ts.checked_mul(1000)
+        } else {
+            Some(ts)
+        }
+    });
+    Some(QuotaSample {
+        harness,
+        channel_id: channel_id.to_owned(),
+        usage_pct,
+        health,
+        resets_at_ms,
+    })
+}
+
 fn parse_discovered_models(
+    harness: HarnessKind,
     models: Option<&AcpSessionModels>,
     meta: Option<&RawValue>,
     redactor: &SecretRedactor,
@@ -916,7 +1086,7 @@ fn parse_discovered_models(
             item.supported_efforts.clone()
         };
         out.push(HarnessModelDescriptor {
-            harness: HarnessKind::Agy,
+            harness,
             canonical_id: canonical,
             display_name: display,
             aliases,
@@ -941,6 +1111,8 @@ fn looks_like_auth_expired(code: Option<i64>, text: &str) -> bool {
         || lower.contains("not logged in")
         || lower.contains("please login")
         || lower.contains("agy login")
+        || lower.contains("droid login")
+        || lower.contains("factory login")
         || lower.contains("oauth")
         || lower.contains("login expired")
 }
@@ -1096,6 +1268,7 @@ struct ActiveToolTrack {
     started_at: Instant,
     output_bytes: usize,
     truncated: bool,
+    command: Option<String>,
     rel_path: Option<String>,
 }
 
@@ -1148,7 +1321,7 @@ impl AgyAcpAdapter {
         cancel: &AdapterCancelToken,
     ) -> Result<LiveAcpProcess, TurnOutcome> {
         let mut cmd = Command::new(binary);
-        cmd.args(["acp", "--stdio"])
+        cmd.args(self.config.acp_args)
             .current_dir(&spec.worktree_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1160,17 +1333,30 @@ impl AgyAcpAdapter {
             cmd.env("HOME", home);
             cmd.env("USERPROFILE", home);
         }
+        for (k, v) in &self.config.extra_env {
+            cmd.env(k, v);
+        }
+        if let Some(ch_dir) = crate::harness::resolve_channel_config_dir(
+            self.config.harness_kind,
+            &spec.channel_id,
+            &self.config.channel_dirs,
+            self.config.home_dir.as_deref(),
+        ) {
+            cmd.env(env_var_for_harness(self.config.harness_kind), ch_dir);
+        }
         configure_tokio_command_process_group(&mut cmd);
 
         let preserved_resume_id = resume_session_id.map(str::to_owned);
         let handshake_started = Instant::now();
+        let harness_kind = self.config.harness_kind;
+        let display_name = self.display_harness_name();
         let mut child = cmd.spawn().map_err(|e| {
             let mut err = AppError::from_code(
                 ErrorCode::HarnessNotInstalled,
                 Some(spec.host_id.clone()),
-                Some(HarnessKind::Agy),
+                Some(harness_kind),
             )
-            .with_summary(format!("无法启动 Antigravity ACP 进程：{e}"));
+            .with_summary(format!("无法启动 {display_name} 进程：{e}"));
             redact_app_error(&mut err, &self.redactor);
             TurnOutcome::Failed {
                 category: TurnErrorCategory::ProcessCrashed,
@@ -1188,7 +1374,7 @@ impl AgyAcpAdapter {
                 let mut err = AppError::from_code(
                     ErrorCode::TurnExecutionFailed,
                     Some(spec.host_id.clone()),
-                    Some(HarnessKind::Agy),
+                    Some(harness_kind),
                 )
                 .with_summary(format!("创建 ProcessTreeGuard 失败：{e}"));
                 redact_app_error(&mut err, &self.redactor);
@@ -1209,7 +1395,7 @@ impl AgyAcpAdapter {
             let mut err = AppError::from_code(
                 ErrorCode::TurnExecutionFailed,
                 Some(spec.host_id.clone()),
-                Some(HarnessKind::Agy),
+                Some(harness_kind),
             )
             .with_summary(format!("绑定 ProcessTreeGuard 失败：{attach_err}"));
             redact_app_error(&mut err, &self.redactor);
@@ -1229,7 +1415,7 @@ impl AgyAcpAdapter {
                 error: AppError::from_code(
                     ErrorCode::TurnExecutionFailed,
                     Some(spec.host_id.clone()),
-                    Some(HarnessKind::Agy),
+                    Some(harness_kind),
                 ),
                 retryable: true,
                 external_thread_id: preserved_resume_id.clone(),
@@ -1244,7 +1430,7 @@ impl AgyAcpAdapter {
                 error: AppError::from_code(
                     ErrorCode::TurnExecutionFailed,
                     Some(spec.host_id.clone()),
-                    Some(HarnessKind::Agy),
+                    Some(harness_kind),
                 ),
                 retryable: true,
                 external_thread_id: preserved_resume_id.clone(),
@@ -1400,12 +1586,22 @@ impl AgyAcpAdapter {
             // 3. Bidirectional dynamic model alias normalization & optional `session/set_model`
             if let Some(ref res) = session_res {
                 let discovered = parse_discovered_models(
+                    harness_kind,
                     res.models.as_ref(),
                     res.meta.as_deref(),
                     &self.redactor,
                 );
-                let normalized_model =
-                    normalize_agy_model_id(&spec.triple.model_id, &discovered);
+                let normalized_model = match harness_kind {
+                    HarnessKind::Droid => {
+                        let fallback = if discovered.is_empty() {
+                            crate::droid_acp::default_droid_fallback_models()
+                        } else {
+                            discovered
+                        };
+                        crate::droid_acp::normalize_droid_model_id(&spec.triple.model_id, &fallback)
+                    }
+                    _ => normalize_agy_model_id(&spec.triple.model_id, &discovered),
+                };
                 let current_model = res
                     .models
                     .as_ref()
@@ -1478,7 +1674,7 @@ impl AgyAcpAdapter {
                     let mut err = AppError::from_code(
                         ErrorCode::HarnessAuthExpired,
                         Some(spec.host_id.clone()),
-                        Some(HarnessKind::Agy),
+                        Some(harness_kind),
                     );
                     redact_app_error(&mut err, &self.redactor);
                     Err(TurnOutcome::Failed {
@@ -1491,9 +1687,9 @@ impl AgyAcpAdapter {
                     let mut err = AppError::from_code(
                         ErrorCode::TurnExecutionFailed,
                         Some(spec.host_id.clone()),
-                        Some(HarnessKind::Agy),
+                        Some(harness_kind),
                     )
-                    .with_summary(format!("Antigravity ACP 初始化失败：{detail}"));
+                    .with_summary(format!("{display_name} 初始化失败：{detail}"));
                     redact_app_error(&mut err, &self.redactor);
                     Err(TurnOutcome::Failed {
                         category: TurnErrorCategory::ProcessCrashed,
@@ -1511,8 +1707,13 @@ impl AgyAcpAdapter {
                 let mut err = AppError::from_code(
                     ErrorCode::HarnessBootTimeout,
                     Some(spec.host_id.clone()),
-                    Some(HarnessKind::Agy),
+                    Some(harness_kind),
                 );
+                if harness_kind == HarnessKind::Droid {
+                    err = err.with_summary(
+                        "执行器启动超时（已超 15s 冷启动预算），本地工作区未受影响",
+                    );
+                }
                 redact_app_error(&mut err, &self.redactor);
                 Err(TurnOutcome::Failed {
                     category: TurnErrorCategory::BootTimeout,
@@ -1620,7 +1821,7 @@ impl AgyAcpAdapter {
                     u.tool_call_id
                 };
                 let category = classify_acp_tool_category(u.kind.as_deref(), &title);
-                let (_cmd, path, summary) =
+                let (cmd, path, summary) =
                     extract_tool_input_summary(u.raw_input.as_deref(), &title, category);
                 let is_mutating = matches!(category, ToolCategory::FileEdit | ToolCategory::ShellExec);
                 if !rt.active_tools.contains_key(&call_id) {
@@ -1631,6 +1832,7 @@ impl AgyAcpAdapter {
                             started_at: Instant::now(),
                             output_bytes: 0,
                             truncated: false,
+                            command: cmd.filter(|s| !s.trim().is_empty()),
                             rel_path: path.clone(),
                         },
                     );
@@ -1671,7 +1873,7 @@ impl AgyAcpAdapter {
                 if !rt.active_tools.contains_key(&tool_call_id) && !tool_call_id.is_empty() {
                     let t = u.title.unwrap_or_else(|| "Tool".to_owned());
                     let category = classify_acp_tool_category(u.kind.as_deref(), &t);
-                    let (_cmd, path, summary) =
+                    let (cmd, path, summary) =
                         extract_tool_input_summary(u.raw_input.as_deref(), &t, category);
                     if matches!(category, ToolCategory::FileEdit | ToolCategory::ShellExec) {
                         rt.in_flight_mutating_tool = Some(tool_call_id.clone());
@@ -1684,6 +1886,7 @@ impl AgyAcpAdapter {
                             output_bytes: 0,
                             truncated: false,
                             rel_path: path,
+                            command: cmd,
                         },
                     );
                     self.emit_redacted(
@@ -1918,11 +2121,18 @@ impl AgyAcpAdapter {
             tool_call.and_then(|tc| tc.kind.as_deref()),
             &title,
         );
-        let (cmd_opt, path_opt, _summary) = extract_tool_input_summary(
+        let (raw_cmd_opt, path_opt, _summary) = extract_tool_input_summary(
             tool_call.and_then(|tc| tc.raw_input.as_deref()),
             &title,
             category,
         );
+        let cmd_opt = raw_cmd_opt
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                rt.active_tools
+                    .get(&call_id)
+                    .and_then(|t| t.command.clone())
+            });
         let resolved_path = path_opt.or_else(|| {
             tool_call
                 .and_then(|tc| tc.locations.first())
@@ -1947,6 +2157,7 @@ impl AgyAcpAdapter {
                 );
                 let _ = write_jsonrpc_line(stdin, &reject_payload).await;
                 tokio::time::sleep(Duration::from_millis(30)).await;
+                rt.active_tools.remove(&call_id);
                 self.emit_redacted(
                     sink,
                     DomainEvent::ToolCallCompleted {
@@ -1961,10 +2172,10 @@ impl AgyAcpAdapter {
                 let mut err = AppError::from_code(
                     reason_code,
                     Some(spec.host_id.clone()),
-                    Some(HarnessKind::Agy),
+                    Some(self.config.harness_kind),
                 )
                 .with_summary(format!(
-                    "系统安全护栏已硬拦截高危系统命令：{decoded_preview}"
+                    "系统安全护栏已硬拦截高危系统命令（即使在 full_auto 模式下亦不可执行）：{decoded_preview}"
                 ));
                 redact_app_error(&mut err, &self.redactor);
                 return Ok(Some(TurnOutcome::Failed {
@@ -1985,7 +2196,11 @@ impl AgyAcpAdapter {
                 allow = category == ToolCategory::ReadOnly;
             }
             PermissionLevel::FullAuto => {
-                allow = true;
+                // Fail-closed: if a shell command permission request provides neither a command
+                // payload nor a non-generic title to inspect with Layer-0, decline it.
+                allow = !(category == ToolCategory::ShellExec
+                    && cmd_opt.as_deref().is_none_or(|s| s.trim().is_empty())
+                    && (title.trim().is_empty() || title == "Tool"));
             }
             PermissionLevel::Supervised => {
                 let eval_needs_approval: Option<(RiskLevel, Option<String>)> = match category {
@@ -2035,6 +2250,8 @@ impl AgyAcpAdapter {
                                 .unwrap_or_else(|_| "{}".to_owned())
                             });
                         let redacted_input = self.redactor.redact_cow(&input_json).into_owned();
+                        let redacted_trust_prefix = session_trust_prefix
+                            .map(|p| self.redactor.redact_cow(&p).into_owned());
                         let outcome = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => {
@@ -2049,7 +2266,7 @@ impl AgyAcpAdapter {
                                 tool_name: self.redactor.redact_cow(&title).into_owned(),
                                 input_json: redacted_input,
                                 supports_updated_input: false,
-                                session_trust_prefix,
+                                session_trust_prefix: redacted_trust_prefix,
                                 external_thread_id: Some(session_id.to_owned()),
                             }) => outcome,
                         };
@@ -2122,7 +2339,7 @@ impl AgyAcpAdapter {
                     let mut err = AppError::from_code(
                         ErrorCode::TurnExecutionFailed,
                         Some(spec.host_id.clone()),
-                        Some(HarnessKind::Agy),
+                        Some(self.config.harness_kind),
                     )
                     .with_summary(format!("发送 ACP session/prompt 失败：{e}"));
                     redact_app_error(&mut err, &self.redactor);
@@ -2307,7 +2524,7 @@ impl AgyAcpAdapter {
                                         let mut app_err = AppError::from_code(
                                             ErrorCode::HarnessAuthExpired,
                                             Some(spec.host_id.clone()),
-                                            Some(HarnessKind::Agy),
+                                            Some(self.config.harness_kind),
                                         );
                                         redact_app_error(&mut app_err, &self.redactor);
                                         return PromptCycleResult::Failed(TurnOutcome::Failed {
@@ -2320,7 +2537,7 @@ impl AgyAcpAdapter {
                                     let mut app_err = AppError::from_code(
                                         ErrorCode::TurnExecutionFailed,
                                         Some(spec.host_id.clone()),
-                                        Some(HarnessKind::Agy),
+                                        Some(self.config.harness_kind),
                                     )
                                     .with_summary(err.message);
                                     redact_app_error(&mut app_err, &self.redactor);
@@ -2337,6 +2554,29 @@ impl AgyAcpAdapter {
                                     if let Some(u) = parsed.usage {
                                         rt.total_token_in = rt.total_token_in.saturating_add(u.input_tokens);
                                         rt.total_token_out = rt.total_token_out.saturating_add(u.output_tokens);
+                                    }
+                                    let active_channel = if spec.channel_id.trim().is_empty() {
+                                        "default"
+                                    } else {
+                                        spec.channel_id.trim()
+                                    };
+                                    if let Some(sample) = parse_acp_meta_quota(
+                                        self.config.harness_kind,
+                                        active_channel,
+                                        parsed.meta.as_deref(),
+                                    ) {
+                                        self.record_quota_sample(sample.clone());
+                                        self.emit_redacted(
+                                            sink,
+                                            DomainEvent::QuotaUpdated {
+                                                harness: sample.harness,
+                                                channel_id: sample.channel_id,
+                                                usage_pct: sample.usage_pct,
+                                                health: sample.health,
+                                                resets_at_ms: sample.resets_at_ms,
+                                            },
+                                        )
+                                        .await;
                                     }
                                     if parsed.meta.is_some() {
                                         proc.preserved_meta = parsed.meta;
@@ -2367,6 +2607,29 @@ impl AgyAcpAdapter {
                                 && let Some(ref params_raw) = frame.params
                                 && let Ok(update_params) = serde_json::from_str::<AcpSessionUpdateParams>(params_raw.get())
                             {
+                                let active_channel = if spec.channel_id.trim().is_empty() {
+                                    "default"
+                                } else {
+                                    spec.channel_id.trim()
+                                };
+                                if let Some(sample) = parse_acp_meta_quota(
+                                    self.config.harness_kind,
+                                    active_channel,
+                                    update_params._meta.as_deref(),
+                                ) {
+                                    self.record_quota_sample(sample.clone());
+                                    self.emit_redacted(
+                                        sink,
+                                        DomainEvent::QuotaUpdated {
+                                            harness: sample.harness,
+                                            channel_id: sample.channel_id,
+                                            usage_pct: sample.usage_pct,
+                                            health: sample.health,
+                                            resets_at_ms: sample.resets_at_ms,
+                                        },
+                                    )
+                                    .await;
+                                }
                                 let settled = self.handle_session_update(update_params, sink, rt).await;
                                 if let Some(settled_id) = settled
                                     && rt.pending_soft_preempt.as_ref().is_some_and(|p| p.waiting_call_id == settled_id)
@@ -2413,7 +2676,7 @@ impl AgyAcpAdapter {
                                         let mut err = AppError::from_code(
                                             ErrorCode::TurnExecutionFailed,
                                             Some(spec.host_id.clone()),
-                                            Some(HarnessKind::Agy),
+                                            Some(self.config.harness_kind),
                                         )
                                         .with_summary(detail);
                                         redact_app_error(&mut err, &self.redactor);
@@ -2512,14 +2775,13 @@ enum PromptCycleResult {
 
 impl HarnessAdapter for AgyAcpAdapter {
     fn kind(&self) -> HarnessKind {
-        HarnessKind::Agy
+        self.config.harness_kind
     }
 
     async fn probe_capabilities(&self) -> Result<HarnessCapabilities, AdapterError> {
         let Some(binary) = self.resolve_binary() else {
             return Err(AdapterError::NotInstalled {
-                detail: "宿主机未检测到已安装的 AGY CLI，请先前往环境体检查看安装与登录命令"
-                    .to_owned(),
+                detail: self.not_installed_detail(),
             });
         };
 
@@ -2534,6 +2796,9 @@ impl HarnessAdapter for AgyAcpAdapter {
         if let Some(ref home) = self.config.home_dir {
             cmd.env("HOME", home);
             cmd.env("USERPROFILE", home);
+        }
+        for (k, v) in &self.config.extra_env {
+            cmd.env(k, v);
         }
 
         let version = match tokio::time::timeout(self.config.probe_timeout, cmd.output()).await {
@@ -2552,10 +2817,13 @@ impl HarnessAdapter for AgyAcpAdapter {
         let discovered = self
             .probe_discovered_models()
             .await
-            .unwrap_or_else(|_| default_agy_fallback_models());
+            .unwrap_or_else(|_| match self.config.harness_kind {
+                HarnessKind::Droid => crate::droid_acp::default_droid_fallback_models(),
+                _ => default_agy_fallback_models(),
+            });
 
         Ok(HarnessCapabilities {
-            harness: HarnessKind::Agy,
+            harness: self.config.harness_kind,
             cli_version: version,
             models: discovered.into_iter().map(|m| m.canonical_id).collect(),
             steer_mode: SteerMode::SoftPreempt,
@@ -2572,8 +2840,7 @@ impl HarnessAdapter for AgyAcpAdapter {
     ) -> Result<TurnOutcome, AdapterError> {
         let Some(binary) = self.resolve_binary() else {
             return Err(AdapterError::NotInstalled {
-                detail: "宿主机未检测到已安装的 AGY CLI，请先前往环境体检查看安装与登录命令"
-                    .to_owned(),
+                detail: self.not_installed_detail(),
             });
         };
 
@@ -2667,7 +2934,7 @@ impl HarnessAdapter for AgyAcpAdapter {
                         let mut err = AppError::from_code(
                             ErrorCode::HarnessAuthExpired,
                             Some(spec.host_id.clone()),
-                            Some(HarnessKind::Agy),
+                            Some(self.config.harness_kind),
                         );
                         redact_app_error(&mut err, &self.redactor);
                         return Ok(TurnOutcome::Failed {
@@ -2677,15 +2944,16 @@ impl HarnessAdapter for AgyAcpAdapter {
                             external_thread_id: Some(saved_session_id),
                         });
                     }
+                    let display_name = self.display_harness_name();
                     let summary = if stderr_tail.trim().is_empty() {
-                        "Antigravity ACP 子进程意外退出，本地工作区未受影响".to_owned()
+                        format!("{display_name} 子进程意外退出，本地工作区未受影响")
                     } else {
-                        format!("Antigravity ACP 子进程异常退出：{}", stderr_tail.trim())
+                        format!("{display_name} 子进程异常退出：{}", stderr_tail.trim())
                     };
                     let mut err = AppError::from_code(
                         ErrorCode::TurnExecutionFailed,
                         Some(spec.host_id.clone()),
-                        Some(HarnessKind::Agy),
+                        Some(self.config.harness_kind),
                     )
                     .with_summary(summary);
                     redact_app_error(&mut err, &self.redactor);
@@ -2702,20 +2970,276 @@ impl HarnessAdapter for AgyAcpAdapter {
 
     async fn extract_authoritative_handoff(
         &self,
-        _session_anchor: &str,
-        _worktree: &Path,
+        session_anchor: &str,
+        worktree: &Path,
     ) -> Result<Option<String>, AdapterError> {
-        Ok(None)
+        if session_anchor.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(binary) = self.resolve_binary() else {
+            return Err(AdapterError::NotInstalled {
+                detail: self.not_installed_detail(),
+            });
+        };
+
+        let mut cmd = Command::new(&binary);
+        cmd.args(self.config.acp_args)
+            .current_dir(worktree)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("NO_COLOR", "1")
+            .kill_on_drop(true);
+        if let Some(ref home) = self.config.home_dir {
+            cmd.env("HOME", home);
+            cmd.env("USERPROFILE", home);
+        }
+        for (k, v) in &self.config.extra_env {
+            cmd.env(k, v);
+        }
+        configure_tokio_command_process_group(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|e| AdapterError::ExecutionFailed {
+            detail: self
+                .redactor
+                .redact(&format!("启动只读交接 ACP 进程失败：{e}")),
+        })?;
+        let guard_box = create_native_process_tree_guard(self.config.pids_dir.clone())
+            .map_err(|e| AdapterError::ExecutionFailed {
+                detail: format!("创建 ProcessTreeGuard 失败：{e}"),
+            })?;
+        let guard: Arc<dyn ProcessTreeGuard> = Arc::from(guard_box);
+        if let Some(pid) = child.id()
+            && let Err(attach_err) = guard.attach(pid)
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(AdapterError::ExecutionFailed {
+                detail: format!("绑定 ProcessTreeGuard 失败：{attach_err}"),
+            });
+        }
+        let Some(mut stdin) = child.stdin.take() else {
+            terminate_guard_async(guard).await;
+            let _ = child.wait().await;
+            return Ok(None);
+        };
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            terminate_guard_async(guard).await;
+            let _ = child.wait().await;
+            return Ok(None);
+        };
+        let mut reader = BoundedLineReader::new(stdout, self.config.max_line_bytes);
+        let cwd_str = worktree.to_string_lossy().into_owned();
+        let anchor_owned = session_anchor.to_owned();
+
+        let extracted = tokio::time::timeout(self.config.handoff_timeout, async {
+            let init_req = JsonRpcRequest {
+                jsonrpc: "2.0",
+                id: 1,
+                method: "initialize",
+                params: AcpInitParams {
+                    protocol_version: 1,
+                    client_capabilities: AcpClientCapabilities {},
+                    client_info: AcpClientInfo {
+                        name: "cc-agent-rs",
+                        version: env!("CARGO_PKG_VERSION"),
+                    },
+                    meta: None,
+                },
+            };
+            write_jsonrpc_line(&mut stdin, &init_req)
+                .await
+                .map_err(|e| AdapterError::ExecutionFailed {
+                    detail: format!("write initialize: {e}"),
+                })?;
+            let init_meta = match read_response_for_id(&mut reader, 1)
+                .await
+                .map_err(|detail| AdapterError::ExecutionFailed { detail })?
+            {
+                AcpRpcReply::Result(raw) => serde_json::from_str::<AcpExtensibleInitResult>(raw.get())
+                    .ok()
+                    .and_then(|r| r.meta),
+                AcpRpcReply::Error(e) => {
+                    return Err(AdapterError::ExecutionFailed {
+                        detail: self.redactor.redact(&e.message),
+                    });
+                }
+            };
+
+            let load_req = JsonRpcRequest {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "session/load",
+                params: AcpSessionLoadParams {
+                    session_id: anchor_owned.clone(),
+                    cwd: cwd_str,
+                    mcp_servers: Vec::new(),
+                    meta: init_meta.clone(),
+                },
+            };
+            write_jsonrpc_line(&mut stdin, &load_req)
+                .await
+                .map_err(|e| AdapterError::ExecutionFailed {
+                    detail: format!("write session/load: {e}"),
+                })?;
+            let (session_id, meta) = match read_response_for_id(&mut reader, 2)
+                .await
+                .map_err(|detail| AdapterError::ExecutionFailed { detail })?
+            {
+                AcpRpcReply::Result(raw) => {
+                    let parsed = serde_json::from_str::<AcpSessionNewResult>(raw.get()).ok();
+                    let sid = parsed
+                        .as_ref()
+                        .and_then(|p| p.session_id.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(anchor_owned);
+                    let m = parsed.and_then(|p| p.meta).or(init_meta);
+                    (sid, m)
+                }
+                AcpRpcReply::Error(e) => {
+                    return Err(AdapterError::ExecutionFailed {
+                        detail: self.redactor.redact(&e.message),
+                    });
+                }
+            };
+
+            let prompt_req = JsonRpcRequest {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "session/prompt",
+                params: AcpSessionPromptParams {
+                    session_id,
+                    prompt: vec![AcpPromptContentBlock::Text {
+                        text: ACP_AUTHORITATIVE_HANDOFF_PROMPT.to_owned(),
+                    }],
+                    meta,
+                },
+            };
+            write_jsonrpc_line(&mut stdin, &prompt_req)
+                .await
+                .map_err(|e| AdapterError::ExecutionFailed {
+                    detail: format!("write session/prompt: {e}"),
+                })?;
+
+            let mut collected = String::new();
+            loop {
+                match reader.next_line().await {
+                    Ok(None) => break,
+                    Ok(Some(BoundedLine::Truncated { .. })) => continue,
+                    Ok(Some(BoundedLine::Complete(bytes))) => {
+                        let line = String::from_utf8_lossy(&bytes);
+                        let trimmed = line.trim();
+                        if !trimmed.starts_with('{') {
+                            continue;
+                        }
+                        let Ok(frame) = serde_json::from_str::<AcpInboundFrame>(trimmed) else {
+                            continue;
+                        };
+                        // Fail-closed: reject ANY tool permission during read-only handoff extraction
+                        if frame.method.as_deref() == Some("session/request_permission")
+                            && let Some(ref req_id) = frame.id
+                            && let Some(ref params_raw) = frame.params
+                            && let Ok(perm_params) =
+                                serde_json::from_str::<AcpPermissionRequestParams>(params_raw.get())
+                        {
+                            let reject = build_permission_response(
+                                req_id.clone(),
+                                &perm_params.options,
+                                false,
+                                false,
+                                perm_params.meta,
+                            );
+                            let _ = write_jsonrpc_line(&mut stdin, &reject).await;
+                            continue;
+                        }
+                        if let Some(ref id) = frame.id
+                            && json_id_matches(id, 3)
+                        {
+                            if let Some(err) = frame.error {
+                                return Err(AdapterError::ExecutionFailed {
+                                    detail: self.redactor.redact(&err.message),
+                                });
+                            }
+                            break;
+                        }
+                        if frame.method.as_deref() == Some("session/update")
+                            && let Some(ref params_raw) = frame.params
+                            && let Ok(update_params) =
+                                serde_json::from_str::<AcpSessionUpdateParams>(params_raw.get())
+                            && update_params.update.session_update == "agent_message_chunk"
+                            && let Some(text) = update_params
+                                .update
+                                .content
+                                .as_deref()
+                                .and_then(|r| serde_json::from_str::<AcpContentChunk>(r.get()).ok())
+                                .and_then(|c| c.text)
+                        {
+                            collected.push_str(&text);
+                        }
+                    }
+                    Err(e) => {
+                        return Err(AdapterError::ExecutionFailed {
+                            detail: format!("handoff read failed: {e}"),
+                        });
+                    }
+                }
+            }
+
+            let trimmed = collected.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(self.redactor.redact(trimmed)))
+            }
+        })
+        .await;
+
+        drop(stdin);
+        terminate_guard_async(guard).await;
+        let _ = child.wait().await;
+
+        match extracted {
+            Ok(res) => res,
+            Err(_) => Err(AdapterError::BootTimeout {
+                detail: "提取 ACP 权威 /handoff 摘要超时".to_owned(),
+            }),
+        }
     }
 
     async fn probe_quota(&self) -> Result<Vec<QuotaSample>, AdapterError> {
-        Ok(vec![QuotaSample {
-            harness: HarnessKind::Agy,
-            channel_id: "default".to_owned(),
-            usage_pct: 0.0,
-            health: QuotaHealth::Healthy,
-            resets_at_ms: None,
-        }])
+        let mut samples = Vec::new();
+        if let Ok(guard) = self.latest_quotas.lock() {
+            for sample in guard.values() {
+                samples.push(sample.clone());
+            }
+        }
+        if samples.is_empty() {
+            let mut channel_ids: Vec<String> = self
+                .config
+                .channel_dirs
+                .keys()
+                .map(|c| self.redactor.redact_cow(c).into_owned())
+                .collect();
+            if !channel_ids.iter().any(|c| c == "default") {
+                channel_ids.push("default".to_owned());
+            }
+            channel_ids.sort();
+            channel_ids.dedup();
+            for ch in channel_ids {
+                samples.push(QuotaSample {
+                    harness: self.config.harness_kind,
+                    channel_id: ch,
+                    usage_pct: 0.0,
+                    health: QuotaHealth::Healthy,
+                    resets_at_ms: None,
+                });
+            }
+        } else {
+            samples.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
+        }
+        Ok(samples)
     }
 }
 

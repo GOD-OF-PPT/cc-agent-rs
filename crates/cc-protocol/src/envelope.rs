@@ -107,6 +107,8 @@ pub enum ClientCommand {
         base_branch: Option<String>,
         triple: ExecutorTriple,
         #[serde(default)]
+        channel_id: Option<String>,
+        #[serde(default)]
         permission_level: Option<PermissionLevel>,
         #[serde(default)]
         team_template_id: Option<String>,
@@ -388,6 +390,8 @@ pub enum DomainEvent {
         from_session_id: String,
         to_session_id: String,
         to: ExecutorTriple,
+        #[serde(default)]
+        channel_id: Option<String>,
         lineage_count: u32,
     },
     GoalIterated {
@@ -453,6 +457,8 @@ pub enum DomainEvent {
         service_active: bool,
         #[serde(default)]
         discovered_models: Vec<crate::domain::HarnessModelDescriptor>,
+        #[serde(default)]
+        channels: Vec<crate::domain::HarnessChannelDescriptor>,
     },
     HostSettingsUpdated {
         settings: EffectiveSettings,

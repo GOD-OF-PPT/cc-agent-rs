@@ -252,6 +252,112 @@
   font-weight: 600;
 }
 
+.cc-task-effort-clamp-hint {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  line-height: 1.45;
+}
+
+.cc-task-channel-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-hairline);
+}
+
+.cc-task-header-executor-badge {
+  display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cc-task-header-executor-badge > .cc-badge {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cc-task-header-executor-badge > .cc-badge > span:last-child {
+  display: inline-flex;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cc-task-header-executor-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.cc-task-header-model-truncate {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+}
+
+.cc-task-channel-trigger-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cc-task-channel-trigger {
+  max-width: 180px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.cc-task-channel-trigger > span {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.cc-task-channel-id-truncate {
+  display: inline-flex;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+.cc-task-channel-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+}
+
+.cc-task-channel-status-row--stalled {
+  border-color: var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  color: var(--fg-primary);
+}
+
+.cc-task-channel-stalled-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
 .cc-task-model-picker-wrap {
   position: relative;
   display: flex;

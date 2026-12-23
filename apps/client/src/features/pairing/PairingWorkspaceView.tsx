@@ -632,7 +632,7 @@ export function PairingWorkspaceView() {
     return bridge.subscribeEvents('*', (batch) => {
       for (const env of batch) {
         if (env.event.kind === 'host_doctor_updated') {
-          const { tools_json, service_active, discovered_models } = env.event;
+          const { tools_json, service_active, discovered_models, channels } = env.event;
           liveDoctorVerRef.current[env.hostId] =
             (liveDoctorVerRef.current[env.hostId] ?? 0) + 1;
           setDoctorByHost((prev) => ({
@@ -643,6 +643,7 @@ export function PairingWorkspaceView() {
               toolsJson: tools_json,
               checkedAtMs: env.tsMs,
               discoveredModels: discovered_models ?? [],
+              channels: channels ?? [],
             },
           }));
           if (selectedHostIdRef.current === env.hostId) {
@@ -757,6 +758,27 @@ export function PairingWorkspaceView() {
               targetTaskId: created.taskId,
             });
           }
+        } else if (env.event.kind === 'executor_switched' && env.taskId) {
+          const nextTriple = env.event.to;
+          const nextChannel = env.event.channel_id;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      defaultTriple: nextTriple,
+                      channelId: nextChannel ?? t.channelId ?? 'default',
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
+            };
+          });
         } else if (env.event.kind === 'task_status_changed' && env.taskId) {
           const nextStatus = env.event.status;
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
@@ -1710,6 +1732,7 @@ export function PairingWorkspaceView() {
             work_mode: payload.workMode,
             base_branch: payload.baseBranch,
             triple: payload.triple,
+            channel_id: payload.channelId ?? null,
             permission_level: payload.permissionLevel,
             team_template_id: null,
           },
@@ -2319,6 +2342,28 @@ export function PairingWorkspaceView() {
                 rule_id: ruleId,
               });
             }}
+            isTurnRunning={
+              activeStreamRunning ||
+              activeTask.status === 'running' ||
+              activeTask.status === 'planning'
+            }
+            isOffline={
+              activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
+            }
+            onSwitchChannel={async (nextChannelId, opts) => {
+              return bridge.sendCommand(
+                activeHost.hostId,
+                {
+                  type: 'switch_executor',
+                  task_id: activeTask.taskId,
+                  target: activeTask.defaultTriple,
+                  channel_id: nextChannelId,
+                  enable_safe_switchback: false,
+                },
+                opts,
+              );
+            }}
+            onOpenOfflineQueue={() => setMailboxOpen(true)}
             isMobile={isMobile}
             mobileActivePane={effectiveMobileActivePane}
             onSelectMobilePane={handleSelectMobilePane}

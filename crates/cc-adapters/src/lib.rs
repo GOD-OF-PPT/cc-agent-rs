@@ -8,6 +8,7 @@ pub mod agy_acp;
 pub mod claude;
 pub mod codex;
 pub mod doctor;
+pub mod droid_acp;
 pub mod harness;
 pub mod mock;
 pub mod process_guard;
@@ -27,6 +28,11 @@ pub use codex::{
     default_codex_fallback_models, effort_to_codex_wire, normalize_codex_model_id,
     probe_codex_models_fast,
 };
+pub use droid_acp::{
+    DEFAULT_DROID_BOOT_TIMEOUT, DEFAULT_DROID_SOFT_PREEMPT_BUDGET, DroidAcpAdapter,
+    DroidAcpAdapterConfig, MIN_DROID_BOOT_TIMEOUT, clamp_droid_effort,
+    default_droid_fallback_models, normalize_droid_model_id, probe_droid_models_fast,
+};
 
 pub use doctor::{
     DEFAULT_OVERALL_TIMEOUT, DEFAULT_PER_TOOL_TIMEOUT, DOCTOR_TOOL_ORDER, DoctorProbeConfig,
@@ -34,9 +40,10 @@ pub use doctor::{
     tool_binary_name,
 };
 pub use harness::{
-    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, EventSink, HarnessAdapter,
-    HarnessCapabilities, MidTurnSteerSignal, PendingToolApprovalRequest, QuotaSample,
-    SteerReceiver, TurnApprovalHandler, TurnImageAttachment, TurnOutcome, TurnSpec,
+    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, ChannelProfileConfig, EventSink,
+    HarnessAdapter, HarnessCapabilities, MidTurnSteerSignal, PendingToolApprovalRequest,
+    QuotaSample, SteerReceiver, TurnApprovalHandler, TurnImageAttachment, TurnOutcome, TurnSpec,
+    env_var_for_harness, resolve_channel_config_dir,
 };
 pub use mock::{MockScenarioId, MockTurnGate, ScriptedMockHarness};
 #[cfg(unix)]
@@ -76,13 +83,15 @@ pub const SUPPORTED_HARNESSES: [HarnessKind; 4] = [
     HarnessKind::Droid,
 ];
 
-/// Production multi-harness router (`S-17` / `S-18`) dispatching by `TurnSpec.triple.harness`
-/// across `ClaudeAdapter` (`S-11`), `AgyAcpAdapter` (`S-17`), and `CodexAdapter` (`S-18`).
+/// Production 4-way multi-harness router (`S-17` / `S-18` / `S-19`) dispatching by
+/// `TurnSpec.triple.harness` across `ClaudeAdapter`, `AgyAcpAdapter`, `CodexAdapter`, and
+/// `DroidAcpAdapter`.
 #[derive(Clone)]
 pub struct MultiHarnessAdapter {
     claude: ClaudeAdapter,
     agy: AgyAcpAdapter,
     codex: CodexAdapter,
+    droid: DroidAcpAdapter,
     default_kind: HarnessKind,
 }
 
@@ -92,6 +101,7 @@ impl MultiHarnessAdapter {
             claude,
             agy,
             codex: CodexAdapter::system_default(),
+            droid: DroidAcpAdapter::system_default(),
             default_kind: HarnessKind::Claude,
         }
     }
@@ -101,12 +111,18 @@ impl MultiHarnessAdapter {
         self
     }
 
+    pub fn with_droid(mut self, droid: DroidAcpAdapter) -> Self {
+        self.droid = droid;
+        self
+    }
+
     pub fn system_default() -> Self {
         Self::new(
             ClaudeAdapter::system_default(),
             AgyAcpAdapter::system_default(),
         )
         .with_codex(CodexAdapter::system_default())
+        .with_droid(DroidAcpAdapter::system_default())
     }
 
     pub fn with_default_kind(mut self, kind: HarnessKind) -> Self {
@@ -122,9 +138,10 @@ impl HarnessAdapter for MultiHarnessAdapter {
 
     async fn probe_capabilities(&self) -> Result<HarnessCapabilities, AdapterError> {
         match self.default_kind {
+            HarnessKind::Claude => self.claude.probe_capabilities().await,
             HarnessKind::Agy => self.agy.probe_capabilities().await,
             HarnessKind::Codex => self.codex.probe_capabilities().await,
-            _ => self.claude.probe_capabilities().await,
+            HarnessKind::Droid => self.droid.probe_capabilities().await,
         }
     }
 
@@ -139,9 +156,7 @@ impl HarnessAdapter for MultiHarnessAdapter {
             HarnessKind::Claude => self.claude.run_turn(spec, sink, steer_rx, cancel).await,
             HarnessKind::Agy => self.agy.run_turn(spec, sink, steer_rx, cancel).await,
             HarnessKind::Codex => self.codex.run_turn(spec, sink, steer_rx, cancel).await,
-            other => Err(AdapterError::NotInstalled {
-                detail: format!("执行器 {other:?} 尚未在当前里程碑启用"),
-            }),
+            HarnessKind::Droid => self.droid.run_turn(spec, sink, steer_rx, cancel).await,
         }
     }
 
@@ -151,6 +166,11 @@ impl HarnessAdapter for MultiHarnessAdapter {
         worktree: &std::path::Path,
     ) -> Result<Option<String>, AdapterError> {
         match self.default_kind {
+            HarnessKind::Claude => {
+                self.claude
+                    .extract_authoritative_handoff(session_anchor, worktree)
+                    .await
+            }
             HarnessKind::Agy => {
                 self.agy
                     .extract_authoritative_handoff(session_anchor, worktree)
@@ -161,8 +181,8 @@ impl HarnessAdapter for MultiHarnessAdapter {
                     .extract_authoritative_handoff(session_anchor, worktree)
                     .await
             }
-            _ => {
-                self.claude
+            HarnessKind::Droid => {
+                self.droid
                     .extract_authoritative_handoff(session_anchor, worktree)
                     .await
             }
@@ -176,6 +196,9 @@ impl HarnessAdapter for MultiHarnessAdapter {
         }
         if let Ok(codex_q) = self.codex.probe_quota().await {
             out.extend(codex_q);
+        }
+        if let Ok(droid_q) = self.droid.probe_quota().await {
+            out.extend(droid_q);
         }
         Ok(out)
     }

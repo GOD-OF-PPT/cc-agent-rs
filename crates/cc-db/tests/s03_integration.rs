@@ -170,6 +170,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                     tools_json: "[]".into(),
                     service_active: true,
                     discovered_models: Vec::new(),
+                    channels: Vec::new(),
                 },
             },
         )
@@ -190,6 +191,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                     tools_json: "[]".into(),
                     service_active: true,
                     discovered_models: Vec::new(),
+                    channels: Vec::new(),
                 },
             },
         )
@@ -222,6 +224,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 status: TaskStatus::Running,
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple.clone(),
+                channel_id: None,
                 created_at_ms: 10,
                 event: DomainEvent::MessageDelta {
                     text: "started".into(),
@@ -245,6 +248,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 status: TaskStatus::Queued,
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple,
+                channel_id: None,
                 created_at_ms: 11,
                 event: DomainEvent::MessageDelta {
                     text: "blocked".into(),

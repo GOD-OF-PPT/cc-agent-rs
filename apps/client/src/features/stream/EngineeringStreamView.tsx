@@ -59,6 +59,9 @@ import { ThinkingBlock } from './ThinkingBlock';
 import {
   LAB_MOCK_ENABLED,
   MOCK_DEV_MODEL_ID,
+  getHarnessAuthNotReadyVerifyCopy,
+  getHarnessLoginCommand,
+  getHarnessShortTag,
   parseHarnessDoctorReadiness,
 } from '../tasks/taskValidation';
 import {
@@ -406,10 +409,11 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const [forcePreemptingSteerId, setForcePreemptingSteerId] = useState<string | null>(null);
   const [authResumeState, setAuthResumeState] = useState<{
     blockId: string | null;
-    phase: 'idle' | 'silent' | 'inline';
+    phase: 'idle' | 'silent' | 'inline' | 'stalled';
   }>({ blockId: null, phase: 'idle' });
   const [authGuardNoticeByBlock, setAuthGuardNoticeByBlock] = useState<Record<string, string>>({});
   const authResumeTimerRef = useRef<number | null>(null);
+  const authResumeStalledTimerRef = useRef<number | null>(null);
   const authResumeAttemptRef = useRef(0);
 
   const viewportHostRef = useRef<HTMLDivElement | null>(null);
@@ -454,6 +458,47 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     [],
   );
 
+  const [showDroidColdBootStage, setShowDroidColdBootStage] = useState(false);
+
+  const isDroidColdBootPending = useMemo(() => {
+    if (!task || task.defaultTriple.harness !== 'droid') return false;
+    if (LAB_MOCK_ENABLED && task.defaultTriple.modelId === MOCK_DEV_MODEL_ID) return false;
+    if (!stream.running || stream.activeTurnSeq === null) return false;
+    const activeSeq = stream.activeTurnSeq;
+    for (let i = stream.blocks.length - 1; i >= 0; i -= 1) {
+      const b = stream.blocks[i]!;
+      if (b.kind === 'user_prompt' && b.turnSeq === activeSeq) {
+        return true;
+      }
+      if (
+        b.kind === 'thinking' ||
+        b.kind === 'assistant_message' ||
+        b.kind === 'readonly_tool_group' ||
+        b.kind === 'file_edit_row' ||
+        b.kind === 'shell_exec_row' ||
+        b.kind === 'approval_card' ||
+        b.kind === 'turn_error'
+      ) {
+        if (b.turnSeq === activeSeq || b.turnSeq === null) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }, [task, stream.running, stream.activeTurnSeq, stream.blocks]);
+
+  // CS-03 Q2: 0–150 ms silent anti-flicker -> >= 150 ms non-blocking Droid cold-boot stage hint
+  useEffect(() => {
+    if (!isDroidColdBootPending) {
+      setShowDroidColdBootStage(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowDroidColdBootStage(true);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [isDroidColdBootPending, scopeKey]);
+
   const initialScrollTop = useMemo(
     () => inMemoryScrollOffsetsRef.current.get(scopeKey) ?? readSavedScrollOffset(scopeKey),
     [scopeKey],
@@ -474,6 +519,17 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     if (interruptTimerRef.current !== null) {
       window.clearTimeout(interruptTimerRef.current);
       interruptTimerRef.current = null;
+    }
+  }, []);
+
+  const clearAuthResumeTimers = useCallback(() => {
+    if (authResumeTimerRef.current !== null) {
+      window.clearTimeout(authResumeTimerRef.current);
+      authResumeTimerRef.current = null;
+    }
+    if (authResumeStalledTimerRef.current !== null) {
+      window.clearTimeout(authResumeStalledTimerRef.current);
+      authResumeStalledTimerRef.current = null;
     }
   }, []);
 
@@ -524,10 +580,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setRollbackRestoredBanner(null);
     setPendingRollbackDraftRestore(null);
     authResumeAttemptRef.current += 1;
-    if (authResumeTimerRef.current !== null) {
-      window.clearTimeout(authResumeTimerRef.current);
-      authResumeTimerRef.current = null;
-    }
+    clearAuthResumeTimers();
     if (userScrollBottomRafRef.current !== null) {
       window.cancelAnimationFrame(userScrollBottomRafRef.current);
       userScrollBottomRafRef.current = null;
@@ -603,6 +656,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     flushAllPendingScrollOffsets,
     clearSendTimers,
     clearInterruptTimer,
+    clearAuthResumeTimers,
   ]);
 
   // Reconcile offline-queued stream blocks across ALL cached task scopes on this host (`CS-07`)
@@ -787,20 +841,22 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       flushAllPendingScrollOffsets();
       clearSendTimers();
       clearInterruptTimer();
+      clearAuthResumeTimers();
       if (coldLoadTimerRef.current !== null) {
         window.clearTimeout(coldLoadTimerRef.current);
         coldLoadTimerRef.current = null;
-      }
-      if (authResumeTimerRef.current !== null) {
-        window.clearTimeout(authResumeTimerRef.current);
-        authResumeTimerRef.current = null;
       }
       if (userScrollBottomRafRef.current !== null) {
         window.cancelAnimationFrame(userScrollBottomRafRef.current);
         userScrollBottomRafRef.current = null;
       }
     };
-  }, [flushAllPendingScrollOffsets, clearSendTimers, clearInterruptTimer]);
+  }, [
+    flushAllPendingScrollOffsets,
+    clearSendTimers,
+    clearInterruptTimer,
+    clearAuthResumeTimers,
+  ]);
 
   const handleSaveScrollOffset = useCallback(
     (nextScrollTop: number) => {
@@ -1500,26 +1556,20 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       const activeModelId = task?.defaultTriple.modelId ?? 'claude-sonnet-4-6';
       const isDevMockModel =
         LAB_MOCK_ENABLED && task?.defaultTriple.modelId === MOCK_DEV_MODEL_ID;
-      const isInitialClaudeBoot =
-        task !== null &&
-        task.defaultTriple.harness === 'claude' &&
-        !isDevMockModel &&
-        stream.lastTurnSeq === 0;
-      const isInitialAgyBoot =
-        task !== null &&
-        task.defaultTriple.harness === 'agy' &&
-        !isDevMockModel &&
-        stream.lastTurnSeq === 0;
+      const isInitialHarnessBoot = task !== null && !isDevMockModel && stream.lastTurnSeq === 0;
+      const bootPhaseCopy = !isInitialHarnessBoot
+        ? '正在投递指令…'
+        : resolvedHarness === 'droid'
+          ? '正在启动 Factory Droid ACP 会话（冷启动约 6–8s）…'
+          : resolvedHarness === 'agy'
+            ? '正在启动 Antigravity ACP 会话…'
+            : resolvedHarness === 'codex'
+              ? '正在启动 Codex 会话…'
+              : '正在启动 Claude Code 会话…';
       phaseTimerRef.current = window.setTimeout(() => {
         if (sendAttemptIdRef.current !== attemptId) return;
         setSubmissionPhase('phase_progress');
-        setPhaseText(
-          isInitialAgyBoot
-            ? '正在启动 Antigravity ACP 会话…'
-            : isInitialClaudeBoot
-              ? '正在启动 Claude Code 会话…'
-              : '正在投递指令…',
-        );
+        setPhaseText(bootPhaseCopy);
       }, 150);
 
       escapeTimerRef.current = window.setTimeout(() => {
@@ -1640,7 +1690,10 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             clientCmdId: ack.clientCmdId,
             text: steerText,
             tsMs: Date.now(),
-            mode: task?.defaultTriple.harness === 'agy' ? 'soft_preempt' : 'native_live',
+            mode:
+              task?.defaultTriple.harness === 'agy' || task?.defaultTriple.harness === 'droid'
+                ? 'soft_preempt'
+                : 'native_live',
           }),
         );
         if (userScrollBottomRafRef.current !== null) {
@@ -1736,13 +1789,13 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   );
 
   const handleVerifyAndResumeSuspendedTurn = useCallback(
-    async (block: TurnErrorBlock) => {
+    async (block: TurnErrorBlock, preferOfflineMailbox = false) => {
       const gen = scopeGenRef.current;
-      const errHarness: 'claude' | 'agy' =
-        (block.error.harness ?? task?.defaultTriple.harness) === 'agy' ? 'agy' : 'claude';
+      const errHarness: HarnessKind =
+        block.error.harness ?? task?.defaultTriple.harness ?? 'claude';
       const isAuthExpired = block.error.code === 'HARNESS_AUTH_EXPIRED';
 
-      if (isOffline) {
+      if (isOffline && !preferOfflineMailbox) {
         setStreamActionError({
           code: 'PAIRING_HOST_UNREACHABLE',
           hostId: host.alias,
@@ -1754,10 +1807,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       }
 
       const attemptId = ++authResumeAttemptRef.current;
-      if (authResumeTimerRef.current !== null) {
-        window.clearTimeout(authResumeTimerRef.current);
-        authResumeTimerRef.current = null;
-      }
+      clearAuthResumeTimers();
       setStreamActionError(null);
       setAuthGuardNoticeByBlock((prev) => {
         if (!(block.id in prev)) return prev;
@@ -1772,38 +1822,50 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           setAuthResumeState({ blockId: block.id, phase: 'inline' });
         }
       }, 150);
+      authResumeStalledTimerRef.current = window.setTimeout(() => {
+        authResumeStalledTimerRef.current = null;
+        if (scopeGenRef.current === gen && authResumeAttemptRef.current === attemptId) {
+          setAuthResumeState({ blockId: block.id, phase: 'stalled' });
+        }
+      }, 5_000);
 
       try {
-        if (isAuthExpired) {
+        if (isAuthExpired && !preferOfflineMailbox) {
           await bridge.sendCommand(host.hostId, { type: 'run_host_doctor' });
           if (scopeGenRef.current !== gen || authResumeAttemptRef.current !== attemptId) return;
           const latestDoctor = await bridge.getHostDoctor(host.hostId);
           if (scopeGenRef.current !== gen || authResumeAttemptRef.current !== attemptId) return;
           const readiness = parseHarnessDoctorReadiness(latestDoctor, errHarness);
           if (!readiness.ready) {
-            const notLoggedMsg =
-              errHarness === 'agy'
-                ? '仍未检测到有效 AGY 登录态，请确认终端中已完成 agy login'
-                : '仍未检测到有效 Claude Code 登录态，请确认终端中已完成 claude login';
-            setAuthGuardNoticeByBlock((prev) => ({ ...prev, [block.id]: notLoggedMsg }));
+            setAuthGuardNoticeByBlock((prev) => ({
+              ...prev,
+              [block.id]: getHarnessAuthNotReadyVerifyCopy(errHarness),
+            }));
             return;
           }
         }
 
-        await bridge.sendCommand(host.hostId, {
-          type: 'resume_suspended_turn',
-          task_id: taskId,
-        });
+        const ack = await bridge.sendCommand(
+          host.hostId,
+          {
+            type: 'resume_suspended_turn',
+            task_id: taskId,
+          },
+          preferOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
+        );
+        if (scopeGenRef.current !== gen || authResumeAttemptRef.current !== attemptId) return;
+        if (ack.queuedOffline) {
+          setAuthGuardNoticeByBlock((prev) => ({
+            ...prev,
+            [block.id]: '宿主机响应较慢，已加密暂存至离线信箱，上线后自动恢复本轮',
+          }));
+        }
       } catch (err) {
         if (scopeGenRef.current !== gen || authResumeAttemptRef.current !== attemptId) return;
         if (isStructuredAppError(err) && err.code === 'HARNESS_AUTH_EXPIRED') {
-          const fallbackMsg =
-            errHarness === 'agy'
-              ? '仍未检测到有效 AGY 登录态，请确认终端中已完成 agy login'
-              : '仍未检测到有效 Claude Code 登录态，请确认终端中已完成 claude login';
           setAuthGuardNoticeByBlock((prev) => ({
             ...prev,
-            [block.id]: err.summary || fallbackMsg,
+            [block.id]: err.summary || getHarnessAuthNotReadyVerifyCopy(errHarness),
           }));
           return;
         }
@@ -1820,17 +1882,47 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         );
       } finally {
         if (authResumeAttemptRef.current === attemptId) {
-          if (authResumeTimerRef.current !== null) {
-            window.clearTimeout(authResumeTimerRef.current);
-            authResumeTimerRef.current = null;
-          }
+          clearAuthResumeTimers();
           if (scopeGenRef.current === gen) {
             setAuthResumeState({ blockId: null, phase: 'idle' });
           }
         }
       }
     },
-    [bridge, host.hostId, host.alias, isOffline, task?.defaultTriple.harness, taskId],
+    [
+      bridge,
+      clearAuthResumeTimers,
+      host.hostId,
+      host.alias,
+      isOffline,
+      task?.defaultTriple.harness,
+      taskId,
+    ],
+  );
+
+  const handleCancelStalledResume = useCallback(
+    (block: TurnErrorBlock) => {
+      authResumeAttemptRef.current += 1;
+      clearAuthResumeTimers();
+      setAuthResumeState({ blockId: null, phase: 'idle' });
+      if (block.prompt.trim().length > 0) {
+        setDraft(block.prompt);
+      }
+      if (block.mentions.length > 0) {
+        setMentions(block.mentions);
+      }
+      if (block.assetHashes.length > 0) {
+        setAttachments(
+          reconstructReadyAttachments(block.assetHashes, resolvedThumbUrlsRef.current),
+        );
+      }
+      if (!isCoarseOrMobile()) {
+        window.requestAnimationFrame(() => {
+          composerTextareaRef.current?.focus();
+        });
+      }
+    },
+    [clearAuthResumeTimers, setDraft, setMentions, setAttachments],
   );
 
   const handleComposerSubmit = useCallback(
@@ -2865,17 +2957,19 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         return <div className="cc-stream-row-pad">{renderRolledBackGroup(block)}</div>;
       }
 
-      // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06, S-11 & S-17 §二 row 6)
+      // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06, S-11, S-17 & S-19 §二 row 6)
       if (block.error.code === 'HARNESS_AUTH_EXPIRED') {
-        const errHarness: 'claude' | 'agy' =
-          (block.error.harness ?? task?.defaultTriple.harness) === 'agy' ? 'agy' : 'claude';
+        const errHarness: HarnessKind =
+          block.error.harness ?? task?.defaultTriple.harness ?? 'claude';
         const errHostLabel = block.error.hostId ?? host.alias;
-        const harnessTag = errHarness === 'agy' ? 'AGY' : 'Claude';
-        const loginCommand = errHarness === 'agy' ? 'agy login' : 'claude login';
+        const harnessTag = getHarnessShortTag(errHarness);
+        const loginCommand = getHarnessLoginCommand(errHarness);
         const isResumingThis =
           authResumeState.blockId === block.id && authResumeState.phase !== 'idle';
         const showInlineResumeHint =
           authResumeState.blockId === block.id && authResumeState.phase === 'inline';
+        const isResumeStalled =
+          authResumeState.blockId === block.id && authResumeState.phase === 'stalled';
         const guardNotice = authGuardNoticeByBlock[block.id];
 
         if (block.resolvedByResume) {
@@ -2922,6 +3016,35 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                     >
                       正在验证登录态并恢复会话…
                     </p>
+                  ) : null}
+                  {isResumeStalled ? (
+                    <div
+                      className="cc-auth-resume-stalled-bar"
+                      role="alert"
+                      data-testid="auth-resume-stalled-escape"
+                    >
+                      <span>验证登录态并恢复会话响应较慢（已等待 5s）</span>
+                      <div className="cc-auth-resume-stalled-actions">
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => {
+                            void handleVerifyAndResumeSuspendedTurn(block, true);
+                          }}
+                          data-testid="auth-resume-stalled-queue-offline"
+                        >
+                          转入离线密文信箱排队
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => handleCancelStalledResume(block)}
+                          data-testid="auth-resume-stalled-cancel-restore"
+                        >
+                          取消并恢复草稿
+                        </Button>
+                      </div>
+                    </div>
                   ) : null}
                   {guardNotice ? (
                     <p
@@ -2996,11 +3119,26 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       }
 
       if (block.error.code === 'HARNESS_BOOT_TIMEOUT') {
-        const errHarness: 'claude' | 'agy' =
-          (block.error.harness ?? task?.defaultTriple.harness) === 'agy' ? 'agy' : 'claude';
+        const errHarness: HarnessKind =
+          block.error.harness ?? task?.defaultTriple.harness ?? 'claude';
         const errHostLabel = block.error.hostId ?? host.alias;
         const isRetryingBoot =
           authResumeState.blockId === block.id && authResumeState.phase !== 'idle';
+        const isBootRetryStalled =
+          authResumeState.blockId === block.id && authResumeState.phase === 'stalled';
+        const guardNotice = authGuardNoticeByBlock[block.id];
+        const bootTimeoutSummary =
+          errHarness === 'droid'
+            ? block.error.summary || '执行器启动超时（已超 15s 冷启动预算），本地工作区未受影响'
+            : block.error.summary || '执行器启动超时，本地工作区未受影响';
+        const bootLoadingLabel =
+          errHarness === 'droid'
+            ? '正在启动 Factory Droid ACP 会话（冷启动约 6–8s）…'
+            : errHarness === 'agy'
+              ? '正在启动 Antigravity ACP 会话…'
+              : errHarness === 'codex'
+                ? '正在启动 Codex 会话…'
+                : '正在启动 Claude Code 会话…';
 
         if (block.resolvedByResume) {
           return (
@@ -3021,18 +3159,58 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
               stacked
               hostLabel={errHostLabel}
               harness={errHarness}
-              summary="执行器启动超时，本地工作区未受影响"
+              summary={bootTimeoutSummary}
+              details={
+                isBootRetryStalled || guardNotice ? (
+                  <>
+                    {isBootRetryStalled ? (
+                      <div
+                        className="cc-auth-resume-stalled-bar"
+                        role="alert"
+                        data-testid="boot-retry-stalled-escape"
+                      >
+                        <span>重试启动响应较慢（已等待 5s）</span>
+                        <div className="cc-auth-resume-stalled-actions">
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            onClick={() => {
+                              void handleVerifyAndResumeSuspendedTurn(block, true);
+                            }}
+                            data-testid="boot-retry-stalled-queue-offline"
+                          >
+                            转入离线密文信箱排队
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => handleCancelStalledResume(block)}
+                            data-testid="boot-retry-stalled-cancel-restore"
+                          >
+                            取消并恢复草稿
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+                    {guardNotice ? (
+                      <p
+                        className="cc-auth-guard-notice"
+                        role="status"
+                        data-testid="boot-retry-guard-notice"
+                      >
+                        {guardNotice}
+                      </p>
+                    ) : null}
+                  </>
+                ) : undefined
+              }
               actions={
                 <Button
                   variant="secondary"
                   size="sm"
                   loading={isRetryingBoot}
                   loadingDelayMs={150}
-                  loadingLabel={
-                    errHarness === 'agy'
-                      ? '正在启动 Antigravity ACP 会话…'
-                      : '正在启动 Claude Code 会话…'
-                  }
+                  loadingLabel={bootLoadingLabel}
                   disabled={isOffline || isRetryingBoot}
                   disabledReason={
                     isOffline
@@ -3166,6 +3344,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       authGuardNoticeByBlock,
       handleForcePreemptSteer,
       handleVerifyAndResumeSuspendedTurn,
+      handleCancelStalledResume,
       dispatchTurnPrompt,
       setDraft,
       setMentions,
@@ -3429,6 +3608,37 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                 保留当前草稿
               </Button>
             </div>
+          </div>
+        ) : null}
+
+        {showDroidColdBootStage ? (
+          <div
+            className="cc-droid-cold-boot-stage"
+            role="status"
+            aria-live="polite"
+            data-testid="stream-droid-cold-boot-stage"
+          >
+            <div className="cc-droid-cold-boot-copy">
+              <span className="cc-droid-cold-boot-dot" aria-hidden="true" />
+              <span>
+                正在启动 <span translate="no">Factory Droid ACP</span> 会话（冷启动约 6–8s）…
+              </span>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              className="cc-droid-cold-boot-interrupt-btn"
+              loading={interrupting}
+              loadingDelayMs={150}
+              loadingLabel="正在中断…"
+              disabled={interrupting}
+              onClick={() => {
+                void handleInterrupt();
+              }}
+              data-testid="stream-droid-cold-boot-interrupt-btn"
+            >
+              中断
+            </Button>
           </div>
         ) : null}
 

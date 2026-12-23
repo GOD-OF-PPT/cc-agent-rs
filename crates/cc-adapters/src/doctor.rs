@@ -5,10 +5,11 @@
 //! Strictly adheres to `B-03`: never downloads/installs binaries and never reads or exposes
 //! subscription secrets or API keys.
 
+use crate::harness::ChannelProfileConfig;
 use cc_crypto::SecretRedactor;
 use cc_protocol::{
-    AppError, EffortLevel, ErrorCode, HarnessKind, HarnessModelDescriptor, HostDoctorReport,
-    HostToolAuthState, HostToolKind, HostToolProbeItem,
+    AppError, EffortLevel, ErrorCode, HarnessChannelDescriptor, HarnessKind,
+    HarnessModelDescriptor, HostDoctorReport, HostToolAuthState, HostToolKind, HostToolProbeItem,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -40,6 +41,8 @@ pub struct DoctorProbeConfig {
     pub per_tool_timeout: Duration,
     pub overall_timeout: Duration,
     pub service_probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Optional explicit multi-subscription `Channel` profile declarations (`S-19` / `UC-09`).
+    pub channels: Vec<ChannelProfileConfig>,
 }
 
 impl std::fmt::Debug for DoctorProbeConfig {
@@ -50,6 +53,7 @@ impl std::fmt::Debug for DoctorProbeConfig {
             .field("per_tool_timeout", &self.per_tool_timeout)
             .field("overall_timeout", &self.overall_timeout)
             .field("has_custom_service_probe", &self.service_probe.is_some())
+            .field("channels_len", &self.channels.len())
             .finish()
     }
 }
@@ -88,6 +92,7 @@ impl DoctorProbeConfig {
             per_tool_timeout: DEFAULT_PER_TOOL_TIMEOUT,
             overall_timeout: DEFAULT_OVERALL_TIMEOUT,
             service_probe: None,
+            channels: Vec::new(),
         }
     }
 
@@ -99,6 +104,7 @@ impl DoctorProbeConfig {
             per_tool_timeout: DEFAULT_PER_TOOL_TIMEOUT,
             overall_timeout: DEFAULT_OVERALL_TIMEOUT,
             service_probe: None,
+            channels: Vec::new(),
         }
     }
 
@@ -117,6 +123,12 @@ impl DoctorProbeConfig {
         F: Fn() -> bool + Send + Sync + 'static,
     {
         self.service_probe = Some(Arc::new(probe));
+        self
+    }
+
+    /// Declares explicit host subscription channels surfaced in `HostDoctorReport.channels` (`S-19`).
+    pub fn with_channels(mut self, channels: Vec<ChannelProfileConfig>) -> Self {
+        self.channels = channels;
         self
     }
 }
@@ -159,6 +171,7 @@ impl HostDoctorProber {
             );
             let items = vec![claude, codex, agy, droid, git, gh];
             let discovered_models = self.collect_discovered_models(&items).await;
+            let channels = self.collect_discovered_channels(&items).await;
             let tools_json = serde_json::to_string(&items).map_err(|_| {
                 AppError::from_code(ErrorCode::InternalError, Some(host_id_owned.clone()), None)
             })?;
@@ -168,6 +181,7 @@ impl HostDoctorProber {
                 tools_json,
                 checked_at_ms,
                 discovered_models,
+                channels,
             })
         };
 
@@ -278,7 +292,146 @@ impl HostDoctorProber {
             }
             models.extend(codex_models);
         }
+        if let Some(droid) = items.iter().find(|i| i.tool == HostToolKind::Droid)
+            && droid.installed
+        {
+            let mut droid_models = if droid.auth_state == HostToolAuthState::Ready {
+                if let Some(bin) = resolve_binary_in_paths("droid", &self.config.search_paths) {
+                    let probe_budget = self
+                        .config
+                        .per_tool_timeout
+                        .min(Duration::from_millis(1800));
+                    crate::droid_acp::probe_droid_models_fast(
+                        &bin,
+                        self.config.home_dir.as_deref(),
+                        probe_budget,
+                        &self.redactor,
+                    )
+                    .await
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if droid_models.is_empty() {
+                droid_models = crate::droid_acp::default_droid_fallback_models();
+            }
+            models.extend(droid_models);
+        }
         models
+    }
+
+    /// Discovers non-secret multi-subscription `Channel` descriptors (`S-19` / `B-03`).
+    /// Only inspects directory metadata (`file_type().is_dir()`) and explicit config entries;
+    /// NEVER reads any credential files or token payloads.
+    async fn collect_discovered_channels(
+        &self,
+        items: &[HostToolProbeItem],
+    ) -> Vec<HarnessChannelDescriptor> {
+        let mut out: Vec<HarnessChannelDescriptor> = Vec::new();
+        let harness_tool_pairs = [
+            (HarnessKind::Claude, HostToolKind::Claude, "claude"),
+            (HarnessKind::Codex, HostToolKind::Codex, "codex"),
+            (HarnessKind::Agy, HostToolKind::Agy, "agy"),
+            (HarnessKind::Droid, HostToolKind::Droid, "droid"),
+        ];
+
+        for (harness, tool, slug) in harness_tool_pairs {
+            let installed = items.iter().any(|i| i.tool == tool && i.installed);
+            if !installed {
+                continue;
+            }
+            out.push(HarnessChannelDescriptor {
+                harness,
+                channel_id: "default".to_owned(),
+                display_name: "默认订阅 (default)".to_owned(),
+                is_default: true,
+            });
+
+            if let Some(ref home) = self.config.home_dir {
+                let mut scan_roots = vec![home.join(".cc-agent-rs").join("channels").join(slug)];
+                if harness == HarnessKind::Droid {
+                    scan_roots.push(home.join(".factory").join("channels"));
+                }
+                for root in scan_roots {
+                    if let Ok(mut rd) = tokio::fs::read_dir(&root).await {
+                        while let Ok(Some(entry)) = rd.next_entry().await {
+                            let is_dir = entry
+                                .file_type()
+                                .await
+                                .ok()
+                                .is_some_and(|ft| ft.is_dir());
+                            if !is_dir {
+                                continue;
+                            }
+                            let raw_name = entry.file_name().to_string_lossy().into_owned();
+                            let trimmed = raw_name.trim();
+                            if trimmed.is_empty()
+                                || trimmed.starts_with('.')
+                                || trimmed.eq_ignore_ascii_case("default")
+                            {
+                                continue;
+                            }
+                            let safe_id = self.redactor.redact_cow(trimmed).into_owned();
+                            if !out
+                                .iter()
+                                .any(|c| c.harness == harness && c.channel_id == safe_id)
+                            {
+                                out.push(HarnessChannelDescriptor {
+                                    harness,
+                                    display_name: safe_id.clone(),
+                                    channel_id: safe_id,
+                                    is_default: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for configured in &self.config.channels {
+            let trimmed = configured.channel_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let safe_id = self.redactor.redact_cow(trimmed).into_owned();
+            let raw_display = if configured.display_name.trim().is_empty() {
+                safe_id.clone()
+            } else {
+                configured.display_name.trim().to_owned()
+            };
+            let safe_display = self.redactor.redact_cow(&raw_display).into_owned();
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|c| c.harness == configured.harness && c.channel_id == safe_id)
+            {
+                existing.display_name = safe_display;
+                existing.is_default = configured.is_default || safe_id == "default";
+            } else {
+                out.push(HarnessChannelDescriptor {
+                    harness: configured.harness,
+                    channel_id: safe_id.clone(),
+                    display_name: safe_display,
+                    is_default: configured.is_default || safe_id == "default",
+                });
+            }
+        }
+
+        let harness_order = |h: HarnessKind| match h {
+            HarnessKind::Claude => 0u8,
+            HarnessKind::Codex => 1,
+            HarnessKind::Agy => 2,
+            HarnessKind::Droid => 3,
+        };
+        out.sort_by(|a, b| {
+            harness_order(a.harness)
+                .cmp(&harness_order(b.harness))
+                .then_with(|| b.is_default.cmp(&a.is_default))
+                .then_with(|| a.channel_id.cmp(&b.channel_id))
+        });
+        out
     }
 
     async fn probe_service_active(&self) -> bool {

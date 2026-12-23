@@ -62,6 +62,7 @@ mod unix_claude_adapter_tests {
                 model_id: "claude-sonnet-4-6".to_owned(),
                 effort: EffortLevel::High,
             },
+            channel_id: "default".to_owned(),
             permission_level: permission,
             worktree_path: worktree.to_path_buf(),
             prompt: "重构 ClaudeAdapter 并跑通工具流".to_owned(),

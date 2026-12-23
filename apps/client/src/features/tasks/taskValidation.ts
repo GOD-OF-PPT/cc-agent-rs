@@ -1,5 +1,7 @@
 import type {
   EffortLevel,
+  HarnessChannelDescriptor,
+  HarnessKind,
   HarnessModelDescriptor,
   HostDoctorReport,
   HostToolProbeItem,
@@ -18,10 +20,16 @@ export interface TaskStatusMeta {
 }
 
 /**
- * Supported M1 production harnesses (`CS-02` Zero-Stub redline:
- * strictly `Claude Code` & `Antigravity (AGY)` in `S-17`; `Codex` / `Droid` remain hidden until `S-18`/`S-19`).
+ * All 4 production Harnesses officially unlocked in `S-19` (`UC-09` / `SR-05` / `SR-06`).
  */
-export type SupportedTaskHarness = 'claude' | 'agy';
+export type SupportedTaskHarness = HarnessKind;
+
+export const ALL_PRODUCTION_HARNESSES: readonly SupportedTaskHarness[] = [
+  'claude',
+  'agy',
+  'codex',
+  'droid',
+];
 
 export const CLAUDE_MODEL_OPTIONS: ReadonlyArray<{ id: string; label: string }> = [
   { id: 'claude-sonnet-4-6', label: 'claude-sonnet-4-6' },
@@ -73,6 +81,154 @@ export const AGY_FALLBACK_MODELS: ReadonlyArray<HarnessModelDescriptor> = [
     supportsImages: true,
   },
 ];
+
+export const CODEX_FALLBACK_MODELS: ReadonlyArray<HarnessModelDescriptor> = [
+  {
+    harness: 'codex',
+    canonicalId: 'gpt-6.2-sol',
+    displayName: 'GPT-6.2 Sol',
+    aliases: ['gpt-6-2-sol', 'sol'],
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+    supportsImages: true,
+  },
+  {
+    harness: 'codex',
+    canonicalId: 'gpt-5.4',
+    displayName: 'GPT-5.4',
+    aliases: ['gpt-5-4'],
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+    supportsImages: true,
+  },
+  {
+    harness: 'codex',
+    canonicalId: 'o3',
+    displayName: 'o3',
+    aliases: ['openai-o3'],
+    supportedEfforts: ['low', 'medium', 'high'],
+    supportsImages: true,
+  },
+];
+
+export const DROID_FALLBACK_MODELS: ReadonlyArray<HarnessModelDescriptor> = [
+  {
+    harness: 'droid',
+    canonicalId: 'claude-opus-5-5',
+    displayName: 'Opus 5.5',
+    aliases: ['claude-opus'],
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    supportsImages: true,
+  },
+  {
+    harness: 'droid',
+    canonicalId: 'gpt-5.6-sol',
+    displayName: 'GPT-5.6 Sol',
+    aliases: ['gpt-5-6-sol'],
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    supportsImages: true,
+  },
+  {
+    harness: 'droid',
+    canonicalId: 'claude-sonnet-4-6',
+    displayName: 'Sonnet 4.6',
+    aliases: ['sonnet-4.6'],
+    supportedEfforts: ['low', 'medium', 'high', 'max'],
+    supportsImages: true,
+  },
+  {
+    harness: 'droid',
+    canonicalId: 'gemini-3.1-pro-preview',
+    displayName: 'Gemini 3.1 Pro',
+    aliases: ['gemini-3.1-pro'],
+    supportedEfforts: ['low', 'medium', 'high'],
+    supportsImages: true,
+  },
+];
+
+export function getHarnessDisplayName(harness: HarnessKind): string {
+  switch (harness) {
+    case 'claude':
+      return 'Claude Code';
+    case 'agy':
+      return 'Antigravity';
+    case 'codex':
+      return 'Codex';
+    case 'droid':
+      return 'Factory Droid';
+  }
+}
+
+export function getHarnessPickerLabel(harness: HarnessKind): string {
+  switch (harness) {
+    case 'claude':
+      return 'Claude Code';
+    case 'agy':
+      return 'Antigravity (AGY)';
+    case 'codex':
+      return 'Codex';
+    case 'droid':
+      return 'Factory Droid';
+  }
+}
+
+export function getHarnessShortTag(harness: HarnessKind): string {
+  switch (harness) {
+    case 'claude':
+      return 'Claude';
+    case 'agy':
+      return 'AGY';
+    case 'codex':
+      return 'Codex';
+    case 'droid':
+      return 'Droid';
+  }
+}
+
+export function getHarnessBadgeTone(harness: HarnessKind): BadgeTone {
+  return harness;
+}
+
+export function getHarnessLoginCommand(harness: HarnessKind): string {
+  switch (harness) {
+    case 'claude':
+      return 'claude login';
+    case 'agy':
+      return 'agy login';
+    case 'codex':
+      return 'codex login';
+    case 'droid':
+      return 'droid login';
+  }
+}
+
+export function getHarnessUnreadyCopy(harness: HarnessKind): string {
+  switch (harness) {
+    case 'claude':
+      return '宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置';
+    case 'agy':
+      return '宿主机未检测到已登录的 AGY CLI，请先前往环境体检查看安装与登录命令';
+    case 'codex':
+      return '宿主机未检测到已登录的 Codex CLI，请前往环境体检查看官方安装与登录命令';
+    case 'droid':
+      return '宿主机未检测到已登录的 Factory Droid CLI，请前往环境体检查看官方安装与登录命令';
+  }
+}
+
+export function getHarnessAuthNotReadyVerifyCopy(harness: HarnessKind): string {
+  switch (harness) {
+    case 'claude':
+      return '仍未检测到有效 Claude Code 登录态，请确认终端中已完成 claude login';
+    case 'agy':
+      return '仍未检测到有效 AGY 登录态，请确认终端中已完成 agy login';
+    case 'codex':
+      return '仍未检测到有效 Codex 登录态，请确认终端中已完成 codex login';
+    case 'droid':
+      return '仍未检测到有效 Factory Droid 登录态，请确认终端中已完成 droid login';
+  }
+}
+
+export function sanitizeVisibleModelAliases(aliases: readonly string[]): string[] {
+  return aliases.filter((a) => a.trim().toLowerCase() !== 'opus-5.5');
+}
 
 export const EFFORT_OPTIONS: ReadonlyArray<{ value: EffortLevel; label: string }> = [
   { value: 'low', label: '低' },
@@ -255,7 +411,54 @@ export function resolveHarnessModels(
   if (discovered.length > 0) {
     return discovered;
   }
-  return harness === 'agy' ? [...AGY_FALLBACK_MODELS] : [...CLAUDE_FALLBACK_MODELS];
+  switch (harness) {
+    case 'agy':
+      return [...AGY_FALLBACK_MODELS];
+    case 'codex':
+      return [...CODEX_FALLBACK_MODELS];
+    case 'droid':
+      return [...DROID_FALLBACK_MODELS];
+    case 'claude':
+    default:
+      return [...CLAUDE_FALLBACK_MODELS];
+  }
+}
+
+export function resolveHarnessChannels(
+  doctorReport: HostDoctorReport | null | undefined,
+  harness: SupportedTaskHarness,
+): HarnessChannelDescriptor[] {
+  const raw = (doctorReport?.channels ?? []).filter(
+    (entry) => entry.harness === harness && entry.channelId.trim().length > 0,
+  );
+  if (raw.length === 0) {
+    return [
+      {
+        harness,
+        channelId: 'default',
+        displayName: '默认订阅 (default)',
+        isDefault: true,
+      },
+    ];
+  }
+  const seen = new Set<string>();
+  const deduped: HarnessChannelDescriptor[] = [];
+  for (const ch of raw) {
+    const id = ch.channelId.trim();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    deduped.push({
+      harness,
+      channelId: id,
+      displayName: ch.displayName.trim() || id,
+      isDefault: ch.isDefault || id === 'default',
+    });
+  }
+  deduped.sort((a, b) => {
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    return a.channelId.localeCompare(b.channelId);
+  });
+  return deduped;
 }
 
 export function resolveSupportedHarnessModel(
@@ -290,13 +493,33 @@ export function resolveSupportedEffortsForModel(
   return ['low', 'medium', 'high', 'max'];
 }
 
+const EFFORT_RANK: Record<EffortLevel, number> = {
+  low: 0,
+  medium: 1,
+  high: 2,
+  xhigh: 3,
+  max: 4,
+};
+
+export function getMaxSupportedEffort(supported: readonly EffortLevel[]): EffortLevel {
+  if (supported.length === 0) return 'high';
+  return [...supported].sort((a, b) => EFFORT_RANK[a] - EFFORT_RANK[b])[supported.length - 1]!;
+}
+
 export function clampEffortToSupported(
   effort: EffortLevel,
   supported: readonly EffortLevel[],
 ): EffortLevel {
+  if (supported.length === 0) return effort;
   if (supported.includes(effort)) return effort;
-  if (supported.includes('high')) return 'high';
-  return supported[supported.length - 1] ?? 'high';
+  const sorted = [...supported].sort((a, b) => EFFORT_RANK[a] - EFFORT_RANK[b]);
+  const targetRank = EFFORT_RANK[effort];
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    if (EFFORT_RANK[sorted[i]!] <= targetRank) {
+      return sorted[i]!;
+    }
+  }
+  return sorted[0] ?? 'high';
 }
 
 export function resolveSupportedClaudeModel(modelId?: string | null): string {

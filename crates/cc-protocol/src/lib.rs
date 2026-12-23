@@ -12,8 +12,8 @@ pub use domain::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, ChangedFileSummary, ClientForm,
     ConnectionHostEvent, ConnectionPhase, ContextMention, DiffCommentItem, DiffSide,
     DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail, EffectiveSettings,
-    EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction, HarnessKind,
-    HarnessModelDescriptor, HostCapabilities, HostConnectionSnapshot, HostDoctorReport,
+    EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction,
+    HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HostCapabilities, HostConnectionSnapshot, HostDoctorReport,
     HostSettingsPatch, HostSummary,
     HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
     OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
@@ -213,6 +213,7 @@ mod tests {
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
         EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
         GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
+        HarnessChannelDescriptor::export_all(&cfg).expect("export HarnessChannelDescriptor");
         HarnessModelDescriptor::export_all(&cfg).expect("export HarnessModelDescriptor");
         HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
         HostConnectionSnapshot::export_all(&cfg).expect("export HostConnectionSnapshot");
@@ -395,6 +396,7 @@ mod tests {
                 model_id: "claude-sonnet-4-6".into(),
                 effort: EffortLevel::High,
             },
+            channel_id: Some("default".into()),
             permission_level: Some(PermissionLevel::Supervised),
             team_template_id: None,
         };
@@ -424,6 +426,7 @@ mod tests {
                 model_id: "claude-sonnet-4-6".into(),
                 effort: EffortLevel::High,
             },
+            channel_id: Some("default".into()),
             disposal_policy: DisposalPolicy::CreatePr,
             branch_name: Some("cc/fix-mutex-a1b2c3".into()),
             base_branch: Some("main".into()),
@@ -703,12 +706,19 @@ mod tests {
             supported_efforts: vec![EffortLevel::Medium, EffortLevel::High, EffortLevel::Max],
             supports_images: true,
         };
+        let channel = HarnessChannelDescriptor {
+            harness: HarnessKind::Droid,
+            channel_id: "sub-b".into(),
+            display_name: "订阅通道 B (sub-b)".into(),
+            is_default: false,
+        };
         let report = HostDoctorReport {
             host_id: "host-mac-01".into(),
             service_active: true,
             tools_json: "[]".into(),
             checked_at_ms: 1_760_000_000_000,
             discovered_models: vec![model.clone()],
+            channels: vec![channel.clone()],
         };
         let resume_cmd = ClientCommand::ResumeSuspendedTurn {
             task_id: "task-agy-17".into(),
@@ -723,6 +733,18 @@ mod tests {
             tools_json: "[]".into(),
             service_active: true,
             discovered_models: vec![model],
+            channels: vec![channel],
+        };
+        let switched_ev = DomainEvent::ExecutorSwitched {
+            from_session_id: "sess-1".into(),
+            to_session_id: "sess-1".into(),
+            to: ExecutorTriple {
+                harness: HarnessKind::Droid,
+                model_id: "claude-opus-5-5".into(),
+                effort: EffortLevel::High,
+            },
+            channel_id: Some("sub-b".into()),
+            lineage_count: 0,
         };
 
         let (r_bytes, r_comp) = FrameCodec::encode_named(&report).expect("encode report");
@@ -735,7 +757,7 @@ mod tests {
             FrameCodec::decode_named::<ClientCommand>(&c_bytes, c_comp).expect("decode cmd"),
             resume_cmd
         );
-        for ev in [steer_wait, doctor_ev] {
+        for ev in [steer_wait, doctor_ev, switched_ev] {
             let json = serde_json::to_string(&ev).expect("json ev");
             assert_eq!(serde_json::from_str::<DomainEvent>(&json).expect("parse ev"), ev);
             let (e_bytes, e_comp) = FrameCodec::encode_named(&ev).expect("encode ev");
@@ -745,12 +767,13 @@ mod tests {
             );
         }
 
-        // Backward-compat: older wire payloads omitting `#[serde(default)]` S-17 fields still decode cleanly.
+        // Backward-compat: older wire payloads omitting `#[serde(default)]` S-17/S-19 fields still decode cleanly.
         let legacy_report: HostDoctorReport = serde_json::from_str(
             r#"{"hostId":"h1","serviceActive":true,"toolsJson":"[]","checkedAtMs":100}"#,
         )
         .expect("decode legacy report");
         assert!(legacy_report.discovered_models.is_empty());
+        assert!(legacy_report.channels.is_empty());
 
         let legacy_steer: DomainEvent = serde_json::from_str(
             r#"{"kind":"turn_steered","turn_seq":1,"mode":"native_live","text":"hi"}"#,
