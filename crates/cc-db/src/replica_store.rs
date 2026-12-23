@@ -1682,13 +1682,23 @@ fn apply_replica_projection(
                 .map_err(map_rusqlite_error)?;
             }
         }
-        DomainEvent::TurnFailed { .. } => {
+        DomainEvent::TurnFailed { category, .. } => {
             if let Some(task_id) = env.task_id.as_deref() {
+                let next_status = if matches!(
+                    category,
+                    cc_protocol::TurnErrorCategory::AuthExpired
+                        | cc_protocol::TurnErrorCategory::BootTimeout
+                        | cc_protocol::TurnErrorCategory::RateLimitExhausted
+                ) {
+                    "paused_standby"
+                } else {
+                    "failed"
+                };
                 tx.execute(
                     "UPDATE replica_tasks
-                     SET status = 'failed', updated_at_ms = ?3
+                     SET status = ?3, updated_at_ms = ?4
                      WHERE host_id = ?1 AND task_id = ?2 AND status NOT IN ('completed', 'cancelled')",
-                    params![host_id, task_id, env.ts_ms],
+                    params![host_id, task_id, next_status, env.ts_ms],
                 )
                 .map_err(map_rusqlite_error)?;
             }

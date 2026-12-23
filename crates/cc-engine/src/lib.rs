@@ -38,8 +38,8 @@ pub use disposal::{
     build_merge_conflict_resolution_prompt, execute_task_disposal,
 };
 pub use cc_adapters::{
-    ClaudeAdapter, ClaudeAdapterConfig, HostDoctorProber, TurnImageAttachment,
-    default_daemon_pids_dir, reap_orphan_process_groups,
+    AgyAcpAdapter, AgyAcpAdapterConfig, ClaudeAdapter, ClaudeAdapterConfig, HostDoctorProber,
+    MultiHarnessAdapter, TurnImageAttachment, default_daemon_pids_dir, reap_orphan_process_groups,
 };
 pub use file_index::{
     ExpandedMentions, MAX_DIR_TREE_DEPTH, MAX_DIR_TREE_ENTRIES, MAX_INLINE_FILE_BYTES,

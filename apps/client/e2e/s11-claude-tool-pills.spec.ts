@@ -362,7 +362,8 @@ test.describe('S-11 Claude Adapter & Structured Tool Timeline Capsules (4 Quadra
 
         const authBanner = page.getByTestId('stream-turn-error-banner').last();
         await expect(authBanner).toBeVisible();
-        await expect(authBanner).toContainText('Claude Code 订阅登录已过期');
+        await expect(authBanner).toContainText('当前执行器订阅登录已过期，任务已安全挂起');
+        await expect(authBanner).toContainText('Claude');
         await expect(authBanner).toContainText('打开环境体检');
 
         fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });

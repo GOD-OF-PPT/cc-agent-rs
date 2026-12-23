@@ -1,4 +1,8 @@
-export { TerminalPane, type TerminalPaneProps } from './TerminalPane';
+export {
+  TerminalPane,
+  type TerminalPaneProps,
+  type TerminalPrefillCommand,
+} from './TerminalPane';
 export {
   MobileTerminalKeybar,
   MOBILE_TERMINAL_SHORTCUT_KEYS,

@@ -190,6 +190,7 @@ pub enum TurnOutcome {
         category: TurnErrorCategory,
         error: AppError,
         retryable: bool,
+        external_thread_id: Option<String>,
     },
 }
 

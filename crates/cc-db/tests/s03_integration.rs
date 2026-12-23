@@ -169,6 +169,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 event: DomainEvent::HostDoctorUpdated {
                     tools_json: "[]".into(),
                     service_active: true,
+                    discovered_models: Vec::new(),
                 },
             },
         )
@@ -188,6 +189,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 event: DomainEvent::HostDoctorUpdated {
                     tools_json: "[]".into(),
                     service_active: true,
+                    discovered_models: Vec::new(),
                 },
             },
         )

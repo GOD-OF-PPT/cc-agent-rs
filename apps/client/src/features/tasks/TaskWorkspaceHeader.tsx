@@ -9,7 +9,7 @@ import {
   getTaskStatusMeta,
   getWorkModeLabel,
   isCancellableTaskStatus,
-  parseClaudeDoctorReadiness,
+  parseHarnessDoctorReadiness,
 } from './taskValidation';
 import './Tasks.css';
 
@@ -61,13 +61,25 @@ export function TaskWorkspaceHeader({
   const statusMeta = getTaskStatusMeta(task.status);
   const canCancel = isCancellableTaskStatus(task.status);
   const branchText = task.branchName ?? task.baseBranch ?? 'main';
-  const claudeReadiness = parseClaudeDoctorReadiness(doctorReport);
+  const activeHarness = task.defaultTriple.harness === 'agy' ? 'agy' : 'claude';
+  const harnessReadiness = parseHarnessDoctorReadiness(doctorReport, activeHarness);
   const isMockTask = LAB_MOCK_ENABLED && task.defaultTriple.modelId === MOCK_DEV_MODEL_ID;
-  const showClaudeGuard =
-    !isMockTask && task.defaultTriple.harness === 'claude' && !claudeReadiness.ready;
+  const showHarnessGuard =
+    !isMockTask &&
+    (task.defaultTriple.harness === 'claude' || task.defaultTriple.harness === 'agy') &&
+    !harnessReadiness.ready;
   const executorBadgeLabel = isMockTask
     ? 'Mock'
-    : `Claude Code · ${task.defaultTriple.modelId}`;
+    : task.defaultTriple.harness === 'agy'
+      ? `Antigravity · ${task.defaultTriple.modelId}`
+      : `Claude Code · ${task.defaultTriple.modelId}`;
+  const executorBadgeTone = isMockTask
+    ? 'neutral'
+    : showHarnessGuard
+      ? 'warning'
+      : task.defaultTriple.harness === 'agy'
+        ? 'agy'
+        : 'claude';
   const trustRules = task.sessionTrustRules ?? [];
 
   return (
@@ -89,7 +101,7 @@ export function TaskWorkspaceHeader({
           </div>
           <div className="cc-task-header-meta">
             <Badge
-              tone={isMockTask ? 'neutral' : showClaudeGuard ? 'warning' : 'claude'}
+              tone={executorBadgeTone}
               dot
               data-testid="task-header-executor-badge"
             >
@@ -148,7 +160,7 @@ export function TaskWorkspaceHeader({
               </span>
             </Button>
           ) : null}
-          {showClaudeGuard && onOpenHostDoctor ? (
+          {showHarnessGuard && onOpenHostDoctor ? (
             <Button
               variant="secondary"
               size="sm"

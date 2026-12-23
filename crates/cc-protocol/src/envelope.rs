@@ -137,6 +137,10 @@ pub enum ClientCommand {
     ResetTaskSession {
         task_id: String,
     },
+    /// Resumes a turn safely suspended in `PausedStandby` (e.g. after `HARNESS_AUTH_EXPIRED` relogin or `HARNESS_BOOT_TIMEOUT`, `S-17` §五).
+    ResumeSuspendedTurn {
+        task_id: String,
+    },
     RollbackTurn {
         task_id: String,
         target_turn_seq: u32,
@@ -274,6 +278,8 @@ pub enum DomainEvent {
         turn_seq: u32,
         mode: SteerMode,
         text: String,
+        #[serde(default)]
+        waiting_tool_call_id: Option<String>,
     },
     TurnRolledBack {
         target_turn_seq: u32,
@@ -445,6 +451,8 @@ pub enum DomainEvent {
     HostDoctorUpdated {
         tools_json: String,
         service_active: bool,
+        #[serde(default)]
+        discovered_models: Vec<crate::domain::HarnessModelDescriptor>,
     },
     HostSettingsUpdated {
         settings: EffectiveSettings,

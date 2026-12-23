@@ -182,12 +182,12 @@ impl ClaudeAdapter {
 // ============================================================================
 
 #[derive(Debug, PartialEq, Eq)]
-enum BoundedLine {
+pub(crate) enum BoundedLine {
     Complete(Vec<u8>),
     Truncated { prefix: Vec<u8>, total_bytes: usize },
 }
 
-struct BoundedLineReader<R> {
+pub(crate) struct BoundedLineReader<R> {
     reader: R,
     max_line_bytes: usize,
     chunk: Vec<u8>,
@@ -197,7 +197,7 @@ struct BoundedLineReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
-    fn new(reader: R, max_line_bytes: usize) -> Self {
+    pub(crate) fn new(reader: R, max_line_bytes: usize) -> Self {
         Self {
             reader,
             max_line_bytes: max_line_bytes.max(1024),
@@ -208,7 +208,7 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
         }
     }
 
-    async fn next_line(&mut self) -> std::io::Result<Option<BoundedLine>> {
+    pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<BoundedLine>> {
         let mut line = Vec::new();
         let mut truncated = false;
         let mut total_bytes = 0usize;
@@ -1098,20 +1098,20 @@ async fn write_control_response(
     stdin.flush().await
 }
 
-async fn terminate_guard_async(guard: Arc<dyn crate::process_guard::ProcessTreeGuard>) {
+pub(crate) async fn terminate_guard_async(guard: Arc<dyn crate::process_guard::ProcessTreeGuard>) {
     let _ = tokio::task::spawn_blocking(move || {
         let _ = guard.terminate_tree();
     })
     .await;
 }
 
-fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
+pub(crate) fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
     if let Cow::Owned(cleaned) = redactor.redact_cow(s) {
         *s = cleaned;
     }
 }
 
-fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
+pub(crate) fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     redact_in_place(&mut err.summary, redactor);
     if let Some(host) = &mut err.host_id {
         redact_in_place(host, redactor);
@@ -1128,7 +1128,7 @@ fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     }
 }
 
-fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
+pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
     match event {
         DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
             redact_in_place(device_alias, redactor);
@@ -1151,9 +1151,19 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(missing, redactor);
             }
         }
-        DomainEvent::ThinkingDelta { text }
-        | DomainEvent::MessageDelta { text }
-        | DomainEvent::TurnSteered { text, .. } => redact_in_place(text, redactor),
+        DomainEvent::ThinkingDelta { text } | DomainEvent::MessageDelta { text } => {
+            redact_in_place(text, redactor)
+        }
+        DomainEvent::TurnSteered {
+            text,
+            waiting_tool_call_id,
+            ..
+        } => {
+            redact_in_place(text, redactor);
+            if let Some(call_id) = waiting_tool_call_id {
+                redact_in_place(call_id, redactor);
+            }
+        }
         DomainEvent::MessageCompleted { full_text, .. } => redact_in_place(full_text, redactor),
         DomainEvent::ToolCallStarted { title, summary, .. } => {
             redact_in_place(title, redactor);
@@ -1244,7 +1254,20 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_app_error(err, redactor);
             }
         }
-        DomainEvent::HostDoctorUpdated { tools_json, .. } => redact_in_place(tools_json, redactor),
+        DomainEvent::HostDoctorUpdated {
+            tools_json,
+            discovered_models,
+            ..
+        } => {
+            redact_in_place(tools_json, redactor);
+            for model in discovered_models {
+                redact_in_place(&mut model.canonical_id, redactor);
+                redact_in_place(&mut model.display_name, redactor);
+                for alias in &mut model.aliases {
+                    redact_in_place(alias, redactor);
+                }
+            }
+        }
         DomainEvent::HostSettingsUpdated { settings } => {
             redact_in_place(&mut settings.host_id, redactor);
             redact_in_place(&mut settings.managed_clone_root, redactor);
@@ -1374,6 +1397,7 @@ fn guard_blocked_outcome(
         category: TurnErrorCategory::GuardBlocked,
         error,
         retryable: false,
+        external_thread_id: None,
     }
 }
 
@@ -1401,6 +1425,7 @@ fn readonly_violation_outcome(
             conflict_files: None,
         },
         retryable: false,
+        external_thread_id: None,
     }
 }
 
@@ -2192,6 +2217,7 @@ impl HarnessAdapter for ClaudeAdapter {
                     Some(HarnessKind::Claude),
                 ),
                 retryable: false,
+                external_thread_id: spec.external_thread_id.clone(),
             });
         };
 
@@ -2256,6 +2282,7 @@ impl HarnessAdapter for ClaudeAdapter {
                         Some(HarnessKind::Claude),
                     ),
                     retryable: false,
+                    external_thread_id: spec.external_thread_id.clone(),
                 });
             }
             Err(err) => {
@@ -2334,6 +2361,7 @@ impl HarnessAdapter for ClaudeAdapter {
                 category,
                 error,
                 retryable,
+                external_thread_id: rt.external_thread_id.clone(),
             });
         }
 
@@ -2365,6 +2393,7 @@ impl HarnessAdapter for ClaudeAdapter {
                                         turn_seq: spec.turn_seq,
                                         mode: SteerMode::NativeLive,
                                         text: sig.text,
+                                        waiting_tool_call_id: None,
                                     },
                                 )
                                 .await;
@@ -2399,6 +2428,7 @@ impl HarnessAdapter for ClaudeAdapter {
                                                 turn_seq: spec.turn_seq,
                                                 mode: SteerMode::NativeLive,
                                                 text: sig.text,
+                                                waiting_tool_call_id: None,
                                             },
                                         )
                                         .await;
@@ -2456,6 +2486,7 @@ impl HarnessAdapter for ClaudeAdapter {
                 category,
                 error,
                 retryable,
+                external_thread_id: rt.external_thread_id.clone(),
             });
         }
 
@@ -2466,6 +2497,7 @@ impl HarnessAdapter for ClaudeAdapter {
                 category,
                 error,
                 retryable,
+                external_thread_id: rt.external_thread_id.clone(),
             });
         }
 

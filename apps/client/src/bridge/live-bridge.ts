@@ -612,6 +612,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                   serviceActive: ev.event.service_active,
                   toolsJson: ev.event.tools_json,
                   checkedAtMs: ev.tsMs,
+                  discoveredModels: ev.event.discovered_models ?? [],
                 });
               } else if (ev.event.kind === 'host_settings_updated') {
                 liveEffectiveSettings.set(hostId, ev.event.settings);
@@ -680,6 +681,12 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 );
               } else if (ev.event.kind === 'turn_failed' && ev.taskId) {
                 const turnSeq = ev.event.turn_seq;
+                const nextFailedStatus =
+                  ev.event.category === 'auth_expired' ||
+                  ev.event.category === 'boot_timeout' ||
+                  ev.event.category === 'rate_limit_exhausted'
+                    ? ('paused_standby' as const)
+                    : ('failed' as const);
                 const prevList = liveTasks.get(hostId) ?? [];
                 liveTasks.set(
                   hostId,
@@ -688,7 +695,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     if (t.status === 'completed' || t.status === 'cancelled') return t;
                     return {
                       ...t,
-                      status: 'failed',
+                      status: nextFailedStatus,
                       lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
                       updatedAtMs: ev.tsMs,
                     };
@@ -798,6 +805,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           serviceActive: false,
           toolsJson: '[]',
           checkedAtMs: 0,
+          discoveredModels: [],
         }
       );
     },
@@ -1120,7 +1128,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         );
       }
 
-      if (command.type === 'rollback_turn' || command.type === 'dispose_task') {
+      if (
+        command.type === 'rollback_turn' ||
+        command.type === 'dispose_task' ||
+        command.type === 'resume_suspended_turn'
+      ) {
         const rec = findStoredHost(hostId);
         const hostAlias = rec?.summary.alias ?? hostId;
         const prevSnap = liveSnapshots.get(hostId);
@@ -1132,7 +1144,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         if (isOffline) {
           throw makeAppError(
             'PAIRING_HOST_UNREACHABLE',
-            '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
+            command.type === 'resume_suspended_turn'
+              ? '宿主机离线，暂无法验证登录态并恢复挂起轮次'
+              : '宿主机离线，为保障仓库安全请等待恢复在线后再执行回滚或交付',
             'reconnect_now',
             '立即重连',
             hostAlias,

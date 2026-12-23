@@ -227,6 +227,67 @@
   color: var(--fg-primary);
 }
 
+.cc-steer-row--waiting {
+  justify-content: space-between;
+  border-color: var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+}
+
+.cc-steer-waiting-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.cc-steer-prefix--waiting {
+  color: var(--status-warning);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-steer-force-btn {
+  flex-shrink: 0;
+}
+
+.cc-auth-mobile-hint {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  line-height: 1.5;
+}
+
+.cc-auth-resume-phase {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--accent-primary);
+  font-weight: 500;
+}
+
+.cc-auth-guard-notice {
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  font-size: var(--text-caption);
+  color: var(--fg-primary);
+}
+
+.cc-auth-resumed-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-success-border);
+  background-color: var(--status-success-tint);
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+}
+
 /* 3b. S-11 Structured Tool Timeline Primitives (ReadOnly Capsule / FileEditRow / ShellExecRow) */
 .cc-tool-status-dot {
   display: inline-block;
@@ -717,5 +778,16 @@
     flex-wrap: wrap;
     max-width: 100%;
     margin-left: auto;
+  }
+
+  .cc-steer-force-btn {
+    min-height: 44px;
+    min-width: 44px;
+    width: 100%;
+  }
+
+  .cc-auth-mobile-resume-btn {
+    min-height: 48px;
+    width: 100%;
   }
 }

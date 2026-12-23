@@ -92,6 +92,7 @@ pub enum HostMutation {
     SaveHostDoctorReport {
         tools_json: String,
         service_active: bool,
+        discovered_models: Vec<cc_protocol::HarnessModelDescriptor>,
         checked_at_ms: i64,
     },
     UpdateHostSettings {
@@ -2664,6 +2665,7 @@ fn apply_mutation_inner(
         HostMutation::SaveHostDoctorReport {
             tools_json,
             service_active,
+            discovered_models,
             checked_at_ms,
         } => {
             let report = HostDoctorReport {
@@ -2671,6 +2673,7 @@ fn apply_mutation_inner(
                 service_active,
                 tools_json: tools_json.clone(),
                 checked_at_ms,
+                discovered_models: discovered_models.clone(),
             };
             let report_json = serde_json::to_string(&report)
                 .map_err(|e| DbError::WriteFailed(format!("encode doctor report: {e}")))?;
@@ -2686,6 +2689,7 @@ fn apply_mutation_inner(
             let event = DomainEvent::HostDoctorUpdated {
                 tools_json,
                 service_active,
+                discovered_models,
             };
             insert_event_row(
                 conn,
@@ -3785,13 +3789,23 @@ fn insert_event_row(
              WHERE task_id = ?1",
             params![tid, ts_ms],
         );
-    } else if let (Some(tid), DomainEvent::TurnFailed { .. }) = (task_id.as_deref(), &event) {
+    } else if let (Some(tid), DomainEvent::TurnFailed { category, .. }) = (task_id.as_deref(), &event) {
+        let next_status = if matches!(
+            category,
+            cc_protocol::TurnErrorCategory::AuthExpired
+                | cc_protocol::TurnErrorCategory::BootTimeout
+                | cc_protocol::TurnErrorCategory::RateLimitExhausted
+        ) {
+            "paused_standby"
+        } else {
+            "failed"
+        };
         let _ = conn.execute(
             "UPDATE tasks
-             SET status = CASE WHEN status NOT IN ('completed', 'cancelled') THEN 'failed' ELSE status END,
-                 updated_at_ms = ?2
+             SET status = CASE WHEN status NOT IN ('completed', 'cancelled') THEN ?2 ELSE status END,
+                 updated_at_ms = ?3
              WHERE task_id = ?1",
-            params![tid, ts_ms],
+            params![tid, next_status, ts_ms],
         );
     }
     {

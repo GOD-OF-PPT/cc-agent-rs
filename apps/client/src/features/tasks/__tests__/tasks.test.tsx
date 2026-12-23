@@ -162,7 +162,7 @@ describe('S-09 CreateTaskOverlay (Zero-Stub, main_dir mutex guard, WORKSPACE_MAI
     vi.useRealTimers();
   });
 
-  it('exposes strictly Claude-only executor options (zero AGY/Codex/Droid) and guards occupied main_dir with ReadOnly exemption', () => {
+  it('exposes strictly Claude + AGY executor options (zero Codex/Droid) and guards occupied main_dir with ReadOnly exemption', () => {
     const onCreateTask = vi.fn().mockResolvedValue({ queuedOffline: false });
     const occupied = makeTask({ title: '修复构建', workMode: 'main_dir', status: 'running' });
 
@@ -181,9 +181,9 @@ describe('S-09 CreateTaskOverlay (Zero-Stub, main_dir mutex guard, WORKSPACE_MAI
     );
 
     const overlay = screen.getByTestId('create-task-overlay');
-    // Zero-Stub CS-02 redline (S-09 L18): strictly NO AGY/Codex/Droid options
+    // Zero-Stub CS-02 redline (updated for S-17 M1 completion): strictly Claude + AGY, zero Codex/Droid
     expect(overlay.textContent).toContain('Claude');
-    expect(overlay.textContent).not.toContain('AGY');
+    expect(overlay.textContent).toContain('AGY');
     expect(overlay.textContent).not.toContain('Codex');
     expect(overlay.textContent).not.toContain('Droid');
     // ARIA radiogroup contract for model selector

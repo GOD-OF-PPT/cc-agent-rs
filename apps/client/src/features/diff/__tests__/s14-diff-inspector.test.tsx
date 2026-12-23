@@ -184,6 +184,7 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
       serviceActive: true,
       toolsJson: '[]',
       checkedAtMs: Date.now(),
+      discoveredModels: [],
     })),
     getEffectiveSettings: vi.fn(
       async (): Promise<EffectiveSettings> => ({

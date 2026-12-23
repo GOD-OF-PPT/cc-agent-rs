@@ -4,6 +4,7 @@
 
 #![cfg_attr(not(windows), forbid(unsafe_code))]
 
+pub mod agy_acp;
 pub mod claude;
 pub mod doctor;
 pub mod harness;
@@ -13,6 +14,10 @@ pub mod pty;
 pub mod safe_cmd_ast;
 pub mod safety_guard;
 
+pub use agy_acp::{
+    AgyAcpAdapter, AgyAcpAdapterConfig, DEFAULT_ACP_BOOT_TIMEOUT, DEFAULT_SOFT_PREEMPT_WAIT_BUDGET,
+    default_agy_fallback_models, normalize_agy_model_id, probe_agy_models_fast,
+};
 pub use claude::{
     ClaudeAdapter, ClaudeAdapterConfig, DEFAULT_MAX_LINE_BYTES, TRUNCATED_OUTPUT_MARKER,
 };
@@ -64,6 +69,90 @@ pub const SUPPORTED_HARNESSES: [HarnessKind; 4] = [
     HarnessKind::Agy,
     HarnessKind::Droid,
 ];
+
+/// Production multi-harness router (`S-17`) dispatching by `TurnSpec.triple.harness`
+/// across `ClaudeAdapter` (`S-11`) and `AgyAcpAdapter` (`S-17`).
+#[derive(Clone)]
+pub struct MultiHarnessAdapter {
+    claude: ClaudeAdapter,
+    agy: AgyAcpAdapter,
+    default_kind: HarnessKind,
+}
+
+impl MultiHarnessAdapter {
+    pub fn new(claude: ClaudeAdapter, agy: AgyAcpAdapter) -> Self {
+        Self {
+            claude,
+            agy,
+            default_kind: HarnessKind::Claude,
+        }
+    }
+
+    pub fn system_default() -> Self {
+        Self::new(ClaudeAdapter::system_default(), AgyAcpAdapter::system_default())
+    }
+
+    pub fn with_default_kind(mut self, kind: HarnessKind) -> Self {
+        self.default_kind = kind;
+        self
+    }
+}
+
+impl HarnessAdapter for MultiHarnessAdapter {
+    fn kind(&self) -> HarnessKind {
+        self.default_kind
+    }
+
+    async fn probe_capabilities(&self) -> Result<HarnessCapabilities, AdapterError> {
+        match self.default_kind {
+            HarnessKind::Agy => self.agy.probe_capabilities().await,
+            _ => self.claude.probe_capabilities().await,
+        }
+    }
+
+    async fn run_turn(
+        &self,
+        spec: TurnSpec,
+        sink: EventSink,
+        steer_rx: SteerReceiver,
+        cancel: AdapterCancelToken,
+    ) -> Result<TurnOutcome, AdapterError> {
+        match spec.triple.harness {
+            HarnessKind::Claude => self.claude.run_turn(spec, sink, steer_rx, cancel).await,
+            HarnessKind::Agy => self.agy.run_turn(spec, sink, steer_rx, cancel).await,
+            other => Err(AdapterError::NotInstalled {
+                detail: format!("执行器 {other:?} 尚未在当前里程碑启用"),
+            }),
+        }
+    }
+
+    async fn extract_authoritative_handoff(
+        &self,
+        session_anchor: &str,
+        worktree: &std::path::Path,
+    ) -> Result<Option<String>, AdapterError> {
+        match self.default_kind {
+            HarnessKind::Agy => {
+                self.agy
+                    .extract_authoritative_handoff(session_anchor, worktree)
+                    .await
+            }
+            _ => {
+                self.claude
+                    .extract_authoritative_handoff(session_anchor, worktree)
+                    .await
+            }
+        }
+    }
+
+    async fn probe_quota(&self) -> Result<Vec<QuotaSample>, AdapterError> {
+        let mut out = self.claude.probe_quota().await.unwrap_or_default();
+        if let Ok(agy_q) = self.agy.probe_quota().await {
+            out.extend(agy_q);
+        }
+        Ok(out)
+    }
+}
 
 /// Verifies crypto seam linkage for outbound adapter redaction.
 pub fn adapter_crypto_tag() -> &'static str {

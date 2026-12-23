@@ -42,7 +42,10 @@ export type S06ScenarioId =
   | 'scenario-15-pty-offline-and-exit-recovery'
   | 'scenario-16-rollback-clean-and-external-drift'
   | 'scenario-16-create-pr-and-compare-fallback'
-  | 'scenario-16-merge-conflict-auto-resolve';
+  | 'scenario-16-merge-conflict-auto-resolve'
+  | 'scenario-17-agy-acp-happy-and-image'
+  | 'scenario-17-soft-preempt-wait-and-force'
+  | 'scenario-17-auth-expired-pty-relogin-resume';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -67,6 +70,8 @@ export interface StreamFixtureStats {
   ptyResizeEvents: Array<{ taskId: string; cols: number; rows: number }>;
   ptyWrittenTexts: string[];
   ptyPausedEvents: boolean[];
+  forcePreemptCount: number;
+  resumedTurnCount: number;
 }
 
 export interface StreamFixtureController {
@@ -113,6 +118,9 @@ export interface StreamFixtureController {
   setGhAuthAvailable(available: boolean): void;
   setNextMergeConflictFiles(files: string[], taskId?: string): void;
   setNextDisposalError(code: 'GIT_AUTH_FAILED' | 'DISPOSAL_DEPLOY_FAILED' | null): void;
+  startAgyMutatingToolTurn(taskId?: string, prompt?: string): void;
+  triggerAgyBootTimeout(taskId?: string, prompt?: string): void;
+  completeActiveMutatingTool(taskId?: string): void;
   getStats(): StreamFixtureStats;
   resetStream(): void;
 }
@@ -149,7 +157,21 @@ export interface StreamTheatreHostHooks {
     deployCommand: string | null;
   } | null;
   markTaskCompleted?(hostId: string, taskId: string): void;
+  getTaskTriple?(hostId: string, taskId: string): ExecutorTriple | null;
+  isHarnessAuthReady?(hostId: string, harness: 'claude' | 'agy'): boolean;
+  setHarnessAuthState?(
+    hostId: string,
+    harness: 'claude' | 'agy',
+    authState: import('./generated').HostToolAuthState,
+    installed?: boolean,
+  ): void;
 }
+
+const AGY_TRIPLE: ExecutorTriple = {
+  harness: 'agy',
+  modelId: 'claude-opus-4-6',
+  effort: 'high',
+};
 
 const CLAUDE_TRIPLE: ExecutorTriple = {
   harness: 'claude',
@@ -213,7 +235,23 @@ export class S06StreamScenarioEngine {
   private activeTurnSeq: number | null = null;
   private activeTurnThinkingOpen = false;
   private activeTurnPrompt = '';
+  private activeTurnHarness: 'claude' | 'agy' | 'codex' = 'claude';
+  private activeMutatingToolCallId: string | null = null;
   private activeTimers: number[] = [];
+  private forcePreemptCount = 0;
+  private resumedTurnCount = 0;
+  private suspendedTurnsByTask = new Map<
+    string,
+    {
+      turnSeq: number;
+      prompt: string;
+      mentions: ContextMention[];
+      assetHashes: string[];
+      harness: 'claude' | 'agy';
+      modelId: string;
+      reason: 'auth_expired' | 'boot_timeout';
+    }
+  >();
 
   private gated = false;
   private failNextTurn = false;
@@ -553,6 +591,24 @@ export class S06StreamScenarioEngine {
         `\r\n\x1b[32m  VITE v6.4.6\x1b[0m  ready in 142 ms\r\n` +
           `  ➜  Local:   \x1b[36mhttp://localhost:5173/\x1b[0m\r\n` +
           `  ➜  Network: \x1b[36mhttp://192.168.1.42:5173/\x1b[0m\r\n${prompt}`,
+      );
+      return;
+    }
+
+    if (trimmed === 'agy login') {
+      this.hooks.setHarnessAuthState?.(this.hooks.defaultHostId, 'agy', 'ready', true);
+      this.appendPtyOutput(
+        taskId,
+        `\r\n\x1b[32m✓ Antigravity (AGY) 订阅 OAuth 登录成功，凭据已写入本机受保护存储\x1b[0m\r\n${prompt}`,
+      );
+      return;
+    }
+
+    if (trimmed === 'claude login') {
+      this.hooks.setHarnessAuthState?.(this.hooks.defaultHostId, 'claude', 'ready', true);
+      this.appendPtyOutput(
+        taskId,
+        `\r\n\x1b[32m✓ Claude Code 订阅 OAuth 登录成功，凭据已写入本机受保护存储\x1b[0m\r\n${prompt}`,
       );
       return;
     }
@@ -1136,6 +1192,77 @@ export class S06StreamScenarioEngine {
           ),
         );
         this.activeTurnSeq = null;
+      } else if (appr.approvalId === 'appr-s17-acp-perm' && command.decision !== 'reject') {
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            appr.taskId,
+            {
+              kind: 'tool_call_started',
+              call_id: 's17-acp-sh-1',
+              category: 'shell_exec',
+              title: 'Bash',
+              summary: 'cargo test -p cc-adapters --test s17_agy_acp_adapter',
+            },
+            clientCmdId,
+          ),
+        );
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            appr.taskId,
+            {
+              kind: 'tool_call_output_delta',
+              call_id: 's17-acp-sh-1',
+              chunk: 'running 4 tests\ntest result: ok. 4 passed; 0 failed\n',
+            },
+            clientCmdId,
+          ),
+        );
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            appr.taskId,
+            {
+              kind: 'tool_call_completed',
+              call_id: 's17-acp-sh-1',
+              ok: true,
+              duration_ms: 680,
+              exit_code: 0,
+              output_truncated: false,
+            },
+            clientCmdId,
+          ),
+        );
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            appr.taskId,
+            {
+              kind: 'message_completed',
+              full_text:
+                '已通过 Antigravity ACP 1.26 原生读图与反向 `session/request_permission` 审批闭环执行测试，`4/4` 全部通过。',
+              tps: 88.6,
+            },
+            clientCmdId,
+          ),
+        );
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            appr.taskId,
+            {
+              kind: 'turn_completed',
+              turn_seq: Math.max(1, this.turnSeq),
+              token_in: 520,
+              token_out: 215,
+              context_usage_pct: 11.8,
+              duration_ms: 1420,
+            },
+            clientCmdId,
+          ),
+        );
+        this.activeTurnSeq = null;
       }
 
       this.hooks.emitEvents(hostId, batch);
@@ -1368,6 +1495,10 @@ export class S06StreamScenarioEngine {
     if (command.type === 'steer_turn') {
       const taskId = command.task_id || this.hooks.defaultTaskId;
       if (this.activeTurnSeq === null) {
+        if (command.force_preempt) {
+          // Settle-vs-click race deduplication (`S-17` §4.2): silently accept redundant force_preempt
+          return { clientCmdId: this.hooks.nextCmdId(), queuedOffline: false };
+        }
         throw makeAppError(
           'TASK_ALREADY_IDLE',
           '当前任务已处于空闲就绪态，无需插入引导',
@@ -1378,17 +1509,296 @@ export class S06StreamScenarioEngine {
       }
       this.steeredCount += 1;
       const clientCmdId = this.hooks.nextCmdId();
+      const activeTurn = this.activeTurnSeq;
+      const isAgy =
+        this.activeTurnHarness === 'agy' ||
+        this.hooks.getTaskTriple?.(hostId, taskId)?.harness === 'agy';
+
+      if (command.force_preempt) {
+        if (this.activeMutatingToolCallId === null) {
+          return { clientCmdId, queuedOffline: false };
+        }
+        this.forcePreemptCount += 1;
+        const killedCallId = this.activeMutatingToolCallId;
+        this.activeMutatingToolCallId = null;
+        this.clearActiveTimers();
+        this.activeTurnSeq = null;
+        this.activeTurnThinkingOpen = false;
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'tool_call_completed',
+              call_id: killedCallId,
+              ok: false,
+              duration_ms: 320,
+              exit_code: 130,
+              output_truncated: false,
+            },
+            clientCmdId,
+          ),
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'turn_steered',
+              turn_seq: activeTurn,
+              mode: 'soft_preempt',
+              text: command.text,
+              waiting_tool_call_id: null,
+            },
+            clientCmdId,
+          ),
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'message_completed',
+              full_text: `已通过 ProcessTreeGuard 强断在途工具并立即按新引导「${command.text}」完成续跑。`,
+              tps: 86.2,
+            },
+            clientCmdId,
+          ),
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'turn_completed',
+              turn_seq: activeTurn,
+              token_in: 480,
+              token_out: 188,
+              context_usage_pct: 12.6,
+              duration_ms: 940,
+            },
+            clientCmdId,
+          ),
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (isAgy) {
+        if (this.activeMutatingToolCallId !== null) {
+          const waitingCallId = this.activeMutatingToolCallId;
+          this.emitSingle(
+            hostId,
+            taskId,
+            {
+              kind: 'turn_steered',
+              turn_seq: activeTurn,
+              mode: 'soft_preempt',
+              text: command.text,
+              waiting_tool_call_id: waitingCallId,
+            },
+            clientCmdId,
+          );
+          return { clientCmdId, queuedOffline: false };
+        }
+
+        // Pure thinking / text state: instant `< 200 ms` SoftPreempt continuation (`S-17` §二 row 4)
+        this.clearActiveTimers();
+        const batch: EventEnvelope[] = [];
+        if (this.activeTurnThinkingOpen) {
+          this.activeTurnThinkingOpen = false;
+          batch.push(
+            this.makeEnvelope(
+              hostId,
+              taskId,
+              {
+                kind: 'thinking_completed',
+                summary_lines: 6,
+                duration_ms: 420,
+              },
+              clientCmdId,
+            ),
+          );
+        }
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'turn_steered',
+              turn_seq: activeTurn,
+              mode: 'soft_preempt',
+              text: command.text,
+              waiting_tool_call_id: null,
+            },
+            clientCmdId,
+          ),
+        );
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'message_completed',
+              full_text: `已在纯思考态瞬间软停并按引导「${command.text}」无缝续跑完成。`,
+              tps: 84.5,
+            },
+            clientCmdId,
+          ),
+        );
+        batch.push(
+          this.makeEnvelope(
+            hostId,
+            taskId,
+            {
+              kind: 'turn_completed',
+              turn_seq: activeTurn,
+              token_in: 360,
+              token_out: 148,
+              context_usage_pct: 10.2,
+              duration_ms: 680,
+            },
+            clientCmdId,
+          ),
+        );
+        this.activeTurnSeq = null;
+        this.hooks.emitEvents(hostId, batch);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       this.emitSingle(
         hostId,
         taskId,
         {
           kind: 'turn_steered',
-          turn_seq: this.activeTurnSeq,
+          turn_seq: activeTurn,
           mode: 'native_live',
           text: command.text,
+          waiting_tool_call_id: null,
         },
         clientCmdId,
       );
+      return { clientCmdId, queuedOffline: false };
+    }
+
+    if (command.type === 'resume_suspended_turn') {
+      const taskId = command.task_id || this.hooks.defaultTaskId;
+      const snap = this.hooks.getSnapshot(hostId);
+      if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线，暂无法验证登录态并恢复挂起轮次',
+          'reconnect_now',
+          '立即重连',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+      if (this.activeTurnSeq !== null) {
+        return { clientCmdId: this.hooks.nextCmdId(), queuedOffline: false };
+      }
+      const suspended = this.suspendedTurnsByTask.get(taskId);
+      if (!suspended) {
+        throw makeAppError(
+          'TASK_ALREADY_IDLE',
+          '当前任务没有处于挂起等待恢复的轮次',
+          'sync_latest_events',
+          '同步最新状态',
+          this.hooks.defaultHostAlias,
+          null,
+        );
+      }
+      if (
+        suspended.reason === 'auth_expired' &&
+        this.hooks.isHarnessAuthReady &&
+        !this.hooks.isHarnessAuthReady(hostId, suspended.harness)
+      ) {
+        throw makeAppError(
+          'HARNESS_AUTH_EXPIRED',
+          suspended.harness === 'agy'
+            ? '仍未检测到有效 AGY 登录态，请确认终端中已完成 agy login'
+            : '仍未检测到有效 Claude Code 登录态，请确认终端中已完成 claude login',
+          'open_host_doctor',
+          '打开环境体检',
+          this.hooks.defaultHostAlias,
+          suspended.harness,
+        );
+      }
+
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 60);
+      });
+
+      this.suspendedTurnsByTask.delete(taskId);
+      this.resumedTurnCount += 1;
+      const clientCmdId = this.hooks.nextCmdId();
+      this.turnSeq += 1;
+      const resumedTurnSeq = this.turnSeq;
+      const triple: ExecutorTriple = {
+        harness: suspended.harness,
+        modelId: suspended.modelId,
+        effort: 'high',
+      };
+      this.activeTurnSeq = null;
+      this.activeTurnHarness = suspended.harness;
+      this.hooks.emitEvents(hostId, [
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'turn_started',
+            turn_seq: resumedTurnSeq,
+            role: 'implementer',
+            triple,
+            prompt: suspended.prompt,
+            mentions: suspended.mentions,
+            asset_hashes: suspended.assetHashes,
+            missing_mentions: [],
+          },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'thinking_delta',
+            text:
+              suspended.harness === 'agy'
+                ? '已检测到本机有效 AGY 登录态，正在通过 ACP session/load 恢复挂起会话…\n'
+                : '已检测到本机有效 Claude Code 登录态，正在通过 --resume 恢复挂起会话…\n',
+          },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'thinking_completed',
+            summary_lines: 3,
+            duration_ms: 340,
+          },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'message_completed',
+            full_text:
+              suspended.harness === 'agy'
+                ? '已通过 `session/load` 原位恢复挂起会话并完整保留上下文与附件，本轮任务已顺利完成。'
+                : '已通过 `--resume` 原位恢复挂起会话并完成本轮任务。',
+            tps: 82.1,
+          },
+          clientCmdId,
+        ),
+        this.makeEnvelope(
+          hostId,
+          taskId,
+          {
+            kind: 'turn_completed',
+            turn_seq: resumedTurnSeq,
+            token_in: 440,
+            token_out: 162,
+            context_usage_pct: 12.8,
+            duration_ms: 910,
+          },
+          clientCmdId,
+        ),
+      ]);
       return { clientCmdId, queuedOffline: false };
     }
 
@@ -1874,6 +2284,18 @@ export class S06StreamScenarioEngine {
       .map((m) => m.relPath)
       .filter((rel) => rel.includes('ghost.rs') || rel.includes('deleted_'));
 
+    const taskTriple = this.hooks.getTaskTriple?.(hostId, taskId);
+    const resolvedTriple =
+      taskTriple ??
+      (mentions.length > 0 || assetHashes.length > 0 ? CLAUDE_TRIPLE : DEFAULT_TRIPLE);
+    this.activeTurnHarness =
+      resolvedTriple.harness === 'agy'
+        ? 'agy'
+        : resolvedTriple.harness === 'claude'
+          ? 'claude'
+          : 'codex';
+    this.activeMutatingToolCallId = null;
+
     this.emitSingle(
       hostId,
       taskId,
@@ -1881,7 +2303,7 @@ export class S06StreamScenarioEngine {
         kind: 'turn_started',
         turn_seq: turnSeq,
         role: 'implementer',
-        triple: mentions.length > 0 || assetHashes.length > 0 ? CLAUDE_TRIPLE : DEFAULT_TRIPLE,
+        triple: resolvedTriple,
         prompt,
         mentions,
         asset_hashes: assetHashes,
@@ -2971,6 +3393,159 @@ export class S06StreamScenarioEngine {
           ]);
           return;
         }
+
+        if (scenarioId === 'scenario-17-agy-acp-happy-and-image') {
+          this.hooks.setHarnessAuthState?.(hostId, 'agy', 'ready', true);
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = turnSeq;
+          this.activeTurnHarness = 'agy';
+          this.activeMutatingToolCallId = null;
+          const imageHash = 'c'.repeat(64);
+          const permInput = JSON.stringify({
+            command: 'cargo test -p cc-adapters --test s17_agy_acp_adapter',
+            cwd: '.',
+          });
+          this.approvalsById.set('appr-s17-acp-perm', {
+            approvalId: 'appr-s17-acp-perm',
+            hostId,
+            taskId,
+            toolName: 'Bash',
+            inputJson: permInput,
+            sessionTrustPrefix: 'cargo test',
+            hibernated: false,
+            status: 'pending',
+            decidedBy: null,
+          });
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: AGY_TRIPLE,
+              prompt: '结合截图定位 AGY ACP 权限回调问题并验证单测',
+              mentions: [],
+              asset_hashes: [imageHash],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's17-ro-1',
+              category: 'read_only',
+              title: 'Read',
+              summary: '读取 crates/cc-adapters/src/agy_acp.rs',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's17-ro-1',
+              ok: true,
+              duration_ms: 190,
+              exit_code: null,
+              output_truncated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_started',
+              call_id: 's17-ro-2',
+              category: 'read_only',
+              title: 'Grep',
+              summary: '检索 session/request_permission (crates/cc-adapters/src)',
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'tool_call_completed',
+              call_id: 's17-ro-2',
+              ok: true,
+              duration_ms: 210,
+              exit_code: null,
+              output_truncated: false,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'approval_requested',
+              approval_id: 'appr-s17-acp-perm',
+              risk: 'medium',
+              tool_name: 'Bash',
+              input_json: permInput,
+              supports_updated_input: false,
+              session_trust_prefix: 'cargo test',
+              hibernated: false,
+            }),
+          ]);
+          return;
+        }
+
+        if (scenarioId === 'scenario-17-soft-preempt-wait-and-force') {
+          this.hooks.setHarnessAuthState?.(hostId, 'agy', 'ready', true);
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = turnSeq;
+          this.activeTurnHarness = 'agy';
+          this.activeTurnThinkingOpen = true;
+          this.activeMutatingToolCallId = null;
+          this.gated = true;
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: AGY_TRIPLE,
+              prompt: '使用 Antigravity ACP 分析流式改向与工具落定保护策略',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'thinking_delta',
+              text: '1. 正在分析 AGY ACP 单飞 session/prompt 生命周期…\n2. 评估纯思考态即时 session/cancel 与变更型工具 10s 保护窗口…\n',
+            }),
+          ]);
+          return;
+        }
+
+        if (scenarioId === 'scenario-17-auth-expired-pty-relogin-resume') {
+          this.hooks.setHarnessAuthState?.(hostId, 'agy', 'auth_required', true);
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          this.activeTurnSeq = null;
+          this.activeTurnHarness = 'agy';
+          this.activeMutatingToolCallId = null;
+          const originalPrompt = '使用 Antigravity ACP 补齐 SoftPreempt 端到端单测并验证覆盖率';
+          const originalAssetHash = 'd'.repeat(64);
+          this.suspendedTurnsByTask.set(taskId, {
+            turnSeq,
+            prompt: originalPrompt,
+            mentions: [],
+            assetHashes: [originalAssetHash],
+            harness: 'agy',
+            modelId: AGY_TRIPLE.modelId,
+            reason: 'auth_expired',
+          });
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: AGY_TRIPLE,
+              prompt: originalPrompt,
+              mentions: [],
+              asset_hashes: [originalAssetHash],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_failed',
+              turn_seq: turnSeq,
+              category: 'auth_expired',
+              error: makeAppError(
+                'HARNESS_AUTH_EXPIRED',
+                `当前执行器订阅登录已过期，任务已安全挂起（${this.hooks.defaultHostAlias} · AGY）`,
+                'open_host_doctor',
+                '打开环境体检',
+                this.hooks.defaultHostAlias,
+                'agy',
+              ),
+              retryable: true,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -3266,6 +3841,122 @@ export class S06StreamScenarioEngine {
         this.nextDisposalError = code;
       },
 
+      startAgyMutatingToolTurn: (
+        taskId?: string,
+        prompt = '运行全量工作区测试并验证变更型工具在途时的 SoftPreempt 等待条',
+      ) => {
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        this.clearActiveTimers();
+        this.turnSeq += 1;
+        const turnSeq = this.turnSeq;
+        this.activeTurnSeq = turnSeq;
+        this.activeTurnHarness = 'agy';
+        this.activeTurnThinkingOpen = false;
+        this.activeMutatingToolCallId = 's17-mutating-sh-1';
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_started',
+            turn_seq: turnSeq,
+            role: 'implementer',
+            triple: AGY_TRIPLE,
+            prompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'tool_call_started',
+            call_id: 's17-mutating-sh-1',
+            category: 'shell_exec',
+            title: 'Bash',
+            summary: 'cargo test --workspace --all-targets',
+          }),
+        ]);
+      },
+
+      completeActiveMutatingTool: (taskId?: string) => {
+        if (!this.activeMutatingToolCallId || this.activeTurnSeq === null) return;
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        const callId = this.activeMutatingToolCallId;
+        const turnSeq = this.activeTurnSeq;
+        this.activeMutatingToolCallId = null;
+        this.activeTurnSeq = null;
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'tool_call_completed',
+            call_id: callId,
+            ok: true,
+            duration_ms: 1200,
+            exit_code: 0,
+            output_truncated: false,
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'message_completed',
+            full_text: '在途工具已自行落定，后续引导已自动接续完成。',
+            tps: 80.2,
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_completed',
+            turn_seq: turnSeq,
+            token_in: 390,
+            token_out: 140,
+            context_usage_pct: 11.1,
+            duration_ms: 1450,
+          }),
+        ]);
+      },
+
+      triggerAgyBootTimeout: (
+        taskId?: string,
+        prompt = '冷启动 Antigravity ACP 握手超时恢复演练',
+      ) => {
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = taskId || this.hooks.defaultTaskId;
+        this.clearActiveTimers();
+        this.turnSeq += 1;
+        const turnSeq = this.turnSeq;
+        this.activeTurnSeq = null;
+        this.activeTurnHarness = 'agy';
+        this.activeMutatingToolCallId = null;
+        this.suspendedTurnsByTask.set(targetTask, {
+          turnSeq,
+          prompt,
+          mentions: [],
+          assetHashes: [],
+          harness: 'agy',
+          modelId: AGY_TRIPLE.modelId,
+          reason: 'boot_timeout',
+        });
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_started',
+            turn_seq: turnSeq,
+            role: 'implementer',
+            triple: AGY_TRIPLE,
+            prompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_failed',
+            turn_seq: turnSeq,
+            category: 'boot_timeout',
+            error: makeAppError(
+              'HARNESS_BOOT_TIMEOUT',
+              '执行器启动超时，本地工作区未受影响',
+              'retry_turn',
+              '重试启动',
+              this.hooks.defaultHostAlias,
+              'agy',
+            ),
+            retryable: true,
+          }),
+        ]);
+      },
+
       getStats: (): StreamFixtureStats => ({
         sentTurnCount: this.sentTurnCount,
         steeredCount: this.steeredCount,
@@ -3282,6 +3973,8 @@ export class S06StreamScenarioEngine {
         ptyResizeEvents: [...this.ptyResizeEvents],
         ptyWrittenTexts: [...this.ptyWrittenTexts],
         ptyPausedEvents: [...this.ptyPausedEvents],
+        forcePreemptCount: this.forcePreemptCount,
+        resumedTurnCount: this.resumedTurnCount,
       }),
 
       resetStream: () => {
@@ -3432,6 +4125,11 @@ export class S06StreamScenarioEngine {
     this.activeTurnSeq = null;
     this.activeTurnThinkingOpen = false;
     this.activeTurnPrompt = '';
+    this.activeTurnHarness = 'claude';
+    this.activeMutatingToolCallId = null;
+    this.forcePreemptCount = 0;
+    this.resumedTurnCount = 0;
+    this.suspendedTurnsByTask.clear();
     this.gated = false;
     this.failNextTurn = false;
     this.slowHang = false;

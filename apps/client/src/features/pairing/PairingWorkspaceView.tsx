@@ -70,7 +70,7 @@ import {
   readStoredInspectorCollapsed,
   writeStoredInspectorCollapsed,
 } from '../diff';
-import { TerminalPane } from '../terminal';
+import { TerminalPane, type TerminalPrefillCommand } from '../terminal';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -166,6 +166,8 @@ export function PairingWorkspaceView() {
   const [inspectorTab, setInspectorTab] = useState<'diff' | 'pty'>('diff');
   const [ptyActivatedByScope, setPtyActivatedByScope] = useState<Record<string, boolean>>({});
   const [ptyRunningByScope, setPtyRunningByScope] = useState<Record<string, boolean>>({});
+  const [ptyPrefillCommand, setPtyPrefillCommand] = useState<TerminalPrefillCommand | null>(null);
+  const ptyPrefillSeqRef = useRef(0);
   const [mobileActivePane, setMobileActivePane] = useState<'stream' | 'diff' | 'pty'>('stream');
   const [focusedDiffTarget, setFocusedDiffTarget] = useState<{
     hostId: string;
@@ -630,7 +632,7 @@ export function PairingWorkspaceView() {
     return bridge.subscribeEvents('*', (batch) => {
       for (const env of batch) {
         if (env.event.kind === 'host_doctor_updated') {
-          const { tools_json, service_active } = env.event;
+          const { tools_json, service_active, discovered_models } = env.event;
           liveDoctorVerRef.current[env.hostId] =
             (liveDoctorVerRef.current[env.hostId] ?? 0) + 1;
           setDoctorByHost((prev) => ({
@@ -640,6 +642,7 @@ export function PairingWorkspaceView() {
               serviceActive: service_active,
               toolsJson: tools_json,
               checkedAtMs: env.tsMs,
+              discoveredModels: discovered_models ?? [],
             },
           }));
           if (selectedHostIdRef.current === env.hostId) {
@@ -775,10 +778,15 @@ export function PairingWorkspaceView() {
             env.event.kind === 'turn_failed') &&
           env.taskId
         ) {
+          const isRecoverableSuspend =
+            env.event.kind === 'turn_failed' &&
+            (env.event.category === 'auth_expired' ||
+              env.event.category === 'boot_timeout' ||
+              env.event.category === 'rate_limit_exhausted');
           const nextStatus =
             env.event.kind === 'turn_started'
               ? ('running' as const)
-              : env.event.kind === 'turn_completed'
+              : env.event.kind === 'turn_completed' || isRecoverableSuspend
                 ? ('paused_standby' as const)
                 : ('failed' as const);
           const turnSeq = env.event.turn_seq;
@@ -793,7 +801,7 @@ export function PairingWorkspaceView() {
                 // Terminal states (`completed` / `cancelled`) must never be resurrected by late turn events
                 if (t.status === 'completed' || t.status === 'cancelled') return t;
                 const resolvedStatus =
-                  nextStatus === 'paused_standby' && t.status !== 'running'
+                  nextStatus === 'paused_standby' && !isRecoverableSuspend && t.status !== 'running'
                     ? t.status
                     : nextStatus;
                 return {
@@ -2074,6 +2082,41 @@ export function PairingWorkspaceView() {
       ? !inspectorCollapsed && effectiveInspectorTab === 'pty'
       : narrowInspectorDrawerOpen && effectiveInspectorTab === 'pty';
 
+  const handleOpenTerminalRelogin = useCallback(
+    (commandText: string) => {
+      if (!activeTaskScopeKey || !activeTaskIdForMemo) return;
+      setPtyActivatedByScope((prev) =>
+        prev[activeTaskScopeKey] ? prev : { ...prev, [activeTaskScopeKey]: true },
+      );
+      ptyPrefillSeqRef.current += 1;
+      setPtyPrefillCommand({
+        token: ptyPrefillSeqRef.current,
+        text: commandText,
+        targetTaskId: activeTaskIdForMemo,
+      });
+      if (isMobileRef.current) {
+        setMobileActivePane('pty');
+        return;
+      }
+      setInspectorTab('pty');
+      if (isNarrowDesktopRef.current) {
+        setNarrowInspectorDrawerOpen(true);
+        return;
+      }
+      setInspectorCollapsed(false);
+      writeStoredInspectorCollapsed(false);
+    },
+    [activeTaskScopeKey, activeTaskIdForMemo],
+  );
+
+  const handleOpenMobileTerminalPane = useCallback(() => {
+    if (!activeTaskScopeKey) return;
+    setPtyActivatedByScope((prev) =>
+      prev[activeTaskScopeKey] ? prev : { ...prev, [activeTaskScopeKey]: true },
+    );
+    setMobileActivePane('pty');
+  }, [activeTaskScopeKey]);
+
   const terminalPaneNode =
     activeHost && activeProject && activeTask && activePtyActivated ? (
       <TerminalPane
@@ -2082,6 +2125,7 @@ export function PairingWorkspaceView() {
         task={activeTask}
         isMobile={isMobile}
         visible={terminalVisible}
+        prefillCommand={ptyPrefillCommand}
         onReconnectHost={handleReconnectNow}
         onActiveStateChange={handleActivePtyStateChange}
       />
@@ -2312,6 +2356,8 @@ export function PairingWorkspaceView() {
               onOpenOfflineQueue={handleOpenOfflineQueueModal}
               onOpenHostDoctor={handleOpenHostDoctorModal}
               onOpenDiffFile={handleOpenDiffFile}
+              onOpenTerminalRelogin={handleOpenTerminalRelogin}
+              onOpenMobileTerminalPane={handleOpenMobileTerminalPane}
             />
           ) : null}
           {isMobile && activePtyActivated ? (

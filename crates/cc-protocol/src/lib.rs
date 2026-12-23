@@ -13,7 +13,8 @@ pub use domain::{
     ConnectionHostEvent, ConnectionPhase, ContextMention, DiffCommentItem, DiffSide,
     DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail, EffectiveSettings,
     EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction, HarnessKind,
-    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
+    HarnessModelDescriptor, HostCapabilities, HostConnectionSnapshot, HostDoctorReport,
+    HostSettingsPatch, HostSummary,
     HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
     OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
     PairingHostEvent, PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft,
@@ -212,6 +213,7 @@ mod tests {
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
         EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
         GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
+        HarnessModelDescriptor::export_all(&cfg).expect("export HarnessModelDescriptor");
         HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
         HostConnectionSnapshot::export_all(&cfg).expect("export HostConnectionSnapshot");
         HostDoctorReport::export_all(&cfg).expect("export HostDoctorReport");
@@ -687,6 +689,80 @@ mod tests {
                 dropped_bytes: 0,
                 shared_client_count: 0,
                 is_replay: false,
+            }
+        );
+    }
+
+    #[test]
+    fn s17_agy_protocol_extensions_roundtrip_json_msgpack_and_backward_compat() {
+        let model = HarnessModelDescriptor {
+            harness: HarnessKind::Agy,
+            canonical_id: "claude-opus-4-6".into(),
+            display_name: "Claude Opus 4.6 (AGY)".into(),
+            aliases: vec!["opus".into(), "opus-4-6".into()],
+            supported_efforts: vec![EffortLevel::Medium, EffortLevel::High, EffortLevel::Max],
+            supports_images: true,
+        };
+        let report = HostDoctorReport {
+            host_id: "host-mac-01".into(),
+            service_active: true,
+            tools_json: "[]".into(),
+            checked_at_ms: 1_760_000_000_000,
+            discovered_models: vec![model.clone()],
+        };
+        let resume_cmd = ClientCommand::ResumeSuspendedTurn {
+            task_id: "task-agy-17".into(),
+        };
+        let steer_wait = DomainEvent::TurnSteered {
+            turn_seq: 2,
+            mode: SteerMode::SoftPreempt,
+            text: "请改用 tokio::select!".into(),
+            waiting_tool_call_id: Some("call-shell-9".into()),
+        };
+        let doctor_ev = DomainEvent::HostDoctorUpdated {
+            tools_json: "[]".into(),
+            service_active: true,
+            discovered_models: vec![model],
+        };
+
+        let (r_bytes, r_comp) = FrameCodec::encode_named(&report).expect("encode report");
+        assert_eq!(
+            FrameCodec::decode_named::<HostDoctorReport>(&r_bytes, r_comp).expect("decode report"),
+            report
+        );
+        let (c_bytes, c_comp) = FrameCodec::encode_named(&resume_cmd).expect("encode cmd");
+        assert_eq!(
+            FrameCodec::decode_named::<ClientCommand>(&c_bytes, c_comp).expect("decode cmd"),
+            resume_cmd
+        );
+        for ev in [steer_wait, doctor_ev] {
+            let json = serde_json::to_string(&ev).expect("json ev");
+            assert_eq!(serde_json::from_str::<DomainEvent>(&json).expect("parse ev"), ev);
+            let (e_bytes, e_comp) = FrameCodec::encode_named(&ev).expect("encode ev");
+            assert_eq!(
+                FrameCodec::decode_named::<DomainEvent>(&e_bytes, e_comp).expect("decode ev"),
+                ev
+            );
+        }
+
+        // Backward-compat: older wire payloads omitting `#[serde(default)]` S-17 fields still decode cleanly.
+        let legacy_report: HostDoctorReport = serde_json::from_str(
+            r#"{"hostId":"h1","serviceActive":true,"toolsJson":"[]","checkedAtMs":100}"#,
+        )
+        .expect("decode legacy report");
+        assert!(legacy_report.discovered_models.is_empty());
+
+        let legacy_steer: DomainEvent = serde_json::from_str(
+            r#"{"kind":"turn_steered","turn_seq":1,"mode":"native_live","text":"hi"}"#,
+        )
+        .expect("decode legacy turn_steered");
+        assert_eq!(
+            legacy_steer,
+            DomainEvent::TurnSteered {
+                turn_seq: 1,
+                mode: SteerMode::NativeLive,
+                text: "hi".into(),
+                waiting_tool_call_id: None,
             }
         );
     }

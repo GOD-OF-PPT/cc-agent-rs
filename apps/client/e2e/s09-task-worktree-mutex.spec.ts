@@ -240,10 +240,10 @@ test.describe('S-09 Task Lifecycle, Isolated Worktree & main_dir Write Mutex (4 
         await ensureProjectsVisible(page, q.isMobile);
         await page.getByTestId('project-new-task-btn-proj-001').click();
         await expect(page.getByTestId('create-task-overlay')).toBeVisible();
-        // Zero-Stub S-09 L18: strictly Claude-only options inside CreateTaskOverlay
+        // Zero-Stub CS-02 (updated for S-17 M1 completion): strictly Claude + AGY, zero Codex/Droid
         const overlayText = await page.getByTestId('create-task-overlay').innerText();
         expect(overlayText).toContain('Claude');
-        expect(overlayText).not.toContain('AGY');
+        expect(overlayText).toContain('AGY');
         expect(overlayText).not.toContain('Codex');
         expect(overlayText).not.toContain('Droid');
 

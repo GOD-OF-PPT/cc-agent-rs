@@ -423,6 +423,7 @@ sleep 10
                 category,
                 error,
                 retryable,
+                ..
             } => {
                 assert_eq!(category, TurnErrorCategory::GuardBlocked);
                 assert_eq!(error.code, ErrorCode::CommandBlockedByHostGuard);
@@ -491,6 +492,7 @@ exit 1
                 category,
                 error,
                 retryable,
+                ..
             } => {
                 assert_eq!(category, TurnErrorCategory::AuthExpired);
                 assert_eq!(error.code, ErrorCode::HarnessAuthExpired);

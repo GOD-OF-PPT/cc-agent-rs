@@ -21,18 +21,21 @@ import {
   TextField,
 } from '../../design-system';
 import {
-  CLAUDE_MODEL_OPTIONS,
   EFFORT_OPTIONS,
   LAB_MOCK_ENABLED,
   MOCK_DEV_MODEL_ID,
   PERMISSION_LEVEL_OPTIONS,
+  clampEffortToSupported,
   deriveBranchPreview,
   findActiveMainDirWriteTask,
   getPermissionLevelLabel,
-  parseClaudeDoctorReadiness,
-  resolveSupportedClaudeModel,
+  parseHarnessDoctorReadiness,
+  resolveHarnessModels,
+  resolveSupportedEffortsForModel,
+  resolveSupportedHarnessModel,
   validateTaskBaseBranch,
   validateTaskTitle,
+  type SupportedTaskHarness,
 } from './taskValidation';
 import './Tasks.css';
 
@@ -68,7 +71,7 @@ interface CreateTaskFormDraft {
   title: string;
   workMode: WorkMode;
   baseBranch: string;
-  executorMode: 'claude' | 'mock';
+  executorMode: SupportedTaskHarness | 'mock';
   modelId: string;
   effort: EffortLevel;
   /** `null` inherits Host default (`FD-7` §7.1); non-null overrides for this task only. */
@@ -98,14 +101,28 @@ function isStructuredAppError(err: unknown): err is AppError {
 function makeDefaultDraft(
   project: ProjectSummary | null,
   effectiveSettings: EffectiveSettings | null,
+  doctorReport: HostDoctorReport | null,
 ): CreateTaskFormDraft {
+  const defaultHarness: SupportedTaskHarness =
+    effectiveSettings?.defaultTriple.harness === 'agy' ? 'agy' : 'claude';
+  const catalog = resolveHarnessModels(doctorReport, defaultHarness);
+  const resolvedModel = resolveSupportedHarnessModel(
+    doctorReport,
+    defaultHarness,
+    effectiveSettings?.defaultTriple.modelId,
+  );
+  const supportedEfforts = resolveSupportedEffortsForModel(catalog, resolvedModel);
+  const resolvedEffort = clampEffortToSupported(
+    effectiveSettings?.defaultTriple.effort ?? 'high',
+    supportedEfforts,
+  );
   return {
     title: '',
     workMode: 'worktree',
     baseBranch: project?.defaultBranch || 'main',
-    executorMode: 'claude',
-    modelId: resolveSupportedClaudeModel(effectiveSettings?.defaultTriple.modelId),
-    effort: effectiveSettings?.defaultTriple.effort ?? 'high',
+    executorMode: defaultHarness,
+    modelId: resolvedModel,
+    effort: resolvedEffort,
     permissionOverride: null,
   };
 }
@@ -125,6 +142,7 @@ export function CreateTaskOverlay({
   onOpenHostDoctor,
 }: CreateTaskOverlayProps) {
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const scopeKey = host && project ? `${host.hostId}:${project.projectId}` : null;
   const draftsByScopeRef = useRef<Record<string, CreateTaskFormDraft>>({});
   const lastScopeKeyRef = useRef<string | null>(scopeKey);
@@ -132,8 +150,8 @@ export function CreateTaskOverlay({
   scopeKeyRef.current = scopeKey;
 
   const defaultDraft = useMemo(
-    () => makeDefaultDraft(project, effectiveSettings),
-    [project, effectiveSettings],
+    () => makeDefaultDraft(project, effectiveSettings, doctorReport),
+    [project, effectiveSettings, doctorReport],
   );
 
   const [draft, setDraft] = useState<CreateTaskFormDraft>(defaultDraft);
@@ -144,6 +162,11 @@ export function CreateTaskOverlay({
   const inlineTimerRef = useRef<number | null>(null);
   const stalledTimerRef = useRef<number | null>(null);
   const wasOpenRef = useRef(false);
+
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const baseBranchInputRef = useRef<HTMLInputElement | null>(null);
+  const errorBannerWrapRef = useRef<HTMLDivElement | null>(null);
+  const modelPickerWrapRef = useRef<HTMLDivElement | null>(null);
 
   const clearSubmitTimers = useCallback(() => {
     if (inlineTimerRef.current !== null) {
@@ -163,10 +186,6 @@ export function CreateTaskOverlay({
     },
     [clearSubmitTimers],
   );
-
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
-  const baseBranchInputRef = useRef<HTMLInputElement | null>(null);
-  const errorBannerWrapRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!submitError) return;
@@ -221,6 +240,7 @@ export function CreateTaskOverlay({
     clearSubmitTimers();
     setSubmitPhase('idle');
     setSubmitError(null);
+    setModelPickerOpen(false);
     const restored = (scopeKey ? draftsByScopeRef.current[scopeKey] : undefined) ?? defaultDraft;
     setDraft(restored);
     setDebouncedDraft(restored);
@@ -233,6 +253,7 @@ export function CreateTaskOverlay({
     if (!open) {
       submitSeqRef.current += 1;
       clearSubmitTimers();
+      setModelPickerOpen(false);
       return;
     }
     if (justOpened) {
@@ -240,6 +261,7 @@ export function CreateTaskOverlay({
       clearSubmitTimers();
       setSubmitError(null);
       setSubmitPhase('idle');
+      setModelPickerOpen(false);
     }
     const saved = scopeKey ? draftsByScopeRef.current[scopeKey] : undefined;
     if (!saved) {
@@ -273,6 +295,7 @@ export function CreateTaskOverlay({
     clearSubmitTimers();
     setSubmitPhase('idle');
     setSubmitError(null);
+    setModelPickerOpen(false);
     if (scopeKeyRef.current) {
       delete draftsByScopeRef.current[scopeKeyRef.current];
     }
@@ -282,10 +305,68 @@ export function CreateTaskOverlay({
   }, [defaultDraft, onClose, clearSubmitTimers]);
 
   const claudeReadiness = useMemo(
-    () => parseClaudeDoctorReadiness(doctorReport),
+    () => parseHarnessDoctorReadiness(doctorReport, 'claude'),
     [doctorReport],
   );
+  const agyReadiness = useMemo(
+    () => parseHarnessDoctorReadiness(doctorReport, 'agy'),
+    [doctorReport],
+  );
+  const activeSupportedHarness: SupportedTaskHarness =
+    draft.executorMode === 'agy' ? 'agy' : 'claude';
+  const activeModels = useMemo(
+    () => resolveHarnessModels(doctorReport, activeSupportedHarness),
+    [doctorReport, activeSupportedHarness],
+  );
+  const activeModelDescriptor = useMemo(
+    () =>
+      activeModels.find((m) => m.canonicalId === draft.modelId) ?? activeModels[0]!,
+    [activeModels, draft.modelId],
+  );
+  const supportedEfforts = useMemo(
+    () => resolveSupportedEffortsForModel(activeModels, activeModelDescriptor.canonicalId),
+    [activeModels, activeModelDescriptor.canonicalId],
+  );
+  const visibleEffortOptions = useMemo(
+    () => EFFORT_OPTIONS.filter((opt) => supportedEfforts.includes(opt.value)),
+    [supportedEfforts],
+  );
+
   const claudeBlockedLocally = draft.executorMode === 'claude' && !claudeReadiness.ready;
+  const agyBlockedLocally = draft.executorMode === 'agy' && !agyReadiness.ready;
+  const harnessBlockedLocally = claudeBlockedLocally || agyBlockedLocally;
+
+  const handleSelectExecutor = useCallback(
+    (nextMode: SupportedTaskHarness | 'mock') => {
+      setModelPickerOpen(false);
+      if (nextMode === 'mock') {
+        updateDraft({ executorMode: 'mock' });
+        return;
+      }
+      const nextCatalog = resolveHarnessModels(doctorReport, nextMode);
+      const nextModelId = resolveSupportedHarnessModel(doctorReport, nextMode, draft.modelId);
+      const nextSupportedEfforts = resolveSupportedEffortsForModel(nextCatalog, nextModelId);
+      const nextEffort = clampEffortToSupported(draft.effort, nextSupportedEfforts);
+      updateDraft({
+        executorMode: nextMode,
+        modelId: nextModelId,
+        effort: nextEffort,
+      });
+    },
+    [doctorReport, draft.modelId, draft.effort, updateDraft],
+  );
+
+  const handleSelectModel = useCallback(
+    (canonicalId: string, closePicker = false) => {
+      const nextSupportedEfforts = resolveSupportedEffortsForModel(activeModels, canonicalId);
+      const nextEffort = clampEffortToSupported(draft.effort, nextSupportedEfforts);
+      updateDraft({ modelId: canonicalId, effort: nextEffort });
+      if (closePicker) {
+        setModelPickerOpen(false);
+      }
+    },
+    [activeModels, draft.effort, updateDraft],
+  );
 
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
   const hostDefaultPerm: PermissionLevel = effectiveSettings?.permissionLevel ?? 'supervised';
@@ -355,6 +436,20 @@ export function CreateTaskOverlay({
         if (submitSeqRef.current === seq) setSubmitPhase('stalled');
       }, STALLED_ESCAPE_DELAY_MS);
 
+      const resolvedHarness: SupportedTaskHarness =
+        draft.executorMode === 'agy' ? 'agy' : 'claude';
+      const resolvedModelId =
+        LAB_MOCK_ENABLED && draft.executorMode === 'mock'
+          ? MOCK_DEV_MODEL_ID
+          : resolveSupportedHarnessModel(doctorReport, resolvedHarness, draft.modelId);
+      const clampedEffort = clampEffortToSupported(
+        draft.effort,
+        resolveSupportedEffortsForModel(
+          resolveHarnessModels(doctorReport, resolvedHarness),
+          resolvedModelId,
+        ),
+      );
+
       try {
         await onCreateTask(
           {
@@ -363,12 +458,9 @@ export function CreateTaskOverlay({
             workMode: targetMode,
             baseBranch: draft.baseBranch.trim(),
             triple: {
-              harness: 'claude',
-              modelId:
-                LAB_MOCK_ENABLED && draft.executorMode === 'mock'
-                  ? MOCK_DEV_MODEL_ID
-                  : resolveSupportedClaudeModel(draft.modelId),
-              effort: draft.effort,
+              harness: resolvedHarness,
+              modelId: resolvedModelId,
+              effort: clampedEffort,
             },
             permissionLevel: draft.permissionOverride,
           },
@@ -396,7 +488,16 @@ export function CreateTaskOverlay({
         }
       }
     },
-    [host, project, draft, updateDraft, onCreateTask, clearDraftAndClose, clearSubmitTimers],
+    [
+      host,
+      project,
+      draft,
+      doctorReport,
+      updateDraft,
+      onCreateTask,
+      clearDraftAndClose,
+      clearSubmitTimers,
+    ],
   );
 
   const handleRecoverError = useCallback(() => {
@@ -420,17 +521,26 @@ export function CreateTaskOverlay({
   const submitDisabledReason =
     submitPhase === 'stalled'
       ? '响应较慢，请选择转入离线信箱或取消等待'
-      : claudeBlockedLocally
-        ? '宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置'
-        : liveTitleError
-          ? liveTitleError
-          : liveBranchError
-            ? liveBranchError
-            : mainDirBlockedLocally && activeMainDirTask
-              ? `主目录正被「${activeMainDirTask.title}」占用，请切换隔离 Worktree`
-              : undefined;
+      : agyBlockedLocally
+        ? '宿主机未检测到已登录的 AGY CLI，请先前往环境体检查看安装与登录命令'
+        : claudeBlockedLocally
+          ? '宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置'
+          : liveTitleError
+            ? liveTitleError
+            : liveBranchError
+              ? liveBranchError
+              : mainDirBlockedLocally && activeMainDirTask
+                ? `主目录正被「${activeMainDirTask.title}」占用，请切换隔离 Worktree`
+                : undefined;
 
   const isSubmitDisabled = submitPhase !== 'idle' || Boolean(submitDisabledReason);
+  const inheritedHarnessLabel =
+    effectiveSettings?.defaultTriple.harness === 'agy' ? 'Antigravity' : 'Claude';
+  const inheritedModelLabel = resolveSupportedHarnessModel(
+    doctorReport,
+    effectiveSettings?.defaultTriple.harness === 'agy' ? 'agy' : 'claude',
+    effectiveSettings?.defaultTriple.modelId,
+  );
 
   return (
     <ResponsiveOverlay
@@ -618,9 +728,7 @@ export function CreateTaskOverlay({
             <span className="cc-task-section-label">执行器与思考深度</span>
             <span className="cc-task-inherit-hint">
               继承自宿主机默认：
-              <span translate="no">
-                {`Claude · ${resolveSupportedClaudeModel(effectiveSettings?.defaultTriple.modelId)}`}
-              </span>
+              <span translate="no">{`${inheritedHarnessLabel} · ${inheritedModelLabel}`}</span>
             </span>
           </div>
 
@@ -637,7 +745,7 @@ export function CreateTaskOverlay({
                 role="radio"
                 aria-checked={draft.executorMode === 'claude'}
                 className={draft.executorMode === 'claude' ? 'cc-task-pill--active' : undefined}
-                onClick={() => updateDraft({ executorMode: 'claude' })}
+                onClick={() => handleSelectExecutor('claude')}
                 data-testid="create-task-executor-claude"
               >
                 <Badge tone={claudeReadiness.ready ? 'claude' : 'warning'} dot>
@@ -648,6 +756,30 @@ export function CreateTaskOverlay({
                   </span>
                 </Badge>
               </Button>
+
+              <Button
+                variant="secondary"
+                size="sm"
+                role="radio"
+                aria-checked={draft.executorMode === 'agy'}
+                className={draft.executorMode === 'agy' ? 'cc-task-pill--active' : undefined}
+                onClick={() => handleSelectExecutor('agy')}
+                data-testid="create-task-executor-agy"
+              >
+                <Badge tone={agyReadiness.ready ? 'agy' : 'warning'} dot>
+                  <span translate="no">
+                    {agyReadiness.version
+                      ? `Antigravity (AGY) v${agyReadiness.version}`
+                      : 'Antigravity (AGY)'}
+                  </span>
+                </Badge>
+                {!agyReadiness.ready ? (
+                  <span className="cc-task-readiness-tag" data-testid="create-task-agy-status-tag">
+                    {agyReadiness.installed ? '未登录' : '未安装'}
+                  </span>
+                ) : null}
+              </Button>
+
               {LAB_MOCK_ENABLED ? (
                 <Button
                   variant="secondary"
@@ -655,7 +787,7 @@ export function CreateTaskOverlay({
                   role="radio"
                   aria-checked={draft.executorMode === 'mock'}
                   className={draft.executorMode === 'mock' ? 'cc-task-pill--active' : undefined}
-                  onClick={() => updateDraft({ executorMode: 'mock' })}
+                  onClick={() => handleSelectExecutor('mock')}
                   data-testid="create-task-executor-mock"
                 >
                   <span translate="no">Mock</span>
@@ -687,34 +819,82 @@ export function CreateTaskOverlay({
             </div>
           ) : null}
 
-          {draft.executorMode === 'claude' ? (
-            <div className="cc-task-pill-group" data-testid="create-task-model-group">
-              <div
-                className="cc-task-pill-group"
-                role="radiogroup"
-                aria-label="模型"
-                data-testid="create-task-model-radios"
-              >
-                {CLAUDE_MODEL_OPTIONS.map((opt) => (
-                  <Button
-                    key={opt.id}
-                    variant="secondary"
-                    size="sm"
-                    role="radio"
-                    aria-checked={draft.modelId === opt.id}
-                    className={draft.modelId === opt.id ? 'cc-task-pill--active' : undefined}
-                    disabled={claudeBlockedLocally}
-                    disabledReason={
-                      claudeBlockedLocally
+          {agyBlockedLocally ? (
+            <div
+              className="cc-task-mutex-guard"
+              role="status"
+              data-testid="create-task-agy-guarded"
+            >
+              <span>宿主机未检测到已登录的 AGY CLI，请先前往环境体检查看安装与登录命令</span>
+              {onOpenHostDoctor ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    onClose();
+                    onOpenHostDoctor();
+                  }}
+                  data-testid="create-task-open-doctor-btn"
+                >
+                  打开环境体检
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {draft.executorMode !== 'mock' ? (
+            <div className="cc-task-model-picker-wrap" ref={modelPickerWrapRef} data-testid="create-task-model-group">
+              <div className="cc-task-model-bar">
+                <div
+                  className="cc-task-pill-group"
+                  role="radiogroup"
+                  aria-label="模型"
+                  data-testid="create-task-model-radios"
+                >
+                  {activeModels.map((opt) => (
+                    <Button
+                      key={opt.canonicalId}
+                      variant="secondary"
+                      size="sm"
+                      role="radio"
+                      aria-checked={draft.modelId === opt.canonicalId}
+                      className={
+                        draft.modelId === opt.canonicalId ? 'cc-task-pill--active' : undefined
+                      }
+                      disabled={harnessBlockedLocally}
+                      disabledReason={
+                        agyBlockedLocally
+                          ? '宿主机未检测到已登录的 AGY CLI，请先前往环境体检查看安装与登录命令'
+                          : claudeBlockedLocally
+                            ? '宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置'
+                            : undefined
+                      }
+                      onClick={() => handleSelectModel(opt.canonicalId)}
+                      data-testid={`create-task-model-${opt.canonicalId}`}
+                    >
+                      <span translate="no">{opt.canonicalId}</span>
+                    </Button>
+                  ))}
+                </div>
+
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  aria-expanded={modelPickerOpen}
+                  aria-haspopup="listbox"
+                  disabled={harnessBlockedLocally}
+                  disabledReason={
+                    agyBlockedLocally
+                      ? '宿主机未检测到已登录的 AGY CLI，请先前往环境体检查看安装与登录命令'
+                      : claudeBlockedLocally
                         ? '宿主机未检测到已登录的 Claude Code，请先在环境体检中完成配置'
                         : undefined
-                    }
-                    onClick={() => updateDraft({ modelId: opt.id })}
-                    data-testid={`create-task-model-${opt.id}`}
-                  >
-                    <span translate="no">{opt.label}</span>
-                  </Button>
-                ))}
+                  }
+                  onClick={() => setModelPickerOpen((prev) => !prev)}
+                  data-testid="create-task-model-picker-trigger"
+                >
+                  {`模型目录 (${activeModels.length}) ${modelPickerOpen ? '▴' : '▾'}`}
+                </Button>
               </div>
             </div>
           ) : null}
@@ -725,7 +905,7 @@ export function CreateTaskOverlay({
             aria-label="思考深度"
             data-testid="create-task-effort-group"
           >
-            {EFFORT_OPTIONS.map((opt) => (
+            {visibleEffortOptions.map((opt) => (
               <Button
                 key={opt.value}
                 variant="secondary"
@@ -865,6 +1045,56 @@ export function CreateTaskOverlay({
           </div>
         </div>
       </div>
+
+      {/* Controlled ResponsiveOverlay for dynamic model catalog: Popover on Desktop (Esc/FocusTrap/FocusReturn), Bottom Sheet (`>= 48px`) on Mobile (`S-17` §四 4.1, `CS-04`/`CS-06`) */}
+      <ResponsiveOverlay
+        open={modelPickerOpen}
+        onClose={() => setModelPickerOpen(false)}
+        title={activeSupportedHarness === 'agy' ? '选择 Antigravity 模型' : '选择 Claude Code 模型'}
+        altitude="overlay"
+        desktopVariant="popover"
+        anchorRef={modelPickerWrapRef}
+        data-testid={isMobile ? 'create-task-model-sheet' : 'create-task-model-popover'}
+      >
+        <div
+          className={isMobile ? 'cc-task-model-sheet-list' : 'cc-task-model-popover-list'}
+          role="listbox"
+          aria-label={isMobile ? '移动端模型选择' : '可用模型目录'}
+        >
+          {activeModels.map((opt) => {
+            const selected = draft.modelId === opt.canonicalId;
+            return (
+              <Button
+                key={opt.canonicalId}
+                variant="secondary"
+                size={isMobile ? 'md' : 'sm'}
+                role="option"
+                aria-selected={selected}
+                className={`cc-task-model-option${isMobile ? ' cc-task-model-option--sheet' : ''}${selected ? ' cc-task-model-option--active' : ''}`}
+                onClick={() => handleSelectModel(opt.canonicalId, true)}
+                data-testid={
+                  isMobile
+                    ? `create-task-model-sheet-opt-${opt.canonicalId}`
+                    : `create-task-model-popover-opt-${opt.canonicalId}`
+                }
+              >
+                <span className="cc-task-model-option-inner">
+                  <span className="cc-task-model-option-head">
+                    <span className="cc-task-model-option-name" translate="no">
+                      {opt.displayName}
+                    </span>
+                    {opt.supportsImages ? <Badge tone="neutral">支持读图</Badge> : null}
+                  </span>
+                  <span className="cc-task-model-option-meta" translate="no">
+                    {opt.canonicalId}
+                    {opt.aliases.length > 0 ? ` · 别名: ${opt.aliases.join(', ')}` : ''}
+                  </span>
+                </span>
+              </Button>
+            );
+          })}
+        </div>
+      </ResponsiveOverlay>
     </ResponsiveOverlay>
   );
 }

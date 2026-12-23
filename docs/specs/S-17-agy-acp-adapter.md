@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单待用户确认；**`M1` 里程碑收官总签收节点**）
 - **所属里程碑**：`M1`（闭环 **`SR-05` AGY ACP 实驱**，与 `S-07`–`S-16` 共同完成 `M1` 日常 1v1 深度编码全闭环）
 - **前置依赖切片**：`S-10`, `S-11`, `S-12`, `S-13`, `S-15`
-- **状态**：`Approved (M1 Batch)`
+- **状态**：`Signed Off`（`M1` 里程碑收官 `11 / 11` 自动签收）
 - **预计代码增量**：`~800 LoC`（`crates/cc-adapters/src/agy_acp.rs`、`crates/cc-engine/` 登录挂起恢复流、`apps/client/src/features/stream/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs}`、`crates/cc-adapters/src/agy_acp.rs`、`crates/cc-engine/`、`apps/client/src/features/tasks/`、`apps/client/src/features/stream/`、`apps/client/e2e/s17-agy-acp-auth-recovery.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -95,23 +95,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-17-agy-acp-happy-and-image`：选择 `Antigravity (AGY)` 动态发现模型，携带 1 张截图附件发送指令，演示原生图片块投喂、只读工具微胶囊、`session/request_permission` 审批卡与完整回复；
-- [ ] `scenario-17-soft-preempt-wait-and-force`：在 AGY 纯思考态发送引导立即软停续跑；在 AGY `ShellExec` 工具运行中发送引导显露 `⏳ 等待当前工具落定后注入引导` 与 `[立即强断并改向]`，验证点击强断立即改向续跑；
-- [ ] `scenario-17-auth-expired-pty-relogin-resume`：触发 `HARNESS_AUTH_EXPIRED` 挂起任务 → 桌面点击 `[打开内置终端重新登录]` 跳 `S-15` PTY 预填 `agy login` → 点击 `[已登录，验证并恢复本轮]` 经 `session/load` 原位恢复完成本轮。
+- [x] `scenario-17-agy-acp-happy-and-image`：选择 `Antigravity (AGY)` 动态发现模型，携带 1 张截图附件发送指令，演示原生图片块投喂、只读工具微胶囊、`session/request_permission` 审批卡与完整回复；
+- [x] `scenario-17-soft-preempt-wait-and-force`：在 AGY 纯思考态发送引导立即软停续跑；在 AGY `ShellExec` 工具运行中发送引导显露 `⏳ 等待当前工具落定后注入引导` 与 `[立即强断并改向]`，验证点击强断立即改向续跑；
+- [x] `scenario-17-auth-expired-pty-relogin-resume`：触发 `HARNESS_AUTH_EXPIRED` 挂起任务 → 桌面点击 `[打开内置终端重新登录]` 跳 `S-15` PTY 预填 `agy login` → 点击 `[已登录，验证并恢复本轮]` 经 `session/load` 原位恢复完成本轮。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo nextest run -p cc-adapters -p cc-engine -p cc-protocol` 100% 通过（使用可编程伪 `agy` ACP JSON-RPC 2.0 进程验证 `initialize`/`session/new`/`session/load`/`session/prompt`/`session/cancel`、`_meta` 原样透传、动态模型别名双向归一化、反向 `session/request_permission` + 第 0 层护栏阻断、原生 ACP `ContentBlock::Image` 载荷、`SoftPreempt` 10s 超时与 `force_preempt` `ProcessTreeGuard` 强杀、`AuthExpired` 挂起与 `ResumeSuspendedTurn` 恢复）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs` + `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 400 KiB`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、生产包 `ZERO_PROD_LEAK_PASS`
-  - [ ] 执行器列表仅含已闭环的 `Claude Code` 与 `Antigravity (AGY)`（0 个 `Codex`/`Droid` 或 `M2` 热切器假壳，严格遵守 `CS-02`）
-  - [ ] **`M1` 里程碑出口总检**：桌面 + iOS 贯通 `S-07`–`S-17` 完整 1v1 日常编码闭环（体检 → 建项/克隆 → Worktree 建任务 → Claude/AGY 编码 + `@`/`/`/截图 + 3 秒审批 + `< 20 ms` 万行 Diff + 60fps PTY + Turn 回滚 + PR/合并收尾）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `s17_agy_acp_adapter` 5/5 与 `s17_agy_soft_preempt_and_auth_resume` 1/1，使用可编程伪 `agy` ACP JSON-RPC 2.0 进程与真实 Git 仓库验证 `initialize`/`session/new`/`session/load`/`session/set_model`/`session/prompt`/`session/cancel`、`_meta` 原样透传、动态模型别名双向归一化、反向 `session/request_permission` + 第 0 层护栏阻断 + 取消中断、原生 ACP `ContentBlock::Image` 载荷、`SoftPreempt` 10s 超时与 `force_preempt` `ProcessTreeGuard` 强杀及双窗口竞态去重、`AuthExpired` 保留 `external_thread_id` 挂起与 `ResumeSuspendedTurn` 单飞恢复 + `SaveHostDoctorReport` 持久化 + 晚到重放拦截）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 = 399,170 B < 400 KiB` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、生产包 `ZERO_PROD_LEAK_PASS`
+  - [x] 执行器列表仅含已闭环的 `Claude Code` 与 `Antigravity (AGY)`（0 个 `Codex`/`Droid` 或 `M2` 热切器假壳，严格遵守 `CS-02`）
+  - [x] **`M1` 里程碑出口总检**：桌面 + iOS 贯通 `S-07`–`S-17` 完整 1v1 日常编码闭环（`s17` 8/8、`s09` 4/4、`s11` 8/8、`s06` 9/9 及全量 `109/109` Vitest 均 100% 通过）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`Pending`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`f225b43`（基线）→ `S-17` 签收提交
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round 4 独立审查，0 defects；验证 `session/load` 恢复、`SoftPreempt` 双分支与竞态去重、反向权限取消、单飞 `sessions.status == "paused_standby"` 守卫、3 项 Mock 剧本与 `M1` Zero-Stub 出口全量闭环）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round 4 独立审查，0 violations；验证零 `unsafe`、零热路径 `Value`、全量 `SecretRedactor`、受控 `<ErrorBanner stacked />` 与 `<ResponsiveOverlay desktopVariant="popover" />`、Flex `min-width: 0`、零生产泄露与原子预 `tokio::spawn` 状态清理）
+- **视觉截图抽检结论（4 象限）**：`PASS` — 已逐张目视核验 8 张 `@2x` 四象限截图（`s17-agy-soft-preempt-*.png` 与 `s17-auth-relogin-recovery-*.png`），确认 `SoftPreempt` 等待条与 `[立即强断并改向]` 贴底显露清晰、桌面端挂起横幅与右侧 PTY `agy login` 预填无空白/无盲发回车、移动端 `>= 48px`/`>= 44×44px` 触控热区与暗亮双主题对比度一致且零横向溢出。

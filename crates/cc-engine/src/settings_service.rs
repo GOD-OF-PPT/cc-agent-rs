@@ -390,6 +390,7 @@ impl<S: HostStore> HostSettingsController<S> {
             service_active: false,
             tools_json: "[]".to_owned(),
             checked_at_ms: 0,
+            discovered_models: Vec::new(),
         }))
     }
 
@@ -419,6 +420,13 @@ impl<S: HostStore> HostSettingsController<S> {
 
                 let mut report = self.prober.probe_report(&self.host_id, now_ms).await?;
                 report.tools_json = self.redactor.redact(&report.tools_json);
+                for model in &mut report.discovered_models {
+                    model.canonical_id = self.redactor.redact(&model.canonical_id);
+                    model.display_name = self.redactor.redact(&model.display_name);
+                    for alias in &mut model.aliases {
+                        *alias = self.redactor.redact(alias);
+                    }
+                }
                 let outcome = self
                     .store
                     .commit_idempotent(
@@ -427,6 +435,7 @@ impl<S: HostStore> HostSettingsController<S> {
                         HostMutation::SaveHostDoctorReport {
                             tools_json: report.tools_json.clone(),
                             service_active: report.service_active,
+                            discovered_models: report.discovered_models.clone(),
                             checked_at_ms: report.checked_at_ms,
                         },
                     )

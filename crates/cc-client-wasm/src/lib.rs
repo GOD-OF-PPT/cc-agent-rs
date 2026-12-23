@@ -231,10 +231,18 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TurnFailed { error, .. } => {
             redact_app_error(error, redactor);
         }
-        DomainEvent::TurnSteered { text, .. }
-        | DomainEvent::ThinkingDelta { text }
-        | DomainEvent::MessageDelta { text } => {
+        DomainEvent::ThinkingDelta { text } | DomainEvent::MessageDelta { text } => {
             redact_in_place(text, redactor);
+        }
+        DomainEvent::TurnSteered {
+            text,
+            waiting_tool_call_id,
+            ..
+        } => {
+            redact_in_place(text, redactor);
+            if let Some(call_id) = waiting_tool_call_id {
+                redact_in_place(call_id, redactor);
+            }
         }
         DomainEvent::MessageCompleted { full_text, .. } => {
             redact_in_place(full_text, redactor);
@@ -330,8 +338,19 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_app_error(err, redactor);
             }
         }
-        DomainEvent::HostDoctorUpdated { tools_json, .. } => {
+        DomainEvent::HostDoctorUpdated {
+            tools_json,
+            discovered_models,
+            ..
+        } => {
             redact_in_place(tools_json, redactor);
+            for model in discovered_models {
+                redact_in_place(&mut model.canonical_id, redactor);
+                redact_in_place(&mut model.display_name, redactor);
+                for alias in &mut model.aliases {
+                    redact_in_place(alias, redactor);
+                }
+            }
         }
         DomainEvent::HostSettingsUpdated { settings } => {
             redact_in_place(&mut settings.host_id, redactor);

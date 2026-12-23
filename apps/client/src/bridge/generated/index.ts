@@ -26,6 +26,7 @@ export type { ExecutorTriple } from './ExecutorTriple';
 export type { GeneratedDeviceIdentity } from './GeneratedDeviceIdentity';
 export type { GoalControlAction } from './GoalControlAction';
 export type { HarnessKind } from './HarnessKind';
+export type { HarnessModelDescriptor } from './HarnessModelDescriptor';
 export type { HostCapabilities } from './HostCapabilities';
 export type { HostConnectionSnapshot } from './HostConnectionSnapshot';
 export type { HostDoctorReport } from './HostDoctorReport';

@@ -40,6 +40,12 @@ const MAX_QUEUED_BYTES = 64 * 1024;
 const MAX_HIDDEN_QUEUED_BYTES = 16 * 1024;
 const MAX_SHADOW_CHARS = 65_536;
 
+export interface TerminalPrefillCommand {
+  token: number;
+  text: string;
+  targetTaskId: string;
+}
+
 export interface TerminalPaneProps {
   host: HostSummary;
   snapshot: HostConnectionSnapshot | null;
@@ -47,6 +53,8 @@ export interface TerminalPaneProps {
   isMobile: boolean;
   /** Whether the terminal panel is currently visible (used to guard ResizeObserver & pause zero-size resizes). */
   visible: boolean;
+  /** One-shot prefilled CLI command (e.g. `agy login` / `claude login`, strictly without trailing newline, `S-17` §三 row 4). */
+  prefillCommand?: TerminalPrefillCommand | null;
   onReconnectHost: () => Promise<void> | void;
   onActiveStateChange?: (active: boolean) => void;
 }
@@ -101,6 +109,7 @@ function TerminalPaneInner({
   task,
   isMobile,
   visible,
+  prefillCommand = null,
   onReconnectHost,
   onActiveStateChange,
 }: TerminalPaneProps) {
@@ -165,6 +174,8 @@ function TerminalPaneInner({
   const resizeTimerRef = useRef<number | null>(null);
   const urlFeedbackTimerRef = useRef<number | null>(null);
   const shadowTextRef = useRef('');
+  const lastPrefillTokenRef = useRef<number>(0);
+  const lastPrefillAutoStartTokenRef = useRef<number>(0);
 
   const getEncoder = useCallback(() => {
     if (!encoderRef.current) {
@@ -865,6 +876,53 @@ function TerminalPaneInner({
     }
   }, [isOffline, isWorkspaceCleaned, startSession]);
 
+  // One-shot command prefill for `HARNESS_AUTH_EXPIRED` desktop relogin (`S-17` §三 row 4):
+  // auto-starts PTY if closed/exited, writes command WITHOUT trailing `\r`/`\n`, and focuses xterm on desktop.
+  useEffect(() => {
+    if (!prefillCommand) return;
+    if (prefillCommand.targetTaskId !== task.taskId) return;
+    if (prefillCommand.token === lastPrefillTokenRef.current) return;
+    if (isOffline || isWorkspaceCleaned) return;
+
+    if (phase === 'closed' || phase === 'exited' || phase === 'error') {
+      if (lastPrefillAutoStartTokenRef.current === prefillCommand.token) {
+        return;
+      }
+      lastPrefillAutoStartTokenRef.current = prefillCommand.token;
+      void startSession(false);
+      return;
+    }
+
+    if (phase !== 'ready' || !ptyHandleRef.current) {
+      return;
+    }
+
+    const sanitized = prefillCommand.text.replace(/[\r\n]+/g, '').trim();
+    if (!sanitized) {
+      lastPrefillTokenRef.current = prefillCommand.token;
+      return;
+    }
+
+    lastPrefillTokenRef.current = prefillCommand.token;
+    ptyHandleRef.current.write(getEncoder().encode(sanitized));
+    let focusRafId: number | null = null;
+    if (!isMobileRef.current) {
+      focusRafId = window.requestAnimationFrame(() => {
+        focusRafId = null;
+        try {
+          termRef.current?.focus();
+        } catch {
+          // Ignore focus errors in headless environments
+        }
+      });
+    }
+    return () => {
+      if (focusRafId !== null) {
+        window.cancelAnimationFrame(focusRafId);
+      }
+    };
+  }, [prefillCommand, task.taskId, phase, isOffline, isWorkspaceCleaned, startSession, getEncoder]);
+
   // If workspace becomes cleaned while mounted, invalidate in-flight open & tear down immediately.
   useEffect(() => {
     if (!isWorkspaceCleaned) return;
@@ -1280,6 +1338,9 @@ function areTerminalPanePropsEqual(prev: TerminalPaneProps, next: TerminalPanePr
     prev.task.status === next.task.status &&
     prev.isMobile === next.isMobile &&
     prev.visible === next.visible &&
+    (prev.prefillCommand?.token ?? null) === (next.prefillCommand?.token ?? null) &&
+    (prev.prefillCommand?.text ?? null) === (next.prefillCommand?.text ?? null) &&
+    (prev.prefillCommand?.targetTaskId ?? null) === (next.prefillCommand?.targetTaskId ?? null) &&
     prev.onReconnectHost === next.onReconnectHost &&
     prev.onActiveStateChange === next.onActiveStateChange
   );

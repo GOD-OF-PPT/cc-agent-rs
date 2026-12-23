@@ -61,6 +61,12 @@ pub enum MockScenarioId {
     InlineCommentsBatchRework,
     /// `S-14` #3: Desktop `在 Zed 中打开` (`EXTERNAL_IDE_NOT_FOUND` recovery), `< 1100px` drawer & iOS switcher.
     ExternalIdeAndResponsive,
+    /// `S-17` #1: AGY ACP dynamic model discovery + native image block + read-only capsule + approval.
+    AgyAcpHappyAndImage,
+    /// `S-17` #2: AGY `SoftPreempt` immediate thinking cancel + mutating tool 10s wait + `force_preempt`.
+    SoftPreemptWaitAndForce,
+    /// `S-17` #3: `HARNESS_AUTH_EXPIRED` -> `PausedStandby` -> desktop PTY `agy login` -> `ResumeSuspendedTurn`.
+    AuthExpiredPtyReloginResume,
 }
 
 impl MockScenarioId {
@@ -85,6 +91,9 @@ impl MockScenarioId {
             Self::Diff10kAndCollapse => "scenario-14-10k-line-diff-and-collapse",
             Self::InlineCommentsBatchRework => "scenario-14-inline-comments-batch-rework",
             Self::ExternalIdeAndResponsive => "scenario-14-external-ide-and-responsive",
+            Self::AgyAcpHappyAndImage => "scenario-17-agy-acp-happy-and-image",
+            Self::SoftPreemptWaitAndForce => "scenario-17-soft-preempt-wait-and-force",
+            Self::AuthExpiredPtyReloginResume => "scenario-17-auth-expired-pty-relogin-resume",
         }
     }
 }
@@ -235,10 +244,18 @@ impl ScriptedMockHarness {
                     *missing = self.redact(missing);
                 }
             }
-            DomainEvent::ThinkingDelta { text }
-            | DomainEvent::MessageDelta { text }
-            | DomainEvent::TurnSteered { text, .. } => {
+            DomainEvent::ThinkingDelta { text } | DomainEvent::MessageDelta { text } => {
                 *text = self.redact(text);
+            }
+            DomainEvent::TurnSteered {
+                text,
+                waiting_tool_call_id,
+                ..
+            } => {
+                *text = self.redact(text);
+                if let Some(call_id) = waiting_tool_call_id {
+                    *call_id = self.redact(call_id);
+                }
             }
             DomainEvent::MessageCompleted { full_text, .. } => {
                 *full_text = self.redact(full_text);
@@ -338,8 +355,19 @@ impl ScriptedMockHarness {
                     self.redact_app_error(err);
                 }
             }
-            DomainEvent::HostDoctorUpdated { tools_json, .. } => {
+            DomainEvent::HostDoctorUpdated {
+                tools_json,
+                discovered_models,
+                ..
+            } => {
                 *tools_json = self.redact(tools_json);
+                for model in discovered_models {
+                    model.canonical_id = self.redact(&model.canonical_id);
+                    model.display_name = self.redact(&model.display_name);
+                    for alias in &mut model.aliases {
+                        *alias = self.redact(alias);
+                    }
+                }
             }
             DomainEvent::HostSettingsUpdated { settings } => {
                 settings.host_id = self.redact(&settings.host_id);
@@ -469,6 +497,7 @@ impl ScriptedMockHarness {
                         turn_seq: spec.turn_seq,
                         mode,
                         text: clean,
+                        waiting_tool_call_id: None,
                     },
                 )
                 .await;
@@ -508,6 +537,7 @@ impl ScriptedMockHarness {
                             turn_seq: spec.turn_seq,
                             mode: Self::steer_mode_for(spec.triple.harness),
                             text: clean,
+                            waiting_tool_call_id: None,
                         }).await;
                     }
                 }
@@ -609,6 +639,7 @@ impl HarnessAdapter for ScriptedMockHarness {
                     conflict_files: None,
                 },
                 retryable: true,
+                external_thread_id: spec.external_thread_id.clone(),
             });
         }
 
@@ -634,6 +665,289 @@ impl HarnessAdapter for ScriptedMockHarness {
                     conflict_files: None,
                 },
                 retryable: true,
+                external_thread_id: spec.external_thread_id.clone(),
+            });
+        }
+
+        if scenario == MockScenarioId::AgyAcpHappyAndImage {
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallStarted {
+                        call_id: "mock-s17-ro-1".to_owned(),
+                        category: ToolCategory::ReadOnly,
+                        title: "Read".to_owned(),
+                        summary: "读取 crates/cc-adapters/src/agy_acp.rs".to_owned(),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallCompleted {
+                        call_id: "mock-s17-ro-1".to_owned(),
+                        ok: true,
+                        duration_ms: 140,
+                        exit_code: None,
+                        output_truncated: false,
+                    },
+                )
+                .await;
+            let mut approved = true;
+            if let Some(ref handler) = spec.approval_handler {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Ok(TurnOutcome::Interrupted { duration_ms: 160 });
+                    }
+                    outcome = handler.request_approval(PendingToolApprovalRequest {
+                        task_id: spec.task_id.clone(),
+                        session_id: spec.session_id.clone(),
+                        risk: cc_protocol::RiskLevel::Medium,
+                        tool_name: "Bash".to_owned(),
+                        input_json: r#"{"command":"cargo test -p cc-adapters --test s17_agy_acp_adapter"}"#.to_owned(),
+                        supports_updated_input: false,
+                        session_trust_prefix: Some("cargo test".to_owned()),
+                        external_thread_id: Some("agy-mock-sess-01".to_owned()),
+                    }) => outcome,
+                };
+                match outcome {
+                    ApprovalWaitOutcome::Approved { .. } => approved = true,
+                    ApprovalWaitOutcome::Rejected { .. } => approved = false,
+                    ApprovalWaitOutcome::Hibernated { approval_id } => {
+                        return Ok(TurnOutcome::Hibernated {
+                            approval_id,
+                            external_thread_id: Some("agy-mock-sess-01".to_owned()),
+                            duration_ms: 200,
+                        });
+                    }
+                }
+            }
+            if approved {
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallStarted {
+                            call_id: "mock-s17-sh-1".to_owned(),
+                            category: ToolCategory::ShellExec,
+                            title: "Bash".to_owned(),
+                            summary: "cargo test -p cc-adapters --test s17_agy_acp_adapter"
+                                .to_owned(),
+                        },
+                    )
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallCompleted {
+                            call_id: "mock-s17-sh-1".to_owned(),
+                            ok: true,
+                            duration_ms: 320,
+                            exit_code: Some(0),
+                            output_truncated: false,
+                        },
+                    )
+                    .await;
+            }
+            let image_note = format!("（已接收 {} 张原生截图附件）", spec.image_attachments.len());
+            let reply = if approved {
+                format!(
+                    "已通过 Antigravity ACP 1.26 原生读图与反向权限审批完成验证{image_note}。"
+                )
+            } else {
+                format!("已按用户审批拒绝执行变更命令并保持工作区洁净{image_note}。")
+            };
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 82.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 420,
+                token_out: 180,
+                context_usage_pct: 11.4,
+                duration_ms: 680,
+                external_thread_id: Some("agy-mock-sess-01".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::SoftPreemptWaitAndForce {
+            let mutating_call_id = "mock-s17-mutating-sh-1".to_owned();
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ToolCallStarted {
+                        call_id: mutating_call_id.clone(),
+                        category: ToolCategory::ShellExec,
+                        title: "Bash".to_owned(),
+                        summary: "cargo test --workspace".to_owned(),
+                    },
+                )
+                .await;
+            let mut pending_steer: Option<String> = None;
+            let deadline = tokio::time::Instant::now() + self.step_delay.max(Duration::from_millis(200));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Ok(TurnOutcome::Interrupted { duration_ms: 150 });
+                    }
+                    maybe_steer = steer_rx.recv() => {
+                        if let Some(sig) = maybe_steer {
+                            let clean = self.redact(&sig.text);
+                            if sig.force_preempt {
+                                let final_text = if clean.trim().is_empty() {
+                                    pending_steer.take().unwrap_or_default()
+                                } else {
+                                    clean
+                                };
+                                let _ = self
+                                    .emit_redacted(
+                                        &sink,
+                                        DomainEvent::ToolCallCompleted {
+                                            call_id: mutating_call_id.clone(),
+                                            ok: false,
+                                            duration_ms: 120,
+                                            exit_code: Some(130),
+                                            output_truncated: false,
+                                        },
+                                    )
+                                    .await;
+                                let _ = self
+                                    .emit_redacted(
+                                        &sink,
+                                        DomainEvent::TurnSteered {
+                                            turn_seq: spec.turn_seq,
+                                            mode: SteerMode::SoftPreempt,
+                                            text: final_text.clone(),
+                                            waiting_tool_call_id: None,
+                                        },
+                                    )
+                                    .await;
+                                steered_notes.push(final_text);
+                                break;
+                            } else {
+                                pending_steer = Some(clean.clone());
+                                let _ = self
+                                    .emit_redacted(
+                                        &sink,
+                                        DomainEvent::TurnSteered {
+                                            turn_seq: spec.turn_seq,
+                                            mode: SteerMode::SoftPreempt,
+                                            text: clean,
+                                            waiting_tool_call_id: Some(mutating_call_id.clone()),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep_until(deadline) => {
+                        let _ = self
+                            .emit_redacted(
+                                &sink,
+                                DomainEvent::ToolCallCompleted {
+                                    call_id: mutating_call_id.clone(),
+                                    ok: true,
+                                    duration_ms: 220,
+                                    exit_code: Some(0),
+                                    output_truncated: false,
+                                },
+                            )
+                            .await;
+                        if let Some(text) = pending_steer.take() {
+                            let _ = self
+                                .emit_redacted(
+                                    &sink,
+                                    DomainEvent::TurnSteered {
+                                        turn_seq: spec.turn_seq,
+                                        mode: SteerMode::SoftPreempt,
+                                        text: text.clone(),
+                                        waiting_tool_call_id: None,
+                                    },
+                                )
+                                .await;
+                            steered_notes.push(text);
+                        }
+                        break;
+                    }
+                }
+            }
+            let reply = if steered_notes.is_empty() {
+                "SoftPreempt 工具正常完成。".to_owned()
+            } else {
+                format!("已按 SoftPreempt 引导「{}」续跑完成。", steered_notes.join(" / "))
+            };
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 80.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 360,
+                token_out: 140,
+                context_usage_pct: 9.8,
+                duration_ms: 480,
+                external_thread_id: Some("agy-mock-sess-02".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::AuthExpiredPtyReloginResume {
+            let safe_host = self.redact(&spec.host_id);
+            if spec.external_thread_id.is_none() {
+                return Ok(TurnOutcome::Failed {
+                    category: TurnErrorCategory::AuthExpired,
+                    error: AppError::from_code(
+                        ErrorCode::HarnessAuthExpired,
+                        Some(safe_host),
+                        Some(HarnessKind::Agy),
+                    ),
+                    retryable: true,
+                    external_thread_id: Some("agy-mock-sess-auth".to_owned()),
+                });
+            }
+            let resumed_id = spec
+                .external_thread_id
+                .clone()
+                .unwrap_or_else(|| "agy-mock-sess-auth".to_owned());
+            let reply = format!(
+                "已通过 session/load ({resumed_id}) 原位恢复挂起会话：{}",
+                self.redact(&spec.prompt)
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 78.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 310,
+                token_out: 120,
+                context_usage_pct: 8.5,
+                duration_ms: 350,
+                external_thread_id: Some(resumed_id),
             });
         }
 
@@ -1119,6 +1433,7 @@ impl HarnessAdapter for ScriptedMockHarness {
                                     turn_seq: spec.turn_seq,
                                     mode: Self::steer_mode_for(spec.triple.harness),
                                     text: clean,
+                                    waiting_tool_call_id: None,
                                 }).await;
                             }
                         }

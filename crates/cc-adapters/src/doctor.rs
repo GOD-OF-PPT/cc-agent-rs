@@ -7,7 +7,8 @@
 
 use cc_crypto::SecretRedactor;
 use cc_protocol::{
-    AppError, ErrorCode, HostDoctorReport, HostToolAuthState, HostToolKind, HostToolProbeItem,
+    AppError, EffortLevel, ErrorCode, HarnessKind, HarnessModelDescriptor, HostDoctorReport,
+    HostToolAuthState, HostToolKind, HostToolProbeItem,
 };
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -157,6 +158,7 @@ impl HostDoctorProber {
                 self.probe_service_active(),
             );
             let items = vec![claude, codex, agy, droid, git, gh];
+            let discovered_models = self.collect_discovered_models(&items).await;
             let tools_json = serde_json::to_string(&items).map_err(|_| {
                 AppError::from_code(ErrorCode::InternalError, Some(host_id_owned.clone()), None)
             })?;
@@ -165,6 +167,7 @@ impl HostDoctorProber {
                 service_active,
                 tools_json,
                 checked_at_ms,
+                discovered_models,
             })
         };
 
@@ -184,6 +187,71 @@ impl HostDoctorProber {
         let items: Vec<HostToolProbeItem> = serde_json::from_str(&report.tools_json)
             .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
         Ok((items, report.service_active))
+    }
+
+    async fn collect_discovered_models(
+        &self,
+        items: &[HostToolProbeItem],
+    ) -> Vec<HarnessModelDescriptor> {
+        let mut models = Vec::new();
+        if let Some(claude) = items.iter().find(|i| i.tool == HostToolKind::Claude)
+            && claude.installed
+        {
+            models.push(HarnessModelDescriptor {
+                harness: HarnessKind::Claude,
+                canonical_id: "claude-sonnet-4-6".to_owned(),
+                display_name: "Claude Sonnet 4.6".to_owned(),
+                aliases: vec!["sonnet".to_owned(), "claude-sonnet".to_owned()],
+                supported_efforts: vec![
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Max,
+                ],
+                supports_images: true,
+            });
+            models.push(HarnessModelDescriptor {
+                harness: HarnessKind::Claude,
+                canonical_id: "claude-opus-4-6".to_owned(),
+                display_name: "Claude Opus 4.6".to_owned(),
+                aliases: vec!["opus".to_owned(), "claude-opus".to_owned()],
+                supported_efforts: vec![
+                    EffortLevel::Low,
+                    EffortLevel::Medium,
+                    EffortLevel::High,
+                    EffortLevel::Max,
+                ],
+                supports_images: true,
+            });
+        }
+        if let Some(agy) = items.iter().find(|i| i.tool == HostToolKind::Agy)
+            && agy.installed
+        {
+            let mut agy_models = if agy.auth_state == HostToolAuthState::Ready {
+                if let Some(bin) = resolve_binary_in_paths("agy", &self.config.search_paths) {
+                    let probe_budget = self
+                        .config
+                        .per_tool_timeout
+                        .min(Duration::from_millis(1800));
+                    crate::agy_acp::probe_agy_models_fast(
+                        &bin,
+                        self.config.home_dir.as_deref(),
+                        probe_budget,
+                        &self.redactor,
+                    )
+                    .await
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if agy_models.is_empty() {
+                agy_models = crate::agy_acp::default_agy_fallback_models();
+            }
+            models.extend(agy_models);
+        }
+        models
     }
 
     async fn probe_service_active(&self) -> bool {
@@ -462,7 +530,7 @@ pub fn official_auth_hint(tool: HostToolKind) -> Option<&'static str> {
     match tool {
         HostToolKind::Claude => Some("claude login"),
         HostToolKind::Codex => Some("codex login"),
-        HostToolKind::Agy => Some("agy acp --login"),
+        HostToolKind::Agy => Some("agy login"),
         HostToolKind::Droid => Some("droid login"),
         HostToolKind::Gh => Some("gh auth login"),
         HostToolKind::Git => None,

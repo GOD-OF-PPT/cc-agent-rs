@@ -38,6 +38,8 @@ export interface VirtualListProps<T> {
   onViewportRangeChange?: (range: VirtualListViewportRange) => void;
   /** Imperative scroll-to-index hook exposed to parents (e.g. sticky approval banner jump, `S-13`). */
   scrollToIndexRef?: MutableRefObject<((index: number) => void) | null>;
+  /** Imperative scroll-to-bottom hook for explicit user prompt/steer submissions (`S-17`). */
+  scrollToBottomRef?: MutableRefObject<(() => void) | null>;
   className?: string;
   renderItem: (item: T, index: number) => ReactNode;
   getItemKey?: (item: T, index: number) => string | number;
@@ -89,6 +91,7 @@ export function VirtualList<T>({
   onScrollOffsetChange,
   onViewportRangeChange,
   scrollToIndexRef,
+  scrollToBottomRef,
   className,
   renderItem,
   getItemKey,
@@ -312,6 +315,14 @@ export function VirtualList<T>({
       scrollToIndexRef.current = null;
     };
   }, [scrollToIndexRef, scrollToIndex]);
+
+  useEffect(() => {
+    if (!scrollToBottomRef) return;
+    scrollToBottomRef.current = scrollToBottom;
+    return () => {
+      scrollToBottomRef.current = null;
+    };
+  }, [scrollToBottomRef, scrollToBottom]);
 
   const cancelPendingFollow = useCallback(() => {
     if (followRafRef.current !== null) {

@@ -218,7 +218,7 @@ async fn scenario_06_happy_stream_steer_interrupt_over_36b_aead_with_vps_stopped
     )));
     assert!(received.iter().any(|e| matches!(
         &e.event,
-        DomainEvent::TurnSteered { turn_seq: 1, mode: SteerMode::NativeLive, text } if text == "补充 Rust 边界单测"
+        DomainEvent::TurnSteered { turn_seq: 1, mode: SteerMode::NativeLive, text, .. } if text == "补充 Rust 边界单测"
     )));
     assert!(received.iter().any(|e| matches!(
         &e.event,

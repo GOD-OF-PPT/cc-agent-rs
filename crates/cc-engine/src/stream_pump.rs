@@ -20,8 +20,8 @@ use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
 };
 use cc_adapters::{
-    AdapterCancelToken, HarnessAdapter, MidTurnSteerSignal, TurnApprovalHandler, TurnOutcome,
-    TurnSpec,
+    AdapterCancelToken, HarnessAdapter, HostDoctorProber, MidTurnSteerSignal, TurnApprovalHandler,
+    TurnOutcome, TurnSpec,
 };
 use cc_crypto::SecretRedactor;
 use cc_db::{
@@ -116,12 +116,44 @@ struct ActiveTurnHandle {
     cancel: AdapterCancelToken,
 }
 
+#[derive(Clone)]
+struct SuspendedTurnState {
+    prompt: String,
+    mentions: Vec<ContextMention>,
+    asset_hashes: Vec<String>,
+}
+
+struct SendTurnRequest<'a> {
+    cmd_id: Uuid,
+    client_pubkey: &'a str,
+    task_id: String,
+    prompt: String,
+    mentions: Vec<cc_protocol::ContextMention>,
+    asset_hashes: Vec<String>,
+    expected_last_turn_seq: Option<u32>,
+    now_ms: i64,
+    from_resume: bool,
+}
+
+struct ResumeSuspendedContext<'a> {
+    cmd_id: Uuid,
+    client_pubkey: &'a str,
+    task_id: &'a str,
+    harness: cc_protocol::HarnessKind,
+    expected_turn_seq: u32,
+    in_mem_suspended: Option<SuspendedTurnState>,
+    is_paused_standby: bool,
+    now_ms: i64,
+}
+
 #[derive(Default)]
 struct TaskPumpState {
     last_turn_seq: u32,
     session_id: Option<String>,
     external_thread_id: Option<String>,
     active: Option<ActiveTurnHandle>,
+    suspended_turn: Option<SuspendedTurnState>,
+    resuming_suspended: bool,
 }
 
 /// Minimal per-Host task event pump used in `S-06` (`M0`) and extended into `TaskSupervisorActor` in `M1`.
@@ -135,6 +167,7 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     git_bin: PathBuf,
     gh_provider: Arc<dyn GhPrProvider>,
     remote_url_override: Option<String>,
+    doctor_prober: Option<Arc<HostDoctorProber>>,
     redactor: Arc<SecretRedactor>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -168,6 +201,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             git_bin: PathBuf::from("git"),
             gh_provider: Arc::new(SystemGhPrProvider::default()),
             remote_url_override: None,
+            doctor_prober: None,
             redactor: Arc::new(SecretRedactor::new()),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -196,6 +230,11 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
     pub fn with_remote_url_override(mut self, remote_url: impl Into<String>) -> Self {
         self.remote_url_override = Some(remote_url.into());
+        self
+    }
+
+    pub fn with_doctor_prober(mut self, prober: Arc<HostDoctorProber>) -> Self {
+        self.doctor_prober = Some(prober);
         self
     }
 
@@ -269,6 +308,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             ClientCommand::InterruptTask { task_id } => self.handle_interrupt_task(&task_id).await,
             ClientCommand::ResetTaskSession { task_id } => {
                 self.handle_reset_task_session(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::ResumeSuspendedTurn { task_id } => {
+                self.handle_resume_suspended_turn(
                     env.client_cmd_id,
                     &env.client_pubkey_hex,
                     task_id,
@@ -407,6 +455,35 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         expected_last_turn_seq: Option<u32>,
         now_ms: i64,
     ) -> Result<StreamCommandOutcome, AppError> {
+        self.dispatch_send_turn(SendTurnRequest {
+            cmd_id,
+            client_pubkey,
+            task_id,
+            prompt,
+            mentions,
+            asset_hashes,
+            expected_last_turn_seq,
+            now_ms,
+            from_resume: false,
+        })
+        .await
+    }
+
+    async fn dispatch_send_turn(
+        &self,
+        req: SendTurnRequest<'_>,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let SendTurnRequest {
+            cmd_id,
+            client_pubkey,
+            task_id,
+            prompt,
+            mentions,
+            asset_hashes,
+            expected_last_turn_seq,
+            now_ms,
+            from_resume,
+        } = req;
         let redacted_prompt = self.redactor.redact_cow(&prompt).into_owned();
         let (steer_tx, steer_rx) = mpsc::channel::<MidTurnSteerSignal>(16);
         let cancel = AdapterCancelToken::new();
@@ -423,10 +500,13 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         }
 
         // Fast non-mutating busy check so a second SendTurn while a turn is already actively
-        // running fails immediately without blocking behind the running turn's worktree lease.
+        // running or being resumed fails immediately without blocking behind the worktree lease.
         {
             let guard = self.tasks.lock().await;
-            if guard.get(&task_id).and_then(|s| s.active.as_ref()).is_some() {
+            if guard
+                .get(&task_id)
+                .is_some_and(|s| s.active.is_some() || (!from_resume && s.resuming_suspended))
+            {
                 let mut err = AppError::from_code(
                     ErrorCode::TurnExecutionFailed,
                     Some(self.host_id.clone()),
@@ -559,7 +639,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 .unwrap_or(false);
             if is_stale {
                 Err((true, current_seq))
-            } else if entry.active.is_some() {
+            } else if entry.active.is_some() || (!from_resume && entry.resuming_suspended) {
                 Err((false, current_seq))
             } else {
                 let next_turn_seq = current_seq + 1;
@@ -718,6 +798,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             let mut guard = self.tasks.lock().await;
             if let Some(entry) = guard.get_mut(&task_id) {
                 entry.last_turn_seq = next_turn_seq;
+                // Atomically consume any prior suspended turn BEFORE `tokio::spawn` so a fast-failing
+                // resumed turn can never have its freshly persisted `suspended_turn` clobbered.
+                entry.suspended_turn = None;
             }
         }
 
@@ -804,6 +887,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             let mut next_ext_thread: Option<String> = None;
             let mut final_context_pct = 0.0f32;
             let mut final_session_status = "idle";
+            let mut should_suspend_turn = false;
+            let mut clear_suspended_turn = false;
 
             let terminal_event_opt: Option<DomainEvent> = match adapter_task.await {
                 Ok(Ok(TurnOutcome::Completed {
@@ -815,6 +900,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 })) => {
                     next_ext_thread = external_thread_id;
                     final_context_pct = context_usage_pct;
+                    clear_suspended_turn = true;
                     Some(DomainEvent::TurnCompleted {
                         turn_seq: next_turn_seq,
                         token_in,
@@ -823,13 +909,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         duration_ms,
                     })
                 }
-                Ok(Ok(TurnOutcome::Interrupted { duration_ms })) => Some(DomainEvent::TurnCompleted {
-                    turn_seq: next_turn_seq,
-                    token_in: 0,
-                    token_out: 0,
-                    context_usage_pct: 0.0,
-                    duration_ms,
-                }),
+                Ok(Ok(TurnOutcome::Interrupted { duration_ms })) => {
+                    clear_suspended_turn = true;
+                    Some(DomainEvent::TurnCompleted {
+                        turn_seq: next_turn_seq,
+                        token_in: 0,
+                        token_out: 0,
+                        context_usage_pct: 0.0,
+                        duration_ms,
+                    })
+                }
                 Ok(Ok(TurnOutcome::Hibernated {
                     external_thread_id, ..
                 })) => {
@@ -843,8 +932,21 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     category,
                     error,
                     retryable,
+                    external_thread_id,
                 })) => {
-                    final_session_status = "failed";
+                    if external_thread_id.is_some() {
+                        next_ext_thread = external_thread_id;
+                    }
+                    if matches!(
+                        category,
+                        cc_protocol::TurnErrorCategory::AuthExpired
+                            | cc_protocol::TurnErrorCategory::BootTimeout
+                    ) {
+                        final_session_status = "paused_standby";
+                        should_suspend_turn = true;
+                    } else {
+                        final_session_status = "failed";
+                    }
                     Some(DomainEvent::TurnFailed {
                         turn_seq: next_turn_seq,
                         category,
@@ -913,6 +1015,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 if let Some(state) = guard.get_mut(&task_id) {
                     if let Some(ext) = next_ext_thread.take() {
                         state.external_thread_id = Some(ext);
+                    }
+                    if should_suspend_turn {
+                        state.suspended_turn = Some(SuspendedTurnState {
+                            prompt: spec.prompt.clone(),
+                            mentions: spec.mentions.clone(),
+                            asset_hashes: spec.asset_hashes.clone(),
+                        });
+                    } else if clear_suspended_turn {
+                        state.suspended_turn = None;
                     }
                     if state
                         .active
@@ -1142,6 +1253,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     entry.last_turn_seq =
                         entry.last_turn_seq.max(task.last_turn_seq).max(target_turn_seq) + 1;
                     entry.external_thread_id = None;
+                    entry.suspended_turn = None;
                 }
                 let event_seq = envelope.event_seq;
                 let _ = self.broadcast_tx.send(*envelope);
@@ -1841,6 +1953,237 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         Ok(StreamCommandOutcome::Interrupted { turn_seq })
     }
 
+    async fn handle_resume_suspended_turn(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let task_detail = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let stored_session = self
+            .store
+            .get_active_session(&task_id, RoleSlot::Implementer)
+            .await
+            .ok()
+            .flatten();
+        let harness = task_detail
+            .as_ref()
+            .map(|t| t.default_triple.harness)
+            .unwrap_or(self.default_triple.harness);
+
+        if let Some(ref task) = task_detail
+            && matches!(task.status, TaskStatus::Cancelled | TaskStatus::Completed)
+        {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(harness),
+            )
+            .with_summary("当前任务已处于终态，无法恢复挂起轮次"));
+        }
+
+        // `tasks.status` is also `PausedStandby` after normal `TurnCompleted`; only `sessions.status == "paused_standby"`
+        // uniquely identifies a turn suspended by `AuthExpired` / `BootTimeout` (`stream_pump.rs` TurnFailed projection).
+        let is_paused_standby = stored_session
+            .as_ref()
+            .is_some_and(|s| s.status == "paused_standby");
+
+        // Atomically enforce single-flight multi-device resume (`S-17` §4.2 row 2) AND strict
+        // `PausedStandby` / suspended precondition under `self.tasks` lock before awaiting I/O.
+        let (expected_turn_seq, in_mem_suspended) = {
+            let mut guard = self.tasks.lock().await;
+            let entry = guard.entry(task_id.clone()).or_default();
+            if entry.active.is_some() || entry.resuming_suspended {
+                return Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(self.host_id.clone()),
+                    Some(harness),
+                )
+                .with_summary("该轮次已由另一端恢复并正在执行中"));
+            }
+            if entry.suspended_turn.is_none() && !is_paused_standby {
+                return Err(AppError::from_code(
+                    ErrorCode::TaskAlreadyIdle,
+                    Some(self.host_id.clone()),
+                    Some(harness),
+                )
+                .with_summary("当前任务没有待恢复的挂起轮次"));
+            }
+            entry.resuming_suspended = true;
+            let expected_seq = entry.last_turn_seq.max(
+                task_detail
+                    .as_ref()
+                    .map(|t| t.last_turn_seq)
+                    .unwrap_or(0),
+            );
+            (expected_seq, entry.suspended_turn.clone())
+        };
+
+        let outcome = self
+            .execute_resume_suspended_turn_inner(ResumeSuspendedContext {
+                cmd_id,
+                client_pubkey,
+                task_id: &task_id,
+                harness,
+                expected_turn_seq,
+                in_mem_suspended,
+                is_paused_standby,
+                now_ms,
+            })
+            .await;
+
+        {
+            let mut guard = self.tasks.lock().await;
+            if let Some(state) = guard.get_mut(&task_id) {
+                state.resuming_suspended = false;
+            }
+        }
+
+        outcome
+    }
+
+    async fn execute_resume_suspended_turn_inner(
+        &self,
+        ctx: ResumeSuspendedContext<'_>,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let ResumeSuspendedContext {
+            cmd_id,
+            client_pubkey,
+            task_id,
+            harness,
+            expected_turn_seq,
+            in_mem_suspended,
+            is_paused_standby,
+            now_ms,
+        } = ctx;
+        // Verify live host authentication state via `HostDoctorProber` when configured (`S-17` §三 row 5),
+        // atomically persisting the refreshed `HostDoctorReport` into SQLite and broadcasting updates.
+        if let Some(ref prober) = self.doctor_prober {
+            let mut report = prober.probe_report(&self.host_id, now_ms).await?;
+            report.tools_json = self.redactor.redact(&report.tools_json);
+            for model in &mut report.discovered_models {
+                redact_in_place(&mut model.canonical_id, &self.redactor);
+                redact_in_place(&mut model.display_name, &self.redactor);
+                for alias in &mut model.aliases {
+                    redact_in_place(alias, &self.redactor);
+                }
+            }
+            let items: Vec<cc_protocol::HostToolProbeItem> =
+                serde_json::from_str(&report.tools_json).unwrap_or_default();
+            let target_tool = match harness {
+                cc_protocol::HarnessKind::Agy => cc_protocol::HostToolKind::Agy,
+                cc_protocol::HarnessKind::Claude => cc_protocol::HostToolKind::Claude,
+                cc_protocol::HarnessKind::Codex => cc_protocol::HostToolKind::Codex,
+                cc_protocol::HarnessKind::Droid => cc_protocol::HostToolKind::Droid,
+            };
+            let is_ready = items.iter().any(|item| {
+                item.tool == target_tool
+                    && item.installed
+                    && item.auth_state == cc_protocol::HostToolAuthState::Ready
+            });
+            if let Ok(CommitOutcome::Applied { envelope }) = self
+                .store
+                .commit_idempotent(
+                    Uuid::now_v7(),
+                    client_pubkey,
+                    HostMutation::SaveHostDoctorReport {
+                        tools_json: report.tools_json.clone(),
+                        service_active: report.service_active,
+                        discovered_models: report.discovered_models.clone(),
+                        checked_at_ms: report.checked_at_ms,
+                    },
+                )
+                .await
+            {
+                let _ = self.broadcast_tx.send(*envelope);
+            }
+            if !is_ready {
+                let summary = match harness {
+                    cc_protocol::HarnessKind::Agy => {
+                        "仍未检测到有效 AGY 登录态，请确认终端中已完成 agy login"
+                    }
+                    cc_protocol::HarnessKind::Claude => {
+                        "仍未检测到有效 Claude 登录态，请确认终端中已完成 claude login"
+                    }
+                    cc_protocol::HarnessKind::Codex => {
+                        "仍未检测到有效 Codex 登录态，请确认终端中已完成 codex login"
+                    }
+                    cc_protocol::HarnessKind::Droid => {
+                        "仍未检测到有效 Droid 登录态，请确认终端中已完成 droid login"
+                    }
+                };
+                return Err(AppError::from_code(
+                    ErrorCode::HarnessAuthExpired,
+                    Some(self.host_id.clone()),
+                    Some(harness),
+                )
+                .with_summary(summary));
+            }
+        }
+
+        // Recover suspended turn prompt + mentions + image attachments from memory,
+        // or from durable checkpoints strictly when session status is persisted `paused_standby` (daemon restart).
+        let suspended = match in_mem_suspended {
+            Some(s) => s,
+            None if is_paused_standby => {
+                let ckpts = self
+                    .store
+                    .list_turn_checkpoints(task_id)
+                    .await
+                    .unwrap_or_default();
+                if let Some(latest) = ckpts.into_iter().last() {
+                    SuspendedTurnState {
+                        prompt: latest.user_prompt,
+                        mentions: latest.mentions,
+                        asset_hashes: latest.asset_hashes,
+                    }
+                } else {
+                    return Err(AppError::from_code(
+                        ErrorCode::TaskAlreadyIdle,
+                        Some(self.host_id.clone()),
+                        Some(harness),
+                    )
+                    .with_summary("当前任务没有待恢复的挂起轮次"));
+                }
+            }
+            None => {
+                return Err(AppError::from_code(
+                    ErrorCode::TaskAlreadyIdle,
+                    Some(self.host_id.clone()),
+                    Some(harness),
+                )
+                .with_summary("当前任务没有待恢复的挂起轮次"));
+            }
+        };
+
+        self.dispatch_send_turn(SendTurnRequest {
+            cmd_id,
+            client_pubkey,
+            task_id: task_id.to_owned(),
+            prompt: suspended.prompt,
+            mentions: suspended.mentions,
+            asset_hashes: suspended.asset_hashes,
+            expected_last_turn_seq: Some(expected_turn_seq),
+            now_ms: now_ms + 1,
+            from_resume: true,
+        })
+        .await
+    }
+
     async fn handle_reset_task_session(
         &self,
         cmd_id: Uuid,
@@ -1911,6 +2254,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     let mut guard = self.tasks.lock().await;
                     let entry = guard.entry(task_id.clone()).or_default();
                     entry.external_thread_id = None;
+                    entry.suspended_turn = None;
                     entry.session_id = Some(new_session_id.clone());
                 }
                 let _ = self
@@ -2045,10 +2389,18 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TurnFailed { error, .. } => {
             redact_app_error(error, redactor);
         }
-        DomainEvent::TurnSteered { text, .. }
-        | DomainEvent::ThinkingDelta { text }
-        | DomainEvent::MessageDelta { text } => {
+        DomainEvent::ThinkingDelta { text } | DomainEvent::MessageDelta { text } => {
             redact_in_place(text, redactor);
+        }
+        DomainEvent::TurnSteered {
+            text,
+            waiting_tool_call_id,
+            ..
+        } => {
+            redact_in_place(text, redactor);
+            if let Some(call_id) = waiting_tool_call_id {
+                redact_in_place(call_id, redactor);
+            }
         }
         DomainEvent::MessageCompleted { full_text, .. } => {
             redact_in_place(full_text, redactor);
@@ -2144,8 +2496,19 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_app_error(err, redactor);
             }
         }
-        DomainEvent::HostDoctorUpdated { tools_json, .. } => {
+        DomainEvent::HostDoctorUpdated {
+            tools_json,
+            discovered_models,
+            ..
+        } => {
             redact_in_place(tools_json, redactor);
+            for model in discovered_models {
+                redact_in_place(&mut model.canonical_id, redactor);
+                redact_in_place(&mut model.display_name, redactor);
+                for alias in &mut model.aliases {
+                    redact_in_place(alias, redactor);
+                }
+            }
         }
         DomainEvent::HostSettingsUpdated { settings } => {
             redact_in_place(&mut settings.host_id, redactor);

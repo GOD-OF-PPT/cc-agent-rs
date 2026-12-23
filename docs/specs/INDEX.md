@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v2.2（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 已签收收官 + `M1` `11/11` 微规格卡全量齐备）
+- **文档版本**：v2.3（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 已签收收官 + `M1` `11/11` 已签收收官，进入 `M2` 批前写卡阶段）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 全部 11 张卡已全量审定**；进入 `M2` 前将先一次性写全并审定 `S-18`–`S-22`，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；进入 `M2` 前将先一次性写全并审定 `S-18`–`S-22`，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -96,7 +96,7 @@ flowchart TD
 | **`S-14`** | [S-14-viewport-diff-inline-review-ide.md](S-14-viewport-diff-inline-review-ide.md) | **`notify`/`WalkParallel` 脏快照 + 启动预热 `SyntaxSet` 两阶段视口万行 Diff（首屏 `<20 ms`）+ 行内评论攒批返工 + 一键外跳 `Zed/Cursor/VS Code/Finder/Explorer`**（右栏检查器正式显露） | `UC-07` / `B-01` | `UI-Visible` | `SR-08` 首屏 `<20ms` | ✅ 已签收收官 (`M1 8/11`) |
 | **`S-15`** | [S-15-pty-terminal-60fps.md](S-15-pty-terminal-60fps.md) | `portable-pty` 拆线程读写/`resize` + 右栏 `xterm.js` / 移动终端分段 + `localhost:PORT` 链接点击外跳系统浏览器 + `tauri::ipc::Channel` 60fps 洪流压测 | `UC-07` / `B-01`, `B-06` | `UI-Visible` | 闭环 **`SR-10` Tauri 60fps & `<80MB` RSS** | ✅ 已签收收官 (`M1 9/11`) |
 | **`S-16`** | [S-16-turn-checkpoint-and-disposal-pr.md](S-16-turn-checkpoint-and-disposal-pr.md) | **Turn 级文件快照一键回滚（Undo Last Turn + 原 Prompt 恢复，披露 `B-05`）+ 5 种 `DisposalPolicy` 交付收尾（`gh pr create` / 无 `gh` 自动降级 Compare PR URL / 合并遇冲突一键派执行器自动解冲突跑测试）** | `UC-08` / `B-02`, `B-05` | `UI-Visible` | 交付闭环零死胡同 | ✅ 已签收收官 (`M1 10/11` · Auto `/goal`) |
-| **`S-17`** | [S-17-agy-acp-adapter.md](S-17-agy-acp-adapter.md) | `AgyAcpAdapter`（`acp-schema 1.26` + `_meta` 透传 + 动态模型目录 + ACP 原生 `image` 块读取 + `auth_expired` 联动桌面 PTY 重登恢复） | `UC-02`, `UC-09` / `B-03` | `UI-Visible` | `SR-05` AGY 实驱 | ✅ 规格卡已审定 (`M1 11/11`) |
+| **`S-17`** | [S-17-agy-acp-adapter.md](S-17-agy-acp-adapter.md) | `AgyAcpAdapter`（`acp-schema 1.26` + `_meta` 透传 + 动态模型目录 + ACP 原生 `image` 块读取 + `auth_expired` 联动桌面 PTY 重登恢复） | `UC-02`, `UC-09` / `B-03` | `UI-Visible` | `SR-05` AGY 实驱 | ✅ 已签收收官 (`M1 11/11` · Auto `/goal`) |
 
 ### `M2` 四大 Harness 全满贯、额度治理与外部会话接管（`S-18` ~ `S-22`）
 

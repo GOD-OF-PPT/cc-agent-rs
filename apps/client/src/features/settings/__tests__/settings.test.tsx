@@ -158,6 +158,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       serviceActive: true,
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
+      discoveredModels: [],
     };
     expect(hasDoctorEnvironmentWarning(partialWithClaudeReady)).toBe(false);
 
@@ -170,6 +171,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
         ),
       ),
       checkedAtMs: Date.now(),
+      discoveredModels: [],
     };
     expect(hasDoctorEnvironmentWarning(allHarnessesMissing)).toBe(true);
 
@@ -180,6 +182,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
         PARTIAL_TOOLS.map((t) => (t.tool === 'git' ? { ...t, installed: false } : t)),
       ),
       checkedAtMs: Date.now(),
+      discoveredModels: [],
     };
     expect(hasDoctorEnvironmentWarning(gitMissing)).toBe(true);
   });
@@ -202,7 +205,13 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
             onClose={() => {}}
             host={HOST}
             snapshot={SNAPSHOT_ONLINE}
-            doctorReport={{ hostId: HOST.hostId, serviceActive: false, toolsJson: '[]', checkedAtMs: 0 }}
+            doctorReport={{
+              hostId: HOST.hostId,
+              serviceActive: false,
+              toolsJson: '[]',
+              checkedAtMs: 0,
+              discoveredModels: [],
+            }}
             doctorLoading={false}
             doctorError={null}
             effectiveSettings={BASE_SETTINGS}
@@ -223,6 +232,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       serviceActive: true,
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
+      discoveredModels: [],
     };
     rerender(
       <ThemeProvider initialTheme="dark">
@@ -330,6 +340,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       serviceActive: true,
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
+      discoveredModels: [],
     };
 
     const { rerender } = render(
@@ -427,6 +438,7 @@ describe('S-07 settingsValidation & hasDoctorEnvironmentWarning', () => {
       serviceActive: true,
       toolsJson: JSON.stringify(PARTIAL_TOOLS),
       checkedAtMs: Date.now(),
+      discoveredModels: [],
     };
 
     try {

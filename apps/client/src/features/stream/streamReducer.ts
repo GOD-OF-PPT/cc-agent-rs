@@ -52,6 +52,8 @@ export interface SteerAnchorItem {
   text: string;
   tsMs: number;
   optimistic: boolean;
+  waitingToolCallId: string | null;
+  waitingStartedAtMs: number | null;
 }
 
 export interface AssistantMessageBlock {
@@ -76,6 +78,7 @@ export interface TurnErrorBlock {
   error: AppError;
   retryable: boolean;
   tsMs: number;
+  resolvedByResume?: boolean;
 }
 
 export interface ReadOnlyToolCallEntry {
@@ -247,6 +250,20 @@ function applySingleEnvelope(
     if (!ctx.isBackfill) {
       ctx.running = true;
       ctx.activeTurnSeq = domain.turn_seq;
+    }
+
+    // Any previously suspended `HARNESS_AUTH_EXPIRED` / `HARNESS_BOOT_TIMEOUT` banner is resolved once a turn resumes
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const candidate = blocks[i];
+      if (
+        candidate &&
+        candidate.kind === 'turn_error' &&
+        !candidate.resolvedByResume &&
+        (candidate.error.code === 'HARNESS_AUTH_EXPIRED' ||
+          candidate.error.code === 'HARNESS_BOOT_TIMEOUT')
+      ) {
+        blocks[i] = { ...candidate, resolvedByResume: true };
+      }
     }
 
     // Reconcile optimistic or previously offline-queued user prompt block seamlessly on execution
@@ -547,6 +564,21 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'tool_call_completed') {
+    // Clear any `SoftPreempt` waiting bar anchored to this mutating tool once it settles (`S-17` §二 row 4)
+    for (let j = blocks.length - 1; j >= 0; j -= 1) {
+      const steerItem = blocks[j];
+      if (
+        steerItem &&
+        steerItem.kind === 'steer' &&
+        steerItem.waitingToolCallId === domain.call_id
+      ) {
+        blocks[j] = {
+          ...steerItem,
+          waitingToolCallId: null,
+          waitingStartedAtMs: null,
+        };
+      }
+    }
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
       const item = blocks[i];
       if (!item) continue;
@@ -681,6 +713,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'turn_steered') {
+    const waitingToolCallId = domain.waiting_tool_call_id ?? null;
     const optIdx = blocks.findIndex(
       (b) =>
         b.kind === 'steer' &&
@@ -696,8 +729,37 @@ function applySingleEnvelope(
         turnSeq: domain.turn_seq,
         mode: domain.mode,
         optimistic: false,
+        waitingToolCallId,
+        waitingStartedAtMs: waitingToolCallId ? (prev.waitingStartedAtMs ?? ev.tsMs) : null,
       };
       return;
+    }
+    if (waitingToolCallId === null) {
+      // Settle / force-preempt follow-up transitions existing waiting (or just-settled) steer row in-place -> `⚡ 已改向并续跑`
+      for (let i = blocks.length - 1; i >= 0; i -= 1) {
+        const candidate = blocks[i];
+        if (!candidate) continue;
+        if (candidate.kind === 'user_prompt') break;
+        if (
+          candidate.kind === 'steer' &&
+          (candidate.waitingToolCallId !== null ||
+            (candidate.mode === 'soft_preempt' &&
+              candidate.turnSeq === domain.turn_seq &&
+              candidate.text === domain.text))
+        ) {
+          blocks[i] = {
+            ...candidate,
+            eventSeq: ev.eventSeq,
+            turnSeq: domain.turn_seq,
+            mode: domain.mode,
+            text: domain.text || candidate.text,
+            optimistic: false,
+            waitingToolCallId: null,
+            waitingStartedAtMs: null,
+          };
+          return;
+        }
+      }
     }
     blocks.push({
       kind: 'steer',
@@ -709,6 +771,8 @@ function applySingleEnvelope(
       text: domain.text,
       tsMs: ev.tsMs,
       optimistic: false,
+      waitingToolCallId,
+      waitingStartedAtMs: waitingToolCallId ? ev.tsMs : null,
     });
     return;
   }
@@ -789,6 +853,9 @@ function applySingleEnvelope(
       if (item && item.kind === 'assistant_message' && item.streaming) {
         blocks[i] = { ...item, streaming: false };
       }
+      if (item && item.kind === 'steer' && item.waitingToolCallId !== null) {
+        blocks[i] = { ...item, waitingToolCallId: null, waitingStartedAtMs: null };
+      }
     }
     return;
   }
@@ -818,6 +885,9 @@ function applySingleEnvelope(
       }
       if (item && item.kind === 'assistant_message' && item.streaming) {
         blocks[i] = { ...item, streaming: false };
+      }
+      if (item && item.kind === 'steer' && item.waitingToolCallId !== null) {
+        blocks[i] = { ...item, waitingToolCallId: null, waitingStartedAtMs: null };
       }
     }
     // Failed turns render <ErrorBanner /> and NEVER auto-collapse (Q3 / S-06 §2 row 6)
@@ -1017,7 +1087,7 @@ export function appendOptimisticUserPrompt(
 
 export function appendOptimisticSteer(
   state: StreamTimelineState,
-  opts: { clientCmdId: string; text: string; tsMs: number },
+  opts: { clientCmdId: string; text: string; tsMs: number; mode?: SteerMode },
 ): StreamTimelineState {
   if (
     state.blocks.some((b) => b.kind === 'steer' && b.causalityCmdId === opts.clientCmdId)
@@ -1030,10 +1100,12 @@ export function appendOptimisticSteer(
     eventSeq: null,
     turnSeq: state.activeTurnSeq,
     causalityCmdId: opts.clientCmdId,
-    mode: 'native_live',
+    mode: opts.mode ?? 'native_live',
     text: opts.text,
     tsMs: opts.tsMs,
     optimistic: true,
+    waitingToolCallId: null,
+    waitingStartedAtMs: null,
   };
   return {
     ...state,

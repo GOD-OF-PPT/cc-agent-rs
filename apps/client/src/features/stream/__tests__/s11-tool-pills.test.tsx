@@ -481,6 +481,7 @@ describe('S-11 Claude Code readiness guard in CreateTaskOverlay & TaskWorkspaceH
     hostId: 'host-mac-01',
     serviceActive: true,
     checkedAtMs: 1_760_000_000_000,
+    discoveredModels: [],
     toolsJson: JSON.stringify([
       {
         tool: 'claude',

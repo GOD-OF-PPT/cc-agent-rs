@@ -34,8 +34,10 @@ import type {
   EventEnvelope,
   HostConnectionSnapshot,
   HostDoctorReport,
+  HarnessModelDescriptor,
   HostSettingsPatch,
   HostSummary,
+  HostToolAuthState,
   HostToolProbeItem,
   OfflineQueueItem,
   PairingChallenge,
@@ -109,6 +111,14 @@ export interface PairingFixtureController {
   setFailNextAssetUpload(fail: boolean): void;
   // S-15 emergency PTY workspace cleaned guard simulation
   setTaskWorktreeCleaned(taskId: string, cleaned: boolean, hostId?: string): void;
+  // S-17 AGY/Claude dynamic auth readiness & discovered model overrides
+  setHarnessAuthState(
+    harness: 'claude' | 'agy',
+    authState: HostToolAuthState,
+    installed?: boolean,
+    hostId?: string,
+  ): void;
+  setDiscoveredModels(models: HarnessModelDescriptor[], hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -292,7 +302,7 @@ function makePartialMissingDoctorTools(allHarnessesMissing = false): HostToolPro
       version: null,
       authState: 'auth_required',
       installHint: 'brew install --cask antigravity',
-      authHint: 'agy acp --login',
+      authHint: 'agy login',
     },
     {
       tool: 'droid',
@@ -322,6 +332,56 @@ function makePartialMissingDoctorTools(allHarnessesMissing = false): HostToolPro
       authHint: 'gh auth login',
     },
   ];
+}
+
+function makeDefaultDiscoveredModels(agyReady = true): HarnessModelDescriptor[] {
+  const models: HarnessModelDescriptor[] = [
+    {
+      harness: 'claude',
+      canonicalId: 'claude-sonnet-4-6',
+      displayName: 'Claude Sonnet 4.6',
+      aliases: ['sonnet', 'claude-sonnet'],
+      supportedEfforts: ['low', 'medium', 'high', 'max'],
+      supportsImages: true,
+    },
+    {
+      harness: 'claude',
+      canonicalId: 'claude-opus-4-6',
+      displayName: 'Claude Opus 4.6',
+      aliases: ['opus', 'claude-opus'],
+      supportedEfforts: ['low', 'medium', 'high', 'max'],
+      supportsImages: true,
+    },
+  ];
+  if (agyReady) {
+    models.push(
+      {
+        harness: 'agy',
+        canonicalId: 'claude-opus-4-6',
+        displayName: 'Antigravity · Claude Opus 4.6',
+        aliases: ['opus', 'claude-4.6-opus'],
+        supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        supportsImages: true,
+      },
+      {
+        harness: 'agy',
+        canonicalId: 'gemini-2.5-pro',
+        displayName: 'Antigravity · Gemini 2.5 Pro',
+        aliases: ['gemini-pro'],
+        supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        supportsImages: true,
+      },
+      {
+        harness: 'agy',
+        canonicalId: 'gemini-2.5-flash',
+        displayName: 'Antigravity · Gemini 2.5 Flash',
+        aliases: ['gemini-flash'],
+        supportedEfforts: ['low', 'medium', 'high'],
+        supportsImages: true,
+      },
+    );
+  }
+  return models;
 }
 
 function makeDefaultEffectiveSettings(hostId: string): EffectiveSettings {
@@ -418,6 +478,11 @@ export function createFixtureBridge(): ClientBridge {
   const fixtureAssetUrls = new Map<string, string>();
   let failNextDoctorWithTimeout = false;
   let doctorRecheckResolvesHealthy = true;
+  const harnessAuthOverrideByHost = new Map<
+    string,
+    Partial<Record<'claude' | 'agy', { installed: boolean; authState: HostToolAuthState }>>
+  >();
+  const discoveredModelsOverrideByHost = new Map<string, HarnessModelDescriptor[]>();
   let cmdCounter = 1;
   let doctorEventSeq = 200;
 
@@ -469,9 +534,15 @@ export function createFixtureBridge(): ClientBridge {
             };
             mutated = true;
           } else if (ev.event.kind === 'turn_failed') {
+            const nextFailedStatus =
+              ev.event.category === 'auth_expired' ||
+              ev.event.category === 'boot_timeout' ||
+              ev.event.category === 'rate_limit_exhausted'
+                ? ('paused_standby' as const)
+                : ('failed' as const);
             next = {
               ...next,
-              status: 'failed',
+              status: nextFailedStatus,
               lastTurnSeq: Math.max(next.lastTurnSeq, ev.event.turn_seq),
               updatedAtMs: ev.tsMs,
             };
@@ -826,7 +897,107 @@ export function createFixtureBridge(): ClientBridge {
         list.map((t) => (t.taskId === taskId ? { ...t, status: 'completed' as const, updatedAtMs: now } : t)),
       );
     },
+    getTaskTriple: (hostId: string, taskId: string) => {
+      const task = (tasksByHost.get(hostId) ?? []).find((t) => t.taskId === taskId);
+      return task ? { ...task.defaultTriple } : null;
+    },
+    isHarnessAuthReady: (hostId: string, harness: 'claude' | 'agy') => {
+      const override = harnessAuthOverrideByHost.get(hostId)?.[harness];
+      if (override) {
+        return override.installed && override.authState === 'ready';
+      }
+      const existing = doctorByHost.get(hostId);
+      if (!existing) return true;
+      try {
+        const items = JSON.parse(existing.toolsJson) as HostToolProbeItem[];
+        const found = items.find((i) => i.tool === harness);
+        return found ? found.installed && found.authState === 'ready' : false;
+      } catch {
+        return true;
+      }
+    },
+    setHarnessAuthState: (
+      hostId: string,
+      harness: 'claude' | 'agy',
+      authState: HostToolAuthState,
+      installed = true,
+    ) => {
+      applyHarnessAuthOverride(hostId, harness, authState, installed);
+    },
   });
+
+  function applyHarnessAuthOverride(
+    hostId: string,
+    harness: 'claude' | 'agy',
+    authState: HostToolAuthState,
+    installed = true,
+  ): void {
+    const hostOverrides = harnessAuthOverrideByHost.get(hostId) ?? {};
+    hostOverrides[harness] = { installed, authState };
+    harnessAuthOverrideByHost.set(hostId, hostOverrides);
+
+    const existing = doctorByHost.get(hostId);
+    const baseTools: HostToolProbeItem[] = (() => {
+      if (existing?.toolsJson) {
+        try {
+          const parsed = JSON.parse(existing.toolsJson) as HostToolProbeItem[];
+          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        } catch {
+          // Fallback to healthy defaults
+        }
+      }
+      return makeHealthyDoctorTools();
+    })();
+    const updatedTools = baseTools.map((item) => {
+      if (item.tool !== harness) return item;
+      return {
+        ...item,
+        installed,
+        binaryPath: installed
+          ? item.binaryPath ?? (harness === 'agy' ? '/usr/local/bin/agy' : '/opt/homebrew/bin/claude')
+          : null,
+        version: installed ? item.version ?? (harness === 'agy' ? '1.8.2' : '2.1.40') : null,
+        authState,
+        installHint: installed
+          ? null
+          : harness === 'agy'
+            ? 'brew install --cask antigravity'
+            : 'npm install -g @anthropic-ai/claude-code',
+        authHint:
+          authState === 'ready' ? null : harness === 'agy' ? 'agy login' : 'claude login',
+      };
+    });
+    const agyEntry = updatedTools.find((t) => t.tool === 'agy');
+    const agyReady = Boolean(agyEntry?.installed && agyEntry.authState === 'ready');
+    const discoveredModels =
+      discoveredModelsOverrideByHost.get(hostId) ?? makeDefaultDiscoveredModels(agyReady);
+    const now = Date.now();
+    const nextReport: HostDoctorReport = {
+      hostId,
+      serviceActive: true,
+      toolsJson: JSON.stringify(updatedTools),
+      checkedAtMs: now,
+      discoveredModels,
+    };
+    doctorByHost.set(hostId, nextReport);
+    emitEventBatch(hostId, [
+      {
+        hostId,
+        eventSeq: ++doctorEventSeq,
+        projectId: null,
+        taskId: null,
+        sessionId: null,
+        tsMs: now,
+        causalityCmdId: null,
+        event: {
+          kind: 'host_doctor_updated',
+          tools_json: nextReport.toolsJson,
+          service_active: nextReport.serviceActive,
+          discovered_models: discoveredModels,
+        },
+      },
+    ]);
+  }
 
   const bridge: ClientBridge = {
     mode: detectInitialForm() === 'mobile_pwa' ? 'mobile_pwa' : 'desktop_tauri',
@@ -837,12 +1008,22 @@ export function createFixtureBridge(): ClientBridge {
 
     async getHostDoctor(hostId: string): Promise<HostDoctorReport> {
       const existing = doctorByHost.get(hostId);
-      if (existing) return { ...existing };
+      if (existing) {
+        return {
+          ...existing,
+          discoveredModels: existing.discoveredModels.map((m) => ({
+            ...m,
+            aliases: [...m.aliases],
+            supportedEfforts: [...m.supportedEfforts],
+          })),
+        };
+      }
       const initial: HostDoctorReport = {
         hostId,
         serviceActive: true,
         toolsJson: JSON.stringify(makeHealthyDoctorTools()),
         checkedAtMs: Date.now() - 60_000,
+        discoveredModels: discoveredModelsOverrideByHost.get(hostId) ?? makeDefaultDiscoveredModels(true),
       };
       doctorByHost.set(hostId, initial);
       return { ...initial };
@@ -1226,15 +1407,41 @@ export function createFixtureBridge(): ClientBridge {
             snap?.hostAlias ?? hostId,
           );
         }
-        const tools = doctorRecheckResolvesHealthy
+        const baseTools = doctorRecheckResolvesHealthy
           ? makeHealthyDoctorTools()
           : makePartialMissingDoctorTools(false);
+        const hostOverrides = harnessAuthOverrideByHost.get(hostId);
+        const tools = hostOverrides
+          ? baseTools.map((item) => {
+              const ov =
+                item.tool === 'claude' || item.tool === 'agy' ? hostOverrides[item.tool] : undefined;
+              if (!ov) return item;
+              return {
+                ...item,
+                installed: ov.installed,
+                binaryPath: ov.installed ? item.binaryPath : null,
+                version: ov.installed ? item.version : null,
+                authState: ov.authState,
+                authHint:
+                  ov.authState === 'ready'
+                    ? null
+                    : item.tool === 'agy'
+                      ? 'agy login'
+                      : 'claude login',
+              };
+            })
+          : baseTools;
+        const agyEntry = tools.find((t) => t.tool === 'agy');
+        const agyReady = Boolean(agyEntry?.installed && agyEntry.authState === 'ready');
+        const discoveredModels =
+          discoveredModelsOverrideByHost.get(hostId) ?? makeDefaultDiscoveredModels(agyReady);
         const now = Date.now();
         const nextReport: HostDoctorReport = {
           hostId,
           serviceActive: true,
           toolsJson: JSON.stringify(tools),
           checkedAtMs: now,
+          discoveredModels,
         };
         doctorByHost.set(hostId, nextReport);
         const clientCmdId = nextCmdId();
@@ -1251,6 +1458,7 @@ export function createFixtureBridge(): ClientBridge {
               kind: 'host_doctor_updated',
               tools_json: nextReport.toolsJson,
               service_active: nextReport.serviceActive,
+              discovered_models: discoveredModels,
             },
           },
         ]);
@@ -2586,6 +2794,8 @@ export function createFixtureBridge(): ClientBridge {
       fixtureAssetUrls.clear();
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
+      harnessAuthOverrideByHost.clear();
+      discoveredModelsOverrideByHost.clear();
     },
 
     setLatencyMs(ms: number) {
@@ -2823,13 +3033,16 @@ export function createFixtureBridge(): ClientBridge {
 
     runScenarioS07DoctorPartialMissing(opts?: { allHarnessesMissing?: boolean }) {
       ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      harnessAuthOverrideByHost.delete(DEFAULT_HOST_ID);
       const tools = makePartialMissingDoctorTools(Boolean(opts?.allHarnessesMissing));
       const now = Date.now();
+      const discoveredModels = makeDefaultDiscoveredModels(false);
       const report: HostDoctorReport = {
         hostId: DEFAULT_HOST_ID,
         serviceActive: true,
         toolsJson: JSON.stringify(tools),
         checkedAtMs: now,
+        discoveredModels,
       };
       doctorByHost.set(DEFAULT_HOST_ID, report);
       doctorRecheckResolvesHealthy = true;
@@ -2846,6 +3059,7 @@ export function createFixtureBridge(): ClientBridge {
             kind: 'host_doctor_updated',
             tools_json: report.toolsJson,
             service_active: report.serviceActive,
+            discovered_models: discoveredModels,
           },
         },
       ]);
@@ -2853,11 +3067,13 @@ export function createFixtureBridge(): ClientBridge {
 
     runScenarioS07DoctorEmpty() {
       ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      harnessAuthOverrideByHost.delete(DEFAULT_HOST_ID);
       const report: HostDoctorReport = {
         hostId: DEFAULT_HOST_ID,
         serviceActive: false,
         toolsJson: '[]',
         checkedAtMs: 0,
+        discoveredModels: [],
       };
       doctorByHost.set(DEFAULT_HOST_ID, report);
       doctorRecheckResolvesHealthy = true;
@@ -2874,6 +3090,7 @@ export function createFixtureBridge(): ClientBridge {
             kind: 'host_doctor_updated',
             tools_json: '[]',
             service_active: false,
+            discovered_models: [],
           },
         },
       ]);
@@ -3088,6 +3305,50 @@ export function createFixtureBridge(): ClientBridge {
           event: {
             kind: 'task_created',
             task: { ...updatedTask, defaultTriple: { ...updatedTask.defaultTriple } },
+          },
+        },
+      ]);
+    },
+
+    setHarnessAuthState(
+      harness: 'claude' | 'agy',
+      authState: HostToolAuthState,
+      installed = true,
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
+      applyHarnessAuthOverride(targetHostId, harness, authState, installed);
+    },
+
+    setDiscoveredModels(models: HarnessModelDescriptor[], hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
+      discoveredModelsOverrideByHost.set(targetHostId, models);
+      const existing = doctorByHost.get(targetHostId);
+      const now = Date.now();
+      const nextReport: HostDoctorReport = {
+        hostId: targetHostId,
+        serviceActive: existing?.serviceActive ?? true,
+        toolsJson: existing?.toolsJson ?? JSON.stringify(makeHealthyDoctorTools()),
+        checkedAtMs: now,
+        discoveredModels: models,
+      };
+      doctorByHost.set(targetHostId, nextReport);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'host_doctor_updated',
+            tools_json: nextReport.toolsJson,
+            service_active: nextReport.serviceActive,
+            discovered_models: models,
           },
         },
       ]);

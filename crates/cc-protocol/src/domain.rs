@@ -463,7 +463,23 @@ pub struct HostSettingsPatch {
     pub dnd_timezone: Option<Option<String>>,
 }
 
-/// Host environment doctor tool check item (`S-07` / `ClientBridge::getHostDoctor`).
+/// Dynamically discovered model capability entry for a local Harness (`S-17` §五 / `FD-2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelDescriptor {
+    pub harness: HarnessKind,
+    pub canonical_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub supported_efforts: Vec<EffortLevel>,
+    #[serde(default)]
+    pub supports_images: bool,
+}
+
+/// Host environment doctor tool check item (`S-07` / `S-17` / `ClientBridge::getHostDoctor`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -472,6 +488,8 @@ pub struct HostDoctorReport {
     pub service_active: bool,
     pub tools_json: String,
     pub checked_at_ms: i64,
+    #[serde(default)]
+    pub discovered_models: Vec<HarnessModelDescriptor>,
 }
 
 /// Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `S-07` / `ClientBridge`).
