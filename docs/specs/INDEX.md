@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v2.6（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 已签收收官 + `M1` `11/11` 已签收收官 + `M2` 推进至 `2/5`：`S-18`–`S-19` 已签收收官，`S-20`–`S-22` 规格卡已审定待实施）
+- **文档版本**：v2.7（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 已签收收官 + `M1` `11/11` 已签收收官 + `M2` 推进至 `3/5`：`S-18`–`S-20` 已签收收官，`S-21`–`S-22` 规格卡已审定待实施）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-19` 已签收收官 (`2/5`)，`S-20`–`S-22` 规格卡已审定待实施**，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-20` 已签收收官 (`3/5`)，`S-21`–`S-22` 规格卡已审定待实施**，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -104,7 +104,7 @@ flowchart TD
 |---|---|---|---|---|---|---|
 | **`S-18`** | [S-18-codex-app-server.md](S-18-codex-app-server.md) | `CodexAdapter`（`codex app-server` NDJSON 双向审批、`effort` 能力钳制与 `account/rateLimits/updated` 实时配额采集） | `UC-09` / `B-03` | `Headless-Foundation` | `SR-06` Codex 实驱 | ✅ 已签收收官 (`M2 1/5` · Auto `/goal`) |
 | **`S-19`** | [S-19-droid-acp-dual-channel.md](S-19-droid-acp-dual-channel.md) | `DroidAcpAdapter`（强制 `>= 15 s` 冷启动超时 + 行内阶段反馈 + 双订阅 `Channel` 独立额度监控与池内零交接直切 + 四执行器全面解锁） | `UC-09` / `B-03` | `UI-Visible` | `SR-05` Droid 实驱 | ✅ 已签收收官 (`M2 2/5` · Auto `/goal`) |
-| **`S-20`** | [S-20-quota-equivalence-guard.md](S-20-quota-equivalence-guard.md) | `Equivalence Group`（`opus-5.5`）与 `Fallback Chain` 分离解析、`<80%/80%/100%` 健康态、`Shared Quota Guard` 低优降频、假限流精准过滤、左栏额度条与设置中心互通组配置 | `UC-02`, `UC-10` / `B-03` | `UI-Visible` | 假限流 0 误切 | ✅ 规格卡已审定 (`M2 3/5` 待实施) |
+| **`S-20`** | [S-20-quota-equivalence-guard.md](S-20-quota-equivalence-guard.md) | `Equivalence Group`（`opus-5.5`）与 `Fallback Chain` 分离解析、`<80%/80%/100%` 健康态、`Shared Quota Guard` 低优降频、假限流精准过滤、左栏额度条与设置中心互通组配置 | `UC-02`, `UC-10` / `B-03` | `UI-Visible` | 假限流 0 误切 | ✅ 已签收收官 (`M2 3/5` · Auto `/goal`) |
 | **`S-21`** | [S-21-lossless-handoff-switchback.md](S-21-lossless-handoff-switchback.md) | 暂停 + Preflight `BLAKE3` + Verbatim 权威 `/handoff` + 跨跳 `Lineage Bridge` + 桌面 Popover/移动 Bottom Sheet 切换器 + 交接分界线 + `Safe Point` 自动切回 | `UC-10` / `B-03` | `UI-Visible` | 闭环 **`GAS-02`** | ✅ 规格卡已审定 (`M2 4/5` 待实施) |
 | **`S-22`** | [S-22-external-session-takeover.md](S-22-external-session-takeover.md) | 四大 CLI 外部会话本地增量扫描、零拷贝 `Cow<str>` 脱敏预览（`>300 MiB/s`）、活跃文件锁只读阻断、无损接管与释放差量追平 | `UC-11` / `B-03` | `UI-Visible` | `SR-10-CPU`, 活跃锁零破坏 | ✅ 规格卡已审定 (`M2 5/5` 待实施) |
 

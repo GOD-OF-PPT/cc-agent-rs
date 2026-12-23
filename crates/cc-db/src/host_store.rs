@@ -2,10 +2,11 @@ use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
     AppError, ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention,
-    DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffectiveSettings, EffortLevel,
-    EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel, ProjectSummary,
-    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SearchHit, SessionTrustRule, TaskDetail,
-    TaskStatus, TurnCheckpointSummary, WorkMode,
+    DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent,
+    EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport,
+    PermissionLevel, ProjectSummary, QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSlot,
+    RollbackStrategy, SearchHit, SessionTrustRule, TaskDetail, TaskStatus, TurnCheckpointSummary,
+    WorkMode, builtin_equivalence_groups,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -65,6 +66,7 @@ pub enum HostMutation {
         repo_path: String,
         github_repo: Option<String>,
         default_branch: String,
+        fallback_chain: Vec<ExecutorTriple>,
         created_at_ms: i64,
         event: DomainEvent,
     },
@@ -107,6 +109,7 @@ pub enum HostMutation {
         safe_commands: Option<Vec<String>>,
         deploy_command: Option<Option<String>>,
         max_concurrent: Option<u32>,
+        fallback_chain: Option<Vec<ExecutorTriple>>,
         updated_at_ms: i64,
     },
     UpdateTaskStatus {
@@ -184,6 +187,16 @@ pub enum HostMutation {
         channel_id: String,
         updated_at_ms: i64,
     },
+    /// Controlled cross-harness target switch (`S-20` §三 & §4.2, zero schema migration):
+    /// marks previous active implementer session `switched_out`, creates a clean fresh session
+    /// with `external_thread_id = NULL` (`domain-spec.md` §3.3 rule 3), updates `tasks.default_triple_json`,
+    /// and emits `DomainEvent::ExecutorSwitched` (without premature `S-21` `HandoffPrepared`).
+    SwitchSessionTarget {
+        task_id: String,
+        target: ExecutorTriple,
+        channel_id: String,
+        updated_at_ms: i64,
+    },
 }
 
 /// System/streaming event appended by Host Engine without a client idempotency key.
@@ -256,6 +269,33 @@ pub struct StoredQuotaSnapshotRecord {
     pub resets_at_ms: Option<i64>,
     pub raw_meta_json: String,
     pub updated_at_ms: i64,
+}
+
+impl StoredQuotaSnapshotRecord {
+    /// Converts a stored quota snapshot row into the wire/bridge `QuotaSnapshotDto` (`S-20` §五).
+    pub fn to_dto(&self) -> QuotaSnapshotDto {
+        QuotaSnapshotDto {
+            harness: self.harness,
+            channel_id: self.channel_id.clone(),
+            usage_pct: self.usage_pct,
+            health: self.health,
+            resets_at_ms: self.resets_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
+impl From<StoredQuotaSnapshotRecord> for QuotaSnapshotDto {
+    fn from(rec: StoredQuotaSnapshotRecord) -> Self {
+        Self {
+            harness: rec.harness,
+            channel_id: rec.channel_id,
+            usage_pct: rec.usage_pct,
+            health: rec.health,
+            resets_at_ms: rec.resets_at_ms,
+            updated_at_ms: rec.updated_at_ms,
+        }
+    }
 }
 
 /// Durable session anchor record stored in the existing `sessions` table (`S-11`, zero schema migration).
@@ -452,6 +492,16 @@ pub trait HostStore: Send + Sync + 'static {
     fn list_quota_snapshots(
         &self,
     ) -> impl Future<Output = Result<Vec<StoredQuotaSnapshotRecord>, DbError>> + Send;
+
+    /// Records a converged no-op command in `cmd_dedup_log` referencing the latest `event_seq`
+    /// without appending any duplicate event to `event_log` (`S-20` §4.2 row 1 single-winner race).
+    fn record_converged_dedup(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        applied_at_ms: i64,
+    ) -> impl Future<Output = Result<u64, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -507,6 +557,13 @@ enum WriterCommand {
         keep: usize,
         reply: oneshot::Sender<Result<Vec<u32>, DbError>>,
     },
+    RecordConvergedDedup {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        task_id: String,
+        applied_at_ms: i64,
+        reply: oneshot::Sender<Result<u64, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -557,6 +614,10 @@ enum PendingReply {
         reply: oneshot::Sender<Result<Vec<u32>, DbError>>,
         result: Result<Vec<u32>, DbError>,
     },
+    RecordConvergedDedup {
+        reply: oneshot::Sender<Result<u64, DbError>>,
+        result: Result<u64, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -590,6 +651,9 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::PruneTurnCheckpointsKeepLatest { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::RecordConvergedDedup { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -661,6 +725,13 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::PruneTurnCheckpointsKeepLatest { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::RecordConvergedDedup { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1219,6 +1290,12 @@ impl HostStore for SqliteHostStore {
                     if settings.managed_clone_root.is_empty() {
                         settings.managed_clone_root = clone_root;
                     }
+                    if settings.equivalence_groups.is_empty() {
+                        settings.equivalence_groups = builtin_equivalence_groups();
+                    }
+                    if !(50..=95).contains(&settings.quota_warning_pct) {
+                        settings.quota_warning_pct = DEFAULT_QUOTA_WARNING_PCT;
+                    }
                     Ok(settings)
                 }
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(EffectiveSettings {
@@ -1235,6 +1312,8 @@ impl HostStore for SqliteHostStore {
                     dnd_start_hhmm: None,
                     dnd_end_hhmm: None,
                     dnd_timezone: None,
+                    equivalence_groups: builtin_equivalence_groups(),
+                    quota_warning_pct: DEFAULT_QUOTA_WARNING_PCT,
                 }),
                 Err(e) => Err(map_rusqlite_error(e)),
             }
@@ -1249,7 +1328,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, fallback_chain_json, created_at_ms
                      FROM projects
                      ORDER BY created_at_ms ASC, project_id ASC",
                 )
@@ -1274,7 +1353,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, fallback_chain_json, created_at_ms
                      FROM projects
                      WHERE project_id = ?1",
                 )
@@ -1299,7 +1378,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                    "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, fallback_chain_json, created_at_ms
                      FROM projects
                      WHERE repo_path = ?1",
                 )
@@ -1776,6 +1855,25 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("list_quota_snapshots join: {e}")))?
     }
+
+    async fn record_converged_dedup(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        applied_at_ms: i64,
+    ) -> Result<u64, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::RecordConvergedDedup {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            task_id: task_id.to_owned(),
+            applied_at_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -2017,6 +2115,9 @@ fn parse_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSummary
     let safe_json: String = row.get(5)?;
     let safe_commands: Vec<String> = serde_json::from_str(&safe_json).unwrap_or_default();
     let max_conc_i64: i64 = row.get(7)?;
+    let fallback_json: String = row.get(8)?;
+    let fallback_chain: Vec<ExecutorTriple> =
+        serde_json::from_str(&fallback_json).unwrap_or_default();
     Ok(ProjectSummary {
         project_id: row.get(0)?,
         name: row.get(1)?,
@@ -2026,7 +2127,8 @@ fn parse_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSummary
         safe_commands,
         deploy_command: row.get(6)?,
         max_concurrent: u32::try_from(max_conc_i64).unwrap_or(3).clamp(1, 16),
-        created_at_ms: row.get(8)?,
+        fallback_chain,
+        created_at_ms: row.get(9)?,
     })
 }
 
@@ -2326,6 +2428,23 @@ fn execute_live_write_batch(
                 pending_replies
                     .push(PendingReply::PruneTurnCheckpointsKeepLatest { reply, result });
             }
+            WriterCommand::RecordConvergedDedup {
+                cmd_id,
+                client_pubkey,
+                task_id,
+                applied_at_ms,
+                reply,
+            } => {
+                let result = record_converged_dedup_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &task_id,
+                    applied_at_ms,
+                );
+                pending_replies.push(PendingReply::RecordConvergedDedup { reply, result });
+            }
             _ => {}
         }
     }
@@ -2622,18 +2741,22 @@ fn apply_mutation_inner(
             repo_path,
             github_repo,
             default_branch,
+            fallback_chain,
             created_at_ms,
             event,
         } => {
+            let fallback_json = serde_json::to_string(&fallback_chain)
+                .map_err(|e| DbError::WriteFailed(format!("encode fallback_chain: {e}")))?;
             conn.execute(
-                "INSERT INTO projects(project_id, name, repo_path, github_repo, default_branch, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO projects(project_id, name, repo_path, github_repo, default_branch, fallback_chain_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![
                     project_id,
                     name,
                     repo_path,
                     github_repo,
                     default_branch,
+                    fallback_json,
                     created_at_ms
                 ],
             )
@@ -2840,10 +2963,11 @@ fn apply_mutation_inner(
             safe_commands,
             deploy_command,
             max_concurrent,
+            fallback_chain,
             updated_at_ms,
         } => {
             let mut current = match conn.query_row(
-                "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, created_at_ms
+                "SELECT project_id, name, repo_path, github_repo, default_branch, safe_commands_json, deploy_command, max_concurrent, fallback_chain_json, created_at_ms
                  FROM projects
                  WHERE project_id = ?1",
                 params![project_id],
@@ -2868,19 +2992,25 @@ fn apply_mutation_inner(
             if let Some(conc) = max_concurrent {
                 current.max_concurrent = conc;
             }
+            if let Some(chain) = fallback_chain {
+                current.fallback_chain = chain;
+            }
 
             let safe_json = serde_json::to_string(&current.safe_commands)
                 .map_err(|e| DbError::WriteFailed(format!("encode safe_commands: {e}")))?;
+            let fallback_json = serde_json::to_string(&current.fallback_chain)
+                .map_err(|e| DbError::WriteFailed(format!("encode fallback_chain: {e}")))?;
             conn.execute(
                 "UPDATE projects
-                 SET default_branch = ?2, safe_commands_json = ?3, deploy_command = ?4, max_concurrent = ?5
+                 SET default_branch = ?2, safe_commands_json = ?3, deploy_command = ?4, max_concurrent = ?5, fallback_chain_json = ?6
                  WHERE project_id = ?1",
                 params![
                     current.project_id,
                     current.default_branch,
                     safe_json,
                     current.deploy_command,
-                    i64::from(current.max_concurrent)
+                    i64::from(current.max_concurrent),
+                    fallback_json
                 ],
             )
             .map_err(map_rusqlite_error)?;
@@ -3486,6 +3616,119 @@ fn apply_mutation_inner(
                     to: target,
                     channel_id: Some(resolved_channel),
                     lineage_count: 0,
+                },
+            )
+        }
+        HostMutation::SwitchSessionTarget {
+            task_id,
+            target,
+            channel_id,
+            updated_at_ms,
+        } => {
+            let task_row: Option<(String, String, String)> = match conn.query_row(
+                "SELECT project_id, status, permission_level FROM tasks WHERE task_id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+            let Some((project_id, status_s, perm_s)) = task_row else {
+                return Err(DbError::TaskNotFound(task_id));
+            };
+            if matches!(status_s.as_str(), "completed" | "cancelled") {
+                return Err(DbError::InvalidArgument(
+                    "终态任务不可切换执行器".to_owned(),
+                ));
+            }
+            let resolved_channel = {
+                let trimmed = channel_id.trim();
+                if trimmed.is_empty() {
+                    "default".to_owned()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            let triple_json = serde_json::to_string(&target)
+                .map_err(|e| DbError::WriteFailed(e.to_string()))?;
+            conn.execute(
+                "UPDATE tasks
+                 SET default_triple_json = ?2,
+                     status = CASE WHEN status = 'failed' THEN 'paused_standby' ELSE status END,
+                     updated_at_ms = ?3
+                 WHERE task_id = ?1",
+                params![task_id, triple_json, updated_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+
+            let existing_sid: Option<String> = match conn.query_row(
+                "SELECT session_id FROM sessions
+                 WHERE task_id = ?1 AND role_slot = 'implementer' AND status != 'switched_out'
+                 ORDER BY updated_at_ms DESC, session_id DESC
+                 LIMIT 1",
+                params![task_id],
+                |r| r.get(0),
+            ) {
+                Ok(s) => Some(s),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+
+            let new_sid = format!("sess-{}", Uuid::now_v7());
+            conn.execute(
+                "INSERT INTO sessions(
+                    session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+                    channel_id, permission_level, external_thread_id, context_usage_pct,
+                    switched_from_id, status, updated_at_ms
+                 ) VALUES (?1, ?2, 'implementer', 'managed', ?3, ?4, ?5, ?6, ?7, NULL, 0.0, ?8, 'idle', ?9)",
+                params![
+                    new_sid,
+                    task_id,
+                    harness_kind_str(target.harness),
+                    target.model_id,
+                    effort_level_str(target.effort),
+                    resolved_channel,
+                    perm_s,
+                    existing_sid.as_deref(),
+                    updated_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+
+            if let Some(ref prev_sid) = existing_sid {
+                conn.execute(
+                    "UPDATE sessions
+                     SET status = 'switched_out', switched_to_id = ?2, updated_at_ms = ?3
+                     WHERE session_id = ?1",
+                    params![prev_sid, new_sid, updated_at_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+
+            let switched_hops: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sessions
+                     WHERE task_id = ?1 AND role_slot = 'implementer' AND status = 'switched_out'",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .map_err(map_rusqlite_error)?;
+
+            insert_event_row(
+                conn,
+                host_id,
+                Some(project_id),
+                Some(task_id),
+                Some(new_sid.clone()),
+                updated_at_ms,
+                Some(cmd_id),
+                DomainEvent::ExecutorSwitched {
+                    from_session_id: existing_sid.unwrap_or_else(|| new_sid.clone()),
+                    to_session_id: new_sid,
+                    to: target,
+                    channel_id: Some(resolved_channel),
+                    lineage_count: u32::try_from(switched_hops).unwrap_or(0),
                 },
             )
         }
@@ -4206,6 +4449,53 @@ fn parse_event_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<E
     })
 }
 
+fn record_converged_dedup_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    task_id: &str,
+    applied_at_ms: i64,
+) -> Result<u64, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => return Ok(seq.max(0) as u64),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let task_seq: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(event_seq) FROM event_log WHERE task_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .map_err(map_rusqlite_error)?;
+    let seq_i64 = match task_seq {
+        Some(seq) => seq,
+        None => tx
+            .query_row(
+                "SELECT last_event_seq FROM host_meta WHERE host_id = ?1",
+                params![host_id],
+                |r| r.get(0),
+            )
+            .map_err(map_rusqlite_error)?,
+    };
+
+    tx.execute(
+        "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, applied_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    Ok(seq_i64.max(0) as u64)
+}
+
 fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
     match cmd {
         WriterCommand::CommitIdempotent { reply, .. } => {
@@ -4230,6 +4520,9 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::SubmitDiffCommentsBatchIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::RecordConvergedDedup { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

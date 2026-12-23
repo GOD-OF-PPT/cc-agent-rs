@@ -746,6 +746,7 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                     safe_commands: Vec::new(),
                     deploy_command: None,
                     max_concurrent: 3,
+                    fallback_chain: Vec::new(),
                     created_at_ms: updated_at_ms,
                 }));
             }

@@ -764,6 +764,72 @@
   animation: cc-stream-thinking-pulse 1.4s ease-in-out infinite;
 }
 
+/* S-20: Calm inline transient network retry notice (0 rate-limit banner, 0 switch) */
+.cc-transient-retry-stage {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  font-size: var(--text-body-sm);
+  color: var(--fg-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-transient-retry-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background-color: var(--status-warning);
+  flex-shrink: 0;
+  animation: cc-stream-thinking-pulse 1.4s ease-in-out infinite;
+}
+
+.cc-quota-all-exhausted-countdown {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--fg-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-quota-switch-target-hint {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cc-quota-switch-target-code {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.cc-quota-switch-cta-inner {
+  display: inline;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.cc-quota-switch-channel {
+  display: inline-flex;
+  vertical-align: bottom;
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+}
+
 .cc-auth-resume-stalled-bar {
   display: flex;
   flex-direction: column;
@@ -796,7 +862,8 @@
 @media (prefers-reduced-motion: reduce) {
   .cc-thinking-dot,
   .cc-tool-status-dot--running,
-  .cc-droid-cold-boot-dot {
+  .cc-droid-cold-boot-dot,
+  .cc-transient-retry-dot {
     animation: none;
   }
 }
@@ -838,7 +905,8 @@
     width: 100%;
   }
 
-  .cc-auth-mobile-resume-btn {
+  .cc-auth-mobile-resume-btn,
+  .cc-quota-mobile-switch-btn {
     min-height: 48px;
     width: 100%;
   }

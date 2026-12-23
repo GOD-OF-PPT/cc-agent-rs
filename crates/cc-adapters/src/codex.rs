@@ -1581,9 +1581,13 @@ fn classify_codex_error(
         || combined.contains("service unavailable")
         || combined.contains("gateway timeout")
         || combined.contains("server overloaded")
+        || combined.contains("overloaded")
+        || combined.contains("proxy timeout")
+        || combined.contains("proxy error")
         || combined.contains("connection reset")
         || combined.contains("connection refused")
         || combined.contains("timed out")
+        || combined.contains("etimedout")
         || combined.contains("econnreset")
         || combined.contains("broken pipe")
     {
@@ -2944,7 +2948,30 @@ impl HarnessAdapter for CodexAdapter {
                 }
                 let (cat, code, retryable) =
                     classify_codex_error(None, &err.to_string(), None, &stderr_tail);
-                if cat == TurnErrorCategory::AuthExpired {
+                if matches!(
+                    cat,
+                    TurnErrorCategory::AuthExpired
+                        | TurnErrorCategory::TransientNetwork
+                        | TurnErrorCategory::RateLimitExhausted
+                ) {
+                    if cat == TurnErrorCategory::RateLimitExhausted {
+                        let norm_ch = if spec.channel_id.trim().is_empty() {
+                            "default".to_owned()
+                        } else {
+                            spec.channel_id.trim().to_owned()
+                        };
+                        self.emit_redacted(
+                            &sink,
+                            DomainEvent::QuotaUpdated {
+                                harness: HarnessKind::Codex,
+                                channel_id: norm_ch,
+                                usage_pct: 100.0,
+                                health: QuotaHealth::Exhausted,
+                                resets_at_ms: None,
+                            },
+                        )
+                        .await;
+                    }
                     let mut app_err = AppError::from_code(
                         code,
                         Some(spec.host_id.clone()),
@@ -3945,6 +3972,24 @@ mod tests {
                 true
             )
         );
+        // S-20: bare `overloaded`, `proxy timeout`, `proxy error`, `etimedout` MUST stay TransientNetwork
+        // even when mixed with `429` or `rate limit` noise!
+        for sample in [
+            "API overloaded (429 retry later)",
+            "proxy timeout while forwarding rate limit header",
+            "proxy error: upstream connection dropped",
+            "connect ETIMEDOUT while calling endpoint",
+        ] {
+            assert_eq!(
+                classify_codex_error(None, sample, None, ""),
+                (
+                    TurnErrorCategory::TransientNetwork,
+                    ErrorCode::TurnExecutionFailed,
+                    true
+                ),
+                "expected TransientNetwork for {sample:?}"
+            );
+        }
     }
 
     #[test]

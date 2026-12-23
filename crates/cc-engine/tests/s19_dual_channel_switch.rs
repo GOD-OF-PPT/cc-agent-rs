@@ -419,7 +419,7 @@ async fn s19_create_task_with_channel_dual_device_in_pool_switch_and_independent
     release.notify_waiters();
     wait_for_idle(&pump, &task_a.task_id).await;
 
-    // 4. Reject cross-harness switch in S-19 (reserved for S-21 `/handoff`)
+    // 4. Cross-harness switch with empty model_id is rejected cleanly (S-20 unlocks valid cross-harness target switch)
     let cross_err = pump
         .handle_command(
             cmd_env(
@@ -429,7 +429,7 @@ async fn s19_create_task_with_channel_dual_device_in_pool_switch_and_independent
                     task_id: task_b.task_id.clone(),
                     target: ExecutorTriple {
                         harness: HarnessKind::Codex,
-                        model_id: "gpt-6.2-sol".to_owned(),
+                        model_id: "   ".to_owned(),
                         effort: EffortLevel::Xhigh,
                     },
                     channel_id: Some("default".to_owned()),
@@ -471,12 +471,24 @@ async fn s19_create_task_with_channel_dual_device_in_pool_switch_and_independent
             301,
         ),
     );
-    assert!(sw1.is_ok(), "sw1={sw1:?}");
-    assert!(sw2.is_ok(), "sw2={sw2:?}");
-    assert!(matches!(
-        sw1.unwrap(),
-        StreamCommandOutcome::ExecutorSwitched { ref channel_id, .. } if channel_id == "sub-b"
-    ));
+    let o1 = sw1.expect("sw1");
+    let o2 = sw2.expect("sw2");
+    let outcomes = [&o1, &o2];
+    let switched_count = outcomes
+        .iter()
+        .filter(|o| {
+            matches!(
+                o,
+                StreamCommandOutcome::ExecutorSwitched { channel_id, .. } if channel_id == "sub-b"
+            )
+        })
+        .count();
+    let dedup_count = outcomes
+        .iter()
+        .filter(|o| matches!(o, StreamCommandOutcome::DuplicateIgnored { .. }))
+        .count();
+    assert_eq!(switched_count, 1, "expected 1 winner: {outcomes:?}");
+    assert_eq!(dedup_count, 1, "expected 1 converged loser: {outcomes:?}");
 
     // Verify zero-handoff preservation of `session_id`, `external_thread_id`, and `worktree_path`
     let sess_after = store

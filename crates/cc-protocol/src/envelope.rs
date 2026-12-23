@@ -98,6 +98,9 @@ pub enum ClientCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         max_concurrent: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        fallback_chain: Option<Vec<ExecutorTriple>>,
     },
     CreateTask {
         project_id: String,

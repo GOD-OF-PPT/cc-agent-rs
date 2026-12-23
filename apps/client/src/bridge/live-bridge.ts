@@ -1,4 +1,8 @@
 import { validatePairingCodeOrUri } from '../features/pairing/pairingValidation';
+import {
+  DEFAULT_QUOTA_WARNING_PCT,
+  cloneBuiltinEquivalenceGroups,
+} from '../features/quota/quotaResolution';
 import type {
   AppError,
   AuthorizedClientSummary,
@@ -19,6 +23,7 @@ import type {
   ProjectPathPreflight,
   ProjectSummary,
   PtyControlFrame,
+  QuotaSnapshotDto,
   SearchHit,
   SlashCommandItem,
   TaskDetail,
@@ -30,6 +35,7 @@ import type { ClientBridge, OpenPtyOptions, PtySessionHandle } from './types';
 const MAILBOX_QUOTA_BYTES = 8 * 1024 * 1024;
 const LIVE_HOSTS_STORAGE_KEY = 'cc-agent-live-hosts-v2';
 const LIVE_QUEUE_STORAGE_PREFIX = 'cc-agent-live-offline-queue-v2:';
+const LIVE_QUOTAS_STORAGE_PREFIX = 'cc-agent-live-quotas-v2:';
 
 interface TauriInternalsWindow {
   __TAURI_INTERNALS__?: {
@@ -392,6 +398,39 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
   const liveProjects = new Map<string, ProjectSummary[]>();
   const liveTasks = new Map<string, TaskDetail[]>();
+  const liveQuotas = new Map<string, QuotaSnapshotDto[]>();
+
+  function readStoredQuotas(hostId: string): QuotaSnapshotDto[] {
+    if (typeof localStorage === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(`${LIVE_QUOTAS_STORAGE_PREFIX}${hostId}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? (parsed as QuotaSnapshotDto[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeStoredQuotas(hostId: string, items: QuotaSnapshotDto[]): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(`${LIVE_QUOTAS_STORAGE_PREFIX}${hostId}`, JSON.stringify(items));
+    } catch {
+      // Ignore quota-constrained storage
+    }
+  }
+
+  function upsertLiveQuota(hostId: string, nextItem: QuotaSnapshotDto): void {
+    const prev = liveQuotas.get(hostId) ?? readStoredQuotas(hostId);
+    const idx = prev.findIndex(
+      (q) => q.harness === nextItem.harness && q.channelId === nextItem.channelId,
+    );
+    const nextList =
+      idx >= 0 ? prev.map((q, i) => (i === idx ? nextItem : q)) : [...prev, nextItem];
+    liveQuotas.set(hostId, nextList);
+    writeStoredQuotas(hostId, nextList);
+  }
 
   function emitConnectionEvent(event: ConnectionHostEvent): void {
     for (const listener of connectionListeners) {
@@ -617,6 +656,15 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 });
               } else if (ev.event.kind === 'host_settings_updated') {
                 liveEffectiveSettings.set(hostId, ev.event.settings);
+              } else if (ev.event.kind === 'quota_updated') {
+                upsertLiveQuota(hostId, {
+                  harness: ev.event.harness,
+                  channelId: ev.event.channel_id || 'default',
+                  usagePct: ev.event.usage_pct,
+                  health: ev.event.health,
+                  resetsAtMs: ev.event.resets_at_ms ?? null,
+                  updatedAtMs: ev.tsMs,
+                });
               } else if (
                 ev.event.kind === 'project_registered' ||
                 ev.event.kind === 'project_updated'
@@ -853,6 +901,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         dndStartHhmm: null,
         dndEndHhmm: null,
         dndTimezone: null,
+        equivalenceGroups: cloneBuiltinEquivalenceGroups(),
+        quotaWarningPct: DEFAULT_QUOTA_WARNING_PCT,
       };
     },
     async getTaskDetail(hostId: string, taskId: string): Promise<TaskDetail> {
@@ -892,7 +942,19 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       return (liveProjects.get(hostId) ?? []).map((p) => ({
         ...p,
         safeCommands: [...p.safeCommands],
+        fallbackChain: (p.fallbackChain ?? []).map((t) => ({ ...t })),
       }));
+    },
+    async listQuotas(hostId: string): Promise<QuotaSnapshotDto[]> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<QuotaSnapshotDto[]>('cc_list_quotas', { hostId });
+      }
+      const cached = liveQuotas.get(hostId) ?? readStoredQuotas(hostId);
+      if (!liveQuotas.has(hostId) && cached.length > 0) {
+        liveQuotas.set(hostId, cached);
+      }
+      return cached.map((q) => ({ ...q }));
     },
     async preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight> {
       const invoke = getTauriInvoke();

@@ -34,6 +34,7 @@ async fn desktop_connection_controller_catches_up_clone_completion_and_project_u
         safe_commands: vec![],
         deploy_command: None,
         max_concurrent: 3,
+        fallback_chain: vec![],
         created_at_ms: 1_760_000_100_000,
     };
     let updated = ProjectSummary {

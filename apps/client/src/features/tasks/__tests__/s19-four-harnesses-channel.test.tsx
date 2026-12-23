@@ -61,6 +61,7 @@ const SAMPLE_PROJECT: ProjectSummary = {
   safeCommands: [],
   deployCommand: null,
   maxConcurrent: 3,
+  fallbackChain: [],
   createdAtMs: 1_760_000_000_000,
 };
 
@@ -74,6 +75,8 @@ const SAMPLE_SETTINGS: EffectiveSettings = {
   dndStartHhmm: null,
   dndEndHhmm: null,
   dndTimezone: null,
+  equivalenceGroups: [],
+  quotaWarningPct: 80,
 };
 
 const ALL_FOUR_MODELS: HarnessModelDescriptor[] = [

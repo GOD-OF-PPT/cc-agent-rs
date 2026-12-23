@@ -4,6 +4,7 @@ import type {
   DisposalPolicy,
   EffectiveSettings,
   EffortLevel,
+  EquivalenceGroup,
   HarnessKind,
   HostConnectionSnapshot,
   HostDoctorReport,
@@ -12,6 +13,11 @@ import type {
   HostToolProbeItem,
   PermissionLevel,
 } from '../../bridge/generated';
+import {
+  DEFAULT_QUOTA_WARNING_PCT,
+  clampEffortForHarness,
+  cloneBuiltinEquivalenceGroups,
+} from '../quota/quotaResolution';
 import {
   Badge,
   Button,
@@ -214,6 +220,8 @@ function makeDefaultForm(): HostSettingsFormState {
     dndStartHhmm: '',
     dndEndHhmm: '',
     dndTimezone: '',
+    quotaWarningPct: String(DEFAULT_QUOTA_WARNING_PCT),
+    equivalenceGroups: cloneBuiltinEquivalenceGroups(),
   };
 }
 
@@ -301,6 +309,16 @@ export function HostDoctorSettingsOverlay({
   const dndStartInputRef = useRef<HTMLInputElement | null>(null);
   const dndEndInputRef = useRef<HTMLInputElement | null>(null);
   const dndTimezoneInputRef = useRef<HTMLInputElement | null>(null);
+  const quotaWarningInputRef = useRef<HTMLInputElement | null>(null);
+
+  // S-20 custom EquivalenceGroup inline add-member draft controls (reset on host switch & close)
+  const [newMemberHarnessByGroup, setNewMemberHarnessByGroup] = useState<
+    Record<string, HarnessKind>
+  >({});
+  const [newMemberModelByGroup, setNewMemberModelByGroup] = useState<Record<string, string>>({});
+  const [newMemberEffortByGroup, setNewMemberEffortByGroup] = useState<Record<string, EffortLevel>>(
+    {},
+  );
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
@@ -381,6 +399,9 @@ export function HostDoctorSettingsOverlay({
       setSaveError(null);
       setSaveSuccessNotice(null);
       setOfflineQueuedNotice(false);
+      setNewMemberHarnessByGroup({});
+      setNewMemberModelByGroup({});
+      setNewMemberEffortByGroup({});
       return;
     }
 
@@ -447,10 +468,13 @@ export function HostDoctorSettingsOverlay({
     return () => window.clearTimeout(timer);
   }, [form]);
 
-  const liveValidation = useMemo(() => validateHostSettingsForm(form), [form]);
+  const liveValidation = useMemo(
+    () => validateHostSettingsForm(form, doctorReport, baselineForm),
+    [form, doctorReport, baselineForm],
+  );
   const debouncedValidation = useMemo(
-    () => validateHostSettingsForm(debouncedForm),
-    [debouncedForm],
+    () => validateHostSettingsForm(debouncedForm, doctorReport, baselineForm),
+    [debouncedForm, doctorReport, baselineForm],
   );
 
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
@@ -486,6 +510,8 @@ export function HostDoctorSettingsOverlay({
       dndStartHhmm: dndStartInputRef.current,
       dndEndHhmm: dndEndInputRef.current,
       dndTimezone: dndTimezoneInputRef.current,
+      quotaWarningPct: quotaWarningInputRef.current,
+      equivalenceGroups: quotaWarningInputRef.current,
     };
     const target = field ? map[field] : map.relayUrl;
     target?.focus();
@@ -505,7 +531,9 @@ export function HostDoctorSettingsOverlay({
         firstDirty === 'modelId' ||
         firstDirty === 'dndStartHhmm' ||
         firstDirty === 'dndEndHhmm' ||
-        firstDirty === 'dndTimezone'
+        firstDirty === 'dndTimezone' ||
+        firstDirty === 'quotaWarningPct' ||
+        firstDirty === 'equivalenceGroups'
       ) {
         focusField(firstDirty);
         return;
@@ -602,7 +630,7 @@ export function HostDoctorSettingsOverlay({
     async (preferOfflineMailbox = false) => {
       if (!host) return;
       // Validate immediately on submit so rapid typing before 200 ms debounce cannot bypass validation
-      const immediate = validateHostSettingsForm(form);
+      const immediate = validateHostSettingsForm(form, doctorReport, baselineForm);
       setDebouncedForm(form);
       if (!immediate.valid) {
         focusField(immediate.firstInvalidField);
@@ -665,7 +693,7 @@ export function HostDoctorSettingsOverlay({
         window.clearTimeout(stalledTimer);
       }
     },
-    [host, form, isDirty, currentPatch, onSaveHostSettings, focusField],
+    [host, form, doctorReport, baselineForm, isDirty, currentPatch, onSaveHostSettings, focusField],
   );
 
   const handleCancelStalledSave = useCallback(() => {
@@ -721,8 +749,117 @@ export function HostDoctorSettingsOverlay({
     setSaveError(null);
     setDoctorLocalError(null);
     setManualCopyFallback(null);
+    setNewMemberHarnessByGroup({});
+    setNewMemberModelByGroup({});
+    setNewMemberEffortByGroup({});
     onClose();
   }, [host, baselineForm, onClose]);
+
+  const handleConfirmDeleteGroup = useCallback(
+    (groupIndex: number) => {
+      updateField(
+        'equivalenceGroups',
+        form.equivalenceGroups.filter((_, i) => i !== groupIndex),
+      );
+    },
+    [form.equivalenceGroups, updateField],
+  );
+
+  const handleResetBuiltinOpus55 = useCallback(() => {
+    const freshBuiltin = cloneBuiltinEquivalenceGroups()[0]!;
+    const hasOpus = form.equivalenceGroups.some(
+      (g) => Boolean(g.builtin) || g.id.toLowerCase() === 'opus-5.5',
+    );
+    const nextGroups = hasOpus
+      ? form.equivalenceGroups.map((g) =>
+          Boolean(g.builtin) || g.id.toLowerCase() === 'opus-5.5' ? freshBuiltin : g,
+        )
+      : [freshBuiltin, ...form.equivalenceGroups];
+    updateField('equivalenceGroups', nextGroups);
+  }, [form.equivalenceGroups, updateField]);
+
+  const handleAddCustomGroup = useCallback(() => {
+    let idx = form.equivalenceGroups.length;
+    let candidateId = `custom-group-${idx}`;
+    while (
+      form.equivalenceGroups.some((g) => g.id.toLowerCase() === candidateId.toLowerCase())
+    ) {
+      idx += 1;
+      candidateId = `custom-group-${idx}`;
+    }
+    const newGroup: EquivalenceGroup = {
+      id: candidateId,
+      displayName: `自定义互通组 ${idx}`,
+      builtin: false,
+      members: [
+        { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+        { harness: 'codex', modelId: 'gpt-6.2-sol', effort: 'xhigh' },
+      ],
+    };
+    updateField('equivalenceGroups', [...form.equivalenceGroups, newGroup]);
+  }, [form.equivalenceGroups, updateField]);
+
+  const handleUpdateGroupField = useCallback(
+    (groupIndex: number, patch: Partial<EquivalenceGroup>) => {
+      updateField(
+        'equivalenceGroups',
+        form.equivalenceGroups.map((g, i) => (i === groupIndex ? { ...g, ...patch } : g)),
+      );
+    },
+    [form.equivalenceGroups, updateField],
+  );
+
+  const handleRemoveGroupMember = useCallback(
+    (groupIndex: number, memberIndex: number) => {
+      updateField(
+        'equivalenceGroups',
+        form.equivalenceGroups.map((g, i) =>
+          i === groupIndex
+            ? { ...g, members: g.members.filter((_, mi) => mi !== memberIndex) }
+            : g,
+        ),
+      );
+    },
+    [form.equivalenceGroups, updateField],
+  );
+
+  const handleAddGroupMember = useCallback(
+    (groupIndex: number, groupKey: string) => {
+      const harness: HarnessKind = newMemberHarnessByGroup[groupKey] ?? 'droid';
+      const rawModel = (newMemberModelByGroup[groupKey] ?? '').trim();
+      if (!rawModel) return;
+      const effort: EffortLevel = clampEffortForHarness(
+        harness,
+        rawModel,
+        newMemberEffortByGroup[groupKey] ?? 'high',
+        doctorReport,
+      );
+      updateField(
+        'equivalenceGroups',
+        form.equivalenceGroups.map((g, i) =>
+          i === groupIndex
+            ? { ...g, members: [...g.members, { harness, modelId: rawModel, effort }] }
+            : g,
+        ),
+      );
+      setNewMemberModelByGroup((prev) => ({ ...prev, [groupKey]: '' }));
+    },
+    [
+      doctorReport,
+      form.equivalenceGroups,
+      newMemberEffortByGroup,
+      newMemberHarnessByGroup,
+      newMemberModelByGroup,
+      updateField,
+    ],
+  );
+
+  const isQuotaPolicyDirty =
+    currentPatch.equivalenceGroups !== undefined || currentPatch.quotaWarningPct !== undefined;
+  const hasPendingNewMemberDraft = Object.values(newMemberModelByGroup).some(
+    (v) => v.trim().length > 0,
+  );
+  const overlayIsDirty = isDirty || hasPendingNewMemberDraft;
 
   const effectiveDoctorError = doctorLocalError ?? doctorError;
   const saveDisabledReason =
@@ -744,7 +881,7 @@ export function HostDoctorSettingsOverlay({
       altitude="overlay"
       desktopVariant="modal"
       desktopSize="wide"
-      isDirty={isDirty}
+      isDirty={overlayIsDirty}
       dirtyConfirm={{
         message: '当前有未保存的宿主机设置修改，确定放弃吗？',
         keepLabel: '继续编辑',
@@ -1377,6 +1514,273 @@ export function HostDoctorSettingsOverlay({
                     </div>
                   </div>
 
+                  {/* S-20: Equivalence Groups & Quota Warning Threshold (`Host SSoT`, strictly separate from Project Fallback Chain) */}
+                  <div
+                    className="cc-settings-quota-block"
+                    data-testid="settings-equivalence-groups-section"
+                  >
+                    <div className="cc-settings-dnd-head">
+                      <div className="cc-settings-group">
+                        <span className="cc-settings-group-label">
+                          等价模型互通组与额度预警（Equivalence Groups · Host SSoT）
+                        </span>
+                        <span className="cc-settings-section-desc">
+                          同能力层级跨厂商互通映射（与项目设置中的降级链严格分离）；达到预警阈值自动开启共享额度保护
+                        </span>
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={handleAddCustomGroup}
+                        data-testid="settings-eq-add-group-btn"
+                      >
+                        + 新增等价互通组
+                      </Button>
+                    </div>
+
+                    <div className="cc-settings-quota-threshold-row">
+                      <TextField
+                        label="额度预警阈值（50–95%，触发共享额度保护）"
+                        value={form.quotaWarningPct}
+                        onChange={(v) => updateField('quotaWarningPct', v)}
+                        placeholder="80"
+                        error={debouncedValidation.quotaWarningPctError}
+                        monospace
+                        inputMode="numeric"
+                        maxLength={2}
+                        inputRef={quotaWarningInputRef}
+                        data-testid="settings-quota-warning-pct-input"
+                      />
+                    </div>
+
+                    {debouncedValidation.equivalenceGroupsError ? (
+                      <div
+                        className="cc-settings-eq-error"
+                        role="alert"
+                        data-testid="settings-eq-validation-error"
+                      >
+                        {debouncedValidation.equivalenceGroupsError}
+                      </div>
+                    ) : null}
+
+                    <div className="cc-settings-eq-list" data-testid="settings-eq-group-list">
+                      {form.equivalenceGroups.map((group, gIdx) => {
+                        const groupKey = `${gIdx}-${group.builtin ? 'builtin' : 'custom'}`;
+                        const isBuiltinOpus = Boolean(group.builtin);
+                        const addHarness = newMemberHarnessByGroup[groupKey] ?? 'droid';
+                        const addModel = newMemberModelByGroup[groupKey] ?? '';
+                        const addEffort = newMemberEffortByGroup[groupKey] ?? 'high';
+                        return (
+                          <div
+                            key={groupKey}
+                            className="cc-settings-eq-card"
+                            data-testid={`settings-eq-card-${group.id}`}
+                          >
+                            <div className="cc-settings-eq-card-head">
+                              <div className="cc-settings-eq-card-title-wrap">
+                                <Badge tone={isBuiltinOpus ? 'accent' : 'neutral'}>
+                                  <span className="cc-settings-eq-id-badge" translate="no">
+                                    <MiddleTruncate text={group.id || '未命名'} />
+                                  </span>
+                                </Badge>
+                                <span className="cc-settings-eq-card-name">
+                                  {group.displayName}
+                                </span>
+                                {isBuiltinOpus ? (
+                                  <Badge tone="neutral">内置旗舰组</Badge>
+                                ) : null}
+                              </div>
+                              <div className="cc-settings-eq-card-actions">
+                                {isBuiltinOpus ? (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={handleResetBuiltinOpus55}
+                                    data-testid="settings-eq-reset-opus-btn"
+                                  >
+                                    重置默认
+                                  </Button>
+                                ) : (
+                                  <Button
+                                    variant="danger"
+                                    size="sm"
+                                    armToConfirm={{
+                                      armedLabel: '再次点击确认删除',
+                                      timeoutMs: 3000,
+                                    }}
+                                    onClick={() => handleConfirmDeleteGroup(gIdx)}
+                                    data-testid={`settings-eq-delete-${group.id}`}
+                                  >
+                                    删除等价组
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+
+                            {!isBuiltinOpus ? (
+                              <div className="cc-settings-grid-2">
+                                <TextField
+                                  label="组标识（Group ID）"
+                                  value={group.id}
+                                  onChange={(v) => handleUpdateGroupField(gIdx, { id: v })}
+                                  placeholder="例如：sonnet-fast"
+                                  monospace
+                                  data-testid={`settings-eq-id-input-${gIdx}`}
+                                />
+                                <TextField
+                                  label="显示名称"
+                                  value={group.displayName}
+                                  onChange={(v) =>
+                                    handleUpdateGroupField(gIdx, { displayName: v })
+                                  }
+                                  placeholder="例如：高速日常编码互通组"
+                                  data-testid={`settings-eq-name-input-${gIdx}`}
+                                />
+                              </div>
+                            ) : null}
+
+                            <div className="cc-settings-eq-members">
+                              {group.members.map((member, mIdx) => (
+                                <div
+                                  key={`${member.harness}-${member.modelId}-${mIdx}`}
+                                  className="cc-settings-eq-member-row"
+                                  data-testid={`settings-eq-member-${group.id}-${mIdx}`}
+                                >
+                                  <span className="cc-settings-eq-member-id" translate="no">
+                                    <Badge tone={member.harness} dot>
+                                      {HARNESS_OPTIONS.find((h) => h.value === member.harness)
+                                        ?.label ?? member.harness}
+                                    </Badge>
+                                    <span className="cc-settings-eq-model-truncate">
+                                      <MiddleTruncate text={member.modelId} />
+                                    </span>
+                                    <span className="cc-settings-eq-effort-tag">
+                                      {member.effort}
+                                    </span>
+                                  </span>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    disabled={group.members.length <= 2}
+                                    disabledReason={
+                                      group.members.length <= 2
+                                        ? '等价组至少保留 2 个不同执行器成员'
+                                        : undefined
+                                    }
+                                    onClick={() => handleRemoveGroupMember(gIdx, mIdx)}
+                                    data-testid={`settings-eq-remove-member-${group.id}-${mIdx}`}
+                                  >
+                                    移除
+                                  </Button>
+                                </div>
+                              ))}
+                            </div>
+
+                            <div className="cc-settings-eq-add-member-row">
+                              <div
+                                className="cc-settings-pill-row"
+                                role="radiogroup"
+                                aria-label="新增成员执行器"
+                              >
+                                {HARNESS_OPTIONS.map((opt) => (
+                                  <Button
+                                    key={opt.value}
+                                    variant="secondary"
+                                    size="sm"
+                                    role="radio"
+                                    aria-checked={addHarness === opt.value}
+                                    className={
+                                      addHarness === opt.value
+                                        ? 'cc-settings-choice--active'
+                                        : undefined
+                                    }
+                                    onClick={() =>
+                                      setNewMemberHarnessByGroup((prev) => ({
+                                        ...prev,
+                                        [groupKey]: opt.value,
+                                      }))
+                                    }
+                                    data-testid={`settings-eq-new-harness-${group.id}-${opt.value}`}
+                                  >
+                                    <span translate="no">{opt.label}</span>
+                                  </Button>
+                                ))}
+                              </div>
+                              <div
+                                className="cc-settings-pill-row"
+                                role="radiogroup"
+                                aria-label="新增成员思考强度"
+                              >
+                                {EFFORT_OPTIONS.map((opt) => {
+                                  const codexDisallowsMax =
+                                    addHarness === 'codex' && opt.value === 'max';
+                                  const effectiveEffort =
+                                    addHarness === 'codex' && addEffort === 'max'
+                                      ? 'xhigh'
+                                      : addEffort;
+                                  return (
+                                    <Button
+                                      key={opt.value}
+                                      variant="secondary"
+                                      size="sm"
+                                      role="radio"
+                                      aria-checked={effectiveEffort === opt.value}
+                                      disabled={codexDisallowsMax}
+                                      disabledReason={
+                                        codexDisallowsMax
+                                          ? 'Codex 最高支持 xhigh，已自动向下夹紧'
+                                          : undefined
+                                      }
+                                      className={
+                                        effectiveEffort === opt.value
+                                          ? 'cc-settings-choice--active'
+                                          : undefined
+                                      }
+                                      onClick={() =>
+                                        setNewMemberEffortByGroup((prev) => ({
+                                          ...prev,
+                                          [groupKey]: opt.value,
+                                        }))
+                                      }
+                                      data-testid={`settings-eq-new-effort-${group.id}-${opt.value}`}
+                                    >
+                                      <span translate="no">{opt.label}</span>
+                                    </Button>
+                                  );
+                                })}
+                              </div>
+                              <div className="cc-settings-eq-add-member-inputs">
+                                <TextField
+                                  label="新增成员模型 ID"
+                                  value={addModel}
+                                  onChange={(v) =>
+                                    setNewMemberModelByGroup((prev) => ({
+                                      ...prev,
+                                      [groupKey]: v,
+                                    }))
+                                  }
+                                  placeholder="例如：claude-opus-5-5"
+                                  monospace
+                                  data-testid={`settings-eq-new-model-${group.id}`}
+                                />
+                                <Button
+                                  variant="secondary"
+                                  size="sm"
+                                  disabled={!addModel.trim()}
+                                  disabledReason={!addModel.trim() ? '请先输入模型 ID' : undefined}
+                                  onClick={() => handleAddGroupMember(gIdx, groupKey)}
+                                  data-testid={`settings-eq-add-member-btn-${group.id}`}
+                                >
+                                  + 添加成员
+                                </Button>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
                   {savePhase === 'stalled' ? (
                     <div
                       className="cc-settings-banner"
@@ -1442,7 +1846,9 @@ export function HostDoctorSettingsOverlay({
                         ) : null}
                         <span>
                           {savePhase === 'inline'
-                            ? '正在保存宿主机设置…'
+                            ? isQuotaPolicyDirty
+                              ? '正在保存额度与降级策略…'
+                              : '正在保存宿主机设置…'
                             : isOffline
                               ? '保存后将加密暂存至离线信箱，上线后自动生效'
                               : isDirty

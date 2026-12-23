@@ -1,5 +1,12 @@
 import { memo, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import type { AppError, ProjectSummary, TaskDetail, WorkMode } from '../../bridge/generated';
+import type {
+  AppError,
+  EffectiveSettings,
+  ProjectSummary,
+  QuotaSnapshotDto,
+  TaskDetail,
+  WorkMode,
+} from '../../bridge/generated';
 import {
   Badge,
   Button,
@@ -9,6 +16,7 @@ import {
   MiddleTruncate,
   Skeleton,
 } from '../../design-system';
+import { SidebarQuotaHealthBar } from '../quota';
 import { getTaskStatusMeta } from '../tasks/taskValidation';
 import './Projects.css';
 
@@ -52,6 +60,10 @@ export interface ProjectSidebarProps {
   onDismissFailedClone: (cloneJobId: string) => void;
   onOpenHostDoctor: () => void;
   onRetryLoadProjects: () => void;
+  quotas?: readonly QuotaSnapshotDto[];
+  effectiveSettings?: EffectiveSettings | null;
+  isOffline?: boolean;
+  onOpenQuotaSettings?: () => void;
 }
 
 export const ProjectSidebar = memo(function ProjectSidebar({
@@ -76,6 +88,10 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   onDismissFailedClone,
   onOpenHostDoctor,
   onRetryLoadProjects,
+  quotas = [],
+  effectiveSettings = null,
+  isOffline = false,
+  onOpenQuotaSettings,
 }: ProjectSidebarProps) {
   const handleTreeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -438,6 +454,13 @@ export const ProjectSidebar = memo(function ProjectSidebar({
           </div>
         )}
       </div>
+
+      <SidebarQuotaHealthBar
+        quotas={quotas}
+        effectiveSettings={effectiveSettings}
+        isOffline={isOffline}
+        onOpenQuotaSettings={onOpenQuotaSettings}
+      />
     </aside>
   );
 });

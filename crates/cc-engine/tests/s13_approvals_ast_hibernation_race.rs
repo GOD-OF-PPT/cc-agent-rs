@@ -94,6 +94,7 @@ mod unix_s13_vertical_tests {
                     repo_path: worktree.to_string_lossy().into_owned(),
                     github_repo: None,
                     default_branch: "main".to_owned(),
+                    fallback_chain: Vec::new(),
                     created_at_ms: now_ms,
                     event: DomainEvent::ProjectRegistered {
                         project: cc_protocol::ProjectSummary {
@@ -105,6 +106,7 @@ mod unix_s13_vertical_tests {
                             safe_commands: safe_commands.clone(),
                             deploy_command: None,
                             max_concurrent: 4,
+                            fallback_chain: Vec::new(),
                             created_at_ms: now_ms,
                         },
                     },
@@ -124,6 +126,7 @@ mod unix_s13_vertical_tests {
                         safe_commands: Some(safe_commands),
                         deploy_command: None,
                         max_concurrent: None,
+                        fallback_chain: None,
                         updated_at_ms: now_ms + 1,
                     },
                 )

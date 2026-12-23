@@ -421,6 +421,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                 repo_path: worktree.display().to_string(),
                 github_repo: None,
                 default_branch: "main".to_owned(),
+                fallback_chain: Vec::new(),
                 created_at_ms: 1_760_000_000_000,
                 event: DomainEvent::ProjectRegistered {
                     project: cc_protocol::ProjectSummary {
@@ -432,6 +433,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         safe_commands: vec![],
                         deploy_command: None,
                         max_concurrent: 3,
+                        fallback_chain: vec![],
                         created_at_ms: 1_760_000_000_000,
                     },
                 },

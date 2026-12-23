@@ -5,7 +5,7 @@ use cc_crypto::DeviceIdentity;
 use cc_db::ClientReplicaStore;
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope, HostCapabilities,
-    HostConnectionSnapshot, OfflineSkippedNotice, ProjectSummary, TaskDetail,
+    HostConnectionSnapshot, OfflineSkippedNotice, ProjectSummary, QuotaSnapshotDto, TaskDetail,
 };
 use cc_transport::{CommandAck, HostTransport, TransportError};
 use uuid::Uuid;
@@ -90,6 +90,15 @@ impl<R: ClientReplicaStore, T: HostTransport> DesktopConnectionController<R, T> 
         self.replica
             .get_task(&self.host_id, task_id)
             .await
+            .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
+    }
+
+    /// Reads projected per-`(Harness, Channel)` subscription quotas from `replica_quotas` (`S-20`).
+    pub async fn list_quotas(&self) -> Result<Vec<QuotaSnapshotDto>, AppError> {
+        self.replica
+            .list_quotas(&self.host_id)
+            .await
+            .map(|rows| rows.into_iter().map(QuotaSnapshotDto::from).collect())
             .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
     }
 

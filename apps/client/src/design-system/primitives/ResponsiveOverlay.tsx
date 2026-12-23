@@ -71,7 +71,12 @@ export function ResponsiveOverlay({
   const dragStartYRef = useRef<number | null>(null);
   const [confirmingDiscard, setConfirmingDiscard] = useState(false);
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
-  const [anchorPos, setAnchorPos] = useState<{ top: number; left: number } | null>(null);
+  const [anchorPos, setAnchorPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
   const [sheetViewportMaxH, setSheetViewportMaxH] = useState<number | null>(null);
 
   useEffect(() => {
@@ -102,10 +107,20 @@ export function ResponsiveOverlay({
       const panelWidth = Math.min(POPOVER_MAX_WIDTH, Math.max(200, vw - VIEWPORT_MARGIN * 2));
       const maxLeft = Math.max(VIEWPORT_MARGIN, vw - panelWidth - VIEWPORT_MARGIN);
       const left = Math.min(Math.max(VIEWPORT_MARGIN, rect.left), maxLeft);
-      const preferredTop = rect.bottom + 8;
-      const maxTop = Math.max(VIEWPORT_MARGIN, vh - 160);
-      const top = Math.min(Math.max(VIEWPORT_MARGIN, preferredTop), maxTop);
-      setAnchorPos({ top: Math.round(top), left: Math.round(left) });
+      const spaceBelow = vh - rect.bottom - 8 - VIEWPORT_MARGIN;
+      const spaceAbove = rect.top - 8 - VIEWPORT_MARGIN;
+      const measuredHeight = panelRef.current?.getBoundingClientRect().height ?? 320;
+      const shouldFlipUp =
+        spaceBelow < Math.min(Math.max(measuredHeight, 260), 420) && spaceAbove > spaceBelow;
+      if (shouldFlipUp) {
+        const bottom = Math.max(VIEWPORT_MARGIN, Math.round(vh - rect.top + 8));
+        const maxHeight = Math.max(200, Math.round(spaceAbove));
+        setAnchorPos({ bottom, left: Math.round(left), maxHeight });
+      } else {
+        const top = Math.max(VIEWPORT_MARGIN, Math.round(rect.bottom + 8));
+        const maxHeight = Math.max(200, Math.round(Math.max(160, spaceBelow)));
+        setAnchorPos({ top, left: Math.round(left), maxHeight });
+      }
     };
 
     updatePosition();
@@ -325,7 +340,12 @@ export function ResponsiveOverlay({
         className={panelClass}
         style={
           isAnchoredPopover
-            ? { top: `${anchorPos.top}px`, left: `${anchorPos.left}px` }
+            ? {
+                ...(anchorPos.top !== undefined ? { top: `${anchorPos.top}px` } : {}),
+                ...(anchorPos.bottom !== undefined ? { bottom: `${anchorPos.bottom}px` } : {}),
+                left: `${anchorPos.left}px`,
+                maxHeight: `${anchorPos.maxHeight}px`,
+              }
             : isMobile && sheetViewportMaxH !== null
               ? { maxHeight: `${sheetViewportMaxH}px` }
               : undefined

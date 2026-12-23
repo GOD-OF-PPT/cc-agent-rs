@@ -306,6 +306,9 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             if let Some(deploy) = &mut project.deploy_command {
                 redact_in_place(deploy, redactor);
             }
+            for triple in &mut project.fallback_chain {
+                redact_in_place(&mut triple.model_id, redactor);
+            }
         }
         DomainEvent::TaskCreated { task } => {
             redact_in_place(&mut task.host_id, redactor);
@@ -382,6 +385,13 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(tz) = &mut settings.dnd_timezone {
                 redact_in_place(tz, redactor);
+            }
+            for group in &mut settings.equivalence_groups {
+                redact_in_place(&mut group.id, redactor);
+                redact_in_place(&mut group.display_name, redactor);
+                for member in &mut group.members {
+                    redact_in_place(&mut member.model_id, redactor);
+                }
             }
         }
         DomainEvent::TaskDisposed {

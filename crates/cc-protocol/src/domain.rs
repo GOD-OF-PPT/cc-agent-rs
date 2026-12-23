@@ -430,7 +430,87 @@ pub struct HostToolProbeItem {
     pub auth_hint: Option<String>,
 }
 
-/// Partial update patch for Host SSoT settings (`ClientCommand::UpdateHostSettings`, `S-07` §五).
+/// Default warning percentage threshold triggering `QuotaHealth::Warning` & `Shared Quota Guard` (`S-20` §五).
+pub const DEFAULT_QUOTA_WARNING_PCT: u8 = 80;
+
+/// Serde default helper for `EffectiveSettings.quota_warning_pct` (`S-20` §五: never falls back to `0`).
+pub fn default_quota_warning_pct() -> u8 {
+    DEFAULT_QUOTA_WARNING_PCT
+}
+
+/// Cross-vendor equivalent model group (`S-20` §五 / `domain-spec.md` §3.1).
+///
+/// Strictly separate from per-project `fallback_chain`: represents peer-capability models across
+/// distinct CLI harnesses (default built-in flagship group `opus-5.5`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct EquivalenceGroup {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub members: Vec<ExecutorTriple>,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+/// Factory built-in equivalence groups (`S-20` §一 & §五 / `domain-spec.md` §3.1).
+pub fn builtin_equivalence_groups() -> Vec<EquivalenceGroup> {
+    vec![EquivalenceGroup {
+        id: "opus-5.5".to_owned(),
+        display_name: "Opus 5.5 旗舰互通组".to_owned(),
+        members: vec![
+            ExecutorTriple {
+                harness: HarnessKind::Claude,
+                model_id: "claude-opus-5-5".to_owned(),
+                effort: EffortLevel::High,
+            },
+            ExecutorTriple {
+                harness: HarnessKind::Droid,
+                model_id: "claude-opus-5-5".to_owned(),
+                effort: EffortLevel::High,
+            },
+            ExecutorTriple {
+                harness: HarnessKind::Agy,
+                model_id: "claude-opus-5-5-high".to_owned(),
+                effort: EffortLevel::High,
+            },
+        ],
+        builtin: true,
+    }]
+}
+
+/// Factory default ordered project fallback chain (`S-20` §一 & `domain-spec.md` §3.1).
+pub fn builtin_project_fallback_chain() -> Vec<ExecutorTriple> {
+    vec![
+        ExecutorTriple {
+            harness: HarnessKind::Codex,
+            model_id: "gpt-6.2-sol".to_owned(),
+            effort: EffortLevel::Xhigh,
+        },
+        ExecutorTriple {
+            harness: HarnessKind::Agy,
+            model_id: "gemini-4-carbon".to_owned(),
+            effort: EffortLevel::High,
+        },
+    ]
+}
+
+/// Persisted subscription quota snapshot DTO exposed by `ClientBridge::listQuotas` (`S-20` §五).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaSnapshotDto {
+    pub harness: HarnessKind,
+    pub channel_id: String,
+    pub usage_pct: f32,
+    pub health: QuotaHealth,
+    #[serde(default)]
+    pub resets_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+/// Partial update patch for Host SSoT settings (`ClientCommand::UpdateHostSettings`, `S-07` §五, `S-20` §五).
 ///
 /// Optional nullable fields distinguish omitted (`None`, keep existing) from explicit JSON `null`
 /// (`Some(None)`, clear setting) and string values (`Some(Some(val))`, update setting).
@@ -462,6 +542,12 @@ pub struct HostSettingsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
     #[ts(optional, type = "string | null")]
     pub dnd_timezone: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub equivalence_groups: Option<Vec<EquivalenceGroup>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub quota_warning_pct: Option<u8>,
 }
 
 /// Dynamically discovered model capability entry for a local Harness (`S-17` §五 / `FD-2`).
@@ -507,7 +593,7 @@ pub struct HostDoctorReport {
     pub channels: Vec<HarnessChannelDescriptor>,
 }
 
-/// Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `S-07` / `ClientBridge`).
+/// Effective resolved settings along `Task ?? Project ?? Host` (`FD-7` / `S-07` / `S-20` / `ClientBridge`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -526,9 +612,13 @@ pub struct EffectiveSettings {
     pub dnd_end_hhmm: Option<String>,
     #[serde(default)]
     pub dnd_timezone: Option<String>,
+    #[serde(default = "builtin_equivalence_groups")]
+    pub equivalence_groups: Vec<EquivalenceGroup>,
+    #[serde(default = "default_quota_warning_pct")]
+    pub quota_warning_pct: u8,
 }
 
-/// Registered Git project summary synced from Host SSoT (`S-08` §五).
+/// Registered Git project summary synced from Host SSoT (`S-08` §五, `S-20` §五).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -544,6 +634,8 @@ pub struct ProjectSummary {
     #[serde(default)]
     pub deploy_command: Option<String>,
     pub max_concurrent: u32,
+    #[serde(default)]
+    pub fallback_chain: Vec<ExecutorTriple>,
     pub created_at_ms: i64,
 }
 

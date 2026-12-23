@@ -13,6 +13,7 @@ import type {
   PairingRevokedNotice,
   ProjectPathPreflight,
   ProjectSummary,
+  QuotaSnapshotDto,
   TaskDetail,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
@@ -71,6 +72,7 @@ import {
   writeStoredInspectorCollapsed,
 } from '../diff';
 import { TerminalPane, type TerminalPrefillCommand } from '../terminal';
+import { normalizeChannelId } from '../quota';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -142,6 +144,7 @@ export function PairingWorkspaceView() {
   const [queueByHost, setQueueByHost] = useState<Record<string, OfflineQueueItem[]>>({});
   const [doctorByHost, setDoctorByHost] = useState<Record<string, HostDoctorReport>>({});
   const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
+  const [quotasByHost, setQuotasByHost] = useState<Record<string, QuotaSnapshotDto[]>>({});
   const [projectsByHost, setProjectsByHost] = useState<Record<string, ProjectSummary[]>>({});
   const [tasksByHost, setTasksByHost] = useState<Record<string, TaskDetail[]>>({});
   const [pendingOfflineTasksByHost, setPendingOfflineTasksByHost] = useState<
@@ -237,6 +240,7 @@ export function PairingWorkspaceView() {
   const liveQueueVerRef = useRef<Record<string, number>>({});
   const liveDoctorVerRef = useRef<Record<string, number>>({});
   const liveSettingsVerRef = useRef<Record<string, number>>({});
+  const liveQuotasVerRef = useRef<Record<string, number>>({});
   const liveProjectsVerRef = useRef<Record<string, number>>({});
   const liveTasksVerRef = useRef<Record<string, number>>({});
   const doctorByHostRef = useRef<Record<string, HostDoctorReport>>({});
@@ -342,6 +346,9 @@ export function PairingWorkspaceView() {
   const activeSettings: EffectiveSettings | null = activeHost
     ? (settingsByHost[activeHost.hostId] ?? null)
     : null;
+  const activeQuotas: QuotaSnapshotDto[] = activeHost
+    ? (quotasByHost[activeHost.hostId] ?? [])
+    : [];
   const activeProjects: ProjectSummary[] = activeHost
     ? (projectsByHost[activeHost.hostId] ?? [])
     : [];
@@ -384,6 +391,7 @@ export function PairingWorkspaceView() {
       const queueVerBefore = liveQueueVerRef.current[hostId] ?? 0;
       const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
+      const quotasVerBefore = liveQuotasVerRef.current[hostId] ?? 0;
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
@@ -399,6 +407,7 @@ export function PairingWorkspaceView() {
           nextQueue,
           nextDoctor,
           nextSettings,
+          nextQuotas,
           nextProjects,
           nextTasks,
         ] = await Promise.all([
@@ -407,6 +416,7 @@ export function PairingWorkspaceView() {
           bridge.listOfflineQueue(hostId),
           bridge.getHostDoctor(hostId),
           bridge.getEffectiveSettings(hostId),
+          bridge.listQuotas(hostId),
           bridge.listProjects(hostId),
           bridge.listTasks(hostId),
         ]);
@@ -424,6 +434,9 @@ export function PairingWorkspaceView() {
         }
         if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
           setSettingsByHost((prev) => ({ ...prev, [hostId]: nextSettings }));
+        }
+        if ((liveQuotasVerRef.current[hostId] ?? 0) === quotasVerBefore) {
+          setQuotasByHost((prev) => ({ ...prev, [hostId]: nextQuotas }));
         }
         if ((liveProjectsVerRef.current[hostId] ?? 0) === projectsVerBefore) {
           setProjectsByHost((prev) => ({ ...prev, [hostId]: nextProjects }));
@@ -516,6 +529,7 @@ export function PairingWorkspaceView() {
         const queueVerBefore = liveQueueVerRef.current[confirmedHost.hostId] ?? 0;
         const doctorVerBefore = liveDoctorVerRef.current[confirmedHost.hostId] ?? 0;
         const settingsVerBefore = liveSettingsVerRef.current[confirmedHost.hostId] ?? 0;
+        const quotasVerBefore = liveQuotasVerRef.current[confirmedHost.hostId] ?? 0;
         const projectsVerBefore = liveProjectsVerRef.current[confirmedHost.hostId] ?? 0;
         const tasksVerBefore = liveTasksVerRef.current[confirmedHost.hostId] ?? 0;
         void bridge
@@ -548,6 +562,14 @@ export function PairingWorkspaceView() {
           .then((settings) => {
             if ((liveSettingsVerRef.current[confirmedHost.hostId] ?? 0) === settingsVerBefore) {
               setSettingsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: settings }));
+            }
+          })
+          .catch(() => {});
+        void bridge
+          .listQuotas(confirmedHost.hostId)
+          .then((quotas) => {
+            if ((liveQuotasVerRef.current[confirmedHost.hostId] ?? 0) === quotasVerBefore) {
+              setQuotasByHost((prev) => ({ ...prev, [confirmedHost.hostId]: quotas }));
             }
           })
           .catch(() => {});
@@ -660,6 +682,35 @@ export function PairingWorkspaceView() {
           if (selectedHostIdRef.current === env.hostId) {
             setSettingsLoadError(null);
           }
+        } else if (env.event.kind === 'quota_updated') {
+          const { harness, channel_id, usage_pct, health, resets_at_ms } = env.event;
+          const normChannel = normalizeChannelId(channel_id);
+          liveQuotasVerRef.current[env.hostId] =
+            (liveQuotasVerRef.current[env.hostId] ?? 0) + 1;
+          setQuotasByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            const nextItem: QuotaSnapshotDto = {
+              harness,
+              channelId: normChannel,
+              usagePct: usage_pct,
+              health,
+              resetsAtMs: resets_at_ms ?? null,
+              updatedAtMs: env.tsMs,
+            };
+            const exists = list.some(
+              (q) => q.harness === harness && normalizeChannelId(q.channelId) === normChannel,
+            );
+            return {
+              ...prev,
+              [env.hostId]: exists
+                ? list.map((q) =>
+                    q.harness === harness && normalizeChannelId(q.channelId) === normChannel
+                      ? nextItem
+                      : q,
+                  )
+                : [...list, nextItem],
+            };
+          });
         } else if (
           env.event.kind === 'project_registered' ||
           env.event.kind === 'project_updated'
@@ -1887,6 +1938,10 @@ export function PairingWorkspaceView() {
     setMobileProjectsOpen(false);
     handleOpenDoctorSettings('doctor');
   }, [handleOpenDoctorSettings]);
+  const handleOpenQuotaSettings = useCallback(() => {
+    setMobileProjectsOpen(false);
+    handleOpenDoctorSettings('settings');
+  }, [handleOpenDoctorSettings]);
   const handleSidebarRetryLoadProjects = useCallback(() => {
     const targetHost = selectedHostIdRef.current;
     if (targetHost) refreshProjectsForHost(targetHost);
@@ -1931,6 +1986,12 @@ export function PairingWorkspaceView() {
       onDismissFailedClone={handleDismissFailedClone}
       onOpenHostDoctor={handleSidebarOpenHostDoctor}
       onRetryLoadProjects={handleSidebarRetryLoadProjects}
+      quotas={activeQuotas}
+      effectiveSettings={activeSettings}
+      isOffline={
+        activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
+      }
+      onOpenQuotaSettings={handleOpenQuotaSettings}
     />
   ) : null;
 
@@ -2308,11 +2369,16 @@ export function PairingWorkspaceView() {
           snapshot={activeSnapshot}
           offlineQueue={activeQueue}
           hostCache={getHostStreamCache(activeHost.hostId)}
+          quotas={activeQuotas}
+          doctorReport={activeDoctor}
+          effectiveSettings={activeSettings}
+          project={activeProject}
           restoredDraftInjection={restoredDraftInjection}
           onRevokeOfflineCmd={handleRevokeOfflineItem}
           onReconnectHost={handleReconnectNow}
           onOpenOfflineQueue={() => setMailboxOpen(true)}
           onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
+          onOpenQuotaSettings={handleOpenQuotaSettings}
         />
       ) : activeProject && activeTask ? (
         <>
@@ -2392,6 +2458,10 @@ export function PairingWorkspaceView() {
               taskId={activeTask.taskId}
               task={activeTask}
               hostCache={getHostStreamCache(activeHost.hostId)}
+              quotas={activeQuotas}
+              doctorReport={activeDoctor}
+              effectiveSettings={activeSettings}
+              project={activeProject}
               restoredDraftInjection={restoredDraftInjection}
               autoSubmitTurnInjection={autoSubmitTurnInjection}
               onRunningChange={setActiveStreamRunning}
@@ -2400,6 +2470,7 @@ export function PairingWorkspaceView() {
               onReconnectHost={handleReconnectNow}
               onOpenOfflineQueue={handleOpenOfflineQueueModal}
               onOpenHostDoctor={handleOpenHostDoctorModal}
+              onOpenQuotaSettings={handleOpenQuotaSettings}
               onOpenDiffFile={handleOpenDiffFile}
               onOpenTerminalRelogin={handleOpenTerminalRelogin}
               onOpenMobileTerminalPane={handleOpenMobileTerminalPane}
@@ -2694,6 +2765,7 @@ export function PairingWorkspaceView() {
         host={activeHost}
         snapshot={activeSnapshot}
         effectiveSettings={activeSettings}
+        doctorReport={activeDoctor}
         project={settingsProject}
         onSaveProjectSettings={handleSaveProjectSettings}
         onOpenOfflineQueue={() => {

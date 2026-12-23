@@ -2,11 +2,13 @@
 //! Streaming Remote `git clone --progress` with Atomic Cancel Cleanup, and
 //! Project Settings Controller (`S-08` / `UC-03` / `B-02`).
 
+use crate::quota_router::validate_fallback_chain;
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore, NewHostEvent};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope,
-    ProjectPathPreflight, ProjectSummary, RecoveryAction,
+    ExecutorTriple, ProjectPathPreflight, ProjectSummary, RecoveryAction,
+    builtin_project_fallback_chain,
 };
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -721,6 +723,7 @@ impl<S: HostStore> ProjectManager<S> {
                 safe_commands,
                 deploy_command,
                 max_concurrent,
+                fallback_chain,
             } => {
                 self.handle_update_project_settings(
                     env.client_cmd_id,
@@ -730,6 +733,7 @@ impl<S: HostStore> ProjectManager<S> {
                     safe_commands,
                     deploy_command,
                     max_concurrent,
+                    fallback_chain,
                     now_ms,
                 )
                 .await
@@ -865,6 +869,7 @@ impl<S: HostStore> ProjectManager<S> {
             safe_commands: Vec::new(),
             deploy_command: None,
             max_concurrent: 3,
+            fallback_chain: builtin_project_fallback_chain(),
             created_at_ms: now_ms,
         };
         self.redact_project_summary(&mut summary);
@@ -880,6 +885,7 @@ impl<S: HostStore> ProjectManager<S> {
                     repo_path: summary.repo_path.clone(),
                     github_repo: summary.github_repo.clone(),
                     default_branch: summary.default_branch.clone(),
+                    fallback_chain: summary.fallback_chain.clone(),
                     created_at_ms: summary.created_at_ms,
                     event: DomainEvent::ProjectRegistered {
                         project: summary.clone(),
@@ -1171,6 +1177,7 @@ impl<S: HostStore> ProjectManager<S> {
         safe_commands: Option<Vec<String>>,
         deploy_command: Option<Option<String>>,
         max_concurrent: Option<u32>,
+        fallback_chain: Option<Vec<ExecutorTriple>>,
         now_ms: i64,
     ) -> Result<ProjectCommandOutcome, AppError> {
         if let Some(result_seq) = self
@@ -1232,6 +1239,17 @@ impl<S: HostStore> ProjectManager<S> {
             }
         };
 
+        let validated_fallback = match fallback_chain {
+            Some(chain) => {
+                let mut clean = validate_fallback_chain(&chain, Some(&self.host_id))?;
+                for step in &mut clean {
+                    step.model_id = self.redactor.redact(&step.model_id);
+                }
+                Some(clean)
+            }
+            None => None,
+        };
+
         let outcome = self
             .store
             .commit_idempotent(
@@ -1243,6 +1261,7 @@ impl<S: HostStore> ProjectManager<S> {
                     safe_commands: validated_safe,
                     deploy_command: validated_deploy,
                     max_concurrent,
+                    fallback_chain: validated_fallback,
                     updated_at_ms: now_ms,
                 },
             )
@@ -1287,6 +1306,9 @@ impl<S: HostStore> ProjectManager<S> {
         }
         if let Some(deploy) = &mut project.deploy_command {
             *deploy = self.redactor.redact(deploy);
+        }
+        for triple in &mut project.fallback_chain {
+            triple.model_id = self.redactor.redact(&triple.model_id);
         }
     }
 
@@ -1716,6 +1738,7 @@ async fn run_clone_job_task<S: HostStore>(mut ctx: CloneJobContext<S>) {
         safe_commands: Vec::new(),
         deploy_command: None,
         max_concurrent: 3,
+        fallback_chain: builtin_project_fallback_chain(),
         created_at_ms: ts_ms,
     };
 
@@ -1730,6 +1753,7 @@ async fn run_clone_job_task<S: HostStore>(mut ctx: CloneJobContext<S>) {
                 repo_path: summary.repo_path.clone(),
                 github_repo: summary.github_repo.clone(),
                 default_branch: summary.default_branch.clone(),
+                fallback_chain: summary.fallback_chain.clone(),
                 created_at_ms: summary.created_at_ms,
                 event: DomainEvent::ProjectRegistered {
                     project: summary.clone(),

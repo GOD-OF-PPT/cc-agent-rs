@@ -63,6 +63,7 @@ const MOCK_PROJECT: ProjectSummary = {
   safeCommands: [],
   deployCommand: null,
   maxConcurrent: 3,
+  fallbackChain: [],
   createdAtMs: 1_700_000_000_000,
 };
 
@@ -76,6 +77,8 @@ const MOCK_SETTINGS: EffectiveSettings = {
   dndStartHhmm: null,
   dndEndHhmm: null,
   dndTimezone: null,
+  equivalenceGroups: [],
+  quotaWarningPct: 80,
 };
 
 function makeTask(overrides: Partial<TaskDetail> = {}): TaskDetail {

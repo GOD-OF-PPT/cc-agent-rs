@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单）
 - **所属里程碑**：`M2`（闭环假限流 0 误切与额度治理引擎，3/5）
 - **前置依赖切片**：`S-07`, `S-08`, `S-18`, `S-19`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`（自动签收，`/goal` 无人值守推进）
 - **预计代码增量**：`~1,100 LoC`（`crates/cc-engine/src/quota_router.rs`、`crates/cc-protocol/src/domain.rs`、`crates/cc-db/src/host_store.rs`、`apps/client/src/bridge/`、`apps/client/src/features/{quota,settings,projects,stream}/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs}`、`crates/cc-db/src/host_store.rs`、`crates/cc-engine/src/{quota_router.rs,stream_pump.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{quota,settings,projects,stream}/`、`apps/client/e2e/s20-quota-equivalence-guard.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -93,22 +93,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-20-quota-tiers-and-shared-guard`：演示 `< 80% Healthy` → `85% Warning`（触发 `Shared Quota Guard` 节流并显露左栏琥珀态与明细 Popover/Sheet）→ `100% Exhausted` 完整三态跃迁；
-- [ ] `scenario-20-false-rate-limit-zero-switch`：注入上游 `503` / 代理抖动（`TransientNetwork`），断言系统仅执行有限退避重试、**0 次误发 `RATE_LIMIT_EXHAUSTED`、0 次误切换执行器**；
-- [ ] `scenario-20-three-tier-resolution-and-settings`：验证三级目标解析器（同池备用 `Channel` → 同 `opus-5.5` 等价组最健康 `Harness` → 项目 `Fallback Chain` → 全耗尽倒计时）以及设置中心 `Equivalence Group` 与项目 `Fallback Chain` 独立编辑与 `isDirty` 保护。
+- [x] `scenario-20-quota-tiers-and-shared-guard`：演示 `< 80% Healthy` → `85% Warning`（触发 `Shared Quota Guard` 节流并显露左栏琥珀态与明细 Popover/Sheet）→ `100% Exhausted` 完整三态跃迁；
+- [x] `scenario-20-false-rate-limit-zero-switch`：注入上游 `503` / 代理抖动（`TransientNetwork`），断言系统仅执行有限退避重试、**0 次误发 `RATE_LIMIT_EXHAUSTED`、0 次误切换执行器**；
+- [x] `scenario-20-three-tier-resolution-and-settings`：验证三级目标解析器（同池备用 `Channel` → 同 `opus-5.5` 等价组最健康 `Harness` → 项目 `Fallback Chain` → 全耗尽倒计时）以及设置中心 `Equivalence Group` 与项目 `Fallback Chain` 独立编辑与 `isDirty` 保护。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `quota_router` 三级解析、`Shared Quota Guard` 降频判定、假限流 0 误切退避矩阵、`host_settings` & `projects.fallback_chain_json` 持久化）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、所有百分比与倒计时具 `tabular-nums`
-  - [ ] 严格隐藏 `S-21` 顶栏手动热切 Popover / `/handoff` 与 `S-22` 外部会话区（`CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `quota_router` 三级解析、`Shared Quota Guard` 降频判定、假限流 0 误切退避矩阵、`host_settings` & `projects.fallback_chain_json` 持久化、双端并发单赢家收敛 `record_converged_dedup`）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（0 warnings）+ `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移（75/75 绑定与 barrel 完整对齐）+ `cc-client-wasm` `gzip -9 = 375,596 B < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，`s07`/`s08`/`s19`/`s20` 共 25/25 实机用例全部通过）：
+  - [x] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、所有百分比与倒计时具 `tabular-nums`
+  - [x] 严格隐藏 `S-21` 顶栏手动热切 Popover / `/handoff`、`S-22` 外部会话区、`S-23` Goal 2.0 HUD 与 `S-30` 全局额度大盘（`CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`71bcd8b`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（0 缺陷 · [S-20 Spec Reviewer R3](conversation://51df83a4-b974-4387-867b-b62c238bc534)；历次修复闭环 R1 `73f97337` / R2 `ca0add2a` 全部 9 项规格问题）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（0 违规 · [S-20 Standards Reviewer R3](conversation://f4fd0273-9d82-4cb0-95a3-27a9407099d2)；历次修复闭环 R1 `9eb00db7` 全部 5 项规范问题及 R2 `60c56c7c` 建议优化）
+- **视觉截图抽检结论（4 象限）**：`PASS` — 已高清复检 8 张 `@2x` 实机截图（`s20-quota-bar-and-settings-{desktop,ios}-{dark,light}.png` 与 `s20-rate-limit-switch-recovery-{desktop,ios}-{dark,light}.png`）：桌面端左栏底部 `240px` 紧凑额度条与向上翻转 Popover 完整落于视口内、零裁剪、零溢出；iOS Bottom Sheet 手柄、双主题对比度、`tabular-nums` 倒计时、`>= 48px` 主切换钮与未发草稿 100% 保留均达标，零未来占位桩。

@@ -8,6 +8,7 @@ import type {
   DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
+  EquivalenceGroup,
   EventEnvelope,
   HostConnectionSnapshot,
   HostDoctorReport,
@@ -19,6 +20,7 @@ import type {
   PairingRevokedNotice,
   ProjectPathPreflight,
   ProjectSummary,
+  QuotaSnapshotDto,
   RouteTier,
   SearchHit,
   SlashCommandItem,
@@ -29,6 +31,7 @@ import type {
 
 export type {
   ConnectionHostEvent,
+  EquivalenceGroup,
   HostConnectionSnapshot,
   OfflineQueueItem,
   OfflineSkippedNotice,
@@ -36,6 +39,7 @@ export type {
   PairingRevokedNotice,
   ProjectPathPreflight,
   ProjectSummary,
+  QuotaSnapshotDto,
   RouteTier,
 };
 
@@ -107,6 +111,8 @@ export interface ClientBridge {
 
   /** Project registry & `200 ms` local path preflight (`S-08`). */
   listProjects(hostId: string): Promise<ProjectSummary[]>;
+  /** Subscription quota snapshots synced from `quota_snapshots` / `replica_quotas` (`S-20`). */
+  listQuotas(hostId: string): Promise<QuotaSnapshotDto[]>;
   preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight>;
   pickHostLocalDirectory?(hostId: string): Promise<string | null>;
 

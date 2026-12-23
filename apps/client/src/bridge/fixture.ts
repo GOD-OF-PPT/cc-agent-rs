@@ -50,7 +50,10 @@ export type S06ScenarioId =
   | 'scenario-17-auth-expired-pty-relogin-resume'
   | 'scenario-19-droid-slow-boot-and-four-harnesses'
   | 'scenario-19-dual-channel-zero-handoff-switch'
-  | 'scenario-19-droid-boot-timeout-and-codex-auth-recovery';
+  | 'scenario-19-droid-boot-timeout-and-codex-auth-recovery'
+  | 'scenario-20-quota-tiers-and-shared-guard'
+  | 'scenario-20-false-rate-limit-zero-switch'
+  | 'scenario-20-three-tier-resolution-and-settings';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -129,6 +132,15 @@ export interface StreamFixtureController {
   setDroidColdBootDelayMs(ms: number): void;
   triggerHarnessBootTimeout(harness: HarnessKind, taskId?: string, prompt?: string): void;
   triggerHarnessAuthExpired(harness: HarnessKind, prompt?: string, taskId?: string): void;
+  triggerRateLimitExhausted(
+    harness: HarnessKind,
+    opts?: { taskId?: string; prompt?: string; channelId?: string; resetsInMs?: number | null },
+  ): void;
+  triggerTransientNetworkRetry(opts?: {
+    taskId?: string;
+    prompt?: string;
+    recoverAfterRetry?: boolean;
+  }): void;
   getStats(): StreamFixtureStats;
   resetStream(): void;
 }
@@ -3763,6 +3775,189 @@ export class S06StreamScenarioEngine {
           ]);
           return;
         }
+
+        if (scenarioId === 'scenario-20-quota-tiers-and-shared-guard') {
+          const now = Date.now();
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'claude',
+              channel_id: 'default',
+              usage_pct: 42,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'droid',
+              channel_id: 'default',
+              usage_pct: 28,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+          ]);
+          const t1 = window.setTimeout(() => {
+            this.hooks.emitEvents(hostId, [
+              this.makeEnvelope(hostId, taskId, {
+                kind: 'quota_updated',
+                harness: 'claude',
+                channel_id: 'default',
+                usage_pct: 85,
+                health: 'warning',
+                resets_at_ms: Date.now() + 2_400_000,
+              }),
+            ]);
+          }, options?.gated ? 260 : 80);
+          const t2 = window.setTimeout(() => {
+            this.hooks.emitEvents(hostId, [
+              this.makeEnvelope(hostId, taskId, {
+                kind: 'quota_updated',
+                harness: 'claude',
+                channel_id: 'default',
+                usage_pct: 100,
+                health: 'exhausted',
+                resets_at_ms: Date.now() + 1_800_000,
+              }),
+            ]);
+          }, options?.gated ? 640 : 180);
+          this.activeTimers.push(t1, t2);
+          return;
+        }
+
+        if (scenarioId === 'scenario-20-false-rate-limit-zero-switch') {
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          const prompt = '验证上游 503 与代理瞬时抖动仅退避重试、0 假限流误切换';
+          this.activeTurnSeq = turnSeq;
+          this.activeTurnHarness = 'claude';
+          const triple: ExecutorTriple = {
+            harness: 'claude',
+            modelId: 'claude-opus-5-5',
+            effort: 'high',
+          };
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple,
+              prompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'task_status_changed',
+              status: 'running',
+              reason: '网络瞬时波动，正在原位退避重试（第 1/2 次）…',
+            }),
+          ]);
+          if (!options?.gated) {
+            const tDone = window.setTimeout(() => {
+              this.activeTurnSeq = null;
+              this.hooks.emitEvents(hostId, [
+                this.makeEnvelope(hostId, taskId, {
+                  kind: 'message_completed',
+                  full_text:
+                    '上游 HTTP 503 瞬时抖动经第 1/2 次指数退避重试后已自动恢复，零 `RATE_LIMIT_EXHAUSTED` 告警、零执行器误切换。',
+                  tps: 86.4,
+                }),
+                this.makeEnvelope(hostId, taskId, {
+                  kind: 'turn_completed',
+                  turn_seq: turnSeq,
+                  token_in: 310,
+                  token_out: 112,
+                  context_usage_pct: 9.1,
+                  duration_ms: 1420,
+                }),
+              ]);
+            }, 220);
+            this.activeTimers.push(tDone);
+          }
+          return;
+        }
+
+        if (scenarioId === 'scenario-20-three-tier-resolution-and-settings') {
+          const now = Date.now();
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          const prompt = '继续推进 opus-5.5 架构优化并补齐验证测试';
+          const claudeOpus: ExecutorTriple = {
+            harness: 'claude',
+            modelId: 'claude-opus-5-5',
+            effort: 'high',
+          };
+          this.activeTurnSeq = null;
+          this.activeTurnHarness = 'claude';
+          this.suspendedTurnsByTask.set(taskId, {
+            turnSeq,
+            prompt,
+            mentions: [],
+            assetHashes: [],
+            harness: 'claude',
+            modelId: 'claude-opus-5-5',
+            reason: 'auth_expired',
+          });
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'claude',
+              channel_id: 'default',
+              usage_pct: 100,
+              health: 'exhausted',
+              resets_at_ms: now + 1_120_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'droid',
+              channel_id: 'default',
+              usage_pct: 74,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'agy',
+              channel_id: 'default',
+              usage_pct: 16,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'codex',
+              channel_id: 'default',
+              usage_pct: 29,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: claudeOpus,
+              prompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_failed',
+              turn_seq: turnSeq,
+              category: 'rate_limit_exhausted',
+              error: makeAppError(
+                'RATE_LIMIT_EXHAUSTED',
+                `当前执行器订阅配额已耗尽，任务已安全挂起（${this.hooks.defaultHostAlias} · Claude）`,
+                'open_host_doctor',
+                '打开环境体检',
+                this.hooks.defaultHostAlias,
+                'claude',
+              ),
+              retryable: false,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -4303,6 +4498,137 @@ export class S06StreamScenarioEngine {
             retryable: true,
           }),
         ]);
+      },
+
+      triggerRateLimitExhausted: (
+        harness: HarnessKind,
+        opts?: { taskId?: string; prompt?: string; channelId?: string; resetsInMs?: number | null },
+      ) => {
+        this.hooks.ensureDefaultHostOnline();
+        this.clearActiveTimers();
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = opts?.taskId || this.hooks.defaultTaskId;
+        const channelId = opts?.channelId?.trim() || 'default';
+        const prompt = opts?.prompt || '真实配额耗尽触发三级目标解析演练';
+        const tag =
+          harness === 'agy'
+            ? 'AGY'
+            : harness === 'codex'
+              ? 'Codex'
+              : harness === 'droid'
+                ? 'Droid'
+                : 'Claude';
+        const triple: ExecutorTriple =
+          harness === 'agy'
+            ? { harness: 'agy', modelId: 'claude-opus-5-5-high', effort: 'high' }
+            : harness === 'codex'
+              ? CODEX_TRIPLE
+              : harness === 'droid'
+                ? DROID_TRIPLE
+                : { harness: 'claude', modelId: 'claude-opus-5-5', effort: 'high' };
+        this.turnSeq += 1;
+        const turnSeq = this.turnSeq;
+        this.activeTurnSeq = null;
+        this.activeTurnHarness = harness;
+        this.suspendedTurnsByTask.set(targetTask, {
+          turnSeq,
+          prompt,
+          mentions: [],
+          assetHashes: [],
+          harness,
+          modelId: triple.modelId,
+          reason: 'auth_expired',
+        });
+        const resetsAtMs =
+          opts?.resetsInMs === null ? null : Date.now() + (opts?.resetsInMs ?? 1_120_000);
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'quota_updated',
+            harness,
+            channel_id: channelId,
+            usage_pct: 100,
+            health: 'exhausted',
+            resets_at_ms: resetsAtMs,
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_started',
+            turn_seq: turnSeq,
+            role: 'implementer',
+            triple,
+            prompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_failed',
+            turn_seq: turnSeq,
+            category: 'rate_limit_exhausted',
+            error: makeAppError(
+              'RATE_LIMIT_EXHAUSTED',
+              `当前执行器订阅配额已耗尽，任务已安全挂起（${this.hooks.defaultHostAlias} · ${tag}）`,
+              'open_host_doctor',
+              '打开环境体检',
+              this.hooks.defaultHostAlias,
+              harness,
+            ),
+            retryable: false,
+          }),
+        ]);
+      },
+
+      triggerTransientNetworkRetry: (opts?: {
+        taskId?: string;
+        prompt?: string;
+        recoverAfterRetry?: boolean;
+      }) => {
+        this.hooks.ensureDefaultHostOnline();
+        this.clearActiveTimers();
+        const hostId = this.hooks.defaultHostId;
+        const targetTask = opts?.taskId || this.hooks.defaultTaskId;
+        const prompt = opts?.prompt || '瞬时网络抖动原位退避重试演练';
+        this.turnSeq += 1;
+        const turnSeq = this.turnSeq;
+        this.activeTurnSeq = turnSeq;
+        this.activeTurnHarness = 'claude';
+        this.hooks.emitEvents(hostId, [
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'turn_started',
+            turn_seq: turnSeq,
+            role: 'implementer',
+            triple: CLAUDE_TRIPLE,
+            prompt,
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          }),
+          this.makeEnvelope(hostId, targetTask, {
+            kind: 'task_status_changed',
+            status: 'running',
+            reason: '网络瞬时波动，正在原位退避重试（第 1/2 次）…',
+          }),
+        ]);
+        if (opts?.recoverAfterRetry) {
+          const t = window.setTimeout(() => {
+            this.activeTurnSeq = null;
+            this.hooks.emitEvents(hostId, [
+              this.makeEnvelope(hostId, targetTask, {
+                kind: 'message_completed',
+                full_text: '瞬时网络波动已自动退避重试恢复，未触发限流切流。',
+                tps: 84.0,
+              }),
+              this.makeEnvelope(hostId, targetTask, {
+                kind: 'turn_completed',
+                turn_seq: turnSeq,
+                token_in: 220,
+                token_out: 80,
+                context_usage_pct: 8.2,
+                duration_ms: 950,
+              }),
+            ]);
+          }, 180);
+          this.activeTimers.push(t);
+        }
       },
 
       getStats: (): StreamFixtureStats => ({

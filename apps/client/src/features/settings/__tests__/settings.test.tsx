@@ -63,6 +63,8 @@ const BASE_SETTINGS: EffectiveSettings = {
   dndStartHhmm: '23:00',
   dndEndHhmm: '08:00',
   dndTimezone: 'Asia/Shanghai',
+  equivalenceGroups: [],
+  quotaWarningPct: 80,
 };
 
 const PARTIAL_TOOLS: HostToolProbeItem[] = [

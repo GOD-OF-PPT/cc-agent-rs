@@ -183,6 +183,7 @@ async fn seed_project_and_task(
         safe_commands: vec!["cargo test".to_owned()],
         deploy_command: deploy_command.map(str::to_owned),
         max_concurrent: 3,
+        fallback_chain: Vec::new(),
         created_at_ms: now_ms,
     };
     if store
@@ -201,6 +202,7 @@ async fn seed_project_and_task(
                     repo_path: project.repo_path.clone(),
                     github_repo: project.github_repo.clone(),
                     default_branch: project.default_branch.clone(),
+                    fallback_chain: Vec::new(),
                     created_at_ms: now_ms,
                     event: DomainEvent::ProjectRegistered {
                         project: project.clone(),
@@ -222,6 +224,7 @@ async fn seed_project_and_task(
                     safe_commands: None,
                     deploy_command: Some(Some(deploy.to_owned())),
                     max_concurrent: None,
+                    fallback_chain: None,
                     updated_at_ms: now_ms + 1,
                 },
             )

@@ -70,6 +70,7 @@ function makeProject(deployCommand: string | null = 'pnpm run deploy:staging'): 
     safeCommands: ['cargo test'],
     deployCommand,
     maxConcurrent: 3,
+    fallbackChain: [],
     createdAtMs: 1_760_000_000_000,
   };
 }

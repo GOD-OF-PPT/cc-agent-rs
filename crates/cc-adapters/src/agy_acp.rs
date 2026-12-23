@@ -1117,6 +1117,44 @@ fn looks_like_auth_expired(code: Option<i64>, text: &str) -> bool {
         || lower.contains("login expired")
 }
 
+/// Strictly identifies transient upstream/proxy/5xx failures BEFORE rate-limit classification
+/// so 502/503/504/overloaded/proxy blips NEVER trigger false `RateLimitExhausted` (`S-20` §一.2).
+fn looks_like_transient_network(code: Option<i64>, text: &str) -> bool {
+    if matches!(code, Some(502) | Some(503) | Some(504) | Some(-32053)) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("overloaded")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("gateway timeout")
+        || lower.contains("econnreset")
+        || lower.contains("connection reset")
+        || lower.contains("etimedout")
+        || lower.contains("proxy error")
+        || lower.contains("proxy timeout")
+}
+
+/// Identifies genuine subscription quota exhaustion after excluding transient 5xx/proxy errors.
+fn looks_like_rate_limit_exhausted(code: Option<i64>, text: &str) -> bool {
+    if looks_like_transient_network(code, text) {
+        return false;
+    }
+    if matches!(code, Some(429) | Some(-32029)) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("quota exceeded")
+        || lower.contains("usage limit")
+        || lower.contains("resource_exhausted")
+        || lower.contains("429")
+}
+
 fn classify_acp_tool_category(kind: Option<&str>, title: &str) -> ToolCategory {
     if let Some(k) = kind {
         match k.trim().to_ascii_lowercase().as_str() {
@@ -1318,6 +1356,7 @@ impl AgyAcpAdapter {
         binary: &Path,
         spec: &TurnSpec,
         resume_session_id: Option<&str>,
+        sink: &EventSink,
         cancel: &AdapterCancelToken,
     ) -> Result<LiveAcpProcess, TurnOutcome> {
         let mut cmd = Command::new(binary);
@@ -1681,6 +1720,49 @@ impl AgyAcpAdapter {
                         category: TurnErrorCategory::AuthExpired,
                         error: err,
                         retryable: true,
+                        external_thread_id: preserved_resume_id,
+                    })
+                } else if looks_like_transient_network(code_opt, &combined) {
+                    let mut err = AppError::from_code(
+                        ErrorCode::TurnExecutionFailed,
+                        Some(spec.host_id.clone()),
+                        Some(harness_kind),
+                    )
+                    .with_summary(format!("{display_name} 上游或代理瞬时波动：{detail}"));
+                    redact_app_error(&mut err, &self.redactor);
+                    Err(TurnOutcome::Failed {
+                        category: TurnErrorCategory::TransientNetwork,
+                        error: err,
+                        retryable: true,
+                        external_thread_id: preserved_resume_id,
+                    })
+                } else if looks_like_rate_limit_exhausted(code_opt, &combined) {
+                    let norm_ch = if spec.channel_id.trim().is_empty() {
+                        "default".to_owned()
+                    } else {
+                        spec.channel_id.trim().to_owned()
+                    };
+                    self.emit_redacted(
+                        sink,
+                        DomainEvent::QuotaUpdated {
+                            harness: harness_kind,
+                            channel_id: norm_ch,
+                            usage_pct: 100.0,
+                            health: QuotaHealth::Exhausted,
+                            resets_at_ms: None,
+                        },
+                    )
+                    .await;
+                    let mut err = AppError::from_code(
+                        ErrorCode::RateLimitExhausted,
+                        Some(spec.host_id.clone()),
+                        Some(harness_kind),
+                    );
+                    redact_app_error(&mut err, &self.redactor);
+                    Err(TurnOutcome::Failed {
+                        category: TurnErrorCategory::RateLimitExhausted,
+                        error: err,
+                        retryable: false,
                         external_thread_id: preserved_resume_id,
                     })
                 } else {
@@ -2534,6 +2616,51 @@ impl AgyAcpAdapter {
                                             external_thread_id: Some(proc.session_id.clone()),
                                         });
                                     }
+                                    if looks_like_transient_network(Some(err.code), &combined) {
+                                        let mut app_err = AppError::from_code(
+                                            ErrorCode::TurnExecutionFailed,
+                                            Some(spec.host_id.clone()),
+                                            Some(self.config.harness_kind),
+                                        )
+                                        .with_summary(err.message);
+                                        redact_app_error(&mut app_err, &self.redactor);
+                                        return PromptCycleResult::Failed(TurnOutcome::Failed {
+                                            category: TurnErrorCategory::TransientNetwork,
+                                            error: app_err,
+                                            retryable: true,
+                                            external_thread_id: Some(proc.session_id.clone()),
+                                        });
+                                    }
+                                    if looks_like_rate_limit_exhausted(Some(err.code), &combined) {
+                                        let ch = if spec.channel_id.trim().is_empty() {
+                                            "default".to_owned()
+                                        } else {
+                                            spec.channel_id.trim().to_owned()
+                                        };
+                                        self.emit_redacted(
+                                            sink,
+                                            DomainEvent::QuotaUpdated {
+                                                harness: self.config.harness_kind,
+                                                channel_id: ch,
+                                                usage_pct: 100.0,
+                                                health: QuotaHealth::Exhausted,
+                                                resets_at_ms: None,
+                                            },
+                                        )
+                                        .await;
+                                        let mut app_err = AppError::from_code(
+                                            ErrorCode::RateLimitExhausted,
+                                            Some(spec.host_id.clone()),
+                                            Some(self.config.harness_kind),
+                                        );
+                                        redact_app_error(&mut app_err, &self.redactor);
+                                        return PromptCycleResult::Failed(TurnOutcome::Failed {
+                                            category: TurnErrorCategory::RateLimitExhausted,
+                                            error: app_err,
+                                            retryable: false,
+                                            external_thread_id: Some(proc.session_id.clone()),
+                                        });
+                                    }
                                     let mut app_err = AppError::from_code(
                                         ErrorCode::TurnExecutionFailed,
                                         Some(spec.host_id.clone()),
@@ -2846,7 +2973,13 @@ impl HarnessAdapter for AgyAcpAdapter {
 
         let mut rt = AcpTurnRuntime::new(spec.session_trust_rules.clone());
         let mut proc = match self
-            .spawn_and_handshake(&binary, &spec, spec.external_thread_id.as_deref(), &cancel)
+            .spawn_and_handshake(
+                &binary,
+                &spec,
+                spec.external_thread_id.as_deref(),
+                &sink,
+                &cancel,
+            )
             .await
         {
             Ok(p) => p,
@@ -2919,7 +3052,13 @@ impl HarnessAdapter for AgyAcpAdapter {
                     let saved_session_id = proc.session_id.clone();
                     let _ = proc.shutdown().await;
                     proc = match self
-                        .spawn_and_handshake(&binary, &spec, Some(&saved_session_id), &cancel)
+                        .spawn_and_handshake(
+                            &binary,
+                            &spec,
+                            Some(&saved_session_id),
+                            &sink,
+                            &cancel,
+                        )
                         .await
                     {
                         Ok(p) => p,
@@ -2941,6 +3080,51 @@ impl HarnessAdapter for AgyAcpAdapter {
                             category: TurnErrorCategory::AuthExpired,
                             error: err,
                             retryable: true,
+                            external_thread_id: Some(saved_session_id),
+                        });
+                    }
+                    if looks_like_transient_network(None, &stderr_tail) {
+                        let mut err = AppError::from_code(
+                            ErrorCode::TurnExecutionFailed,
+                            Some(spec.host_id.clone()),
+                            Some(self.config.harness_kind),
+                        )
+                        .with_summary(format!("上游网络或代理瞬时中断：{}", stderr_tail.trim()));
+                        redact_app_error(&mut err, &self.redactor);
+                        return Ok(TurnOutcome::Failed {
+                            category: TurnErrorCategory::TransientNetwork,
+                            error: err,
+                            retryable: true,
+                            external_thread_id: Some(saved_session_id),
+                        });
+                    }
+                    if looks_like_rate_limit_exhausted(None, &stderr_tail) {
+                        let ch = if spec.channel_id.trim().is_empty() {
+                            "default".to_owned()
+                        } else {
+                            spec.channel_id.trim().to_owned()
+                        };
+                        self.emit_redacted(
+                            &sink,
+                            DomainEvent::QuotaUpdated {
+                                harness: self.config.harness_kind,
+                                channel_id: ch,
+                                usage_pct: 100.0,
+                                health: QuotaHealth::Exhausted,
+                                resets_at_ms: None,
+                            },
+                        )
+                        .await;
+                        let mut err = AppError::from_code(
+                            ErrorCode::RateLimitExhausted,
+                            Some(spec.host_id.clone()),
+                            Some(self.config.harness_kind),
+                        );
+                        redact_app_error(&mut err, &self.redactor);
+                        return Ok(TurnOutcome::Failed {
+                            category: TurnErrorCategory::RateLimitExhausted,
+                            error: err,
+                            retryable: false,
                             external_thread_id: Some(saved_session_id),
                         });
                     }

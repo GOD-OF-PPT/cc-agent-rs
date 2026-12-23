@@ -3,11 +3,19 @@ import type {
   AppError,
   DisposalPolicy,
   EffectiveSettings,
+  EffortLevel,
+  HarnessKind,
   HostConnectionSnapshot,
+  HostDoctorReport,
   HostSummary,
   PermissionLevel,
   ProjectSummary,
 } from '../../bridge/generated';
+import {
+  clampEffortForHarness,
+  cloneDefaultProjectFallbackChain,
+} from '../quota/quotaResolution';
+import { getHarnessDisplayName } from '../tasks/taskValidation';
 import {
   Badge,
   Button,
@@ -35,6 +43,7 @@ export interface ProjectSettingsOverlayProps {
   host: HostSummary | null;
   snapshot: HostConnectionSnapshot | null;
   effectiveSettings: EffectiveSettings | null;
+  doctorReport?: HostDoctorReport | null;
   project: ProjectSummary | null;
   onSaveProjectSettings: (
     projectId: string,
@@ -72,12 +81,22 @@ function isStructuredAppError(err: unknown): err is AppError {
   );
 }
 
+const FALLBACK_HARNESS_OPTIONS: ReadonlyArray<{ value: HarnessKind; label: string }> = [
+  { value: 'codex', label: 'Codex' },
+  { value: 'agy', label: 'AGY' },
+  { value: 'claude', label: 'Claude Code' },
+  { value: 'droid', label: 'Factory Droid' },
+];
+
+const FALLBACK_EFFORT_OPTIONS: ReadonlyArray<EffortLevel> = ['low', 'medium', 'high', 'xhigh', 'max'];
+
 function emptySettingsForm(): ProjectSettingsFormState {
   return {
     defaultBranch: 'main',
     maxConcurrent: '3',
     safeCommands: [],
     deployCommand: '',
+    fallbackChain: [],
   };
 }
 
@@ -87,6 +106,7 @@ export function ProjectSettingsOverlay({
   host,
   snapshot,
   effectiveSettings,
+  doctorReport = null,
   project,
   onSaveProjectSettings,
   onOpenOfflineQueue,
@@ -100,6 +120,9 @@ export function ProjectSettingsOverlay({
   const [debouncedForm, setDebouncedForm] = useState<ProjectSettingsFormState>(form);
   const [newSafeCmd, setNewSafeCmd] = useState('');
   const [debouncedNewSafeCmd, setDebouncedNewSafeCmd] = useState('');
+  const [newFallbackHarness, setNewFallbackHarness] = useState<HarnessKind>('codex');
+  const [newFallbackModel, setNewFallbackModel] = useState('');
+  const [newFallbackEffort, setNewFallbackEffort] = useState<EffortLevel>('xhigh');
 
   const [savePhase, setSavePhase] = useState<'idle' | 'silent' | 'inline' | 'stalled'>('idle');
   const [saveError, setSaveError] = useState<AppError | null>(null);
@@ -118,6 +141,7 @@ export function ProjectSettingsOverlay({
   const maxConcInputRef = useRef<HTMLInputElement | null>(null);
   const safeCmdInputRef = useRef<HTMLInputElement | null>(null);
   const deployInputRef = useRef<HTMLInputElement | null>(null);
+  const fallbackModelInputRef = useRef<HTMLInputElement | null>(null);
 
   const { patch: currentPatch, isDirty } = useMemo(
     () => buildProjectSettingsPatch(baselineForm, form),
@@ -141,6 +165,9 @@ export function ProjectSettingsOverlay({
       setRemotePendingProject(null);
       setNewSafeCmd('');
       setDebouncedNewSafeCmd('');
+      setNewFallbackHarness('codex');
+      setNewFallbackModel('');
+      setNewFallbackEffort('xhigh');
       const next = project ? projectToSettingsForm(project) : emptySettingsForm();
       setBaselineForm(next);
       setForm(next);
@@ -190,10 +217,13 @@ export function ProjectSettingsOverlay({
     return () => window.clearTimeout(timer);
   }, [newSafeCmd]);
 
-  const liveValidation = useMemo(() => validateProjectSettingsForm(form), [form]);
+  const liveValidation = useMemo(
+    () => validateProjectSettingsForm(form, doctorReport, baselineForm),
+    [form, doctorReport, baselineForm],
+  );
   const debouncedValidation = useMemo(
-    () => validateProjectSettingsForm(debouncedForm),
-    [debouncedForm],
+    () => validateProjectSettingsForm(debouncedForm, doctorReport, baselineForm),
+    [debouncedForm, doctorReport, baselineForm],
   );
   const newSafeCmdError = useMemo(
     () => (debouncedNewSafeCmd.trim() ? validateSafeCommandEntry(debouncedNewSafeCmd) : null),
@@ -212,6 +242,7 @@ export function ProjectSettingsOverlay({
       maxConcurrent: maxConcInputRef.current,
       safeCommands: safeCmdInputRef.current,
       deployCommand: deployInputRef.current,
+      fallbackChain: fallbackModelInputRef.current,
     };
     const target = field ? map[field] : map.defaultBranch;
     target?.focus();
@@ -219,16 +250,21 @@ export function ProjectSettingsOverlay({
   }, []);
 
   const hasPendingSafeCmdDraft = newSafeCmd.trim().length > 0;
-  const overlayIsDirty = isDirty || hasPendingSafeCmdDraft;
+  const hasPendingFallbackDraft = newFallbackModel.trim().length > 0;
+  const overlayIsDirty = isDirty || hasPendingSafeCmdDraft || hasPendingFallbackDraft;
 
   const handleKeepEditing = useCallback(() => {
     if (!isDirty && hasPendingSafeCmdDraft) {
       focusField('safeCommands');
       return;
     }
+    if (!isDirty && hasPendingFallbackDraft) {
+      focusField('fallbackChain');
+      return;
+    }
     const firstDirty = getFirstDirtyProjectSettingKey(baselineForm, form);
     focusField(firstDirty ?? 'defaultBranch');
-  }, [isDirty, hasPendingSafeCmdDraft, baselineForm, form, focusField]);
+  }, [isDirty, hasPendingSafeCmdDraft, hasPendingFallbackDraft, baselineForm, form, focusField]);
 
   const handleAddSafeCommand = useCallback(() => {
     const trimmed = newSafeCmd.trim();
@@ -261,10 +297,58 @@ export function ProjectSettingsOverlay({
     }));
   }, []);
 
+  const handleAddFallbackStep = useCallback(() => {
+    const model = newFallbackModel.trim();
+    if (!model) return;
+    const eff = clampEffortForHarness(newFallbackHarness, model, newFallbackEffort, null);
+    setSaveError(null);
+    setSaveSuccessNotice(null);
+    setOfflineQueuedNotice(false);
+    setForm((prev) => ({
+      ...prev,
+      fallbackChain: [...prev.fallbackChain, { harness: newFallbackHarness, modelId: model, effort: eff }],
+    }));
+    setNewFallbackModel('');
+  }, [newFallbackEffort, newFallbackHarness, newFallbackModel]);
+
+  const handleMoveFallbackStep = useCallback((idx: number, delta: -1 | 1) => {
+    setSaveError(null);
+    setSaveSuccessNotice(null);
+    setOfflineQueuedNotice(false);
+    setForm((prev) => {
+      const targetIdx = idx + delta;
+      if (targetIdx < 0 || targetIdx >= prev.fallbackChain.length) return prev;
+      const copy = [...prev.fallbackChain];
+      const [moved] = copy.splice(idx, 1);
+      if (moved) copy.splice(targetIdx, 0, moved);
+      return { ...prev, fallbackChain: copy };
+    });
+  }, []);
+
+  const handleRemoveFallbackStep = useCallback((idx: number) => {
+    setSaveError(null);
+    setSaveSuccessNotice(null);
+    setOfflineQueuedNotice(false);
+    setForm((prev) => ({
+      ...prev,
+      fallbackChain: prev.fallbackChain.filter((_, i) => i !== idx),
+    }));
+  }, []);
+
+  const handleLoadDefaultFallbackChain = useCallback(() => {
+    setSaveError(null);
+    setSaveSuccessNotice(null);
+    setOfflineQueuedNotice(false);
+    setForm((prev) => ({
+      ...prev,
+      fallbackChain: cloneDefaultProjectFallbackChain(),
+    }));
+  }, []);
+
   const handleSave = useCallback(
     async (preferOfflineMailbox = false) => {
       if (!host || !project) return;
-      const immediate = validateProjectSettingsForm(form);
+      const immediate = validateProjectSettingsForm(form, doctorReport, baselineForm);
       setDebouncedForm(form);
       if (!immediate.valid) {
         focusField(immediate.firstInvalidField);
@@ -324,7 +408,17 @@ export function ProjectSettingsOverlay({
         window.clearTimeout(stalledTimer);
       }
     },
-    [host, project, form, isDirty, currentPatch, onSaveProjectSettings, focusField],
+    [
+      host,
+      project,
+      form,
+      doctorReport,
+      baselineForm,
+      isDirty,
+      currentPatch,
+      onSaveProjectSettings,
+      focusField,
+    ],
   );
 
   const handleCloseClean = useCallback(() => {
@@ -337,6 +431,9 @@ export function ProjectSettingsOverlay({
     setRemotePendingProject(null);
     setNewSafeCmd('');
     setDebouncedNewSafeCmd('');
+    setNewFallbackHarness('codex');
+    setNewFallbackModel('');
+    setNewFallbackEffort('xhigh');
     setForm(baselineForm);
     setDebouncedForm(baselineForm);
     onClose();
@@ -561,6 +658,182 @@ export function ProjectSettingsOverlay({
             data-testid="project-settings-deploy-input"
           />
 
+          {/* S-20: Project-Level Ordered Fallback Chain (strictly separate from Host Equivalence Groups) */}
+          <div
+            className="cc-project-fallback-section"
+            data-testid="project-fallback-chain-section"
+          >
+            <div className="cc-project-fallback-head">
+              <div className="cc-project-fallback-title-col">
+                <span className="cc-project-fallback-title">
+                  项目级降级链（Fallback Chain · 独立于等价模型互通组）
+                </span>
+                <span className="cc-project-fallback-desc">
+                  仅当同互通组（如 <span translate="no">opus-5.5</span>）配额全部耗尽时，按以下有序序列依次降级
+                </span>
+              </div>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleLoadDefaultFallbackChain}
+                data-testid="project-fallback-load-default-btn"
+              >
+                恢复默认降级链
+              </Button>
+            </div>
+
+            {debouncedValidation.fallbackChainError ? (
+              <div
+                className="cc-project-fallback-error"
+                role="alert"
+                data-testid="project-fallback-validation-error"
+              >
+                {debouncedValidation.fallbackChainError}
+              </div>
+            ) : null}
+
+            {form.fallbackChain.length === 0 ? (
+              <div className="cc-project-fallback-empty" data-testid="project-fallback-empty">
+                当前项目未配置降级链，同互通组耗尽后将暂停并等待重置倒计时。
+              </div>
+            ) : (
+              <div
+                className="cc-project-fallback-list"
+                role="list"
+                aria-label="项目级降级链"
+                data-testid="project-fallback-list"
+              >
+                {form.fallbackChain.map((step, idx) => (
+                  <div
+                    key={`${step.harness}-${step.modelId}-${step.effort}-${idx}`}
+                    role="listitem"
+                    className="cc-project-fallback-item"
+                    data-testid={`project-fallback-step-${idx}`}
+                  >
+                    <span className="cc-project-fallback-step-info">
+                      <Badge tone="neutral" numeric>
+                        {`#${idx + 1}`}
+                      </Badge>
+                      <Badge tone={step.harness} dot>
+                        <span translate="no">{getHarnessDisplayName(step.harness)}</span>
+                      </Badge>
+                      <span className="cc-project-fallback-model" translate="no">
+                        <MiddleTruncate text={step.modelId} />
+                      </span>
+                      <span className="cc-project-fallback-effort" translate="no">
+                        {step.effort}
+                      </span>
+                    </span>
+                    <span className="cc-project-fallback-step-actions">
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={idx === 0}
+                        onClick={() => handleMoveFallbackStep(idx, -1)}
+                        data-testid={`project-fallback-up-${idx}`}
+                      >
+                        上移
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={idx === form.fallbackChain.length - 1}
+                        onClick={() => handleMoveFallbackStep(idx, 1)}
+                        data-testid={`project-fallback-down-${idx}`}
+                      >
+                        下移
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => handleRemoveFallbackStep(idx)}
+                        data-testid={`project-fallback-remove-${idx}`}
+                      >
+                        移除
+                      </Button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="cc-project-fallback-add-box">
+              <div
+                className="cc-project-fallback-pill-row"
+                role="radiogroup"
+                aria-label="降级步骤执行器"
+              >
+                {FALLBACK_HARNESS_OPTIONS.map((opt) => (
+                  <Button
+                    key={opt.value}
+                    variant="secondary"
+                    size="sm"
+                    role="radio"
+                    aria-checked={newFallbackHarness === opt.value}
+                    className={
+                      newFallbackHarness === opt.value ? 'cc-project-choice--active' : undefined
+                    }
+                    onClick={() => {
+                      setNewFallbackHarness(opt.value);
+                      if (opt.value === 'codex' && newFallbackEffort === 'max') {
+                        setNewFallbackEffort('xhigh');
+                      }
+                    }}
+                    data-testid={`project-fallback-new-harness-${opt.value}`}
+                  >
+                    <span translate="no">{opt.label}</span>
+                  </Button>
+                ))}
+              </div>
+
+              <div className="cc-project-fallback-pill-row" role="radiogroup" aria-label="降级步骤档位">
+                {FALLBACK_EFFORT_OPTIONS.filter(
+                  (e) => !(newFallbackHarness === 'codex' && e === 'max'),
+                ).map((eff) => (
+                  <Button
+                    key={eff}
+                    variant="secondary"
+                    size="sm"
+                    role="radio"
+                    aria-checked={newFallbackEffort === eff}
+                    className={
+                      newFallbackEffort === eff ? 'cc-project-choice--active' : undefined
+                    }
+                    onClick={() => setNewFallbackEffort(eff)}
+                    data-testid={`project-fallback-new-effort-${eff}`}
+                  >
+                    <span translate="no">{eff}</span>
+                  </Button>
+                ))}
+              </div>
+
+              <div className="cc-project-safe-add-row">
+                <div className="cc-project-path-field">
+                  <TextField
+                    label="新增降级目标模型 ID"
+                    value={newFallbackModel}
+                    onChange={setNewFallbackModel}
+                    onSubmit={handleAddFallbackStep}
+                    placeholder="例如：gpt-6.2-sol 或 gemini-4-carbon"
+                    monospace
+                    inputRef={fallbackModelInputRef}
+                    data-testid="project-fallback-model-input"
+                  />
+                </div>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  disabled={!newFallbackModel.trim()}
+                  disabledReason={!newFallbackModel.trim() ? '请先输入模型 ID' : undefined}
+                  onClick={handleAddFallbackStep}
+                  data-testid="project-fallback-add-btn"
+                >
+                  添加降级步骤
+                </Button>
+              </div>
+            </div>
+          </div>
+
           {savePhase === 'stalled' ? (
             <div
               className="cc-project-banner"
@@ -629,7 +902,9 @@ export function ProjectSettingsOverlay({
                 ) : null}
                 <span>
                   {savePhase === 'inline'
-                    ? '正在保存项目设置…'
+                    ? currentPatch.fallback_chain !== undefined
+                      ? '正在保存项目降级链…'
+                      : '正在保存项目设置…'
                     : isOffline
                       ? '宿主机离线 · 保存后将加密暂存至离线信箱'
                       : isDirty

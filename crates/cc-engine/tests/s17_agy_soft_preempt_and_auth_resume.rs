@@ -164,6 +164,7 @@ while True:
             safe_commands: Vec::new(),
             deploy_command: None,
             max_concurrent: 3,
+            fallback_chain: Vec::new(),
             created_at_ms: now_ms,
         };
         store
@@ -176,6 +177,7 @@ while True:
                     repo_path: project.repo_path.clone(),
                     github_repo: None,
                     default_branch: "main".to_owned(),
+                    fallback_chain: Vec::new(),
                     created_at_ms: now_ms,
                     event: DomainEvent::ProjectRegistered { project },
                 },

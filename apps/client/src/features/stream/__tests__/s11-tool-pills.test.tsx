@@ -475,6 +475,7 @@ describe('S-11 Claude Code readiness guard in CreateTaskOverlay & TaskWorkspaceH
     safeCommands: [],
     deployCommand: null,
     maxConcurrent: 3,
+    fallbackChain: [],
     createdAtMs: 1_760_000_000_000,
   };
   const missingClaudeReport: HostDoctorReport = {

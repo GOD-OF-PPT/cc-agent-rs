@@ -2,10 +2,21 @@ import type {
   DisposalPolicy,
   EffectiveSettings,
   EffortLevel,
+  EquivalenceGroup,
   HarnessKind,
+  HostDoctorReport,
   HostSettingsPatch,
+  HostToolKind,
+  HostToolProbeItem,
   PermissionLevel,
 } from '../../bridge/generated';
+import {
+  DEFAULT_QUOTA_WARNING_PCT,
+  MAX_QUOTA_WARNING_PCT,
+  MIN_QUOTA_WARNING_PCT,
+  clampEffortForHarness,
+  cloneBuiltinEquivalenceGroups,
+} from '../quota/quotaResolution';
 
 export interface HostSettingsFormState {
   relayUrl: string;
@@ -18,6 +29,8 @@ export interface HostSettingsFormState {
   dndStartHhmm: string;
   dndEndHhmm: string;
   dndTimezone: string;
+  quotaWarningPct: string;
+  equivalenceGroups: EquivalenceGroup[];
 }
 
 export type HostSettingsFieldKey =
@@ -26,7 +39,9 @@ export type HostSettingsFieldKey =
   | 'modelId'
   | 'dndStartHhmm'
   | 'dndEndHhmm'
-  | 'dndTimezone';
+  | 'dndTimezone'
+  | 'quotaWarningPct'
+  | 'equivalenceGroups';
 
 export interface HostSettingsValidationResult {
   valid: boolean;
@@ -36,8 +51,39 @@ export interface HostSettingsValidationResult {
   dndStartError: string | null;
   dndEndError: string | null;
   dndTimezoneError: string | null;
+  quotaWarningPctError: string | null;
+  equivalenceGroupsError: string | null;
   firstInvalidField: HostSettingsFieldKey | null;
   primaryReason: string | null;
+}
+
+function cloneGroups(groups: readonly EquivalenceGroup[]): EquivalenceGroup[] {
+  return groups.map((g) => ({
+    ...g,
+    members: g.members.map((m) => ({ ...m })),
+  }));
+}
+
+function normalizeGroupsForCompare(groups: readonly EquivalenceGroup[]): EquivalenceGroup[] {
+  return groups.map((g) => ({
+    id: g.id.trim(),
+    displayName: g.displayName.trim(),
+    builtin: Boolean(g.builtin) || g.id.trim().toLowerCase() === 'opus-5.5',
+    members: g.members.map((m) => ({
+      harness: m.harness,
+      modelId: m.modelId.trim(),
+      effort: clampEffortForHarness(m.harness, m.modelId.trim(), m.effort, null),
+    })),
+  }));
+}
+
+function sameEquivalenceGroups(
+  a: readonly EquivalenceGroup[],
+  b: readonly EquivalenceGroup[],
+): boolean {
+  return (
+    JSON.stringify(normalizeGroupsForCompare(a)) === JSON.stringify(normalizeGroupsForCompare(b))
+  );
 }
 
 const HHMM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -76,18 +122,54 @@ export function effectiveSettingsToForm(settings: EffectiveSettings): HostSettin
     dndStartHhmm: settings.dndStartHhmm ?? '',
     dndEndHhmm: settings.dndEndHhmm ?? '',
     dndTimezone: settings.dndTimezone ?? '',
+    quotaWarningPct: String(settings.quotaWarningPct ?? DEFAULT_QUOTA_WARNING_PCT),
+    equivalenceGroups:
+      settings.equivalenceGroups && settings.equivalenceGroups.length > 0
+        ? cloneGroups(settings.equivalenceGroups)
+        : cloneBuiltinEquivalenceGroups(),
   };
+}
+
+const HARNESS_TOOL_SET: ReadonlySet<HostToolKind> = new Set(['claude', 'codex', 'agy', 'droid']);
+
+function getProbedUninstalledHarnesses(
+  doctorReport?: HostDoctorReport | null,
+): ReadonlySet<HarnessKind> {
+  if (!doctorReport || doctorReport.checkedAtMs === 0) return new Set();
+  let probes: HostToolProbeItem[] = [];
+  try {
+    const parsed = JSON.parse(doctorReport.toolsJson) as unknown;
+    if (Array.isArray(parsed)) probes = parsed as HostToolProbeItem[];
+  } catch {
+    return new Set();
+  }
+  const harnessProbes = probes.filter((p) => HARNESS_TOOL_SET.has(p.tool));
+  // Only enforce uninstalled-executor guard when the host actually has at least 1 installed harness,
+  // so `allHarnessesMissing` hosts can still configure Relay URL / clone root in S-07.
+  if (!harnessProbes.some((p) => p.installed)) return new Set();
+  const uninstalled = new Set<HarnessKind>();
+  for (const p of harnessProbes) {
+    if (!p.installed) {
+      uninstalled.add(p.tool as HarnessKind);
+    }
+  }
+  return uninstalled;
 }
 
 export function validateHostSettingsForm(
   form: HostSettingsFormState,
+  doctorReport?: HostDoctorReport | null,
+  baselineForm?: HostSettingsFormState | null,
 ): HostSettingsValidationResult {
+  const probedUninstalled = getProbedUninstalledHarnesses(doctorReport);
   let relayUrlError: string | null = null;
   let managedCloneRootError: string | null = null;
   let modelIdError: string | null = null;
   let dndStartError: string | null = null;
   let dndEndError: string | null = null;
   let dndTimezoneError: string | null = null;
+  let quotaWarningPctError: string | null = null;
+  let equivalenceGroupsError: string | null = null;
 
   if (!isValidRelayUrl(form.relayUrl)) {
     relayUrlError = '中继地址格式无效：须以 wss:// 或 https:// 开头且不含空格';
@@ -101,6 +183,12 @@ export function validateHostSettingsForm(
   const modelId = form.modelId.trim();
   if (!modelId || /[\u0000-\u001f]/.test(modelId)) {
     modelIdError = '默认模型 ID 不能为空';
+  } else if (
+    baselineForm &&
+    form.harness !== baselineForm.harness &&
+    probedUninstalled.has(form.harness)
+  ) {
+    modelIdError = '不可将未安装的执行器设为默认唯一目标，请先在环境体检中安装';
   }
 
   const start = form.dndStartHhmm.trim();
@@ -126,6 +214,77 @@ export function validateHostSettingsForm(
     dndTimezoneError = '时区格式无效（示例：Asia/Shanghai 或 UTC）';
   }
 
+  const warnStr = form.quotaWarningPct.trim();
+  if (!/^\d+$/.test(warnStr)) {
+    quotaWarningPctError = `额度预警阈值须为 ${MIN_QUOTA_WARNING_PCT}–${MAX_QUOTA_WARNING_PCT} 的整数`;
+  } else {
+    const parsedWarn = Number.parseInt(warnStr, 10);
+    if (parsedWarn < MIN_QUOTA_WARNING_PCT || parsedWarn > MAX_QUOTA_WARNING_PCT) {
+      quotaWarningPctError = `额度预警阈值须在 ${MIN_QUOTA_WARNING_PCT}% 到 ${MAX_QUOTA_WARNING_PCT}% 之间`;
+    }
+  }
+
+  const seenGroupIds = new Set<string>();
+  const baselineGroupSnapshots = baselineForm
+    ? new Set(baselineForm.equivalenceGroups.map((g) => JSON.stringify(g)))
+    : null;
+  let hasBuiltinOpus = false;
+  for (const group of form.equivalenceGroups) {
+    const gid = group.id.trim();
+    const gname = group.displayName.trim();
+    if (!gid || /[\s\u0000-\u001f]/.test(gid)) {
+      equivalenceGroupsError = '等价组至少需要 2 个不同执行器成员，且组标识不可重复';
+      break;
+    }
+    if (!gname || /[\u0000-\u001f]/.test(gname)) {
+      equivalenceGroupsError = '等价组显示名称不能为空';
+      break;
+    }
+    const lowerId = gid.toLowerCase();
+    if (seenGroupIds.has(lowerId)) {
+      equivalenceGroupsError = '等价组至少需要 2 个不同执行器成员，且组标识不可重复';
+      break;
+    }
+    seenGroupIds.add(lowerId);
+    if (lowerId === 'opus-5.5') hasBuiltinOpus = true;
+    const distinctHarnesses = new Set<HarnessKind>();
+    const seenTriples = new Set<string>();
+    let invalidMember = false;
+    for (const m of group.members) {
+      const mid = m.modelId.trim();
+      if (!mid || /[\u0000-\u001f]/.test(mid)) {
+        invalidMember = true;
+        break;
+      }
+      const eff = clampEffortForHarness(m.harness, mid, m.effort, null);
+      const tKey = `${m.harness}:${mid.toLowerCase()}:${eff}`;
+      if (seenTriples.has(tKey)) {
+        invalidMember = true;
+        break;
+      }
+      seenTriples.add(tKey);
+      distinctHarnesses.add(m.harness);
+    }
+    if (invalidMember || group.members.length < 2 || distinctHarnesses.size < 2) {
+      equivalenceGroupsError = '等价组至少需要 2 个不同执行器成员，且组标识不可重复';
+      break;
+    }
+    const groupWasTouched =
+      baselineGroupSnapshots === null || !baselineGroupSnapshots.has(JSON.stringify(group));
+    if (
+      groupWasTouched &&
+      probedUninstalled.size > 0 &&
+      group.members.every((m) => probedUninstalled.has(m.harness))
+    ) {
+      equivalenceGroupsError =
+        '不可将未安装的执行器设为唯一目标，等价组须至少包含 1 个宿主机已安装的执行器';
+      break;
+    }
+  }
+  if (!equivalenceGroupsError && !hasBuiltinOpus) {
+    equivalenceGroupsError = '内置 opus-5.5 支持重置默认，不可误删为空';
+  }
+
   let firstInvalidField: HostSettingsFieldKey | null = null;
   let primaryReason: string | null = null;
   if (relayUrlError) {
@@ -136,7 +295,7 @@ export function validateHostSettingsForm(
     primaryReason = '托管克隆根目录无效';
   } else if (modelIdError) {
     firstInvalidField = 'modelId';
-    primaryReason = '默认模型 ID 不能为空';
+    primaryReason = modelIdError;
   } else if (dndStartError) {
     firstInvalidField = 'dndStartHhmm';
     primaryReason = '免打扰时间格式无效';
@@ -146,6 +305,12 @@ export function validateHostSettingsForm(
   } else if (dndTimezoneError) {
     firstInvalidField = 'dndTimezone';
     primaryReason = '免打扰时区格式无效';
+  } else if (quotaWarningPctError) {
+    firstInvalidField = 'quotaWarningPct';
+    primaryReason = quotaWarningPctError;
+  } else if (equivalenceGroupsError) {
+    firstInvalidField = 'equivalenceGroups';
+    primaryReason = equivalenceGroupsError;
   }
 
   return {
@@ -156,6 +321,8 @@ export function validateHostSettingsForm(
     dndStartError,
     dndEndError,
     dndTimezoneError,
+    quotaWarningPctError,
+    equivalenceGroupsError,
     firstInvalidField,
     primaryReason,
   };
@@ -232,6 +399,23 @@ export function buildHostSettingsPatch(
     isDirty = true;
   }
 
+  const baseWarn = Number.parseInt(baseline.quotaWarningPct.trim(), 10);
+  const nextWarn = Number.parseInt(current.quotaWarningPct.trim(), 10);
+  if (
+    baseline.quotaWarningPct.trim() !== current.quotaWarningPct.trim() ||
+    baseWarn !== nextWarn
+  ) {
+    if (Number.isFinite(nextWarn)) {
+      patch.quotaWarningPct = nextWarn;
+    }
+    isDirty = true;
+  }
+
+  if (!sameEquivalenceGroups(baseline.equivalenceGroups, current.equivalenceGroups)) {
+    patch.equivalenceGroups = normalizeGroupsForCompare(current.equivalenceGroups);
+    isDirty = true;
+  }
+
   return { patch, isDirty };
 }
 
@@ -254,6 +438,10 @@ export function getFirstDirtySettingKey(
   if (baseline.dndStartHhmm.trim() !== current.dndStartHhmm.trim()) return 'dndStartHhmm';
   if (baseline.dndEndHhmm.trim() !== current.dndEndHhmm.trim()) return 'dndEndHhmm';
   if (baseline.dndTimezone.trim() !== current.dndTimezone.trim()) return 'dndTimezone';
+  if (baseline.quotaWarningPct.trim() !== current.quotaWarningPct.trim()) return 'quotaWarningPct';
+  if (!sameEquivalenceGroups(baseline.equivalenceGroups, current.equivalenceGroups)) {
+    return 'equivalenceGroups';
+  }
   return null;
 }
 
@@ -299,6 +487,12 @@ export function mergeLocalDraftOntoRemote(
   }
   if (draft.dndTimezone.trim() !== baseline.dndTimezone.trim()) {
     nextForm.dndTimezone = draft.dndTimezone;
+  }
+  if (draft.quotaWarningPct.trim() !== baseline.quotaWarningPct.trim()) {
+    nextForm.quotaWarningPct = draft.quotaWarningPct;
+  }
+  if (!sameEquivalenceGroups(baseline.equivalenceGroups, draft.equivalenceGroups)) {
+    nextForm.equivalenceGroups = cloneGroups(draft.equivalenceGroups);
   }
 
   return { nextBaseline, nextForm };

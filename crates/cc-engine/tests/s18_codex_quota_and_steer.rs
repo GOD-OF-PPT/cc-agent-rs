@@ -252,6 +252,7 @@ async fn s18_codex_quota_persistence_live_steer_auth_resume_and_slash_isolation(
                 repo_path: repo_dir.to_string_lossy().into_owned(),
                 github_repo: None,
                 default_branch: "main".to_owned(),
+                fallback_chain: Vec::new(),
                 created_at_ms: 1_760_000_000_000,
                 event: DomainEvent::TaskStatusChanged {
                     status: TaskStatus::Queued,
@@ -583,6 +584,7 @@ while True:
                 repo_path: repo.to_string_lossy().into_owned(),
                 github_repo: None,
                 default_branch: "main".to_owned(),
+                fallback_chain: Vec::new(),
                 created_at_ms: 1_760_000_000_000,
                 event: DomainEvent::TaskStatusChanged {
                     status: TaskStatus::Queued,

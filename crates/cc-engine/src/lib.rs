@@ -11,6 +11,7 @@ pub mod offline_guard;
 pub mod pairing;
 pub mod project_manager;
 pub mod qr;
+pub mod quota_router;
 pub mod settings_service;
 pub mod slash_catalog;
 pub mod stream_pump;
@@ -65,6 +66,13 @@ pub use project_manager::{
     validate_safe_command_entry,
 };
 pub use qr::{QrMatrix, encode_qr_matrix, render_terminal_qr};
+pub use quota_router::{
+    MAX_QUOTA_WARNING_PCT, MIN_QUOTA_WARNING_PCT, QuotaRecoveryRecommendation, QuotaResolutionTier,
+    QuotaSwitchTrigger, RoleQuotaDirective, SharedQuotaGuardStatus, clamp_effort_for_harness,
+    compute_effective_quota_health, effective_usage_pct, evaluate_role_quota_policy,
+    evaluate_shared_quota_guard, normalize_channel_id, resolve_quota_recovery_target,
+    validate_equivalence_groups, validate_fallback_chain,
+};
 pub use settings_service::{
     HostSettingsController, SettingsCommandOutcome, is_valid_hhmm, is_valid_relay_url,
     reject_layer0_settings_override, validate_and_merge_settings_patch,

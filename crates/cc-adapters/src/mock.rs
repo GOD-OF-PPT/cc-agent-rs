@@ -79,6 +79,12 @@ pub enum MockScenarioId {
     Scenario19DualChannelZeroHandoffSwitch,
     /// `S-19` #3: Droid `> 15s` `HARNESS_BOOT_TIMEOUT` retry + Codex/Droid `HARNESS_AUTH_EXPIRED` PTY relogin.
     Scenario19DroidBootTimeoutAndCodexAuthRecovery,
+    /// `S-20` #1: Three-level quota health (`<80%` -> `85% Warning + Shared Quota Guard` -> `100% Exhausted`).
+    Scenario20QuotaTiersAndSharedGuard,
+    /// `S-20` #2: False rate-limit zero-switch (`TransientNetwork` 503/proxy retry with 0 mis-switches).
+    Scenario20FalseRateLimitZeroSwitch,
+    /// `S-20` #3: Deterministic 3-tier resolution (standby channel -> `opus-5.5` equivalence -> project fallback -> countdown).
+    Scenario20ThreeTierResolutionAndSettings,
 }
 
 impl MockScenarioId {
@@ -121,6 +127,11 @@ impl MockScenarioId {
             }
             Self::Scenario19DroidBootTimeoutAndCodexAuthRecovery => {
                 "scenario-19-droid-boot-timeout-and-codex-auth-recovery"
+            }
+            Self::Scenario20QuotaTiersAndSharedGuard => "scenario-20-quota-tiers-and-shared-guard",
+            Self::Scenario20FalseRateLimitZeroSwitch => "scenario-20-false-rate-limit-zero-switch",
+            Self::Scenario20ThreeTierResolutionAndSettings => {
+                "scenario-20-three-tier-resolution-and-settings"
             }
         }
     }
@@ -344,6 +355,9 @@ impl ScriptedMockHarness {
                 if let Some(deploy) = &mut project.deploy_command {
                     *deploy = self.redact(deploy);
                 }
+                for triple in &mut project.fallback_chain {
+                    triple.model_id = self.redact(&triple.model_id);
+                }
             }
             DomainEvent::TaskCreated { task } => {
                 task.host_id = self.redact(&task.host_id);
@@ -420,6 +434,13 @@ impl ScriptedMockHarness {
                 }
                 if let Some(tz) = &mut settings.dnd_timezone {
                     *tz = self.redact(tz);
+                }
+                for group in &mut settings.equivalence_groups {
+                    group.id = self.redact(&group.id);
+                    group.display_name = self.redact(&group.display_name);
+                    for member in &mut group.members {
+                        member.model_id = self.redact(&member.model_id);
+                    }
                 }
             }
             DomainEvent::TaskDisposed {
@@ -1701,6 +1722,115 @@ impl HarnessAdapter for ScriptedMockHarness {
                 context_usage_pct: 8.1,
                 duration_ms: 310,
                 external_thread_id: spec.external_thread_id.clone(),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario20QuotaTiersAndSharedGuard {
+            let eff_channel = if spec.channel_id.trim().is_empty() {
+                "default".to_owned()
+            } else {
+                spec.channel_id.trim().to_owned()
+            };
+            let (usage_pct, health) = if spec.prompt.contains("[EXHAUST]") {
+                (100.0, QuotaHealth::Exhausted)
+            } else if spec.prompt.contains("[WARN]") {
+                (85.0, QuotaHealth::Warning)
+            } else {
+                (42.0, QuotaHealth::Healthy)
+            };
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::QuotaUpdated {
+                        harness: spec.triple.harness,
+                        channel_id: eff_channel,
+                        usage_pct,
+                        health,
+                        resets_at_ms: Some(1_760_003_600_000),
+                    },
+                )
+                .await;
+            if health == QuotaHealth::Exhausted {
+                let mut err = AppError::from_code(
+                    ErrorCode::RateLimitExhausted,
+                    Some(spec.host_id.clone()),
+                    Some(spec.triple.harness),
+                );
+                self.redact_app_error(&mut err);
+                return Ok(TurnOutcome::Failed {
+                    category: TurnErrorCategory::RateLimitExhausted,
+                    error: err,
+                    retryable: false,
+                    external_thread_id: spec.external_thread_id.clone(),
+                });
+            }
+            let reply = format!("配额采样完成：当前占用 {usage_pct:.0}%（{health:?}）。");
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 88.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 240,
+                token_out: 96,
+                context_usage_pct: 7.4,
+                duration_ms: 210,
+                external_thread_id: Some("s20-mock-quota-tiers".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario20FalseRateLimitZeroSwitch {
+            // Simulates upstream HTTP 503 / proxy reset -> strictly `TransientNetwork` (0 mis-switch).
+            let mut err = AppError::from_code(
+                ErrorCode::TurnExecutionFailed,
+                Some(spec.host_id.clone()),
+                Some(spec.triple.harness),
+            )
+            .with_summary("上游代理返回 HTTP 503 Service Unavailable（瞬时网络波动）");
+            self.redact_app_error(&mut err);
+            return Ok(TurnOutcome::Failed {
+                category: TurnErrorCategory::TransientNetwork,
+                error: err,
+                retryable: true,
+                external_thread_id: spec.external_thread_id.clone(),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario20ThreeTierResolutionAndSettings {
+            let eff_channel = if spec.channel_id.trim().is_empty() {
+                "default".to_owned()
+            } else {
+                spec.channel_id.trim().to_owned()
+            };
+            let reply = format!(
+                "已按三级目标解析器切换至 {:?} · {}（通道 {}）并继续执行。",
+                spec.triple.harness, spec.triple.model_id, eff_channel
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 91.2,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 260,
+                token_out: 112,
+                context_usage_pct: 8.5,
+                duration_ms: 260,
+                external_thread_id: Some("s20-mock-resolved-session".to_owned()),
             });
         }
 

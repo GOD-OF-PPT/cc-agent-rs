@@ -20,6 +20,15 @@ import {
   validateTaskBaseBranch,
   validateTaskTitle,
 } from '../features/tasks/taskValidation';
+import {
+  DEFAULT_QUOTA_WARNING_PCT,
+  MAX_QUOTA_WARNING_PCT,
+  MIN_QUOTA_WARNING_PCT,
+  clampEffortForHarness,
+  cloneBuiltinEquivalenceGroups,
+  cloneDefaultProjectFallbackChain,
+  normalizeChannelId,
+} from '../features/quota/quotaResolution';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AppError,
@@ -31,6 +40,7 @@ import type {
   DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
+  EquivalenceGroup,
   EventEnvelope,
   HostConnectionSnapshot,
   HostDoctorReport,
@@ -46,6 +56,7 @@ import type {
   PairingHostEvent,
   ProjectPathPreflight,
   ProjectSummary,
+  QuotaSnapshotDto,
   RouteTier,
   SearchHit,
   SlashCommandItem,
@@ -128,6 +139,12 @@ export interface PairingFixtureController {
   ): void;
   setChannelSwitchLatencyMs(ms: number): void;
   setFailNextChannelSwitch(fail: boolean): void;
+  // S-20 quota snapshots, Shared Quota Guard & Equivalence Group / Fallback Chain controls
+  setQuotaSnapshots(quotas: QuotaSnapshotDto[], hostId?: string): void;
+  emitQuotaUpdated(
+    snapshot: Omit<QuotaSnapshotDto, 'updatedAtMs'> & { updatedAtMs?: number },
+    hostId?: string,
+  ): void;
 }
 
 interface PendingPairingState {
@@ -362,6 +379,14 @@ function makeDefaultDiscoveredModels(agyReady = true): HarnessModelDescriptor[] 
       supportsImages: true,
     },
     {
+      harness: 'claude',
+      canonicalId: 'claude-opus-5-5',
+      displayName: 'Claude Opus 5.5',
+      aliases: ['claude-opus-5'],
+      supportedEfforts: ['low', 'medium', 'high', 'max'],
+      supportsImages: true,
+    },
+    {
       harness: 'codex',
       canonicalId: 'gpt-6.2-sol',
       displayName: 'GPT-6.2 Sol',
@@ -430,6 +455,22 @@ function makeDefaultDiscoveredModels(agyReady = true): HarnessModelDescriptor[] 
       },
       {
         harness: 'agy',
+        canonicalId: 'claude-opus-5-5-high',
+        displayName: 'Antigravity · Claude Opus 5.5 High',
+        aliases: ['claude-opus-5'],
+        supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+        supportsImages: true,
+      },
+      {
+        harness: 'agy',
+        canonicalId: 'gemini-4-carbon',
+        displayName: 'Antigravity · Gemini 4 Carbon',
+        aliases: ['gemini-carbon'],
+        supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+        supportsImages: true,
+      },
+      {
+        harness: 'agy',
         canonicalId: 'gemini-2.5-pro',
         displayName: 'Antigravity · Gemini 2.5 Pro',
         aliases: ['gemini-pro'],
@@ -469,6 +510,8 @@ function makeDefaultEffectiveSettings(hostId: string): EffectiveSettings {
     dndStartHhmm: '23:00',
     dndEndHhmm: '08:00',
     dndTimezone: 'Asia/Shanghai',
+    equivalenceGroups: cloneBuiltinEquivalenceGroups(),
+    quotaWarningPct: DEFAULT_QUOTA_WARNING_PCT,
   };
 }
 
@@ -516,6 +559,7 @@ export function createFixtureBridge(): ClientBridge {
   const settingsByHost = new Map<string, EffectiveSettings>();
   const projectsByHost = new Map<string, ProjectSummary[]>();
   const tasksByHost = new Map<string, TaskDetail[]>();
+  const quotasByHost = new Map<string, QuotaSnapshotDto[]>();
   const virtualFsByHost = new Map<
     string,
     Map<string, { exists: boolean; isGitRepo: boolean; branch: string }>
@@ -607,6 +651,28 @@ export function createFixtureBridge(): ClientBridge {
 
   const emitEventBatch = (hostId: string, events: EventEnvelope[]) => {
     if (events.length === 0) return;
+    // Keep fixture quota projection synchronized with `quota_updated` events (`S-20`)
+    for (const ev of events) {
+      if (ev.event.kind === 'quota_updated') {
+        const prevQuotas = quotasByHost.get(hostId) ?? [];
+        const normCh = normalizeChannelId(ev.event.channel_id);
+        const nextRow: QuotaSnapshotDto = {
+          harness: ev.event.harness,
+          channelId: normCh,
+          usagePct: ev.event.usage_pct,
+          health: ev.event.health,
+          resetsAtMs: ev.event.resets_at_ms ?? null,
+          updatedAtMs: ev.tsMs,
+        };
+        const idx = prevQuotas.findIndex(
+          (q) => q.harness === nextRow.harness && normalizeChannelId(q.channelId) === normCh,
+        );
+        quotasByHost.set(
+          hostId,
+          idx >= 0 ? prevQuotas.map((q, i) => (i === idx ? nextRow : q)) : [...prevQuotas, nextRow],
+        );
+      }
+    }
     // Keep fixture task projection synchronized with streaming turn lifecycle events (`S-09`)
     const hostTasks = tasksByHost.get(hostId);
     if (hostTasks && hostTasks.length > 0) {
@@ -799,6 +865,7 @@ export function createFixtureBridge(): ClientBridge {
       safeCommands: [],
       deployCommand: null,
       maxConcurrent: 3,
+      fallbackChain: cloneDefaultProjectFallbackChain(),
       createdAtMs: now,
     };
     const prev = projectsByHost.get(hostId) ?? [];
@@ -1233,7 +1300,12 @@ export function createFixtureBridge(): ClientBridge {
       return (projectsByHost.get(hostId) ?? []).map((p) => ({
         ...p,
         safeCommands: [...p.safeCommands],
+        fallbackChain: (p.fallbackChain ?? []).map((t) => ({ ...t })),
       }));
+    },
+
+    async listQuotas(hostId: string): Promise<QuotaSnapshotDto[]> {
+      return (quotasByHost.get(hostId) ?? []).map((q) => ({ ...q }));
     },
 
     async preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight> {
@@ -1667,6 +1739,10 @@ export function createFixtureBridge(): ClientBridge {
         const next: EffectiveSettings = {
           ...current,
           defaultTriple: { ...current.defaultTriple },
+          equivalenceGroups: (current.equivalenceGroups ?? cloneBuiltinEquivalenceGroups()).map(
+            (g) => ({ ...g, members: g.members.map((m) => ({ ...m })) }),
+          ),
+          quotaWarningPct: current.quotaWarningPct ?? DEFAULT_QUOTA_WARNING_PCT,
         };
         if ('relayUrl' in parsedPatch) {
           const val = parsedPatch.relayUrl?.trim() ?? '';
@@ -1711,6 +1787,68 @@ export function createFixtureBridge(): ClientBridge {
         }
         if ('dndTimezone' in parsedPatch) {
           next.dndTimezone = parsedPatch.dndTimezone?.trim() || null;
+        }
+        if (parsedPatch.quotaWarningPct !== undefined) {
+          const pct = Math.round(parsedPatch.quotaWarningPct);
+          if (pct < MIN_QUOTA_WARNING_PCT || pct > MAX_QUOTA_WARNING_PCT) {
+            throw makeError(
+              'INVALID_HOST_SETTINGS',
+              '保存设置失败：额度预警阈值须在 50% 到 95% 之间',
+              'focus_invalid_field',
+              '定位错误字段',
+              snap?.hostAlias ?? hostId,
+            );
+          }
+          next.quotaWarningPct = pct;
+        }
+        if (parsedPatch.equivalenceGroups !== undefined) {
+          const seenIds = new Set<string>();
+          let hasOpus55 = false;
+          const cleanGroups: EquivalenceGroup[] = [];
+          for (const g of parsedPatch.equivalenceGroups) {
+            const id = g.id.trim();
+            const displayName = g.displayName.trim();
+            const lowerId = id.toLowerCase();
+            const distinctHarnesses = new Set(g.members.map((m) => m.harness));
+            if (
+              !id ||
+              !displayName ||
+              seenIds.has(lowerId) ||
+              g.members.length < 2 ||
+              distinctHarnesses.size < 2 ||
+              g.members.some((m) => !m.modelId.trim())
+            ) {
+              throw makeError(
+                'INVALID_HOST_SETTINGS',
+                '等价组至少需要 2 个不同执行器成员，且组标识不可重复',
+                'focus_invalid_field',
+                '定位错误字段',
+                snap?.hostAlias ?? hostId,
+              );
+            }
+            seenIds.add(lowerId);
+            if (lowerId === 'opus-5.5') hasOpus55 = true;
+            cleanGroups.push({
+              id,
+              displayName,
+              builtin: lowerId === 'opus-5.5' || Boolean(g.builtin),
+              members: g.members.map((m) => ({
+                harness: m.harness,
+                modelId: m.modelId.trim(),
+                effort: clampEffortForHarness(m.harness, m.modelId.trim(), m.effort, null),
+              })),
+            });
+          }
+          if (!hasOpus55) {
+            throw makeError(
+              'INVALID_HOST_SETTINGS',
+              '内置 opus-5.5 互通组不可删除为空，支持重置默认配置',
+              'focus_invalid_field',
+              '定位错误字段',
+              snap?.hostAlias ?? hostId,
+            );
+          }
+          next.equivalenceGroups = cleanGroups;
         }
         if (
           (next.dndStartHhmm && !next.dndEndHhmm) ||
@@ -1908,6 +2046,7 @@ export function createFixtureBridge(): ClientBridge {
           safeCommands: [],
           deployCommand: null,
           maxConcurrent: 3,
+          fallbackChain: cloneDefaultProjectFallbackChain(),
           createdAtMs: now,
         };
         projectsByHost.set(hostId, [...existingList, project]);
@@ -1923,7 +2062,11 @@ export function createFixtureBridge(): ClientBridge {
             causalityCmdId: clientCmdId,
             event: {
               kind: 'project_registered',
-              project: { ...project, safeCommands: [] },
+              project: {
+                ...project,
+                safeCommands: [],
+                fallbackChain: project.fallbackChain.map((t) => ({ ...t })),
+              },
             },
           },
         ]);
@@ -2137,6 +2280,25 @@ export function createFixtureBridge(): ClientBridge {
           }
         }
 
+        if (command.fallback_chain !== undefined) {
+          const seenKeys = new Set<string>();
+          for (const step of command.fallback_chain) {
+            const model = step.modelId.trim();
+            const effort = clampEffortForHarness(step.harness, model, step.effort, null);
+            const key = `${step.harness}:${model.toLowerCase()}:${effort}`;
+            if (!model || seenKeys.has(key)) {
+              throw makeError(
+                'INVALID_PROJECT_CONFIG',
+                '项目降级链中模型 ID 不可为空且不可重复',
+                'edit_project_config',
+                '检查项目配置',
+                hostAlias,
+              );
+            }
+            seenKeys.add(key);
+          }
+        }
+
         const isOffline =
           Boolean(options?.preferOfflineMailbox) ||
           snap?.routeTier === 'offline' ||
@@ -2209,6 +2371,14 @@ export function createFixtureBridge(): ClientBridge {
                 ? null
                 : command.deploy_command.trim() || null,
           maxConcurrent: command.max_concurrent ?? target.maxConcurrent,
+          fallbackChain:
+            command.fallback_chain !== undefined
+              ? command.fallback_chain.map((step) => ({
+                  harness: step.harness,
+                  modelId: step.modelId.trim(),
+                  effort: clampEffortForHarness(step.harness, step.modelId.trim(), step.effort, null),
+                }))
+              : (target.fallbackChain ?? []).map((step) => ({ ...step })),
         };
         projectsByHost.set(
           hostId,
@@ -2226,7 +2396,11 @@ export function createFixtureBridge(): ClientBridge {
             causalityCmdId: clientCmdId,
             event: {
               kind: 'project_updated',
-              project: { ...updated, safeCommands: [...updated.safeCommands] },
+              project: {
+                ...updated,
+                safeCommands: [...updated.safeCommands],
+                fallbackChain: updated.fallbackChain.map((t) => ({ ...t })),
+              },
             },
           },
         ]);
@@ -2478,42 +2652,61 @@ export function createFixtureBridge(): ClientBridge {
             hostAlias,
           );
         }
-        if (command.target.harness !== targetTask.defaultTriple.harness) {
+        if (!command.target.modelId.trim()) {
           throw makeError(
             'INVALID_PROJECT_CONFIG',
-            '跨执行器热切将在 S-21 启用，当前仅支持同执行器多订阅通道直切',
+            '请指定目标执行器的模型 ID',
             'retry_operation',
             '我知道了',
             hostAlias,
           );
         }
-        const toTriple = { ...command.target };
+        const isSameHarness = command.target.harness === targetTask.defaultTriple.harness;
+        const toTriple = {
+          harness: command.target.harness,
+          modelId: command.target.modelId.trim(),
+          effort: clampEffortForHarness(
+            command.target.harness,
+            command.target.modelId.trim(),
+            command.target.effort,
+            doctorByHost.get(hostId) ?? null,
+          ),
+        };
         const now = Date.now();
         tasksByHost.set(
           hostId,
           existingTasks.map((t) =>
             t.taskId === command.task_id
-              ? { ...t, defaultTriple: toTriple, channelId: nextChannel, updatedAtMs: now }
+              ? {
+                  ...t,
+                  defaultTriple: toTriple,
+                  channelId: nextChannel,
+                  status: t.status === 'failed' ? 'paused_standby' : t.status,
+                  updatedAtMs: now,
+                }
               : t,
           ),
         );
         const clientCmdId = nextCmdId();
-        const sessionId = `sess-${targetTask.taskId}-implementer`;
+        const fromSessionId = `sess-${targetTask.taskId}-implementer`;
+        const toSessionId = isSameHarness
+          ? fromSessionId
+          : `sess-${targetTask.taskId}-${toTriple.harness}-${now}`;
         emitEventBatch(hostId, [
           {
             hostId,
             eventSeq: ++doctorEventSeq,
             projectId: targetTask.projectId,
             taskId: targetTask.taskId,
-            sessionId,
+            sessionId: toSessionId,
             tsMs: now,
             causalityCmdId: clientCmdId,
             event: {
               kind: 'executor_switched',
-              from_session_id: sessionId,
-              to_session_id: sessionId,
+              from_session_id: fromSessionId,
+              to_session_id: toSessionId,
               to: toTriple,
-              lineage_count: 0,
+              lineage_count: isSameHarness ? 0 : 1,
               channel_id: nextChannel,
             },
           },
@@ -3060,6 +3253,7 @@ export function createFixtureBridge(): ClientBridge {
       queueByHost.clear();
       doctorByHost.clear();
       settingsByHost.clear();
+      quotasByHost.clear();
       projectsByHost.clear();
       tasksByHost.clear();
       virtualFsByHost.clear();
@@ -3676,6 +3870,68 @@ export function createFixtureBridge(): ClientBridge {
 
     setFailNextChannelSwitch(fail: boolean) {
       failNextChannelSwitch = fail;
+    },
+
+    setQuotaSnapshots(quotas: QuotaSnapshotDto[], hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
+      const now = Date.now();
+      const cloned = quotas.map((q) => ({
+        ...q,
+        channelId: normalizeChannelId(q.channelId),
+        updatedAtMs: q.updatedAtMs || now,
+      }));
+      quotasByHost.set(targetHostId, cloned);
+      if (cloned.length > 0) {
+        emitEventBatch(
+          targetHostId,
+          cloned.map((q) => ({
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: q.updatedAtMs,
+            causalityCmdId: null,
+            event: {
+              kind: 'quota_updated',
+              harness: q.harness,
+              channel_id: q.channelId,
+              usage_pct: q.usagePct,
+              health: q.health,
+              resets_at_ms: q.resetsAtMs,
+            },
+          })),
+        );
+      }
+    },
+
+    emitQuotaUpdated(
+      snapshot: Omit<QuotaSnapshotDto, 'updatedAtMs'> & { updatedAtMs?: number },
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
+      const tsMs = snapshot.updatedAtMs ?? Date.now();
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs,
+          causalityCmdId: null,
+          event: {
+            kind: 'quota_updated',
+            harness: snapshot.harness,
+            channel_id: normalizeChannelId(snapshot.channelId),
+            usage_pct: snapshot.usagePct,
+            health: snapshot.health,
+            resets_at_ms: snapshot.resetsAtMs ?? null,
+          },
+        },
+      ]);
     },
   };
 

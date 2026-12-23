@@ -3,6 +3,7 @@ import type {
   ApprovalResolution,
   ContextMention,
   EventEnvelope,
+  ExecutorTriple,
   HarnessKind,
   RiskLevel,
   SteerMode,
@@ -79,6 +80,10 @@ export interface TurnErrorBlock {
   retryable: boolean;
   tsMs: number;
   resolvedByResume?: boolean;
+  resolvedBySwitch?: {
+    to: ExecutorTriple;
+    channelId: string;
+  };
 }
 
 export interface ReadOnlyToolCallEntry {
@@ -201,6 +206,8 @@ export interface StreamTimelineState {
   running: boolean;
   activeTurnSeq: number | null;
   activeTurnPrompt: string;
+  /** Calm inline notice during bounded transient-network backoff retry (0 rate-limit error, 0 switch — S-20). */
+  transientRetryNotice: string | null;
   /** Monotonic counter incremented ONLY on live streaming events (not upward backfill) to drive unread pill `N`. */
   actionSeq: number;
 }
@@ -215,6 +222,7 @@ export function createEmptyStreamState(): StreamTimelineState {
     running: false,
     activeTurnSeq: null,
     activeTurnPrompt: '',
+    transientRetryNotice: null,
     actionSeq: 0,
   };
 }
@@ -239,12 +247,47 @@ function applySingleEnvelope(
     activeTurnSeq: number | null;
     activeTurnPrompt: string;
     lastTurnSeq: number;
+    transientRetryNotice: string | null;
     isBackfill: boolean;
   },
 ): void {
   const domain = ev.event;
 
+  if (domain.kind === 'task_status_changed') {
+    if (!ctx.isBackfill) {
+      if (domain.status === 'running' && domain.reason && domain.reason.includes('退避重试')) {
+        ctx.transientRetryNotice = domain.reason;
+      } else if (domain.status !== 'running') {
+        ctx.transientRetryNotice = null;
+      }
+    }
+    return;
+  }
+
+  if (domain.kind === 'executor_switched') {
+    ctx.transientRetryNotice = null;
+    const targetChannel = domain.channel_id?.trim() ? domain.channel_id.trim() : 'default';
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const candidate = blocks[i];
+      if (
+        candidate &&
+        candidate.kind === 'turn_error' &&
+        !candidate.resolvedByResume &&
+        !candidate.resolvedBySwitch &&
+        (candidate.error.code === 'RATE_LIMIT_EXHAUSTED' ||
+          candidate.error.code === 'HARNESS_AUTH_EXPIRED')
+      ) {
+        blocks[i] = {
+          ...candidate,
+          resolvedBySwitch: { to: domain.to, channelId: targetChannel },
+        };
+      }
+    }
+    return;
+  }
+
   if (domain.kind === 'turn_started') {
+    ctx.transientRetryNotice = null;
     ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.turn_seq);
     ctx.activeTurnPrompt = domain.prompt;
     if (!ctx.isBackfill) {
@@ -317,6 +360,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'thinking_delta') {
+    ctx.transientRetryNotice = null;
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
       const candidate = blocks[i];
       if (
@@ -386,6 +430,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'tool_call_started') {
+    ctx.transientRetryNotice = null;
     if (domain.category === 'read_only') {
       const entry: ReadOnlyToolCallEntry = {
         callId: domain.call_id,
@@ -778,6 +823,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'message_delta') {
+    ctx.transientRetryNotice = null;
     const last = blocks[blocks.length - 1];
     if (last && last.kind === 'assistant_message' && last.streaming) {
       const nextText = `${last.text}${domain.text}`;
@@ -802,6 +848,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'message_completed') {
+    ctx.transientRetryNotice = null;
     for (let i = blocks.length - 1; i >= 0; i -= 1) {
       const item = blocks[i];
       if (item && item.kind === 'assistant_message' && item.streaming) {
@@ -828,6 +875,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'turn_completed') {
+    ctx.transientRetryNotice = null;
     ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.turn_seq);
     if (!ctx.isBackfill) {
       ctx.running = false;
@@ -861,6 +909,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'turn_failed') {
+    ctx.transientRetryNotice = null;
     ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.turn_seq);
     if (!ctx.isBackfill) {
       ctx.running = false;
@@ -915,6 +964,7 @@ function applySingleEnvelope(
   }
 
   if (domain.kind === 'turn_rolled_back') {
+    ctx.transientRetryNotice = null;
     // Append-only monotonic causal barrier (`FD-4` §4.3): mirror Host `last_turn_seq + 1`
     ctx.lastTurnSeq = Math.max(ctx.lastTurnSeq, domain.target_turn_seq) + 1;
     if (!ctx.isBackfill) {
@@ -964,6 +1014,7 @@ export function applyLiveEventBatch(
     activeTurnSeq: state.activeTurnSeq,
     activeTurnPrompt: state.activeTurnPrompt,
     lastTurnSeq: state.lastTurnSeq,
+    transientRetryNotice: state.transientRetryNotice,
     isBackfill: false,
   };
 
@@ -988,6 +1039,7 @@ export function applyLiveEventBatch(
     running: ctx.running,
     activeTurnSeq: ctx.activeTurnSeq,
     activeTurnPrompt: ctx.activeTurnPrompt,
+    transientRetryNotice: ctx.transientRetryNotice,
     actionSeq: state.actionSeq + fresh.length,
   };
 }
@@ -1014,6 +1066,7 @@ export function prependBackfillEvents(
     activeTurnSeq: null as number | null,
     activeTurnPrompt: '',
     lastTurnSeq: state.lastTurnSeq,
+    transientRetryNotice: null as string | null,
     isBackfill: true,
   };
 

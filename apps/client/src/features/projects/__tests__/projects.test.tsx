@@ -85,6 +85,8 @@ const EFFECTIVE_SETTINGS: EffectiveSettings = {
   dndStartHhmm: null,
   dndEndHhmm: null,
   dndTimezone: null,
+  equivalenceGroups: [],
+  quotaWarningPct: 80,
 };
 
 const SAMPLE_PROJECT: ProjectSummary = {
@@ -96,6 +98,7 @@ const SAMPLE_PROJECT: ProjectSummary = {
   safeCommands: ['cargo check'],
   deployCommand: 'pnpm deploy',
   maxConcurrent: 3,
+  fallbackChain: [],
   createdAtMs: 1_735_000_000_000,
 };
 

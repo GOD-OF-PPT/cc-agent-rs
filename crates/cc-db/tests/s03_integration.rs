@@ -165,6 +165,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 repo_path: "/Users/gordon/githome/cc-agent-rs".into(),
                 github_repo: None,
                 default_branch: "main".into(),
+                fallback_chain: Vec::new(),
                 created_at_ms: 1,
                 event: DomainEvent::HostDoctorUpdated {
                     tools_json: "[]".into(),
@@ -186,6 +187,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 repo_path: "/Users/gordon/githome/cc-agent-rs".into(),
                 github_repo: None,
                 default_branch: "main".into(),
+                fallback_chain: Vec::new(),
                 created_at_ms: 2,
                 event: DomainEvent::HostDoctorUpdated {
                     tools_json: "[]".into(),

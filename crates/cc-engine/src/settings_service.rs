@@ -5,6 +5,9 @@
 //! `HostStore` mutations via `cmd_dedup_log`, and broadcasts `HostDoctorUpdated` /
 //! `HostSettingsUpdated` events to all paired client devices.
 
+use crate::quota_router::{
+    MAX_QUOTA_WARNING_PCT, MIN_QUOTA_WARNING_PCT, validate_equivalence_groups,
+};
 use cc_adapters::{CommandSafetyGuard, ConstitutionalSafetyGuard, HostDoctorProber};
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore};
@@ -208,6 +211,21 @@ pub fn validate_and_merge_settings_patch(
         ));
     }
 
+    if let Some(warn_pct) = patch.quota_warning_pct {
+        if !(MIN_QUOTA_WARNING_PCT..=MAX_QUOTA_WARNING_PCT).contains(&warn_pct) {
+            return Err(invalid_settings_err(
+                host_id,
+                "保存设置失败：额度预警阈值须在 50% 到 95% 之间",
+            ));
+        }
+        next.quota_warning_pct = warn_pct;
+    }
+
+    if let Some(ref groups) = patch.equivalence_groups {
+        next.equivalence_groups =
+            validate_equivalence_groups(groups, next.quota_warning_pct, host_id)?;
+    }
+
     Ok(next)
 }
 
@@ -370,6 +388,13 @@ impl<S: HostStore> HostSettingsController<S> {
         }
         if let Some(tz) = &mut settings.dnd_timezone {
             *tz = self.redactor.redact(tz);
+        }
+        for group in &mut settings.equivalence_groups {
+            group.id = self.redactor.redact(&group.id);
+            group.display_name = self.redactor.redact(&group.display_name);
+            for member in &mut group.members {
+                member.model_id = self.redactor.redact(&member.model_id);
+            }
         }
     }
 

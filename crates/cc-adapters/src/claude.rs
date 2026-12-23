@@ -1004,20 +1004,44 @@ fn classify_claude_error(
         );
     }
 
-    if lower.contains("rate limit")
-        || lower.contains("rate_limit")
-        || lower.contains("429")
-        || lower.contains("quota")
-        || lower.contains("usage limit")
-        || lower.contains("overloaded")
+    // Strictly check transient network / proxy / 5xx overload BEFORE rate-limit markers
+    // so false rate-limit mis-switches stay at 0% (`S-20` §一.2 / `domain-spec.md` §3.2).
+    if lower.contains("overloaded")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("gateway timeout")
+        || lower.contains("econnreset")
+        || lower.contains("connection reset")
+        || lower.contains("etimedout")
+        || lower.contains("proxy error")
+        || lower.contains("proxy timeout")
     {
         let mut err = AppError::from_code(
             ErrorCode::TurnExecutionFailed,
             Some(safe_host.clone()),
             Some(HarnessKind::Claude),
         );
-        err.summary = format!("Claude Code 当前触发订阅限流，请稍后重试（{safe_host} · Claude）");
-        return (TurnErrorCategory::RateLimitExhausted, err, true);
+        err.summary = format!("网络或上游服务瞬时波动，本地工作区未受影响（{safe_host} · Claude）");
+        return (TurnErrorCategory::TransientNetwork, err, true);
+    }
+
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("429")
+        || lower.contains("quota")
+        || lower.contains("usage limit")
+        || lower.contains("resource_exhausted")
+    {
+        let mut err = AppError::from_code(
+            ErrorCode::RateLimitExhausted,
+            Some(safe_host.clone()),
+            Some(HarnessKind::Claude),
+        );
+        err.summary = format!("当前执行器订阅配额已耗尽，任务已安全挂起（{safe_host} · Claude）");
+        return (TurnErrorCategory::RateLimitExhausted, err, false);
     }
 
     let mut err = AppError::from_code(
@@ -1239,6 +1263,9 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
             if let Some(deploy) = &mut project.deploy_command {
                 redact_in_place(deploy, redactor);
             }
+            for triple in &mut project.fallback_chain {
+                redact_in_place(&mut triple.model_id, redactor);
+            }
         }
         DomainEvent::TaskCreated { task } => {
             redact_in_place(&mut task.host_id, redactor);
@@ -1315,6 +1342,13 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
             }
             if let Some(tz) = &mut settings.dnd_timezone {
                 redact_in_place(tz, redactor);
+            }
+            for group in &mut settings.equivalence_groups {
+                redact_in_place(&mut group.id, redactor);
+                redact_in_place(&mut group.display_name, redactor);
+                for member in &mut group.members {
+                    redact_in_place(&mut member.model_id, redactor);
+                }
             }
         }
         DomainEvent::TaskDisposed {
@@ -2532,6 +2566,24 @@ impl HarnessAdapter for ClaudeAdapter {
             );
             let (category, error, retryable) =
                 classify_claude_error(&detail, &spec.host_id, &self.redactor);
+            if category == TurnErrorCategory::RateLimitExhausted {
+                let channel = if spec.channel_id.trim().is_empty() {
+                    "default".to_owned()
+                } else {
+                    spec.channel_id.trim().to_owned()
+                };
+                self.emit_redacted(
+                    &sink,
+                    DomainEvent::QuotaUpdated {
+                        harness: HarnessKind::Claude,
+                        channel_id: channel,
+                        usage_pct: 100.0,
+                        health: cc_protocol::QuotaHealth::Exhausted,
+                        resets_at_ms: None,
+                    },
+                )
+                .await;
+            }
             return Ok(TurnOutcome::Failed {
                 category,
                 error,
@@ -2543,6 +2595,24 @@ impl HarnessAdapter for ClaudeAdapter {
         if !rt.result_seen && !exit_status.is_some_and(|s| s.success()) {
             let (category, error, retryable) =
                 classify_claude_error(&stderr_text, &spec.host_id, &self.redactor);
+            if category == TurnErrorCategory::RateLimitExhausted {
+                let channel = if spec.channel_id.trim().is_empty() {
+                    "default".to_owned()
+                } else {
+                    spec.channel_id.trim().to_owned()
+                };
+                self.emit_redacted(
+                    &sink,
+                    DomainEvent::QuotaUpdated {
+                        harness: HarnessKind::Claude,
+                        channel_id: channel,
+                        usage_pct: 100.0,
+                        health: cc_protocol::QuotaHealth::Exhausted,
+                        resets_at_ms: None,
+                    },
+                )
+                .await;
+            }
             return Ok(TurnOutcome::Failed {
                 category,
                 error,

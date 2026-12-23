@@ -76,6 +76,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-persis
             safe_commands: vec![],
             deploy_command: None,
             max_concurrent: 3,
+            fallback_chain: vec![],
             created_at_ms: now_ms,
         };
         store
@@ -88,6 +89,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-persis
                     repo_path: project.repo_path.clone(),
                     github_repo: None,
                     default_branch: "main".to_owned(),
+                    fallback_chain: Vec::new(),
                     created_at_ms: now_ms,
                     event: DomainEvent::ProjectRegistered { project },
                 },

@@ -28,6 +28,7 @@ export interface ButtonProps {
   'aria-pressed'?: boolean;
   'aria-current'?: 'page' | 'step' | 'location' | 'date' | 'time' | 'true' | 'false' | boolean;
   'data-selected'?: 'true' | 'false';
+  'data-resolution-tier'?: string;
   children: ReactNode;
   'data-testid'?: string;
 }
@@ -57,6 +58,7 @@ export function Button({
   'aria-pressed': ariaPressed,
   'aria-current': ariaCurrent,
   'data-selected': dataSelected,
+  'data-resolution-tier': dataResolutionTier,
   children,
   'data-testid': testId,
 }: ButtonProps) {
@@ -191,6 +193,7 @@ export function Button({
       data-armed={armed ? 'true' : undefined}
       data-loading-phase={loading ? (showSpinner ? 'visible' : 'silent') : undefined}
       data-selected={dataSelected}
+      data-resolution-tier={dataResolutionTier}
       data-testid={testId}
       onClick={handleClick}
     >

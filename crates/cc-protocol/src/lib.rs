@@ -10,18 +10,20 @@ pub mod relay;
 
 pub use domain::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, ChangedFileSummary, ClientForm,
-    ConnectionHostEvent, ConnectionPhase, ContextMention, DiffCommentItem, DiffSide,
-    DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail, EffectiveSettings,
-    EffortLevel, ExecutorTriple, GeneratedDeviceIdentity, GoalControlAction,
-    HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HostCapabilities, HostConnectionSnapshot, HostDoctorReport,
-    HostSettingsPatch, HostSummary,
+    ConnectionHostEvent, ConnectionPhase, ContextMention, DEFAULT_QUOTA_WARNING_PCT,
+    DiffCommentItem, DiffSide, DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail,
+    EffectiveSettings, EffortLevel, EquivalenceGroup, ExecutorTriple, GeneratedDeviceIdentity,
+    GoalControlAction, HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor,
+    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
     HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
     OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
     PairingHostEvent, PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft,
-    ProjectPathPreflight, ProjectSummary, QuotaHealth, QuotaUsageSnapshot, RiskLevel, RoleSlot,
-    RollbackStrategy, RouteTier, SearchHit, SessionTrustRule, SlashCommandItem, SteerMode,
-    SupervisorTrigger, SyntaxTokenKind, TaskDetail, TaskStatus, ToolCategory,
-    TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch, WorktreeGcCandidate,
+    ProjectPathPreflight, ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot,
+    RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SearchHit, SessionTrustRule,
+    SlashCommandItem, SteerMode, SupervisorTrigger, SyntaxTokenKind, TaskDetail, TaskStatus,
+    ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
+    WorktreeGcCandidate, builtin_equivalence_groups, builtin_project_fallback_chain,
+    default_quota_warning_pct,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -211,6 +213,7 @@ mod tests {
         DiffViewport::export_all(&cfg).expect("export DiffViewport");
         DriftConflictDetail::export_all(&cfg).expect("export DriftConflictDetail");
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
+        EquivalenceGroup::export_all(&cfg).expect("export EquivalenceGroup");
         EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
         GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
         HarnessChannelDescriptor::export_all(&cfg).expect("export HarnessChannelDescriptor");
@@ -235,6 +238,7 @@ mod tests {
         ProjectPathPreflight::export_all(&cfg).expect("export ProjectPathPreflight");
         ProjectSummary::export_all(&cfg).expect("export ProjectSummary");
         PtyControlFrame::export_all(&cfg).expect("export PtyControlFrame");
+        QuotaSnapshotDto::export_all(&cfg).expect("export QuotaSnapshotDto");
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
         RouteTier::export_all(&cfg).expect("export RouteTier");
         SearchHit::export_all(&cfg).expect("export SearchHit");
@@ -330,6 +334,7 @@ mod tests {
                 safe_commands: None,
                 deploy_command: None,
                 max_concurrent: Some(4),
+                fallback_chain: None,
             }
         );
 
@@ -345,6 +350,7 @@ mod tests {
                 safe_commands: None,
                 deploy_command: Some(None),
                 max_concurrent: None,
+                fallback_chain: None,
             }
         );
 
@@ -354,6 +360,7 @@ mod tests {
             safe_commands: Some(vec!["cargo test".into(), "pnpm lint".into()]),
             deploy_command: Some(Some("pnpm deploy".into())),
             max_concurrent: Some(6),
+            fallback_chain: Some(builtin_project_fallback_chain()),
         };
         for cmd in [omitted, cleared, updated] {
             let (bytes, comp) = FrameCodec::encode_named(&cmd).expect("rmp encode cmd");
@@ -370,6 +377,7 @@ mod tests {
             safe_commands: vec!["cargo test".into()],
             deploy_command: Some("pnpm build".into()),
             max_concurrent: 4,
+            fallback_chain: builtin_project_fallback_chain(),
             created_at_ms: 1_760_000_000_000,
         };
         for ev in [
@@ -788,5 +796,68 @@ mod tests {
                 waiting_tool_call_id: None,
             }
         );
+    }
+
+    #[test]
+    fn s20_equivalence_group_quota_dto_and_backward_compat_defaults() {
+        // 1. Legacy EffectiveSettings JSON without S-20 fields MUST default quota_warning_pct to 80
+        //    (never 0!) and hydrate the built-in `opus-5.5` EquivalenceGroup.
+        let legacy_settings: EffectiveSettings = serde_json::from_str(
+            r#"{
+                "hostId": "host-mac-01",
+                "defaultTriple": {"harness": "claude", "modelId": "claude-sonnet-4-6", "effort": "high"},
+                "permissionLevel": "supervised",
+                "disposalPolicy": "create_pr",
+                "relayUrl": null,
+                "managedCloneRoot": "~/.cc-agent-rs/repos",
+                "dndStartHhmm": null,
+                "dndEndHhmm": null,
+                "dndTimezone": null
+            }"#,
+        )
+        .expect("decode legacy EffectiveSettings");
+        assert_eq!(legacy_settings.quota_warning_pct, 80);
+        assert_eq!(legacy_settings.equivalence_groups, builtin_equivalence_groups());
+        assert_eq!(legacy_settings.equivalence_groups[0].id, "opus-5.5");
+        assert!(legacy_settings.equivalence_groups[0].builtin);
+        assert_eq!(legacy_settings.equivalence_groups[0].members.len(), 3);
+
+        // 2. HostSettingsPatch omits untouched S-20 fields so legacy S-07 patches never clobber them
+        let legacy_patch: HostSettingsPatch =
+            serde_json::from_str(r#"{"permissionLevel":"full_auto"}"#).expect("legacy patch");
+        assert!(legacy_patch.equivalence_groups.is_none());
+        assert!(legacy_patch.quota_warning_pct.is_none());
+        let serialized_legacy_patch = serde_json::to_string(&legacy_patch).expect("ser patch");
+        assert!(!serialized_legacy_patch.contains("equivalenceGroups"));
+        assert!(!serialized_legacy_patch.contains("quotaWarningPct"));
+
+        // 3. Round-trip QuotaSnapshotDto & EquivalenceGroup across JSON and named MessagePack
+        let dto = QuotaSnapshotDto {
+            harness: HarnessKind::Droid,
+            channel_id: "sub-b".into(),
+            usage_pct: 84.5,
+            health: QuotaHealth::Warning,
+            resets_at_ms: Some(1_760_003_600_000),
+            updated_at_ms: 1_760_000_000_000,
+        };
+        let (q_bytes, q_comp) = FrameCodec::encode_named(&dto).expect("rmp encode quota dto");
+        assert_eq!(
+            FrameCodec::decode_named::<QuotaSnapshotDto>(&q_bytes, q_comp)
+                .expect("rmp decode quota dto"),
+            dto
+        );
+
+        let legacy_project: ProjectSummary = serde_json::from_str(
+            r#"{
+                "projectId": "p1",
+                "name": "demo",
+                "repoPath": "/tmp/demo",
+                "defaultBranch": "main",
+                "maxConcurrent": 3,
+                "createdAtMs": 100
+            }"#,
+        )
+        .expect("decode legacy ProjectSummary");
+        assert!(legacy_project.fallback_chain.is_empty());
     }
 }

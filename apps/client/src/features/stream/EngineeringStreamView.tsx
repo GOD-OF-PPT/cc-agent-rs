@@ -3,10 +3,14 @@ import type {
   AppError,
   ContextMention,
   DomainEvent,
+  EffectiveSettings,
   HarnessKind,
   HostConnectionSnapshot,
+  HostDoctorReport,
   HostSummary,
   OfflineQueueItem,
+  ProjectSummary,
+  QuotaSnapshotDto,
   RollbackStrategy,
   SlashCommandItem,
   TaskDetail,
@@ -56,6 +60,12 @@ import { ReadOnlyToolGroupCapsule } from './ReadOnlyToolGroupCapsule';
 import { RollbackConfirmCard } from './RollbackConfirmCard';
 import { ShellExecRow } from './ShellExecRow';
 import { ThinkingBlock } from './ThinkingBlock';
+import {
+  QuotaDetailOverlay,
+  formatResetCountdown,
+  resolveQuotaRecoveryTarget,
+  type QuotaRecoveryRecommendation,
+} from '../quota';
 import {
   LAB_MOCK_ENABLED,
   MOCK_DEV_MODEL_ID,
@@ -109,6 +119,8 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'approval_hibernated',
   'message_delta',
   'message_completed',
+  'task_status_changed',
+  'executor_switched',
 ]);
 
 const HARNESS_LABEL: Record<HarnessKind, string> = {
@@ -117,6 +129,43 @@ const HARNESS_LABEL: Record<HarnessKind, string> = {
   droid: 'Droid',
   agy: 'AGY',
 };
+
+const HARNESS_SWITCH_TARGET_LABEL: Record<HarnessKind, string> = {
+  codex: 'Codex',
+  claude: 'Claude',
+  droid: 'Factory Droid',
+  agy: 'Antigravity',
+};
+
+function renderQuotaSwitchCtaContent(
+  rec: Extract<QuotaRecoveryRecommendation, { kind: 'switch_target' }>,
+): ReactNode {
+  if (rec.tier.kind === 'standby_channel') {
+    return (
+      <span className="cc-quota-switch-cta-inner">
+        <span>切换备用订阅通道 · </span>
+        <span className="cc-quota-switch-channel" translate="no">
+          <MiddleTruncate text={rec.channelId} />
+        </span>
+      </span>
+    );
+  }
+  const targetName = HARNESS_SWITCH_TARGET_LABEL[rec.target.harness];
+  if (rec.tier.kind === 'equivalence_group') {
+    return (
+      <span className="cc-quota-switch-cta-inner">
+        <span>一键切换同等价组执行器 · </span>
+        <span translate="no">{targetName}</span>
+      </span>
+    );
+  }
+  return (
+    <span className="cc-quota-switch-cta-inner">
+      <span>按项目降级链切换 · </span>
+      <span translate="no">{targetName}</span>
+    </span>
+  );
+}
 
 const CLOCK_TIME_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
   hour: '2-digit',
@@ -265,6 +314,10 @@ export interface EngineeringStreamViewProps {
   taskId?: string;
   task?: TaskDetail | null;
   hostCache?: StreamHostCache;
+  quotas?: readonly QuotaSnapshotDto[];
+  doctorReport?: HostDoctorReport | null;
+  effectiveSettings?: EffectiveSettings | null;
+  project?: ProjectSummary | null;
   restoredDraftInjection?: RestoredDraftInjection | null;
   autoSubmitTurnInjection?: AutoSubmitTurnInjection | null;
   onRunningChange?: (running: boolean) => void;
@@ -273,6 +326,7 @@ export interface EngineeringStreamViewProps {
   onReconnectHost?: () => Promise<void>;
   onOpenOfflineQueue?: () => void;
   onOpenHostDoctor?: () => void;
+  onOpenQuotaSettings?: () => void;
   onOpenDiffFile?: (relPath: string) => void;
   /** Desktop `HARNESS_AUTH_EXPIRED` recovery: open right-pane PTY & prefill `agy login` / `claude login` without newline (`S-17` §三 row 4). */
   onOpenTerminalRelogin?: (commandText: string) => void;
@@ -294,6 +348,10 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   taskId: explicitTaskId,
   task = null,
   hostCache,
+  quotas = [],
+  doctorReport = null,
+  effectiveSettings = null,
+  project = null,
   restoredDraftInjection,
   autoSubmitTurnInjection,
   onRunningChange,
@@ -302,6 +360,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   onReconnectHost,
   onOpenOfflineQueue,
   onOpenHostDoctor,
+  onOpenQuotaSettings,
   onOpenDiffFile,
   onOpenTerminalRelogin,
   onOpenMobileTerminalPane,
@@ -415,6 +474,18 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const authResumeTimerRef = useRef<number | null>(null);
   const authResumeStalledTimerRef = useRef<number | null>(null);
   const authResumeAttemptRef = useRef(0);
+  const [quotaSwitchState, setQuotaSwitchState] = useState<{
+    blockId: string | null;
+    phase: 'idle' | 'silent' | 'inline' | 'stalled';
+  }>({ blockId: null, phase: 'idle' });
+  const [quotaSwitchNoticeByBlock, setQuotaSwitchNoticeByBlock] = useState<Record<string, string>>(
+    {},
+  );
+  const [quotaCountdownNowMs, setQuotaCountdownNowMs] = useState<number>(() => Date.now());
+  const [quotaDetailOpen, setQuotaDetailOpen] = useState(false);
+  const quotaSwitchTimerRef = useRef<number | null>(null);
+  const quotaSwitchStalledTimerRef = useRef<number | null>(null);
+  const quotaSwitchAttemptRef = useRef(0);
 
   const viewportHostRef = useRef<HTMLDivElement | null>(null);
   const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -533,6 +604,44 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     }
   }, []);
 
+  const clearQuotaSwitchTimers = useCallback(() => {
+    if (quotaSwitchTimerRef.current !== null) {
+      window.clearTimeout(quotaSwitchTimerRef.current);
+      quotaSwitchTimerRef.current = null;
+    }
+    if (quotaSwitchStalledTimerRef.current !== null) {
+      window.clearTimeout(quotaSwitchStalledTimerRef.current);
+      quotaSwitchStalledTimerRef.current = null;
+    }
+  }, []);
+
+  const hasUnresolvedQuotaError = useMemo(
+    () =>
+      stream.blocks.some(
+        (b) =>
+          b.kind === 'turn_error' &&
+          !b.resolvedByResume &&
+          !b.resolvedBySwitch &&
+          (b.error.code === 'RATE_LIMIT_EXHAUSTED' || b.error.code === 'HARNESS_AUTH_EXPIRED'),
+      ),
+    [stream.blocks],
+  );
+
+  useEffect(() => {
+    if (!hasUnresolvedQuotaError) return;
+    setQuotaCountdownNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setQuotaCountdownNowMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [hasUnresolvedQuotaError]);
+
+  useEffect(() => {
+    return () => {
+      clearQuotaSwitchTimers();
+    };
+  }, [clearQuotaSwitchTimers]);
+
   const flushAllPendingScrollOffsets = useCallback(() => {
     for (const timer of scrollSaveTimersRef.current.values()) {
       window.clearTimeout(timer);
@@ -581,6 +690,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setPendingRollbackDraftRestore(null);
     authResumeAttemptRef.current += 1;
     clearAuthResumeTimers();
+    quotaSwitchAttemptRef.current += 1;
+    clearQuotaSwitchTimers();
     if (userScrollBottomRafRef.current !== null) {
       window.cancelAnimationFrame(userScrollBottomRafRef.current);
       userScrollBottomRafRef.current = null;
@@ -588,6 +699,9 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setForcePreemptingSteerId(null);
     setAuthResumeState({ blockId: null, phase: 'idle' });
     setAuthGuardNoticeByBlock({});
+    setQuotaSwitchState({ blockId: null, phase: 'idle' });
+    setQuotaSwitchNoticeByBlock({});
+    setQuotaDetailOpen(false);
 
     const cached = streamCacheRef.current.get(scopeKey);
     if (cached) {
@@ -657,6 +771,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     clearSendTimers,
     clearInterruptTimer,
     clearAuthResumeTimers,
+    clearQuotaSwitchTimers,
   ]);
 
   // Reconcile offline-queued stream blocks across ALL cached task scopes on this host (`CS-07`)
@@ -704,6 +819,14 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         ) {
           terminatedTaskIds.add(ev.taskId);
           continue;
+        }
+        if (ev.event.kind === 'task_status_changed') {
+          const targetTaskId = ev.taskId ?? DEFAULT_TASK_ID;
+          const existingTimeline = streamCacheRef.current.get(`${host.hostId}:${targetTaskId}`);
+          const isRetryReason = Boolean(ev.event.reason && ev.event.reason.includes('退避重试'));
+          if (!isRetryReason && !existingTimeline?.transientRetryNotice) {
+            continue;
+          }
         }
         if (!STREAM_EVENT_KINDS.has(ev.event.kind)) continue;
         const targetTaskId = ev.taskId ?? DEFAULT_TASK_ID;
@@ -766,11 +889,12 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       for (const termTaskId of terminatedTaskIds) {
         const targetScope = `${host.hostId}:${termTaskId}`;
         const existing = streamCacheRef.current.get(targetScope);
-        if (existing && existing.running) {
+        if (existing && (existing.running || existing.transientRetryNotice !== null)) {
           commitScopeStream(targetScope, (prev) => ({
             ...prev,
             running: false,
             activeTurnSeq: null,
+            transientRetryNotice: null,
           }));
         }
       }
@@ -856,6 +980,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     clearSendTimers,
     clearInterruptTimer,
     clearAuthResumeTimers,
+    clearQuotaSwitchTimers,
   ]);
 
   const handleSaveScrollOffset = useCallback(
@@ -1925,6 +2050,92 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     [clearAuthResumeTimers, setDraft, setMentions, setAttachments],
   );
 
+  const handleRecommendedQuotaSwitch = useCallback(
+    async (
+      block: TurnErrorBlock,
+      rec: Extract<QuotaRecoveryRecommendation, { kind: 'switch_target' }>,
+      preferOfflineMailbox = false,
+    ) => {
+      if (isOffline && !preferOfflineMailbox) return;
+      const gen = scopeGenRef.current;
+      const attemptId = ++quotaSwitchAttemptRef.current;
+      clearQuotaSwitchTimers();
+      setStreamActionError(null);
+      setQuotaSwitchNoticeByBlock((prev) => {
+        if (!(block.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[block.id];
+        return next;
+      });
+      setQuotaSwitchState({ blockId: block.id, phase: 'silent' });
+      quotaSwitchTimerRef.current = window.setTimeout(() => {
+        if (scopeGenRef.current === gen && quotaSwitchAttemptRef.current === attemptId) {
+          setQuotaSwitchState({ blockId: block.id, phase: 'inline' });
+        }
+      }, 150);
+      quotaSwitchStalledTimerRef.current = window.setTimeout(() => {
+        if (scopeGenRef.current === gen && quotaSwitchAttemptRef.current === attemptId) {
+          setQuotaSwitchState({ blockId: block.id, phase: 'stalled' });
+        }
+      }, 5_000);
+
+      try {
+        const ack = await bridge.sendCommand(
+          host.hostId,
+          {
+            type: 'switch_executor',
+            task_id: taskId,
+            target: rec.target,
+            channel_id: rec.channelId,
+            enable_safe_switchback: false,
+          },
+          preferOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
+        );
+        if (scopeGenRef.current !== gen || quotaSwitchAttemptRef.current !== attemptId) return;
+        if (ack.queuedOffline) {
+          setQuotaSwitchNoticeByBlock((prev) => ({
+            ...prev,
+            [block.id]: '宿主机响应较慢，执行器切换指令已加密暂存至离线信箱，上线后自动生效',
+          }));
+        }
+      } catch (err) {
+        if (scopeGenRef.current !== gen || quotaSwitchAttemptRef.current !== attemptId) return;
+        setQuotaSwitchNoticeByBlock((prev) => ({
+          ...prev,
+          [block.id]: isStructuredAppError(err)
+            ? err.summary
+            : '切换至推荐执行器失败，当前任务保持安全挂起且草稿完整保留，请稍后重试',
+        }));
+      } finally {
+        if (quotaSwitchAttemptRef.current === attemptId) {
+          clearQuotaSwitchTimers();
+          if (scopeGenRef.current === gen) {
+            setQuotaSwitchState({ blockId: null, phase: 'idle' });
+          }
+        }
+      }
+    },
+    [bridge, clearQuotaSwitchTimers, host.hostId, isOffline, taskId],
+  );
+
+  const handleCancelStalledQuotaSwitch = useCallback(
+    (block: TurnErrorBlock) => {
+      quotaSwitchAttemptRef.current += 1;
+      clearQuotaSwitchTimers();
+      setQuotaSwitchState({ blockId: null, phase: 'idle' });
+      // CS-07: Preserve any user-edited Composer draft; only backfill block.prompt if Composer is empty
+      if (draftRef.current.trim().length === 0 && block.prompt.trim().length > 0) {
+        setDraft(block.prompt);
+      }
+      if (!isCoarseOrMobile()) {
+        window.requestAnimationFrame(() => {
+          composerTextareaRef.current?.focus();
+        });
+      }
+    },
+    [clearQuotaSwitchTimers, setDraft],
+  );
+
   const handleComposerSubmit = useCallback(
     (text: string) => {
       if (isTaskCancelled) return;
@@ -2957,7 +3168,211 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         return <div className="cc-stream-row-pad">{renderRolledBackGroup(block)}</div>;
       }
 
-      // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06, S-11, S-17 & S-19 §二 row 6)
+      // State 6: Error-Recoverable (never auto-collapses, Q3 / S-06, S-11, S-17, S-19 & S-20 §二 row 6)
+      if (block.error.code === 'RATE_LIMIT_EXHAUSTED') {
+        const errHarness: HarnessKind =
+          block.error.harness ?? task?.defaultTriple.harness ?? 'claude';
+        const errHostLabel = block.error.hostId ?? host.alias;
+        const harnessTag = getHarnessShortTag(errHarness);
+
+        if (block.resolvedBySwitch) {
+          const switched = block.resolvedBySwitch;
+          const switchedLabel = `${HARNESS_SWITCH_TARGET_LABEL[switched.to.harness]} · ${switched.to.modelId}${
+            switched.channelId !== 'default' ? ` · ${switched.channelId}` : ''
+          }`;
+          return (
+            <div className="cc-stream-row-pad">
+              <div
+                className="cc-auth-resumed-note"
+                role="status"
+                data-testid="stream-quota-switched-note"
+              >
+                <Badge tone="success" dot>
+                  已切换执行器
+                </Badge>
+                <span>
+                  已平滑切换至{' '}
+                  <span className="cc-quota-switch-target-code" translate="no">
+                    {switchedLabel}
+                  </span>
+                  ，原任务上下文与未发草稿均完整保留
+                </span>
+                {!stream.running && block.prompt.trim().length > 0 ? (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      const restoredAssets =
+                        block.assetHashes.length > 0
+                          ? reconstructReadyAttachments(block.assetHashes, resolvedThumbUrls)
+                          : undefined;
+                      void dispatchTurnPrompt(
+                        block.prompt,
+                        false,
+                        block.mentions.length > 0 ? block.mentions : undefined,
+                        restoredAssets,
+                      );
+                    }}
+                    data-testid="quota-switched-continue-btn"
+                  >
+                    在新执行器继续该轮
+                  </Button>
+                ) : null}
+              </div>
+            </div>
+          );
+        }
+
+        const currentTriple = task?.defaultTriple ?? {
+          harness: errHarness,
+          modelId: errHarness === 'claude' ? 'claude-opus-5-5' : 'gpt-6.2-sol',
+          effort: 'high' as const,
+        };
+        const recovery = resolveQuotaRecoveryTarget({
+          currentTriple,
+          currentChannelId: task?.channelId ?? 'default',
+          trigger: 'rate_limit_exhausted',
+          doctorReport,
+          quotas,
+          effectiveSettings,
+          projectFallbackChain: project?.fallbackChain ?? [],
+          nowMs: quotaCountdownNowMs,
+        });
+        const isSwitchingThis =
+          quotaSwitchState.blockId === block.id && quotaSwitchState.phase !== 'idle';
+        const showInlineSwitchHint =
+          quotaSwitchState.blockId === block.id && quotaSwitchState.phase === 'inline';
+        const isSwitchStalled =
+          quotaSwitchState.blockId === block.id && quotaSwitchState.phase === 'stalled';
+        const switchNotice = quotaSwitchNoticeByBlock[block.id];
+
+        return (
+          <div className="cc-stream-row-pad">
+            <ErrorBanner
+              stacked
+              hostLabel={errHostLabel}
+              harness={errHarness}
+              extraTags={<Badge tone="warning">已安全挂起</Badge>}
+              summary={`当前执行器订阅配额已耗尽，任务已安全挂起（${errHostLabel} · ${harnessTag}）`}
+              details={
+                <>
+                  {recovery.kind === 'all_exhausted' ? (
+                    <p
+                      className="cc-quota-all-exhausted-countdown"
+                      role="status"
+                      data-testid="quota-all-exhausted-countdown"
+                    >
+                      {`同互通组与项目降级链配额均已耗尽，预计 ${formatResetCountdown(recovery.earliestResetAtMs, quotaCountdownNowMs)} 后重置`}
+                    </p>
+                  ) : (
+                    <p
+                      className="cc-quota-switch-target-hint"
+                      data-testid="quota-switch-target-hint"
+                      data-resolution-tier={recovery.tier.kind}
+                    >
+                      <span>推荐切换目标：</span>
+                      <span className="cc-quota-switch-target-code" translate="no">
+                        {`${HARNESS_SWITCH_TARGET_LABEL[recovery.target.harness]} · ${recovery.target.modelId} · ${recovery.channelId} (${Math.round(recovery.usagePct)}%)`}
+                      </span>
+                    </p>
+                  )}
+                  {showInlineSwitchHint ? (
+                    <p
+                      className="cc-auth-resume-phase"
+                      role="status"
+                      data-testid="quota-switch-phase-inline"
+                    >
+                      正在切换至推荐执行器…
+                    </p>
+                  ) : null}
+                  {isSwitchStalled && recovery.kind === 'switch_target' ? (
+                    <div
+                      className="cc-auth-resume-stalled-bar"
+                      role="alert"
+                      data-testid="quota-switch-stalled-escape"
+                    >
+                      <span>切换执行器响应较慢（已等待 5s）</span>
+                      <div className="cc-auth-resume-stalled-actions">
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => {
+                            void handleRecommendedQuotaSwitch(block, recovery, true);
+                          }}
+                          data-testid="quota-switch-stalled-queue-offline"
+                        >
+                          转入离线密文信箱排队
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => handleCancelStalledQuotaSwitch(block)}
+                          data-testid="quota-switch-stalled-cancel-restore"
+                        >
+                          取消并恢复草稿
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                  {switchNotice ? (
+                    <p
+                      className="cc-auth-guard-notice"
+                      role="status"
+                      data-testid="quota-switch-notice"
+                    >
+                      {switchNotice}
+                    </p>
+                  ) : null}
+                </>
+              }
+              actions={
+                <>
+                  {recovery.kind === 'switch_target' ? (
+                    <Button
+                      variant="primary"
+                      size={isMobileViewport ? 'md' : 'sm'}
+                      className={isMobileViewport ? 'cc-quota-mobile-switch-btn' : undefined}
+                      loading={isSwitchingThis}
+                      loadingDelayMs={150}
+                      loadingLabel="正在切换至推荐执行器…"
+                      disabled={isOffline || isSwitchingThis}
+                      disabledReason={isOffline ? '宿主机离线，暂无法实时切换执行器' : undefined}
+                      onClick={() => {
+                        void handleRecommendedQuotaSwitch(block, recovery);
+                      }}
+                      data-testid="quota-switch-recommended-btn"
+                      data-resolution-tier={recovery.tier.kind}
+                    >
+                      {renderQuotaSwitchCtaContent(recovery)}
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setQuotaDetailOpen(true)}
+                    data-testid="banner-open-quota-detail-btn"
+                  >
+                    查看额度明细
+                  </Button>
+                  {onOpenQuotaSettings ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={onOpenQuotaSettings}
+                      data-testid="quota-open-settings-btn"
+                    >
+                      调整等价组与降级链
+                    </Button>
+                  ) : null}
+                </>
+              }
+              data-testid="stream-turn-error-banner"
+              data-error-code="RATE_LIMIT_EXHAUSTED"
+            />
+          </div>
+        );
+      }
+
       if (block.error.code === 'HARNESS_AUTH_EXPIRED') {
         const errHarness: HarnessKind =
           block.error.harness ?? task?.defaultTriple.harness ?? 'claude';
@@ -2971,6 +3386,55 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         const isResumeStalled =
           authResumeState.blockId === block.id && authResumeState.phase === 'stalled';
         const guardNotice = authGuardNoticeByBlock[block.id];
+        const isSwitchingThis =
+          quotaSwitchState.blockId === block.id && quotaSwitchState.phase !== 'idle';
+        const showInlineSwitchHint =
+          quotaSwitchState.blockId === block.id && quotaSwitchState.phase === 'inline';
+        const isSwitchStalled =
+          quotaSwitchState.blockId === block.id && quotaSwitchState.phase === 'stalled';
+        const switchNotice = quotaSwitchNoticeByBlock[block.id];
+        const authCurrentTriple = task?.defaultTriple ?? {
+          harness: errHarness,
+          modelId: errHarness === 'claude' ? 'claude-opus-5-5' : 'claude-opus-5-5-high',
+          effort: 'high' as const,
+        };
+        const authRecovery = resolveQuotaRecoveryTarget({
+          currentTriple: authCurrentTriple,
+          currentChannelId: task?.channelId ?? 'default',
+          trigger: 'auth_expired',
+          doctorReport,
+          quotas,
+          effectiveSettings,
+          projectFallbackChain: project?.fallbackChain ?? [],
+          nowMs: quotaCountdownNowMs,
+        });
+
+        if (block.resolvedBySwitch) {
+          const switched = block.resolvedBySwitch;
+          const switchedLabel = `${HARNESS_SWITCH_TARGET_LABEL[switched.to.harness]} · ${switched.to.modelId}${
+            switched.channelId !== 'default' ? ` · ${switched.channelId}` : ''
+          }`;
+          return (
+            <div className="cc-stream-row-pad">
+              <div
+                className="cc-auth-resumed-note"
+                role="status"
+                data-testid="stream-quota-switched-note"
+              >
+                <Badge tone="success" dot>
+                  已切换执行器
+                </Badge>
+                <span>
+                  已平滑切换至{' '}
+                  <span className="cc-quota-switch-target-code" translate="no">
+                    {switchedLabel}
+                  </span>
+                  ，原任务上下文与未发草稿均完整保留
+                </span>
+              </div>
+            </div>
+          );
+        }
 
         if (block.resolvedByResume) {
           return (
@@ -3055,10 +3519,93 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                       {guardNotice}
                     </p>
                   ) : null}
+                  {authRecovery.kind === 'all_exhausted' && authRecovery.earliestResetAtMs !== null ? (
+                    <p
+                      className="cc-quota-all-exhausted-countdown"
+                      role="status"
+                      data-testid="quota-all-exhausted-countdown"
+                    >
+                      {`同互通组与项目降级链配额均已耗尽，预计 ${formatResetCountdown(authRecovery.earliestResetAtMs, quotaCountdownNowMs)} 后重置`}
+                    </p>
+                  ) : null}
+                  {showInlineSwitchHint ? (
+                    <p
+                      className="cc-auth-resume-phase"
+                      role="status"
+                      data-testid="quota-switch-phase-inline"
+                    >
+                      正在切换至推荐执行器…
+                    </p>
+                  ) : null}
+                  {isSwitchStalled && authRecovery.kind === 'switch_target' ? (
+                    <div
+                      className="cc-auth-resume-stalled-bar"
+                      role="alert"
+                      data-testid="quota-switch-stalled-escape"
+                    >
+                      <span>切换执行器响应较慢（已等待 5s）</span>
+                      <div className="cc-auth-resume-stalled-actions">
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          onClick={() => {
+                            void handleRecommendedQuotaSwitch(block, authRecovery, true);
+                          }}
+                          data-testid="quota-switch-stalled-queue-offline"
+                        >
+                          转入离线密文信箱排队
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => handleCancelStalledQuotaSwitch(block)}
+                          data-testid="quota-switch-stalled-cancel-restore"
+                        >
+                          取消并恢复草稿
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
+                  {switchNotice ? (
+                    <p
+                      className="cc-auth-guard-notice"
+                      role="status"
+                      data-testid="quota-switch-notice"
+                    >
+                      {switchNotice}
+                    </p>
+                  ) : null}
                 </>
               }
               actions={
                 <>
+                  {authRecovery.kind === 'switch_target' ? (
+                    <Button
+                      variant="secondary"
+                      size={isMobileViewport ? 'md' : 'sm'}
+                      className={isMobileViewport ? 'cc-quota-mobile-switch-btn' : undefined}
+                      loading={isSwitchingThis}
+                      loadingDelayMs={150}
+                      loadingLabel="正在切换至推荐执行器…"
+                      disabled={isOffline || isSwitchingThis}
+                      disabledReason={isOffline ? '宿主机离线，暂无法实时切换执行器' : undefined}
+                      onClick={() => {
+                        void handleRecommendedQuotaSwitch(block, authRecovery);
+                      }}
+                      data-testid="auth-quota-switch-recommended-btn"
+                      data-resolution-tier={authRecovery.tier.kind}
+                    >
+                      {renderQuotaSwitchCtaContent(authRecovery)}
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setQuotaDetailOpen(true)}
+                    data-testid="banner-open-quota-detail-btn"
+                  >
+                    查看额度明细
+                  </Button>
                   {!isMobileViewport && onOpenTerminalRelogin ? (
                     <Button
                       variant="primary"
@@ -3324,7 +3871,18 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       stream.running,
       rollbackWindowSet,
       highlightedApprovalId,
-      task?.defaultTriple.harness,
+      task?.defaultTriple,
+      task?.channelId,
+      quotas,
+      doctorReport,
+      effectiveSettings,
+      project?.fallbackChain,
+      quotaCountdownNowMs,
+      quotaSwitchState,
+      quotaSwitchNoticeByBlock,
+      handleRecommendedQuotaSwitch,
+      handleCancelStalledQuotaSwitch,
+      onOpenQuotaSettings,
       resolvedThumbUrls,
       handleRevokeInlineOffline,
       handleToggleThinking,
@@ -3611,6 +4169,18 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           </div>
         ) : null}
 
+        {stream.running && stream.transientRetryNotice ? (
+          <div
+            className="cc-transient-retry-stage"
+            role="status"
+            aria-live="polite"
+            data-testid="stream-transient-retry-notice"
+          >
+            <span className="cc-transient-retry-dot" aria-hidden="true" />
+            <span>{stream.transientRetryNotice}</span>
+          </div>
+        ) : null}
+
         {showDroidColdBootStage ? (
           <div
             className="cc-droid-cold-boot-stage"
@@ -3696,6 +4266,15 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         bridge={bridge}
         target={previewTarget}
         onClose={() => setPreviewTarget(null)}
+      />
+
+      <QuotaDetailOverlay
+        open={quotaDetailOpen}
+        onClose={() => setQuotaDetailOpen(false)}
+        quotas={quotas}
+        effectiveSettings={effectiveSettings}
+        isOffline={isOffline}
+        onOpenQuotaSettings={onOpenQuotaSettings}
       />
     </section>
   );

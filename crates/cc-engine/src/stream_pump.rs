@@ -174,6 +174,8 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     gh_provider: Arc<dyn GhPrProvider>,
     remote_url_override: Option<String>,
     doctor_prober: Option<Arc<HostDoctorProber>>,
+    max_transient_retries: u32,
+    transient_retry_base_delay: Duration,
     redactor: Arc<SecretRedactor>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -208,6 +210,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             gh_provider: Arc::new(SystemGhPrProvider::default()),
             remote_url_override: None,
             doctor_prober: None,
+            max_transient_retries: 2,
+            transient_retry_base_delay: Duration::from_secs(1),
             redactor: Arc::new(SecretRedactor::new()),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -241,6 +245,18 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
     pub fn with_doctor_prober(mut self, prober: Arc<HostDoctorProber>) -> Self {
         self.doctor_prober = Some(prober);
+        self
+    }
+
+    /// Configures finite exponential backoff retry count & base delay for `TurnErrorCategory::TransientNetwork`
+    /// (`S-20` §一.2: production default is `2` retries with `1s -> 2s` backoff; tests may shorten delay).
+    pub fn with_transient_retry_policy(
+        mut self,
+        max_retries: u32,
+        base_delay: Duration,
+    ) -> Self {
+        self.max_transient_retries = max_retries;
+        self.transient_retry_base_delay = base_delay;
         self
     }
 
@@ -888,20 +904,108 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let host_id = self.host_id.clone();
         let git_bin = self.git_bin.clone();
         let ckpt_worktree = spec.worktree_path.clone();
+        let max_transient_retries = self.max_transient_retries;
+        let transient_retry_base_delay = self.transient_retry_base_delay;
 
         tokio::spawn(async move {
             let _write_lease_guard = write_lease;
-            let (event_tx, mut event_rx) = mpsc::channel::<DomainEvent>(128);
-            let adapter_task = tokio::spawn({
-                let adapter = Arc::clone(&adapter);
-                let cancel = cancel.clone();
-                let spec_clone = spec.clone();
-                async move { adapter.run_turn(spec_clone, event_tx, steer_rx, cancel).await }
-            });
-
+            let mut steer_rx = steer_rx;
+            let mut steer_open = true;
             let mut ts_cursor = now_ms + 1;
-            while let Some(mut domain_event) = event_rx.recv().await {
-                redact_stream_event(&mut domain_event, &redactor);
+            let mut attempt_spec = spec.clone();
+            let mut retry_attempt = 0u32;
+
+            let adapter_result = loop {
+                let (event_tx, mut event_rx) = mpsc::channel::<DomainEvent>(128);
+                let (attempt_steer_tx, attempt_steer_rx) = mpsc::channel::<MidTurnSteerSignal>(32);
+                let adapter_task = tokio::spawn({
+                    let adapter = Arc::clone(&adapter);
+                    let cancel = cancel.clone();
+                    let spec_clone = attempt_spec.clone();
+                    async move {
+                        adapter
+                            .run_turn(spec_clone, event_tx, attempt_steer_rx, cancel)
+                            .await
+                    }
+                });
+
+                let mut mutated_during_attempt = false;
+                loop {
+                    tokio::select! {
+                        maybe_ev = event_rx.recv() => {
+                            match maybe_ev {
+                                Some(mut domain_event) => {
+                                    if matches!(
+                                        domain_event,
+                                        DomainEvent::FileEdited { .. }
+                                            | DomainEvent::ToolCallStarted {
+                                                category: cc_protocol::ToolCategory::FileEdit
+                                                    | cc_protocol::ToolCategory::ShellExec,
+                                                ..
+                                            }
+                                    ) {
+                                        mutated_during_attempt = true;
+                                    }
+                                    redact_stream_event(&mut domain_event, &redactor);
+                                    ts_cursor += 1;
+                                    if let Ok(committed) = store
+                                        .append_system_events(vec![NewHostEvent {
+                                            project_id: project_id.clone(),
+                                            task_id: Some(task_id.clone()),
+                                            session_id: Some(session_id.clone()),
+                                            ts_ms: ts_cursor,
+                                            causality_cmd_id: Some(cmd_id),
+                                            event: domain_event,
+                                        }])
+                                        .await
+                                    {
+                                        for env in committed {
+                                            let _ = broadcast_tx.send(env);
+                                        }
+                                    }
+                                }
+                                None => break,
+                            }
+                        }
+                        maybe_steer = steer_rx.recv(), if steer_open => {
+                            match maybe_steer {
+                                Some(sig) => {
+                                    let _ = attempt_steer_tx.send(sig).await;
+                                }
+                                None => {
+                                    steer_open = false;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let outcome = adapter_task.await;
+                let should_retry_transient = match &outcome {
+                    Ok(Ok(TurnOutcome::Failed {
+                        category: cc_protocol::TurnErrorCategory::TransientNetwork,
+                        retryable: true,
+                        external_thread_id,
+                        ..
+                    })) if !mutated_during_attempt
+                        && retry_attempt < max_transient_retries
+                        && !cancel.is_cancelled() =>
+                    {
+                        if let Some(ext) = external_thread_id {
+                            attempt_spec.external_thread_id = Some(ext.clone());
+                        }
+                        true
+                    }
+                    _ => false,
+                };
+
+                if !should_retry_transient {
+                    break outcome;
+                }
+
+                retry_attempt += 1;
+                let backoff_factor = 1u32 << (retry_attempt - 1).min(4);
+                let backoff_delay = transient_retry_base_delay.saturating_mul(backoff_factor);
                 ts_cursor += 1;
                 if let Ok(committed) = store
                     .append_system_events(vec![NewHostEvent {
@@ -910,7 +1014,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         session_id: Some(session_id.clone()),
                         ts_ms: ts_cursor,
                         causality_cmd_id: Some(cmd_id),
-                        event: domain_event,
+                        event: DomainEvent::TaskStatusChanged {
+                            status: TaskStatus::Running,
+                            reason: Some(format!(
+                                "网络瞬时波动，正在原位退避重试（第 {retry_attempt}/{max_transient_retries} 次）…"
+                            )),
+                        },
                     }])
                     .await
                 {
@@ -918,7 +1027,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         let _ = broadcast_tx.send(env);
                     }
                 }
-            }
+
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        break Ok(Ok(TurnOutcome::Interrupted { duration_ms: 0 }));
+                    }
+                    _ = tokio::time::sleep(backoff_delay) => {}
+                }
+            };
 
             let mut next_ext_thread: Option<String> = None;
             let mut final_context_pct = 0.0f32;
@@ -926,7 +1043,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             let mut should_suspend_turn = false;
             let mut clear_suspended_turn = false;
 
-            let terminal_event_opt: Option<DomainEvent> = match adapter_task.await {
+            let terminal_event_opt: Option<DomainEvent> = match adapter_result {
                 Ok(Ok(TurnOutcome::Completed {
                     token_in,
                     token_out,
@@ -2305,39 +2422,47 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 Some(self.host_id.clone()),
                 Some(task.default_triple.harness),
             )
-            .with_summary("当前任务已处于终态，无法切换订阅通道"));
+            .with_summary("当前任务已处于终态，无法切换执行器或订阅通道"));
         }
 
-        if target.harness != task.default_triple.harness {
-            return Err(AppError::from_code(
-                ErrorCode::InvalidProjectConfig,
-                Some(self.host_id.clone()),
-                Some(target.harness),
-            )
-            .with_summary("跨执行器热切将在 S-21 启用，当前仅支持同执行器多订阅通道直切"));
-        }
-
-        let raw_channel = channel_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::from_code(
+        let is_same_harness = target.harness == task.default_triple.harness;
+        let next_channel = match channel_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(ch) => self.redactor.redact_cow(ch).into_owned(),
+            None if is_same_harness => {
+                return Err(AppError::from_code(
                     ErrorCode::InvalidProjectConfig,
                     Some(self.host_id.clone()),
                     Some(target.harness),
                 )
-                .with_summary("请指定要切换的订阅通道名称")
-            })?;
-        let next_channel = self.redactor.redact_cow(raw_channel).into_owned();
+                .with_summary("请指定要切换的订阅通道名称"));
+            }
+            None => "default".to_owned(),
+        };
+
         if target.model_id.trim().is_empty() {
-            target.model_id = task.default_triple.model_id.clone();
+            if is_same_harness {
+                target.model_id = task.default_triple.model_id.clone();
+            } else {
+                return Err(AppError::from_code(
+                    ErrorCode::InvalidProjectConfig,
+                    Some(self.host_id.clone()),
+                    Some(target.harness),
+                )
+                .with_summary("请指定目标执行器的模型 ID"));
+            }
         } else {
             target.model_id = self.redactor.redact_cow(target.model_id.trim()).into_owned();
         }
 
-        // Validate channel existence against persisted Host Doctor channel catalog when available.
-        if let Ok(Some(report)) = self.store.get_host_doctor_report().await {
+        // Validate channel existence & clamp effort against persisted Host Doctor report when available.
+        let cached_doctor = self.store.get_host_doctor_report().await.ok().flatten();
+        target.effort = crate::quota_router::clamp_effort_for_harness(
+            target.harness,
+            &target.model_id,
+            target.effort,
+            cached_doctor.as_ref(),
+        );
+        if let Some(ref report) = cached_doctor {
             let harness_channels: Vec<&str> = report
                 .channels
                 .iter()
@@ -2357,18 +2482,51 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             }
         }
 
+        // Dual-device race convergence (`S-20` §4.2 row 1): if a sibling device already switched
+        // this task's active implementer session to the exact requested `(harness, model_id, effort, channel_id)`
+        // while we waited on `_write_lease`, converge as a true single-winner no-op (`DuplicateIgnored`)
+        // with ZERO duplicate `ExecutorSwitched` WAL rows and ZERO duplicate session creation!
+        // (If `/new` just reset the task so no active session exists yet, proceed to create one cleanly.)
+        let active_session = self
+            .store
+            .get_active_session(&task_id, RoleSlot::Implementer)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let current_channel = active_session
+            .as_ref()
+            .map(|s| crate::quota_router::normalize_channel_id(Some(&s.channel_id)))
+            .unwrap_or_else(|| crate::quota_router::normalize_channel_id(task.channel_id.as_deref()));
+        if active_session.is_some()
+            && task.default_triple == target
+            && current_channel == next_channel
+        {
+            let result_seq = self
+                .store
+                .record_converged_dedup(cmd_id, client_pubkey, &task_id, now_ms)
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let mutation = if is_same_harness {
+            HostMutation::SwitchSessionChannel {
+                task_id: task_id.clone(),
+                target: target.clone(),
+                channel_id: next_channel.clone(),
+                updated_at_ms: now_ms,
+            }
+        } else {
+            HostMutation::SwitchSessionTarget {
+                task_id: task_id.clone(),
+                target: target.clone(),
+                channel_id: next_channel.clone(),
+                updated_at_ms: now_ms,
+            }
+        };
+
         let commit = self
             .store
-            .commit_idempotent(
-                cmd_id,
-                client_pubkey,
-                HostMutation::SwitchSessionChannel {
-                    task_id: task_id.clone(),
-                    target: target.clone(),
-                    channel_id: next_channel.clone(),
-                    updated_at_ms: now_ms,
-                },
-            )
+            .commit_idempotent(cmd_id, client_pubkey, mutation)
             .await
             .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
 
@@ -2378,6 +2536,19 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             }
             CommitOutcome::Applied { envelope } => {
                 let seq = envelope.event_seq;
+                if !is_same_harness
+                    && let DomainEvent::ExecutorSwitched {
+                        ref to_session_id, ..
+                    } = envelope.event
+                {
+                    // Fresh Session Default (`domain-spec.md` §3.3 rule 3): reset in-memory thread
+                    // anchor to `None` & point to the new session so the new Harness never tries
+                    // to `--resume` the previous Harness's external thread ID!
+                    let mut guard = self.tasks.lock().await;
+                    let state = guard.entry(task_id.clone()).or_default();
+                    state.session_id = Some(to_session_id.clone());
+                    state.external_thread_id = None;
+                }
                 let _ = self.broadcast_tx.send(*envelope);
                 Ok(StreamCommandOutcome::ExecutorSwitched {
                     task_id,
@@ -2669,6 +2840,9 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             if let Some(deploy) = &mut project.deploy_command {
                 redact_in_place(deploy, redactor);
             }
+            for triple in &mut project.fallback_chain {
+                redact_in_place(&mut triple.model_id, redactor);
+            }
         }
         DomainEvent::TaskCreated { task } => {
             redact_in_place(&mut task.host_id, redactor);
@@ -2745,6 +2919,13 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(tz) = &mut settings.dnd_timezone {
                 redact_in_place(tz, redactor);
+            }
+            for group in &mut settings.equivalence_groups {
+                redact_in_place(&mut group.id, redactor);
+                redact_in_place(&mut group.display_name, redactor);
+                for member in &mut group.members {
+                    redact_in_place(&mut member.model_id, redactor);
+                }
             }
         }
         DomainEvent::TaskDisposed {

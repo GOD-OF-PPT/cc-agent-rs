@@ -1,17 +1,28 @@
-import type { ClientCommand, ProjectSummary } from '../../bridge/generated';
+import type {
+  ClientCommand,
+  ExecutorTriple,
+  HarnessKind,
+  HostDoctorReport,
+  HostToolKind,
+  HostToolProbeItem,
+  ProjectSummary,
+} from '../../bridge/generated';
+import { clampEffortForHarness } from '../quota/quotaResolution';
 
 export interface ProjectSettingsFormState {
   defaultBranch: string;
   maxConcurrent: string;
   safeCommands: string[];
   deployCommand: string;
+  fallbackChain: ExecutorTriple[];
 }
 
 export type ProjectSettingsFieldKey =
   | 'defaultBranch'
   | 'maxConcurrent'
   | 'safeCommands'
-  | 'deployCommand';
+  | 'deployCommand'
+  | 'fallbackChain';
 
 export interface ProjectSettingsValidationResult {
   valid: boolean;
@@ -19,6 +30,7 @@ export interface ProjectSettingsValidationResult {
   maxConcurrentError: string | null;
   safeCommandsError: string | null;
   deployCommandError: string | null;
+  fallbackChainError: string | null;
   firstInvalidField: ProjectSettingsFieldKey | null;
   primaryReason: string | null;
 }
@@ -305,17 +317,87 @@ export function validateMaxConcurrent(raw: string): string | null {
   return null;
 }
 
+function normalizeFallbackChain(chain: readonly ExecutorTriple[]): ExecutorTriple[] {
+  return chain.map((step) => ({
+    harness: step.harness,
+    modelId: step.modelId.trim(),
+    effort: clampEffortForHarness(step.harness, step.modelId.trim(), step.effort, null),
+  }));
+}
+
+function sameFallbackChain(a: readonly ExecutorTriple[], b: readonly ExecutorTriple[]): boolean {
+  return JSON.stringify(normalizeFallbackChain(a)) === JSON.stringify(normalizeFallbackChain(b));
+}
+
+const HARNESS_TOOL_SET: ReadonlySet<HostToolKind> = new Set(['claude', 'codex', 'agy', 'droid']);
+
+function getProbedUninstalledHarnesses(
+  doctorReport?: HostDoctorReport | null,
+): ReadonlySet<HarnessKind> {
+  if (!doctorReport || doctorReport.checkedAtMs === 0) return new Set();
+  let probes: HostToolProbeItem[] = [];
+  try {
+    const parsed = JSON.parse(doctorReport.toolsJson) as unknown;
+    if (Array.isArray(parsed)) probes = parsed as HostToolProbeItem[];
+  } catch {
+    return new Set();
+  }
+  const harnessProbes = probes.filter((p) => HARNESS_TOOL_SET.has(p.tool));
+  if (!harnessProbes.some((p) => p.installed)) return new Set();
+  const uninstalled = new Set<HarnessKind>();
+  for (const p of harnessProbes) {
+    if (!p.installed) uninstalled.add(p.tool as HarnessKind);
+  }
+  return uninstalled;
+}
+
+export function validateFallbackChain(
+  chain: readonly ExecutorTriple[],
+  doctorReport?: HostDoctorReport | null,
+  checkInstalled = true,
+): string | null {
+  if (chain.length > 16) {
+    return '项目降级链最多支持 16 项备选执行器';
+  }
+  const seen = new Set<string>();
+  for (const step of chain) {
+    const model = step.modelId.trim();
+    if (!model || model.length > 128 || /[\u0000-\u001f]/.test(model)) {
+      return '项目降级链中的模型 ID 不能为空且不可包含控制字符';
+    }
+    const effort = clampEffortForHarness(step.harness, model, step.effort, null);
+    const key = `${step.harness}:${model.toLowerCase()}:${effort}`;
+    if (seen.has(key)) {
+      return '项目降级链中不可包含重复的执行器与模型档位组合';
+    }
+    seen.add(key);
+  }
+  if (checkInstalled && chain.length > 0) {
+    const probedUninstalled = getProbedUninstalledHarnesses(doctorReport);
+    if (
+      probedUninstalled.size > 0 &&
+      chain.every((step) => probedUninstalled.has(step.harness))
+    ) {
+      return '不可将未安装的执行器设为唯一降级目标，请先安装或添加宿主机已安装的备选执行器';
+    }
+  }
+  return null;
+}
+
 export function projectToSettingsForm(project: ProjectSummary): ProjectSettingsFormState {
   return {
     defaultBranch: project.defaultBranch,
     maxConcurrent: String(project.maxConcurrent),
     safeCommands: [...project.safeCommands],
     deployCommand: project.deployCommand ?? '',
+    fallbackChain: (project.fallbackChain ?? []).map((step) => ({ ...step })),
   };
 }
 
 export function validateProjectSettingsForm(
   form: ProjectSettingsFormState,
+  doctorReport?: HostDoctorReport | null,
+  baselineForm?: ProjectSettingsFormState | null,
 ): ProjectSettingsValidationResult {
   const defaultBranchError = validateBranchName(form.defaultBranch);
   const maxConcurrentError = validateMaxConcurrent(form.maxConcurrent);
@@ -328,6 +410,13 @@ export function validateProjectSettingsForm(
     }
   }
   const deployCommandError = validateDeployCommand(form.deployCommand);
+  const fallbackWasTouched =
+    !baselineForm || !sameFallbackChain(baselineForm.fallbackChain, form.fallbackChain);
+  const fallbackChainError = validateFallbackChain(
+    form.fallbackChain,
+    doctorReport,
+    fallbackWasTouched,
+  );
 
   let firstInvalidField: ProjectSettingsFieldKey | null = null;
   let primaryReason: string | null = null;
@@ -343,6 +432,9 @@ export function validateProjectSettingsForm(
   } else if (deployCommandError) {
     firstInvalidField = 'deployCommand';
     primaryReason = '部署命令未通过安全校验';
+  } else if (fallbackChainError) {
+    firstInvalidField = 'fallbackChain';
+    primaryReason = fallbackChainError;
   }
 
   return {
@@ -351,6 +443,7 @@ export function validateProjectSettingsForm(
     maxConcurrentError,
     safeCommandsError,
     deployCommandError,
+    fallbackChainError,
     firstInvalidField,
     primaryReason,
   };
@@ -401,6 +494,11 @@ export function buildProjectSettingsPatch(
     isDirty = true;
   }
 
+  if (!sameFallbackChain(baseline.fallbackChain, current.fallbackChain)) {
+    patch.fallback_chain = normalizeFallbackChain(current.fallbackChain);
+    isDirty = true;
+  }
+
   return { patch, isDirty };
 }
 
@@ -412,6 +510,7 @@ export function getFirstDirtyProjectSettingKey(
   if (baseline.maxConcurrent.trim() !== current.maxConcurrent.trim()) return 'maxConcurrent';
   if (!sameStringList(baseline.safeCommands, current.safeCommands)) return 'safeCommands';
   if (baseline.deployCommand.trim() !== current.deployCommand.trim()) return 'deployCommand';
+  if (!sameFallbackChain(baseline.fallbackChain, current.fallbackChain)) return 'fallbackChain';
   return null;
 }
 
@@ -441,5 +540,8 @@ export function mergeLocalProjectDraftOntoRemote(
       baseline.deployCommand.trim() !== draft.deployCommand.trim()
         ? draft.deployCommand
         : remote.deployCommand,
+    fallbackChain: !sameFallbackChain(baseline.fallbackChain, draft.fallbackChain)
+      ? draft.fallbackChain.map((s) => ({ ...s }))
+      : remote.fallbackChain.map((s) => ({ ...s })),
   };
 }
