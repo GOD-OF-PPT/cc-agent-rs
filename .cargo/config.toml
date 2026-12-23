@@ -9,4 +9,4 @@ TS_RS_LARGE_INT = "number"
 linker = "rust-lld"
 
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "link-arg=-s"]
+rustflags = ["-C", "link-arg=-s", "-C", "opt-level=z"]

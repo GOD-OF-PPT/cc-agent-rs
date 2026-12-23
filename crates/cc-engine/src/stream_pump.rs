@@ -941,6 +941,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         category,
                         cc_protocol::TurnErrorCategory::AuthExpired
                             | cc_protocol::TurnErrorCategory::BootTimeout
+                            | cc_protocol::TurnErrorCategory::RateLimitExhausted
                     ) {
                         final_session_status = "paused_standby";
                         should_suspend_turn = true;
@@ -2340,11 +2341,13 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::QuotaUpdated { channel_id, .. } => {
+            redact_in_place(channel_id, redactor);
+        }
         DomainEvent::ApprovalResolved {
             approval_id,
             decided_by,

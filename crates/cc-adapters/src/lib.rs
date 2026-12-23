@@ -6,6 +6,7 @@
 
 pub mod agy_acp;
 pub mod claude;
+pub mod codex;
 pub mod doctor;
 pub mod harness;
 pub mod mock;
@@ -20,6 +21,11 @@ pub use agy_acp::{
 };
 pub use claude::{
     ClaudeAdapter, ClaudeAdapterConfig, DEFAULT_MAX_LINE_BYTES, TRUNCATED_OUTPUT_MARKER,
+};
+pub use codex::{
+    CodexAdapter, CodexAdapterConfig, DEFAULT_CODEX_BOOT_TIMEOUT, clamp_codex_effort,
+    default_codex_fallback_models, effort_to_codex_wire, normalize_codex_model_id,
+    probe_codex_models_fast,
 };
 
 pub use doctor::{
@@ -70,12 +76,13 @@ pub const SUPPORTED_HARNESSES: [HarnessKind; 4] = [
     HarnessKind::Droid,
 ];
 
-/// Production multi-harness router (`S-17`) dispatching by `TurnSpec.triple.harness`
-/// across `ClaudeAdapter` (`S-11`) and `AgyAcpAdapter` (`S-17`).
+/// Production multi-harness router (`S-17` / `S-18`) dispatching by `TurnSpec.triple.harness`
+/// across `ClaudeAdapter` (`S-11`), `AgyAcpAdapter` (`S-17`), and `CodexAdapter` (`S-18`).
 #[derive(Clone)]
 pub struct MultiHarnessAdapter {
     claude: ClaudeAdapter,
     agy: AgyAcpAdapter,
+    codex: CodexAdapter,
     default_kind: HarnessKind,
 }
 
@@ -84,12 +91,22 @@ impl MultiHarnessAdapter {
         Self {
             claude,
             agy,
+            codex: CodexAdapter::system_default(),
             default_kind: HarnessKind::Claude,
         }
     }
 
+    pub fn with_codex(mut self, codex: CodexAdapter) -> Self {
+        self.codex = codex;
+        self
+    }
+
     pub fn system_default() -> Self {
-        Self::new(ClaudeAdapter::system_default(), AgyAcpAdapter::system_default())
+        Self::new(
+            ClaudeAdapter::system_default(),
+            AgyAcpAdapter::system_default(),
+        )
+        .with_codex(CodexAdapter::system_default())
     }
 
     pub fn with_default_kind(mut self, kind: HarnessKind) -> Self {
@@ -106,6 +123,7 @@ impl HarnessAdapter for MultiHarnessAdapter {
     async fn probe_capabilities(&self) -> Result<HarnessCapabilities, AdapterError> {
         match self.default_kind {
             HarnessKind::Agy => self.agy.probe_capabilities().await,
+            HarnessKind::Codex => self.codex.probe_capabilities().await,
             _ => self.claude.probe_capabilities().await,
         }
     }
@@ -120,6 +138,7 @@ impl HarnessAdapter for MultiHarnessAdapter {
         match spec.triple.harness {
             HarnessKind::Claude => self.claude.run_turn(spec, sink, steer_rx, cancel).await,
             HarnessKind::Agy => self.agy.run_turn(spec, sink, steer_rx, cancel).await,
+            HarnessKind::Codex => self.codex.run_turn(spec, sink, steer_rx, cancel).await,
             other => Err(AdapterError::NotInstalled {
                 detail: format!("执行器 {other:?} 尚未在当前里程碑启用"),
             }),
@@ -137,6 +156,11 @@ impl HarnessAdapter for MultiHarnessAdapter {
                     .extract_authoritative_handoff(session_anchor, worktree)
                     .await
             }
+            HarnessKind::Codex => {
+                self.codex
+                    .extract_authoritative_handoff(session_anchor, worktree)
+                    .await
+            }
             _ => {
                 self.claude
                     .extract_authoritative_handoff(session_anchor, worktree)
@@ -149,6 +173,9 @@ impl HarnessAdapter for MultiHarnessAdapter {
         let mut out = self.claude.probe_quota().await.unwrap_or_default();
         if let Ok(agy_q) = self.agy.probe_quota().await {
             out.extend(agy_q);
+        }
+        if let Ok(codex_q) = self.codex.probe_quota().await {
+            out.extend(codex_q);
         }
         Ok(out)
     }

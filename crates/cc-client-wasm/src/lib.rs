@@ -182,11 +182,13 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::QuotaUpdated { channel_id, .. } => {
+            redact_in_place(channel_id, redactor);
+        }
         DomainEvent::ApprovalResolved {
             approval_id,
             decided_by,

@@ -67,6 +67,12 @@ pub enum MockScenarioId {
     SoftPreemptWaitAndForce,
     /// `S-17` #3: `HARNESS_AUTH_EXPIRED` -> `PausedStandby` -> desktop PTY `agy login` -> `ResumeSuspendedTurn`.
     AuthExpiredPtyReloginResume,
+    /// `S-18` #1: Codex app-server happy stream, effort clamping, `NativeLive` steer & `QuotaUpdated`.
+    Scenario18CodexHappySteerAndQuota,
+    /// `S-18` #2: Codex reverse command approval & Layer-0 `CommandSafetyGuard` block even in `FullAuto`.
+    Scenario18CodexApprovalAndLayer0Block,
+    /// `S-18` #3: Codex `RateLimitExhausted` vs `TransientNetwork` strict classification.
+    Scenario18CodexRateLimitVsTransientNetwork,
 }
 
 impl MockScenarioId {
@@ -94,6 +100,13 @@ impl MockScenarioId {
             Self::AgyAcpHappyAndImage => "scenario-17-agy-acp-happy-and-image",
             Self::SoftPreemptWaitAndForce => "scenario-17-soft-preempt-wait-and-force",
             Self::AuthExpiredPtyReloginResume => "scenario-17-auth-expired-pty-relogin-resume",
+            Self::Scenario18CodexHappySteerAndQuota => "scenario-18-codex-happy-steer-and-quota",
+            Self::Scenario18CodexApprovalAndLayer0Block => {
+                "scenario-18-codex-approval-and-layer0-block"
+            }
+            Self::Scenario18CodexRateLimitVsTransientNetwork => {
+                "scenario-18-codex-rate-limit-vs-transient-network"
+            }
         }
     }
 }
@@ -470,11 +483,13 @@ impl ScriptedMockHarness {
             DomainEvent::TurnCompleted { .. }
             | DomainEvent::ThinkingCompleted { .. }
             | DomainEvent::ToolCallCompleted { .. }
-            | DomainEvent::QuotaUpdated { .. }
             | DomainEvent::ExecutorSwitched { .. }
             | DomainEvent::GoalIterated { .. }
             | DomainEvent::AssetProduced { .. }
             | DomainEvent::ExternalSessionSynced { .. } => {}
+            DomainEvent::QuotaUpdated { channel_id, .. } => {
+                *channel_id = self.redact(channel_id);
+            }
         }
         sink.send(event).await.is_ok()
     }
@@ -1341,6 +1356,158 @@ impl HarnessAdapter for ScriptedMockHarness {
                 context_usage_pct: 10.5,
                 duration_ms: 280,
                 external_thread_id: Some("claude-mock-thread-s13".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario18CodexHappySteerAndQuota {
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ThinkingDelta {
+                        text: "检查 Codex app-server 模型能力边界并钳制 effort 档位…\n".to_owned(),
+                    },
+                )
+                .await;
+            self.drain_steer_signals(&spec, &sink, &mut steer_rx, &mut steered_notes)
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ThinkingCompleted {
+                        summary_lines: 1,
+                        duration_ms: 180,
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::QuotaUpdated {
+                        harness: HarnessKind::Codex,
+                        channel_id: "default".to_owned(),
+                        usage_pct: 85.0,
+                        health: QuotaHealth::Warning,
+                        resets_at_ms: Some(1_760_003_600_000),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: format!(
+                            "Codex app-server 已按钳制档位完成执行（附件 {} 张，实时引导 {} 条）。",
+                            spec.image_attachments.len(),
+                            steered_notes.len()
+                        ),
+                        tps: 82.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 410,
+                token_out: 140,
+                context_usage_pct: 12.5,
+                duration_ms: 420,
+                external_thread_id: Some("codex-mock-thread-s18".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario18CodexApprovalAndLayer0Block {
+            if spec.prompt.contains("shutdown") {
+                let mut err = AppError::from_code(
+                    ErrorCode::CommandBlockedByHostGuard,
+                    Some(spec.host_id.clone()),
+                    Some(HarnessKind::Codex),
+                );
+                self.redact_app_error(&mut err);
+                return Ok(TurnOutcome::Failed {
+                    category: TurnErrorCategory::GuardBlocked,
+                    error: err,
+                    retryable: false,
+                    external_thread_id: Some("codex-mock-thread-s18-guard".to_owned()),
+                });
+            }
+            if spec.permission_level == PermissionLevel::Supervised
+                && let Some(handler) = spec.approval_handler.as_ref()
+            {
+                let outcome = handler
+                    .request_approval(PendingToolApprovalRequest {
+                        task_id: spec.task_id.clone(),
+                        session_id: spec.session_id.clone(),
+                        risk: cc_protocol::RiskLevel::Medium,
+                        tool_name: "Shell".to_owned(),
+                        input_json: "{\"command\":\"cargo check\"}".to_owned(),
+                        supports_updated_input: false,
+                        session_trust_prefix: Some("cargo check".to_owned()),
+                        external_thread_id: Some("codex-mock-thread-s18-apr".to_owned()),
+                    })
+                    .await;
+                if let ApprovalWaitOutcome::Hibernated { approval_id } = outcome {
+                    return Ok(TurnOutcome::Hibernated {
+                        approval_id,
+                        external_thread_id: Some("codex-mock-thread-s18-apr".to_owned()),
+                        duration_ms: 210,
+                    });
+                }
+            }
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: "Codex 双向审批已放行并完成执行。".to_owned(),
+                        tps: 74.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 220,
+                token_out: 64,
+                context_usage_pct: 8.0,
+                duration_ms: 310,
+                external_thread_id: Some("codex-mock-thread-s18-apr".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario18CodexRateLimitVsTransientNetwork {
+            if spec.prompt.contains("transient") || spec.prompt.contains("503") {
+                let mut err = AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(spec.host_id.clone()),
+                    Some(HarnessKind::Codex),
+                )
+                .with_summary("上游网关返回 503 瞬时异常，未触及订阅配额上限");
+                self.redact_app_error(&mut err);
+                return Ok(TurnOutcome::Failed {
+                    category: TurnErrorCategory::TransientNetwork,
+                    error: err,
+                    retryable: true,
+                    external_thread_id: Some("codex-mock-thread-s18-net".to_owned()),
+                });
+            }
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::QuotaUpdated {
+                        harness: HarnessKind::Codex,
+                        channel_id: "default".to_owned(),
+                        usage_pct: 100.0,
+                        health: QuotaHealth::Exhausted,
+                        resets_at_ms: Some(1_760_007_200_000),
+                    },
+                )
+                .await;
+            let mut err = AppError::from_code(
+                ErrorCode::RateLimitExhausted,
+                Some(spec.host_id.clone()),
+                Some(HarnessKind::Codex),
+            );
+            self.redact_app_error(&mut err);
+            return Ok(TurnOutcome::Failed {
+                category: TurnErrorCategory::RateLimitExhausted,
+                error: err,
+                retryable: false,
+                external_thread_id: Some("codex-mock-thread-s18-rl".to_owned()),
             });
         }
 

@@ -182,6 +182,7 @@ pub enum TurnErrorCategory {
     GuardBlocked,
     ProcessCrashed,
     BootTimeout,
+    ContextWindowExceeded,
     Cancelled,
     Other,
 }

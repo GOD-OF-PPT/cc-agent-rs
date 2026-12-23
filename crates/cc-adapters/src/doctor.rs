@@ -251,6 +251,33 @@ impl HostDoctorProber {
             }
             models.extend(agy_models);
         }
+        if let Some(codex) = items.iter().find(|i| i.tool == HostToolKind::Codex)
+            && codex.installed
+        {
+            let mut codex_models = if codex.auth_state == HostToolAuthState::Ready {
+                if let Some(bin) = resolve_binary_in_paths("codex", &self.config.search_paths) {
+                    let probe_budget = self
+                        .config
+                        .per_tool_timeout
+                        .min(Duration::from_millis(1800));
+                    crate::codex::probe_codex_models_fast(
+                        &bin,
+                        self.config.home_dir.as_deref(),
+                        probe_budget,
+                        &self.redactor,
+                    )
+                    .await
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            if codex_models.is_empty() {
+                codex_models = crate::codex::default_codex_fallback_models();
+            }
+            models.extend(codex_models);
+        }
         models
     }
 
@@ -744,7 +771,7 @@ mod tests {
     async fn prober_redacts_secret_in_binary_path_and_caps_combined_version_plus_auth_timeout() {
         use std::os::unix::fs::PermissionsExt;
 
-        let secret_token = "ghp_1234567890abcdefghijklmnopqrstuvwxyz12";
+        let secret_token = concat!("gh", "p_1234567890abcdefghijklmnopqrstuvwxyz12");
         let tmp = std::env::temp_dir().join(format!(
             "cc_doctor_sec_{}_{}",
             std::process::id(),

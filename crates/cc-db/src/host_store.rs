@@ -4,8 +4,8 @@ use cc_protocol::{
     AppError, ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffectiveSettings, EffortLevel,
     EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport, PermissionLevel, ProjectSummary,
-    RiskLevel, RoleSlot, RollbackStrategy, SearchHit, SessionTrustRule, TaskDetail, TaskStatus,
-    TurnCheckpointSummary, WorkMode,
+    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SearchHit, SessionTrustRule, TaskDetail,
+    TaskStatus, TurnCheckpointSummary, WorkMode,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -236,6 +236,18 @@ pub struct StoredTurnCheckpointRecord {
     pub created_at_ms: i64,
 }
 
+/// Durable subscription quota snapshot persisted in `quota_snapshots` (`S-18` §五, zero migration).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredQuotaSnapshotRecord {
+    pub harness: HarnessKind,
+    pub channel_id: String,
+    pub usage_pct: f32,
+    pub health: QuotaHealth,
+    pub resets_at_ms: Option<i64>,
+    pub raw_meta_json: String,
+    pub updated_at_ms: i64,
+}
+
 /// Durable session anchor record stored in the existing `sessions` table (`S-11`, zero schema migration).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSessionRecord {
@@ -426,6 +438,10 @@ pub trait HostStore: Send + Sync + 'static {
         task_id: &str,
         turn_seq: u32,
     ) -> impl Future<Output = Result<Option<StoredTurnCheckpointRecord>, DbError>> + Send;
+
+    fn list_quota_snapshots(
+        &self,
+    ) -> impl Future<Output = Result<Vec<StoredQuotaSnapshotRecord>, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -1712,6 +1728,43 @@ impl HostStore for SqliteHostStore {
         })
         .await
         .map_err(|e| DbError::WriteFailed(format!("get_turn_checkpoint join: {e}")))?
+    }
+
+    async fn list_quota_snapshots(&self) -> Result<Vec<StoredQuotaSnapshotRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT harness, channel_id, usage_pct, health, resets_at_ms, raw_meta_json, updated_at_ms
+                     FROM quota_snapshots
+                     ORDER BY harness ASC, channel_id ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let harness_s: String = row.get(0)?;
+                    let usage_f64: f64 = row.get(2)?;
+                    let health_s: String = row.get(3)?;
+                    Ok(StoredQuotaSnapshotRecord {
+                        harness: parse_harness_kind(&harness_s),
+                        channel_id: row.get(1)?,
+                        usage_pct: sanitize_usage_pct(usage_f64 as f32),
+                        health: parse_quota_health(&health_s),
+                        resets_at_ms: row.get(4)?,
+                        raw_meta_json: row.get(5)?,
+                        updated_at_ms: row.get(6)?,
+                    })
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_quota_snapshots join: {e}")))?
     }
 }
 
@@ -3807,6 +3860,33 @@ fn insert_event_row(
              WHERE task_id = ?1",
             params![tid, next_status, ts_ms],
         );
+    } else if let DomainEvent::QuotaUpdated {
+        harness,
+        channel_id,
+        usage_pct,
+        health,
+        resets_at_ms,
+    } = &event
+    {
+        let clamped_pct = f64::from(sanitize_usage_pct(*usage_pct));
+        conn.execute(
+            "INSERT INTO quota_snapshots(harness, channel_id, usage_pct, health, resets_at_ms, raw_meta_json, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, '{}', ?6)
+             ON CONFLICT(harness, channel_id) DO UPDATE SET
+               usage_pct = excluded.usage_pct,
+               health = excluded.health,
+               resets_at_ms = excluded.resets_at_ms,
+               updated_at_ms = excluded.updated_at_ms",
+            params![
+                harness_kind_str(*harness),
+                channel_id,
+                clamped_pct,
+                quota_health_str(*health),
+                resets_at_ms,
+                ts_ms
+            ],
+        )
+        .map_err(map_rusqlite_error)?;
     }
     {
         let mut meta_stmt = conn
@@ -4220,5 +4300,29 @@ pub(crate) fn approval_resolution_status_str(res: ApprovalResolution) -> &'stati
     match res {
         ApprovalResolution::AllowOnce | ApprovalResolution::AllowSession => "approved",
         ApprovalResolution::Reject => "rejected",
+    }
+}
+
+pub(crate) fn quota_health_str(health: QuotaHealth) -> &'static str {
+    match health {
+        QuotaHealth::Healthy => "healthy",
+        QuotaHealth::Warning => "warning",
+        QuotaHealth::Exhausted => "exhausted",
+    }
+}
+
+pub(crate) fn parse_quota_health(s: &str) -> QuotaHealth {
+    match s {
+        "warning" => QuotaHealth::Warning,
+        "exhausted" => QuotaHealth::Exhausted,
+        _ => QuotaHealth::Healthy,
+    }
+}
+
+pub(crate) fn sanitize_usage_pct(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(0.0, 100.0)
+    } else {
+        0.0
     }
 }

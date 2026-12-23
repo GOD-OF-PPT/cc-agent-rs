@@ -426,11 +426,15 @@ impl SafeCommandAstEvaluator {
             #[serde(default)]
             cmd: Option<String>,
             #[serde(default)]
+            cwd: Option<String>,
+            #[serde(default)]
             file_path: Option<String>,
             #[serde(default)]
             path: Option<String>,
             #[serde(default)]
             notebook_path: Option<String>,
+            #[serde(default)]
+            paths: Vec<String>,
         }
 
         let lower_tool = tool_name.trim().to_ascii_lowercase();
@@ -441,10 +445,16 @@ impl SafeCommandAstEvaluator {
             "bash" | "shell" | "sh" | "execute_command" | "run_command" | "terminal"
         ) {
             let cmd = parsed.command.or(parsed.cmd)?;
+            let cwd = parsed
+                .cwd
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(Path::new)
+                .unwrap_or(worktree_root);
             let verdict = Self::evaluate_shell_command(
                 &cmd,
                 worktree_root,
-                worktree_root,
+                cwd,
                 project_safe_commands,
                 session_trust_rules,
             );
@@ -455,17 +465,45 @@ impl SafeCommandAstEvaluator {
 
         if matches!(
             lower_tool.as_str(),
-            "edit" | "write" | "multiedit" | "notebookedit" | "str_replace" | "create_file"
+            "edit"
+                | "write"
+                | "multiedit"
+                | "notebookedit"
+                | "str_replace"
+                | "create_file"
+                | "fileedit"
+                | "file_edit"
+                | "apply_patch"
         ) {
-            let path = parsed
+            let mut candidate_paths: Vec<String> = Vec::new();
+            if let Some(single) = parsed
                 .file_path
                 .or(parsed.path)
-                .or(parsed.notebook_path)?;
-            let verdict =
-                Self::evaluate_file_edit_trust(&path, worktree_root, session_trust_rules);
-            return verdict
-                .session_trust_prefix
-                .map(|pattern| (TRUST_KIND_FILE_EDIT.to_owned(), pattern));
+                .or(parsed.notebook_path)
+            {
+                candidate_paths.push(single);
+            }
+            candidate_paths.extend(parsed.paths);
+            if candidate_paths.is_empty() {
+                return None;
+            }
+            let mut derived_pattern: Option<String> = None;
+            for target_path in &candidate_paths {
+                let verdict = Self::evaluate_file_edit_trust(
+                    target_path,
+                    worktree_root,
+                    session_trust_rules,
+                );
+                match verdict.session_trust_prefix {
+                    Some(pattern) => {
+                        if derived_pattern.is_none() {
+                            derived_pattern = Some(pattern);
+                        }
+                    }
+                    None => return None,
+                }
+            }
+            return derived_pattern.map(|pattern| (TRUST_KIND_FILE_EDIT.to_owned(), pattern));
         }
 
         None
@@ -1689,5 +1727,37 @@ mod tests {
             derived,
             Some((TRUST_KIND_SHELL_PREFIX.to_owned(), "cargo nextest".to_owned()))
         );
+
+        // Codex `FileEdit` / `apply_patch` `paths` array derives session trust ONLY when 100% of paths are safe worktree files
+        let file_edit_ok = SafeCommandAstEvaluator::derive_server_trust_rule(
+            "FileEdit",
+            r#"{"tool":"FileEdit","paths":["src/lib.rs","src/main.rs"]}"#,
+            &nested_wt,
+            &safe,
+            &[],
+        );
+        assert_eq!(
+            file_edit_ok,
+            Some((
+                TRUST_KIND_FILE_EDIT.to_owned(),
+                TRUST_PATTERN_WORKTREE_EDIT.to_owned()
+            ))
+        );
+        let file_edit_mixed_sensitive = SafeCommandAstEvaluator::derive_server_trust_rule(
+            "FileEdit",
+            r#"{"tool":"FileEdit","paths":["src/lib.rs",".env.local"]}"#,
+            &nested_wt,
+            &safe,
+            &[],
+        );
+        assert_eq!(file_edit_mixed_sensitive, None);
+        let file_edit_empty = SafeCommandAstEvaluator::derive_server_trust_rule(
+            "FileEdit",
+            r#"{"tool":"FileEdit","paths":[]}"#,
+            &nested_wt,
+            &safe,
+            &[],
+        );
+        assert_eq!(file_edit_empty, None);
     }
 }

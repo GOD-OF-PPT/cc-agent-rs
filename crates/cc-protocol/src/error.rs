@@ -33,6 +33,7 @@ pub enum ErrorCode {
     HarnessAuthExpired,
     HarnessNotInstalled,
     HarnessBootTimeout,
+    RateLimitExhausted,
     ExternalSessionLocked,
     TurnSendTimeout,
     TurnExecutionFailed,
@@ -218,6 +219,11 @@ impl AppError {
                 "执行器启动超时，本地工作区未受影响",
                 "retry_harness_boot",
                 "重试启动",
+            ),
+            ErrorCode::RateLimitExhausted => (
+                "当前执行器订阅配额已耗尽，任务已安全挂起",
+                "open_host_doctor",
+                "打开环境体检",
             ),
             ErrorCode::ExternalSessionLocked => (
                 "原终端仍在使用该会话，已切换为只读预览以防冲突",

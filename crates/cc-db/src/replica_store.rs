@@ -1,9 +1,10 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use crate::host_store::{
-    MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, client_form_str,
-    disposal_policy_str, parse_client_form, parse_disposal_policy, parse_permission_level,
-    parse_task_status, parse_work_mode, permission_level_str, task_status_str, work_mode_str,
+    MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, StoredQuotaSnapshotRecord,
+    client_form_str, disposal_policy_str, parse_client_form, parse_disposal_policy,
+    parse_harness_kind, parse_permission_level, parse_quota_health, parse_task_status,
+    parse_work_mode, permission_level_str, sanitize_usage_pct, task_status_str, work_mode_str,
 };
 use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
@@ -96,6 +97,11 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         host_id: &str,
         task_id: &str,
     ) -> impl Future<Output = Result<Vec<DiffCommentItem>, DbError>> + Send;
+
+    fn list_quotas(
+        &self,
+        host_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredQuotaSnapshotRecord>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -873,6 +879,45 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         .map_err(|e| DbError::WriteFailed(format!("replica list_diff_comments join: {e}")))?
     }
 
+    async fn list_quotas(&self, host_id: &str) -> Result<Vec<StoredQuotaSnapshotRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let hid = host_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT harness, channel_id, usage_pct, health, resets_at_ms, updated_at_ms
+                     FROM replica_quotas
+                     WHERE host_id = ?1
+                     ORDER BY harness ASC, channel_id ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map(params![hid], |row| {
+                    let harness_s: String = row.get(0)?;
+                    let usage_f64: f64 = row.get(2)?;
+                    let health_s: String = row.get(3)?;
+                    Ok(StoredQuotaSnapshotRecord {
+                        harness: parse_harness_kind(&harness_s),
+                        channel_id: row.get(1)?,
+                        usage_pct: sanitize_usage_pct(usage_f64 as f32),
+                        health: parse_quota_health(&health_s),
+                        resets_at_ms: row.get(4)?,
+                        raw_meta_json: "{}".to_owned(),
+                        updated_at_ms: row.get(5)?,
+                    })
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_quotas join: {e}")))?
+    }
+
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(ReplicaCmd::RemoveHost {
@@ -1550,7 +1595,7 @@ fn apply_replica_projection(
                     host_id,
                     harness_kind_str(*harness),
                     channel_id,
-                    f64::from(*usage_pct),
+                    f64::from(sanitize_usage_pct(*usage_pct)),
                     quota_health_str(*health),
                     resets_at_ms,
                     env.ts_ms

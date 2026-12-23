@@ -194,6 +194,9 @@ pub(crate) struct BoundedLineReader<R> {
     pos: usize,
     len: usize,
     eof: bool,
+    pending_line: Vec<u8>,
+    pending_truncated: bool,
+    pending_total_bytes: usize,
 }
 
 impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
@@ -205,14 +208,15 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
             pos: 0,
             len: 0,
             eof: false,
+            pending_line: Vec::new(),
+            pending_truncated: false,
+            pending_total_bytes: 0,
         }
     }
 
+    /// Cancel-safe bounded line reader: partial line accumulation lives on `self`, so dropping
+    /// the returned future inside `tokio::select!` never loses buffered prefix bytes.
     pub(crate) async fn next_line(&mut self) -> std::io::Result<Option<BoundedLine>> {
-        let mut line = Vec::new();
-        let mut truncated = false;
-        let mut total_bytes = 0usize;
-
         loop {
             if self.pos >= self.len {
                 if self.eof {
@@ -230,17 +234,20 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
             let available = &self.chunk[self.pos..self.len];
             if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
                 let slice = &available[..nl_idx];
-                total_bytes = total_bytes.saturating_add(slice.len());
-                if !truncated {
-                    let remaining = self.max_line_bytes.saturating_sub(line.len());
+                self.pending_total_bytes = self.pending_total_bytes.saturating_add(slice.len());
+                if !self.pending_truncated {
+                    let remaining = self.max_line_bytes.saturating_sub(self.pending_line.len());
                     if slice.len() <= remaining {
-                        line.extend_from_slice(slice);
+                        self.pending_line.extend_from_slice(slice);
                     } else {
-                        line.extend_from_slice(&slice[..remaining]);
-                        truncated = true;
+                        self.pending_line.extend_from_slice(&slice[..remaining]);
+                        self.pending_truncated = true;
                     }
                 }
                 self.pos += nl_idx + 1;
+                let mut line = std::mem::take(&mut self.pending_line);
+                let truncated = std::mem::take(&mut self.pending_truncated);
+                let total_bytes = std::mem::take(&mut self.pending_total_bytes);
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
@@ -254,22 +261,25 @@ impl<R: AsyncRead + Unpin> BoundedLineReader<R> {
                 }));
             }
 
-            total_bytes = total_bytes.saturating_add(available.len());
-            if !truncated {
-                let remaining = self.max_line_bytes.saturating_sub(line.len());
+            self.pending_total_bytes = self.pending_total_bytes.saturating_add(available.len());
+            if !self.pending_truncated {
+                let remaining = self.max_line_bytes.saturating_sub(self.pending_line.len());
                 if available.len() <= remaining {
-                    line.extend_from_slice(available);
+                    self.pending_line.extend_from_slice(available);
                 } else {
-                    line.extend_from_slice(&available[..remaining]);
-                    truncated = true;
+                    self.pending_line.extend_from_slice(&available[..remaining]);
+                    self.pending_truncated = true;
                 }
             }
             self.pos = self.len;
         }
 
-        if total_bytes == 0 && line.is_empty() {
+        if self.pending_total_bytes == 0 && self.pending_line.is_empty() {
             Ok(None)
         } else {
+            let mut line = std::mem::take(&mut self.pending_line);
+            let truncated = std::mem::take(&mut self.pending_truncated);
+            let total_bytes = std::mem::take(&mut self.pending_total_bytes);
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
@@ -1366,11 +1376,13 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::QuotaUpdated { .. }
         | DomainEvent::ExecutorSwitched { .. }
         | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. }
         | DomainEvent::ExternalSessionSynced { .. } => {}
+        DomainEvent::QuotaUpdated { channel_id, .. } => {
+            redact_in_place(channel_id, redactor);
+        }
     }
 }
 
@@ -2584,5 +2596,37 @@ mod tests {
             .expect("second line");
         assert_eq!(second, BoundedLine::Complete(br#"{"ok":true}"#.to_vec()));
         assert_eq!(reader.next_line().await.expect("eof"), None);
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_is_cancel_safe_across_select_wakeups() {
+        let (mut writer, reader_stream) = tokio::io::duplex(256);
+        let mut reader = BoundedLineReader::new(reader_stream, 4096);
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel::<()>(2);
+
+        // Write first half of a JSON line without trailing newline
+        writer.write_all(br#"{"method":"turn/comp"#).await.expect("write half 1");
+
+        // Trigger a `tokio::select!` wakeup while `next_line()` is suspended after buffering half 1.
+        // `biased;` with `reader.next_line()` first guarantees half 1 is always buffered into `self.pending_line`
+        // before `wake_rx.recv()` wins and cancels the `next_line()` future.
+        wake_tx.send(()).await.expect("wake");
+        tokio::select! {
+            biased;
+            _ = reader.next_line() => panic!("line should not complete before newline"),
+            _ = wake_rx.recv() => {}
+        }
+
+        // Write the second half + newline and verify ZERO bytes were dropped
+        writer.write_all(b"leted\",\"ok\":true}\n").await.expect("write half 2");
+        let line = reader
+            .next_line()
+            .await
+            .expect("read combined")
+            .expect("some line");
+        assert_eq!(
+            line,
+            BoundedLine::Complete(br#"{"method":"turn/completed","ok":true}"#.to_vec())
+        );
     }
 }

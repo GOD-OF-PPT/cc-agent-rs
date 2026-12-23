@@ -3,4 +3,4 @@
 /**
  * Normalized failure category emitted on `TurnFailed` (`domain-spec.md` §1.4).
  */
-export type TurnErrorCategory = "rate_limit_exhausted" | "transient_network" | "auth_expired" | "guard_blocked" | "process_crashed" | "boot_timeout" | "cancelled" | "other";
+export type TurnErrorCategory = "rate_limit_exhausted" | "transient_network" | "auth_expired" | "guard_blocked" | "process_crashed" | "boot_timeout" | "context_window_exceeded" | "cancelled" | "other";

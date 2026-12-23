@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`Headless-Foundation`（无新增前端 UI 控件；严格执行五维规格卡、垂直 TDD、`clippy`/`cargo test`/`WASM < 400 KiB` 门禁与双轴独立 `/review` 全绿后连贯推进至相邻 `UI-Visible` 切片 `S-19`）
 - **所属里程碑**：`M2`（闭环 **`SR-06` Codex `app-server` 生产驱动**，1/5）
 - **前置依赖切片**：`S-07`, `S-10`, `S-11`, `S-12`, `S-13`, `S-17`
-- **状态**：`Grilled`
+- **状态**：`Verified`
 - **预计代码增量**：`~1,200 LoC`（`crates/cc-adapters/src/codex.rs`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-adapters/src/{lib.rs,doctor.rs,mock.rs}`、`crates/cc-engine/src/stream_pump.rs` 与全量垂直集成测试）
 - **涉及包与目录**：`Cargo.toml`、`crates/cc-protocol/src/{domain.rs,error.rs}`、`apps/client/src/bridge/generated/`、`crates/cc-db/src/{lib.rs,host_store.rs,replica_store.rs}`、`crates/cc-adapters/src/{codex.rs,lib.rs,doctor.rs,mock.rs}`、`crates/cc-adapters/tests/s18_codex_adapter.rs`、`crates/cc-engine/src/stream_pump.rs`、`crates/cc-engine/tests/s18_codex_quota_and_steer.rs`
 - **本切片新增显露的 UI 控件（100% 闭环）**：无新增前端 UI 控件（本切片为 `Headless-Foundation`；前端执行器选择器继续仅显露已闭环的 `Claude Code` 与 `Antigravity (AGY)`，直到 `S-19` 完成 `DroidAcpAdapter` 后一次性端到端解锁全部 4 大执行器）。
@@ -95,20 +95,20 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` 与 Rust 伪 `codex` 集成测试）
-- [ ] `scenario-18-codex-happy-steer-and-quota`：验证 `initialize` → `initialized` → `thread/start` → `turn/start`、`effort` 能力钳制（`Max → xhigh` / `o3: Xhigh → high`）、双轨 `localImage` 附件、流式 `reasoning`/`agentMessage`/`commandExecution`/`fileChange`、`turn/steer`（`NativeLive`）、`account/rateLimits/updated`（`72% Healthy → 85% Warning`）持久化与 `SecretRedactor` 全链路脱敏；
-- [ ] `scenario-18-codex-approval-and-layer0-block`：验证 `FullAuto` 下第 0 层 `CommandSafetyGuard` 仍 100% 拦停 `shutdown -h now` 与 PowerShell UTF-16LE Base64 混淆命令；`Supervised` 下只读与 `safe_commands` 自动放行、受控写命令走 `TurnApprovalHandler`（`AllowSession → acceptForSession`、`Reject → decline`、`Hibernated → ProcessTreeGuard 回收 + thread/resume` 与审批等待中 `cancel.cancel()` 毫秒响应）；
-- [ ] `scenario-18-codex-rate-limit-vs-transient-network`：验证 `rateLimitExceeded` 精准输出 `TurnErrorCategory::RateLimitExhausted` + `ErrorCode::RateLimitExhausted` + `QuotaUpdated(Exhausted)`；而 `httpConnectionFailed` / `serverOverloaded`（503）严格输出 `TurnErrorCategory::TransientNetwork`（0 误判限流）；`unauthorized` 严格输出 `AuthExpired` 并保留 `external_thread_id` 支持 `ResumeSuspendedTurn` 经 `thread/resume` 恢复；以及 `extract_authoritative_handoff` 只读交接原文提取。
+- [x] `scenario-18-codex-happy-steer-and-quota`：验证 `initialize` → `initialized` → `thread/start` → `turn/start`、`effort` 能力钳制（`Max → xhigh` / `o3: Xhigh → high`）、双轨 `localImage` 附件、流式 `reasoning`/`agentMessage`/`commandExecution`/`fileChange`、`turn/steer`（`NativeLive`）、`account/rateLimits/updated`（`72% Healthy → 85% Warning`）持久化与 `SecretRedactor` 全链路脱敏；
+- [x] `scenario-18-codex-approval-and-layer0-block`：验证 `FullAuto` 下第 0 层 `CommandSafetyGuard` 仍 100% 拦停 `shutdown -h now` 与 PowerShell UTF-16LE Base64 混淆命令（含省略 `command` 时 fail-closed 与单次 `ToolCallCompleted`）；`Supervised` 下只读与 `safe_commands` 自动放行、受控写命令与 `FileEdit` 走真实 `ApprovalManager`（`AllowSession → acceptForSession`、敏感路径 `.env.local` fail-closed、`Reject → decline`、`Hibernated → ProcessTreeGuard 回收 + thread/resume` 与审批等待中 `cancel.cancel()` 毫秒响应）；
+- [x] `scenario-18-codex-rate-limit-vs-transient-network`：验证 `rateLimitExceeded` 精准输出 `TurnErrorCategory::RateLimitExhausted` + `ErrorCode::RateLimitExhausted` + `QuotaUpdated(Exhausted)` + `paused_standby`；`httpConnectionFailed` / `serverOverloaded`（503）严格输出 `TurnErrorCategory::TransientNetwork`（0 误判限流）；`unauthorized` 严格输出 `AuthExpired` 并保留 `external_thread_id` 支持 `ResumeSuspendedTurn` 经 `thread/resume` 恢复；`boot_timeout` 精准输出 `TurnErrorCategory::BootTimeout` + `HARNESS_BOOT_TIMEOUT`；以及 `extract_authoritative_handoff` 只读交接原文提取。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `s18_codex_adapter` 与 `s18_codex_quota_and_steer`、`cc-db` `quota_snapshots`/`replica_quotas` 单测、`.codex/commands/*.md` 斜杠命令隔离）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `ZERO_BANNED_CRATES_PASS`（`cargo tree --workspace | grep -E "cmake|git2|libgit2|openssl-sys|aws-lc"` 为空）+ `cc-client-wasm --release` `gzip -9 < 409,600 B` + `ts-rs` 零漂移
-- [ ] 前端回归基线：`node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck` + `npm --prefix apps/client run test:unit` + `npm --prefix apps/client run build` + `ZERO_PROD_LEAK_PASS`（且确认生产 DOM 仍无 `Codex`/`Droid` 假壳，严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `s18_codex_adapter` 4/4、`s18_codex_quota_and_steer` 2/2、`s18_quota_snapshots` 1/1、cancel-safe `BoundedLineReader` 与 `.codex/commands/*.md` 斜杠命令隔离）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `ZERO_BANNED_CRATES_PASS`（`cargo tree --workspace | grep -E "cmake|git2|libgit2|openssl-sys|aws-lc"` 为空）+ `cc-client-wasm --release` `gzip -9 = 370,917 B`（`362.22 KiB < 409,600 B`，原生 `-O3` 完整保留）+ `ts-rs` 零漂移 + `SECRET_HYGIENE_PASS`
+- [x] 前端回归基线：`node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck` + `npm --prefix apps/client run test:unit`（18/18 文件，109/109 用例）+ `npm --prefix apps/client run build` + `ZERO_PROD_LEAK_PASS`（且确认生产 DOM 仍无 `Codex`/`Droid` 假壳，严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
+- **Fixed-Point Commit**：`1177def`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round 4 · `cdf4e4cb-2e6a-4015-b901-31ce88a25e9f`，0 缺陷；全量核验 `CodexAdapter` 协议/审批/`AllowSession` 真实 `ApprovalManager` 闭环/`effort` 钳制/实时配额原子持久化/零前端假壳）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round 4 · `fe3932ca-53a9-4584-bb15-ca68d519795b`，0 违规；全量核验零 `unsafe`、零热路径 `serde_json::Value`、cancel-safe `BoundedLineReader`、`ProcessTreeGuard` 超时外清理、全链路 `SecretRedactor`、原生 `-O3` 与 WASM `370,917 B gzip` 合规）
 - **视觉截图抽检结论（4 象限）**：`Not Applicable (Headless-Foundation · 既有前端门禁与单测零退化)`
