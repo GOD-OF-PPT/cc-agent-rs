@@ -14,6 +14,14 @@ use crate::checkpoint::{
     prune_checkpoint_refs, resolve_git_dir,
 };
 use crate::disposal::{DeployLogEvent, GhPrProvider, SystemGhPrProvider, execute_task_disposal};
+use crate::external_takeover::{
+    ReleaseExternalSessionCtx, SyncExternalSessionDeltaCtx, TakeoverExternalSessionCtx,
+    list_external_sessions as engine_list_external_sessions,
+    preview_external_session as engine_preview_external_session,
+    release_external_session as engine_release_external_session,
+    sync_external_session_delta as engine_sync_external_session_delta,
+    takeover_external_session as engine_takeover_external_session,
+};
 use crate::file_index::{MAX_MENTIONS_PER_TURN, expand_context_mentions};
 use crate::handoff::{
     SessionLineageEnvelope, accumulate_lineage_bridge, build_handoff_turn_context,
@@ -25,8 +33,8 @@ use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
 };
 use cc_adapters::{
-    AdapterCancelToken, HarnessAdapter, HostDoctorProber, MidTurnSteerSignal, TurnApprovalHandler,
-    TurnOutcome, TurnSpec,
+    AdapterCancelToken, ExternalScannerConfig, ExternalSessionScanner, HarnessAdapter,
+    HostDoctorProber, MidTurnSteerSignal, TurnApprovalHandler, TurnOutcome, TurnSpec,
 };
 use cc_crypto::SecretRedactor;
 use cc_db::{
@@ -36,8 +44,9 @@ use cc_db::{
 use cc_protocol::{
     AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope,
-    ExecutorTriple, HarnessKind, OfflineSkipReason, PermissionLevel, QuotaHealth, RoleSlot,
-    RollbackStrategy, SafeSwitchbackState, TaskStatus,
+    ExecutorTriple, ExternalSessionPreview, ExternalSessionSummary, HarnessKind,
+    OfflineSkipReason, PermissionLevel, QuotaHealth, RoleSlot, RollbackStrategy,
+    SafeSwitchbackState, TaskStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -124,6 +133,25 @@ pub enum StreamCommandOutcome {
         task_id: String,
         event_seq: u64,
     },
+    ExternalSessionTakenOver {
+        task_id: String,
+        external_id: String,
+        harness: HarnessKind,
+        delta_items: u32,
+        event_seq: u64,
+    },
+    ExternalSessionReleased {
+        task_id: String,
+        external_id: String,
+        resume_command: String,
+        event_seq: u64,
+    },
+    ExternalSessionDeltaSynced {
+        task_id: String,
+        external_id: String,
+        delta_items: u32,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -190,6 +218,7 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     gh_provider: Arc<dyn GhPrProvider>,
     remote_url_override: Option<String>,
     doctor_prober: Option<Arc<HostDoctorProber>>,
+    external_scanner: Arc<ExternalSessionScanner>,
     max_transient_retries: u32,
     transient_retry_base_delay: Duration,
     redactor: Arc<SecretRedactor>,
@@ -210,6 +239,7 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             gh_provider: Arc::clone(&self.gh_provider),
             remote_url_override: self.remote_url_override.clone(),
             doctor_prober: self.doctor_prober.clone(),
+            external_scanner: Arc::clone(&self.external_scanner),
             max_transient_retries: self.max_transient_retries,
             transient_retry_base_delay: self.transient_retry_base_delay,
             redactor: Arc::clone(&self.redactor),
@@ -248,6 +278,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             gh_provider: Arc::new(SystemGhPrProvider::default()),
             remote_url_override: None,
             doctor_prober: None,
+            external_scanner: Arc::new(ExternalSessionScanner::new(ExternalScannerConfig::empty())),
             max_transient_retries: 2,
             transient_retry_base_delay: Duration::from_secs(1),
             redactor: Arc::new(SecretRedactor::new()),
@@ -259,6 +290,32 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
     pub fn with_default_triple(mut self, triple: ExecutorTriple) -> Self {
         self.default_triple = triple;
         self
+    }
+
+    pub fn with_external_scanner(mut self, scanner: Arc<ExternalSessionScanner>) -> Self {
+        self.external_scanner = scanner;
+        self
+    }
+
+    /// Incrementally lists external CLI sessions discovered on this Host (`S-22` §五).
+    pub async fn list_external_sessions(&self) -> Result<Vec<ExternalSessionSummary>, AppError> {
+        engine_list_external_sessions(self.store.as_ref(), &self.external_scanner).await
+    }
+
+    /// Returns a zero-copy redacted preview + live lock status for an external session (`S-22` §五).
+    pub async fn preview_external_session(
+        &self,
+        external_id: &str,
+        harness: HarnessKind,
+    ) -> Result<ExternalSessionPreview, AppError> {
+        engine_preview_external_session(
+            &self.host_id,
+            self.store.as_ref(),
+            &self.external_scanner,
+            external_id,
+            harness,
+        )
+        .await
     }
 
     pub fn with_leases(mut self, leases: Arc<WorktreeLeaseManager>) -> Self {
@@ -520,6 +577,101 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     now_ms,
                 )
                 .await
+            }
+            ClientCommand::TakeoverExternalSession {
+                external_id,
+                harness,
+            } => {
+                let res = engine_takeover_external_session(
+                    self.store.as_ref(),
+                    &self.external_scanner,
+                    &self.redactor,
+                    TakeoverExternalSessionCtx {
+                        host_id: &self.host_id,
+                        cmd_id: env.client_cmd_id,
+                        client_pubkey: &env.client_pubkey_hex,
+                        external_id: &external_id,
+                        harness,
+                        now_ms,
+                    },
+                )
+                .await?;
+                for mut out_env in res.envelopes {
+                    redact_stream_event(&mut out_env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(out_env);
+                }
+                if res.converged_duplicate {
+                    Ok(StreamCommandOutcome::DuplicateIgnored {
+                        result_seq: res.event_seq,
+                    })
+                } else {
+                    Ok(StreamCommandOutcome::ExternalSessionTakenOver {
+                        task_id: res.task_id,
+                        external_id: res.external_id,
+                        harness: res.harness,
+                        delta_items: res.delta_items,
+                        event_seq: res.event_seq,
+                    })
+                }
+            }
+            ClientCommand::ReleaseExternalSession { task_id } => {
+                let running = self.is_task_running(&task_id).await;
+                let res = engine_release_external_session(
+                    self.store.as_ref(),
+                    &self.redactor,
+                    ReleaseExternalSessionCtx {
+                        host_id: &self.host_id,
+                        cmd_id: env.client_cmd_id,
+                        client_pubkey: &env.client_pubkey_hex,
+                        task_id: &task_id,
+                        is_task_running: running,
+                        now_ms,
+                    },
+                )
+                .await?;
+                if let Some(mut out_env) = res.envelope {
+                    redact_stream_event(&mut out_env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(out_env);
+                    Ok(StreamCommandOutcome::ExternalSessionReleased {
+                        task_id: res.task_id,
+                        external_id: res.external_id,
+                        resume_command: res.resume_command,
+                        event_seq: res.event_seq,
+                    })
+                } else {
+                    Ok(StreamCommandOutcome::DuplicateIgnored {
+                        result_seq: res.event_seq,
+                    })
+                }
+            }
+            ClientCommand::SyncExternalSessionDelta { task_id } => {
+                let res = engine_sync_external_session_delta(
+                    self.store.as_ref(),
+                    &self.external_scanner,
+                    &self.redactor,
+                    SyncExternalSessionDeltaCtx {
+                        host_id: &self.host_id,
+                        cmd_id: env.client_cmd_id,
+                        client_pubkey: &env.client_pubkey_hex,
+                        task_id: &task_id,
+                        now_ms,
+                    },
+                )
+                .await?;
+                if let Some(mut out_env) = res.envelope {
+                    redact_stream_event(&mut out_env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(out_env);
+                    Ok(StreamCommandOutcome::ExternalSessionDeltaSynced {
+                        task_id: res.task_id,
+                        external_id: res.external_id,
+                        delta_items: res.delta_items,
+                        event_seq: res.event_seq,
+                    })
+                } else {
+                    Ok(StreamCommandOutcome::DuplicateIgnored {
+                        result_seq: res.event_seq,
+                    })
+                }
             }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
@@ -3778,8 +3930,22 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
         | DomainEvent::GoalIterated { .. }
-        | DomainEvent::AssetProduced { .. }
-        | DomainEvent::ExternalSessionSynced { .. } => {}
+        | DomainEvent::AssetProduced { .. } => {}
+        DomainEvent::ExternalSessionSynced {
+            external_id,
+            resume_command,
+            appended_entries,
+            ..
+        } => {
+            redact_in_place(external_id, redactor);
+            if let Some(cmd) = resume_command {
+                redact_in_place(cmd, redactor);
+            }
+            for entry in appended_entries {
+                redact_in_place(&mut entry.role, redactor);
+                redact_in_place(&mut entry.text, redactor);
+            }
+        }
         DomainEvent::QuotaUpdated { channel_id, .. } => {
             redact_in_place(channel_id, redactor);
         }
@@ -3944,6 +4110,10 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 if let Some(ch) = &mut sb.preferred_channel_id {
                     redact_in_place(ch, redactor);
                 }
+            }
+            if let Some(ext) = &mut task.external_takeover {
+                redact_in_place(&mut ext.external_id, redactor);
+                redact_in_place(&mut ext.resume_command, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

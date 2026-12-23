@@ -209,6 +209,10 @@ pub enum ClientCommand {
     ReleaseExternalSession {
         task_id: String,
     },
+    /// Idempotently syncs delta dialogue entries appended externally since `synced_cursor_bytes` (`S-22` §三/§五).
+    SyncExternalSessionDelta {
+        task_id: String,
+    },
     ControlGoal {
         task_id: String,
         action: GoalControlAction,
@@ -434,6 +438,12 @@ pub enum DomainEvent {
         harness: HarnessKind,
         locked_by_external: bool,
         delta_items: u32,
+        #[serde(default)]
+        released: bool,
+        #[serde(default)]
+        resume_command: Option<String>,
+        #[serde(default)]
+        appended_entries: Vec<crate::domain::ExternalPreviewEntry>,
     },
     OfflineCommandSkipped {
         client_cmd_id: Uuid,
@@ -580,6 +590,15 @@ impl DomainEvent {
                 preview_markdown: Some(preview),
                 ..
             } if !preview.is_empty() => Some(preview.clone()),
+            Self::ExternalSessionSynced {
+                appended_entries, ..
+            } if !appended_entries.is_empty() => Some(
+                appended_entries
+                    .iter()
+                    .map(|e| e.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
             _ => None,
         }
     }

@@ -4,6 +4,7 @@ import type {
   ContextMention,
   EventEnvelope,
   ExecutorTriple,
+  ExternalPreviewEntry,
   HarnessKind,
   RiskLevel,
   SteerMode,
@@ -190,6 +191,23 @@ export interface HandoffDividerBlock {
   tsMs: number;
 }
 
+export interface ExternalSyncBannerBlock {
+  kind: 'external_sync_banner';
+  id: string;
+  eventSeq: number;
+  turnSeq: null;
+  externalId: string;
+  harness: HarnessKind;
+  lockedByExternal: boolean;
+  deltaItems: number;
+  released: boolean;
+  /** True only when this event represents the transition into released state (not a subsequent 0-delta sync). */
+  releaseTransition: boolean;
+  resumeCommand: string | null;
+  appendedEntries: ExternalPreviewEntry[];
+  tsMs: number;
+}
+
 export interface RolledBackAttemptBlock {
   kind: 'rolled_back_group';
   id: string;
@@ -214,6 +232,7 @@ export type StreamBlock =
   | AssistantMessageBlock
   | TurnErrorBlock
   | HandoffDividerBlock
+  | ExternalSyncBannerBlock
   | RolledBackAttemptBlock;
 
 export interface StreamTimelineState {
@@ -280,6 +299,34 @@ function applySingleEnvelope(
         ctx.transientRetryNotice = null;
       }
     }
+    return;
+  }
+
+  if (domain.kind === 'external_session_synced') {
+    ctx.transientRetryNotice = null;
+    let prevReleased = false;
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const b = blocks[i];
+      if (b && b.kind === 'external_sync_banner' && b.externalId === domain.external_id) {
+        prevReleased = b.released;
+        break;
+      }
+    }
+    blocks.push({
+      kind: 'external_sync_banner',
+      id: `ext-sync-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: null,
+      externalId: domain.external_id,
+      harness: domain.harness,
+      lockedByExternal: domain.locked_by_external,
+      deltaItems: domain.delta_items,
+      released: domain.released,
+      releaseTransition: domain.released && !prevReleased && domain.delta_items === 0,
+      resumeCommand: domain.resume_command ?? null,
+      appendedEntries: (domain.appended_entries ?? []).map((entry) => ({ ...entry })),
+      tsMs: ev.tsMs,
+    });
     return;
   }
 

@@ -91,6 +91,12 @@ pub enum MockScenarioId {
     Scenario21MultiHopLineageAndSlashHandoff,
     /// `S-21` #3: `HANDOFF_ARTIFACT_FAILED` rollback preserving original session 100% intact.
     Scenario21HandoffFailureRollback,
+    /// `S-22` #1: External CLI incremental discovery, `EXTERNAL_SESSION_LOCKED` readonly preview & unlock.
+    Scenario22ExternalDiscoveryAndLockGuard,
+    /// `S-22` #2: External session takeover, release resume command & byte-cursor delta catch-up.
+    Scenario22TakeoverReleaseAndDeltaSync,
+    /// `S-22` #3 (`SR-10-CPU`): 5 MiB zero-copy `Cow<'a, str>` JSONL redaction benchmark (`< 40 ms`).
+    Scenario22ZeroCopy5MibRedactionBench,
 }
 
 impl MockScenarioId {
@@ -146,6 +152,15 @@ impl MockScenarioId {
                 "scenario-21-multi-hop-lineage-and-slash-handoff"
             }
             Self::Scenario21HandoffFailureRollback => "scenario-21-handoff-failure-rollback",
+            Self::Scenario22ExternalDiscoveryAndLockGuard => {
+                "scenario-22-external-discovery-and-lock-guard"
+            }
+            Self::Scenario22TakeoverReleaseAndDeltaSync => {
+                "scenario-22-takeover-release-and-delta-sync"
+            }
+            Self::Scenario22ZeroCopy5MibRedactionBench => {
+                "scenario-22-zero-copy-5mib-redaction-bench"
+            }
         }
     }
 }
@@ -418,6 +433,10 @@ impl ScriptedMockHarness {
                         *ch = self.redact(ch);
                     }
                 }
+                if let Some(ext) = &mut task.external_takeover {
+                    ext.external_id = self.redact(&ext.external_id);
+                    ext.resume_command = self.redact(&ext.resume_command);
+                }
             }
             DomainEvent::TaskStatusChanged { reason, .. } => {
                 if let Some(r) = reason {
@@ -570,8 +589,22 @@ impl ScriptedMockHarness {
             | DomainEvent::ThinkingCompleted { .. }
             | DomainEvent::ToolCallCompleted { .. }
             | DomainEvent::GoalIterated { .. }
-            | DomainEvent::AssetProduced { .. }
-            | DomainEvent::ExternalSessionSynced { .. } => {}
+            | DomainEvent::AssetProduced { .. } => {}
+            DomainEvent::ExternalSessionSynced {
+                external_id,
+                resume_command,
+                appended_entries,
+                ..
+            } => {
+                *external_id = self.redact(external_id);
+                if let Some(cmd) = resume_command {
+                    *cmd = self.redact(cmd);
+                }
+                for entry in appended_entries {
+                    entry.role = self.redact(&entry.role);
+                    entry.text = self.redact(&entry.text);
+                }
+            }
             DomainEvent::QuotaUpdated { channel_id, .. } => {
                 *channel_id = self.redact(channel_id);
             }
@@ -1962,6 +1995,41 @@ impl HarnessAdapter for ScriptedMockHarness {
                 context_usage_pct: 9.0,
                 duration_ms: 120,
                 external_thread_id: Some("s21-rollback-source-thread".to_owned()),
+            });
+        }
+
+        if matches!(
+            scenario,
+            MockScenarioId::Scenario22ExternalDiscoveryAndLockGuard
+                | MockScenarioId::Scenario22TakeoverReleaseAndDeltaSync
+                | MockScenarioId::Scenario22ZeroCopy5MibRedactionBench
+        ) {
+            let ext_anchor = spec
+                .external_thread_id
+                .clone()
+                .unwrap_or_else(|| format!("s22-external-{:?}-anchor", spec.triple.harness));
+            let reply = format!(
+                "已无损接管外部 {:?} 会话（锚点 {}）并继续执行受管对话。",
+                spec.triple.harness, ext_anchor
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 96.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 210,
+                token_out: 88,
+                context_usage_pct: 12.0,
+                duration_ms: 110,
+                external_thread_id: Some(ext_anchor),
             });
         }
 

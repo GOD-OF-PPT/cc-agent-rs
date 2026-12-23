@@ -70,7 +70,6 @@ async function assertZeroFutureStubs(page: Page) {
     '团队与监督',
     '设计稿',
     '全局看板',
-    '外部会话',
     '审批待办',
   ];
   const bodyText = await page.locator('body').innerText();

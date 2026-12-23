@@ -159,6 +159,7 @@ mod unix_s13_vertical_tests {
             session_trust_rules: Vec::new(),
             checkpoints: None,
             safe_switchback: None,
+            external_takeover: None,
             created_at_ms: now_ms + 2,
             updated_at_ms: now_ms + 2,
         };

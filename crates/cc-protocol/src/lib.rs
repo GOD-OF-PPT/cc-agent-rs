@@ -12,7 +12,8 @@ pub use domain::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, ChangedFileSummary, ClientForm,
     ConnectionHostEvent, ConnectionPhase, ContextMention, DEFAULT_QUOTA_WARNING_PCT,
     DiffCommentItem, DiffSide, DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail,
-    EffectiveSettings, EffortLevel, EquivalenceGroup, ExecutorTriple, GeneratedDeviceIdentity,
+    EffectiveSettings, EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry,
+    ExternalSessionPreview, ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
     GoalControlAction, HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor,
     HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
     HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
@@ -215,6 +216,10 @@ mod tests {
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
         EquivalenceGroup::export_all(&cfg).expect("export EquivalenceGroup");
         EventEnvelope::export_all(&cfg).expect("export EventEnvelope");
+        ExternalPreviewEntry::export_all(&cfg).expect("export ExternalPreviewEntry");
+        ExternalSessionPreview::export_all(&cfg).expect("export ExternalSessionPreview");
+        ExternalSessionSummary::export_all(&cfg).expect("export ExternalSessionSummary");
+        ExternalTakeoverInfo::export_all(&cfg).expect("export ExternalTakeoverInfo");
         GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
         HarnessChannelDescriptor::export_all(&cfg).expect("export HarnessChannelDescriptor");
         HarnessModelDescriptor::export_all(&cfg).expect("export HarnessModelDescriptor");
@@ -444,6 +449,7 @@ mod tests {
             session_trust_rules: Vec::new(),
             checkpoints: None,
             safe_switchback: None,
+            external_takeover: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -929,5 +935,87 @@ mod tests {
         let decoded_cmd: ClientCommand =
             FrameCodec::decode_named(&cmd_bytes, cmd_comp).expect("decode cmd");
         assert_eq!(decoded_cmd, cancel_cmd);
+    }
+
+    #[test]
+    fn s22_external_session_takeover_protocol_roundtrip_and_compat() {
+        let err = AppError::from_code(
+            ErrorCode::ExternalSessionLocked,
+            Some("host-mac".into()),
+            Some(HarnessKind::Codex),
+        );
+        assert_eq!(err.code, ErrorCode::ExternalSessionLocked);
+        assert_eq!(
+            err.summary,
+            "原终端仍在使用该会话，已切换为只读预览以防冲突"
+        );
+        assert_eq!(err.recovery.label, "刷新锁状态");
+
+        let summary = ExternalSessionSummary {
+            external_id: "codex-ext-001".into(),
+            harness: HarnessKind::Codex,
+            repo_path: "/Users/gordon/workspace/cc-agent-rs".into(),
+            branch_name: Some("feat/auth-refresh".into()),
+            title: "修复刷新 Token 竞态".into(),
+            message_count: 18,
+            byte_len: 12_480,
+            updated_at_ms: 1_760_000_000_000,
+            locked_by_external: false,
+            taken_over_task_id: None,
+        };
+        let entry = ExternalPreviewEntry {
+            role: "user".into(),
+            text: "请检查 JWT refresh 边界".into(),
+            ts_ms: Some(1_760_000_000_000),
+        };
+        let preview = ExternalSessionPreview {
+            summary: summary.clone(),
+            entries: vec![entry.clone()],
+            truncated: false,
+            resume_command: "codex resume codex-ext-001".into(),
+        };
+        let (p_bytes, p_comp) = FrameCodec::encode_named(&preview).expect("encode preview");
+        let p_dec: ExternalSessionPreview =
+            FrameCodec::decode_named(&p_bytes, p_comp).expect("decode preview");
+        assert_eq!(p_dec, preview);
+
+        let sync_ev = DomainEvent::ExternalSessionSynced {
+            external_id: "codex-ext-001".into(),
+            harness: HarnessKind::Codex,
+            locked_by_external: false,
+            delta_items: 1,
+            released: false,
+            resume_command: Some("codex resume codex-ext-001".into()),
+            appended_entries: vec![entry],
+        };
+        let (e_bytes, e_comp) = FrameCodec::encode_named(&sync_ev).expect("encode sync ev");
+        assert_eq!(
+            FrameCodec::decode_named::<DomainEvent>(&e_bytes, e_comp).expect("decode sync ev"),
+            sync_ev
+        );
+
+        // Legacy ExternalSessionSynced JSON without released/resume_command/appended_entries defaults cleanly
+        let legacy_sync: DomainEvent = serde_json::from_str(
+            r#"{"kind":"external_session_synced","external_id":"c1","harness":"claude","locked_by_external":false,"delta_items":2}"#,
+        )
+        .expect("decode legacy external_session_synced");
+        assert!(matches!(
+            legacy_sync,
+            DomainEvent::ExternalSessionSynced {
+                released: false,
+                resume_command: None,
+                ref appended_entries,
+                ..
+            } if appended_entries.is_empty()
+        ));
+
+        let delta_cmd = ClientCommand::SyncExternalSessionDelta {
+            task_id: "task-22".into(),
+        };
+        let (c_bytes, c_comp) = FrameCodec::encode_named(&delta_cmd).expect("encode cmd");
+        assert_eq!(
+            FrameCodec::decode_named::<ClientCommand>(&c_bytes, c_comp).expect("decode cmd"),
+            delta_cmd
+        );
     }
 }

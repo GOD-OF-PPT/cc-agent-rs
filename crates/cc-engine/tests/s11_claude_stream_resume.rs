@@ -121,6 +121,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-persis
             session_trust_rules: Vec::new(),
             checkpoints: None,
             safe_switchback: None,
+            external_takeover: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };

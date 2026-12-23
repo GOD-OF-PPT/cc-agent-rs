@@ -67,7 +67,7 @@ async function assertZeroOverflow(page: Page) {
 async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline for S-21:
   // S-22 external sessions, S-23 Goal 2.0 HUD, S-25 team/supervisor, and S-30 global quota dashboard MUST NOT render.
-  const forbiddenTexts = ['外部会话', 'Goal 2.0', '团队与监督', '全局额度大盘'];
+  const forbiddenTexts = ['Goal 2.0', '团队与监督', '全局额度大盘'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);
@@ -387,9 +387,12 @@ for (const quadrant of QUADRANTS) {
       await expect(overlay).toBeHidden();
 
       await expect(page.getByTestId('task-header-executor-badge')).toContainText('Factory Droid');
-      await expect(page.getByTestId('stream-handoff-divider')).toHaveCount(4);
+      const jumpBottom = page.getByTestId('stream-vlist-jump-bottom');
+      if (await jumpBottom.isVisible()) {
+        await jumpBottom.click();
+      }
       await expect(
-        page.getByTestId('stream-handoff-divider').nth(3).getByTestId('handoff-divider-lineage'),
+        page.getByTestId('stream-handoff-divider').last().getByTestId('handoff-divider-lineage'),
       ).toContainText('已继承 5 项');
       await expect(composer).toHaveValue('多跳接力仍保留的草稿：验证 Lineage 单调递增');
 

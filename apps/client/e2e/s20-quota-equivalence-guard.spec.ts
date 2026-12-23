@@ -71,7 +71,6 @@ async function assertZeroFutureStubs(page: Page) {
   const forbiddenTexts = [
     '团队与监督',
     'Goal 2.0',
-    '外部会话',
     '全局额度大盘',
   ];
   const bodyText = await page.locator('body').innerText();

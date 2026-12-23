@@ -5,6 +5,7 @@ import type {
   ChangedFileSummary,
   DiffCommentItem,
   EffectiveSettings,
+  ExternalSessionSummary,
   HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
@@ -72,6 +73,7 @@ import {
   writeStoredInspectorCollapsed,
 } from '../diff';
 import { TerminalPane, type TerminalPrefillCommand } from '../terminal';
+import { ExternalSessionPreviewOverlay } from '../external-sessions';
 import { normalizeChannelId } from '../quota';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
@@ -147,6 +149,15 @@ export function PairingWorkspaceView() {
   const [quotasByHost, setQuotasByHost] = useState<Record<string, QuotaSnapshotDto[]>>({});
   const [projectsByHost, setProjectsByHost] = useState<Record<string, ProjectSummary[]>>({});
   const [tasksByHost, setTasksByHost] = useState<Record<string, TaskDetail[]>>({});
+  const [externalSessionsByHost, setExternalSessionsByHost] = useState<
+    Record<string, ExternalSessionSummary[]>
+  >({});
+  const [externalScanPhase, setExternalScanPhase] = useState<
+    'idle' | 'silent' | 'inline' | 'stalled'
+  >('idle');
+  const [externalScanError, setExternalScanError] = useState<AppError | null>(null);
+  const [previewExternalSession, setPreviewExternalSession] =
+    useState<ExternalSessionSummary | null>(null);
   const [pendingOfflineTasksByHost, setPendingOfflineTasksByHost] = useState<
     Record<string, PendingOfflineTaskView[]>
   >(readStoredPendingOfflineTasks);
@@ -244,6 +255,9 @@ export function PairingWorkspaceView() {
   const liveQuotasVerRef = useRef<Record<string, number>>({});
   const liveProjectsVerRef = useRef<Record<string, number>>({});
   const liveTasksVerRef = useRef<Record<string, number>>({});
+  const externalScanSeqRef = useRef(0);
+  const externalScanInlineTimerRef = useRef<number | null>(null);
+  const externalScanStalledTimerRef = useRef<number | null>(null);
   const doctorByHostRef = useRef<Record<string, HostDoctorReport>>({});
   doctorByHostRef.current = doctorByHost;
   const settingsByHostRef = useRef<Record<string, EffectiveSettings>>({});
@@ -268,7 +282,8 @@ export function PairingWorkspaceView() {
       mailboxOpen ||
       upgradeGuideOpen ||
       disposalOpen ||
-      handoffOverlayOpen,
+      handoffOverlayOpen ||
+      Boolean(previewExternalSession),
   );
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
@@ -355,6 +370,9 @@ export function PairingWorkspaceView() {
     ? (projectsByHost[activeHost.hostId] ?? [])
     : [];
   const activeTasks: TaskDetail[] = activeHost ? (tasksByHost[activeHost.hostId] ?? []) : [];
+  const activeExternalSessions: ExternalSessionSummary[] = activeHost
+    ? (externalSessionsByHost[activeHost.hostId] ?? [])
+    : [];
   const activePendingOfflineTasks: PendingOfflineTaskView[] = activeHost
     ? (pendingOfflineTasksByHost[activeHost.hostId] ?? [])
     : [];
@@ -412,6 +430,7 @@ export function PairingWorkspaceView() {
           nextQuotas,
           nextProjects,
           nextTasks,
+          nextExternalSessions,
         ] = await Promise.all([
           bridge.listAuthorizedClients(hostId),
           bridge.getConnectionSnapshot(hostId),
@@ -421,9 +440,13 @@ export function PairingWorkspaceView() {
           bridge.listQuotas(hostId),
           bridge.listProjects(hostId),
           bridge.listTasks(hostId),
+          bridge.listExternalSessions(hostId).catch(() => null),
         ]);
         if (hostLoadSeqRef.current !== seq) return;
         setClients(nextClients);
+        if (nextExternalSessions !== null) {
+          setExternalSessionsByHost((prev) => ({ ...prev, [hostId]: nextExternalSessions }));
+        }
         if ((liveSnapshotVerRef.current[hostId] ?? 0) === snapVerBefore) {
           setSnapshotsByHost((prev) => ({ ...prev, [hostId]: nextSnapshot }));
         }
@@ -599,6 +622,15 @@ export function PairingWorkspaceView() {
             }
           })
           .catch(() => {});
+        void bridge
+          .listExternalSessions(confirmedHost.hostId)
+          .then((sessions) => {
+            setExternalSessionsByHost((prev) => ({
+              ...prev,
+              [confirmedHost.hostId]: sessions,
+            }));
+          })
+          .catch(() => {});
       } else if (event.type === 'device_revoked') {
         const notice = event.revokedNotice;
         setDevicesOpen(false);
@@ -613,6 +645,7 @@ export function PairingWorkspaceView() {
         setUpgradeGuideOpen(false);
         setDisposalOpen(false);
         setHandoffOverlayOpen(false);
+        setPreviewExternalSession(null);
         setRevokeError(null);
         setRevokedNotice(notice);
         void refreshHostState();
@@ -1007,6 +1040,50 @@ export function PairingWorkspaceView() {
                   : t,
               ),
             };
+          });
+        } else if (env.event.kind === 'external_session_synced') {
+          const extEv = env.event;
+          if (env.taskId) {
+            liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+            setTasksByHost((prev) => {
+              const list = prev[env.hostId] ?? [];
+              if (!list.some((t) => t.taskId === env.taskId)) return prev;
+              return {
+                ...prev,
+                [env.hostId]: list.map((t) =>
+                  t.taskId === env.taskId
+                    ? {
+                        ...t,
+                        externalTakeover: {
+                          externalId: extEv.external_id,
+                          harness: extEv.harness,
+                          released: extEv.released,
+                          resumeCommand:
+                            extEv.resume_command ?? t.externalTakeover?.resumeCommand ?? '',
+                          syncedCursorBytes: t.externalTakeover?.syncedCursorBytes ?? 0,
+                        },
+                        updatedAtMs: env.tsMs,
+                      }
+                    : t,
+                ),
+              };
+            });
+          }
+          setExternalSessionsByHost((prev) => {
+            const list = prev[env.hostId];
+            if (!list || list.length === 0) return prev;
+            let touched = false;
+            const nextList = list.map((s) => {
+              if (s.externalId !== extEv.external_id || s.harness !== extEv.harness) return s;
+              touched = true;
+              return {
+                ...s,
+                lockedByExternal: extEv.locked_by_external,
+                takenOverTaskId: env.taskId ?? s.takenOverTaskId,
+                updatedAtMs: Math.max(s.updatedAtMs, env.tsMs),
+              };
+            });
+            return touched ? { ...prev, [env.hostId]: nextList } : prev;
           });
         } else if (env.event.kind === 'task_disposed' && env.taskId) {
           const disposedPolicy = env.event.policy;
@@ -1968,6 +2045,211 @@ export function PairingWorkspaceView() {
     const targetHost = selectedHostIdRef.current;
     if (targetHost) refreshProjectsForHost(targetHost);
   }, [refreshProjectsForHost]);
+
+  const clearExternalScanTimers = useCallback(() => {
+    if (externalScanInlineTimerRef.current !== null) {
+      window.clearTimeout(externalScanInlineTimerRef.current);
+      externalScanInlineTimerRef.current = null;
+    }
+    if (externalScanStalledTimerRef.current !== null) {
+      window.clearTimeout(externalScanStalledTimerRef.current);
+      externalScanStalledTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    externalScanSeqRef.current += 1;
+    clearExternalScanTimers();
+    setExternalScanPhase('idle');
+    setExternalScanError(null);
+    setPreviewExternalSession(null);
+  }, [activeHost?.hostId, clearExternalScanTimers]);
+
+  useEffect(
+    () => () => {
+      externalScanSeqRef.current += 1;
+      clearExternalScanTimers();
+    },
+    [clearExternalScanTimers],
+  );
+
+  const isActiveHostOffline =
+    activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline';
+  const isActiveHostOfflineRef = useRef(isActiveHostOffline);
+  isActiveHostOfflineRef.current = isActiveHostOffline;
+
+  const handleRefreshExternalSessions = useCallback(() => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId || isActiveHostOfflineRef.current) return;
+    const seq = ++externalScanSeqRef.current;
+    clearExternalScanTimers();
+    setExternalScanError(null);
+    setExternalScanPhase('silent');
+
+    externalScanInlineTimerRef.current = window.setTimeout(() => {
+      externalScanInlineTimerRef.current = null;
+      if (externalScanSeqRef.current === seq) setExternalScanPhase('inline');
+    }, 150);
+    externalScanStalledTimerRef.current = window.setTimeout(() => {
+      externalScanStalledTimerRef.current = null;
+      if (externalScanSeqRef.current === seq) setExternalScanPhase('stalled');
+    }, 5_000);
+
+    void bridge
+      .listExternalSessions(hostId)
+      .then((sessions) => {
+        if (externalScanSeqRef.current !== seq) return;
+        clearExternalScanTimers();
+        setExternalScanPhase('idle');
+        setExternalSessionsByHost((prev) => ({ ...prev, [hostId]: sessions }));
+      })
+      .catch((err: unknown) => {
+        if (externalScanSeqRef.current !== seq) return;
+        clearExternalScanTimers();
+        setExternalScanPhase('idle');
+        setExternalScanError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'INTERNAL_ERROR',
+                hostId,
+                harness: null,
+                summary: '扫描外部终端会话失败，已保留上次缓存列表，请重试',
+                recovery: { kind: 'retry_operation', label: '重试扫描' },
+              },
+        );
+      });
+  }, [bridge, clearExternalScanTimers]);
+
+  const handleCancelExternalScan = useCallback(() => {
+    externalScanSeqRef.current += 1;
+    clearExternalScanTimers();
+    setExternalScanPhase('idle');
+  }, [clearExternalScanTimers]);
+
+  const handleSelectExternalSession = useCallback((session: ExternalSessionSummary) => {
+    setMobileProjectsOpen(false);
+    setPreviewExternalSession(session);
+  }, []);
+
+  const handleExternalLockStateUpdated = useCallback((updated: ExternalSessionSummary) => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    setExternalSessionsByHost((prev) => {
+      const list = prev[hostId] ?? [];
+      const exists = list.some(
+        (s) => s.externalId === updated.externalId && s.harness === updated.harness,
+      );
+      return {
+        ...prev,
+        [hostId]: exists
+          ? list.map((s) =>
+              s.externalId === updated.externalId && s.harness === updated.harness ? updated : s,
+            )
+          : [updated, ...list],
+      };
+    });
+    setPreviewExternalSession((prev) =>
+      prev && prev.externalId === updated.externalId && prev.harness === updated.harness
+        ? updated
+        : prev,
+    );
+  }, []);
+
+  const handleJumpToTakenOverTask = useCallback((taskId: string) => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    const matched = (tasksByHostRef.current[hostId] ?? []).find((t) => t.taskId === taskId);
+    if (!matched) return;
+    setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: matched.projectId }));
+    setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: matched.taskId }));
+    setCancelTaskError(null);
+  }, []);
+
+  const handleExternalTakeoverSucceeded = useCallback(
+    (summary: ExternalSessionSummary) => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return;
+      const isNonTerminal = (t: TaskDetail) =>
+        t.status !== 'completed' && t.status !== 'cancelled';
+      // S-22 §4.2 row 2: auto-navigate idempotently even on concurrent duplicate convergence or re-takeover
+      const existingLocal = (tasksByHostRef.current[hostId] ?? []).find(
+        (t) =>
+          isNonTerminal(t) &&
+          ((summary.takenOverTaskId && t.taskId === summary.takenOverTaskId) ||
+            (t.externalTakeover?.externalId === summary.externalId &&
+              t.externalTakeover?.harness === summary.harness)),
+      );
+      if (existingLocal) {
+        const hasProject = (projectsByHostRef.current[hostId] ?? []).some(
+          (p) => p.projectId === existingLocal.projectId,
+        );
+        if (hasProject) {
+          setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: existingLocal.projectId }));
+          setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: existingLocal.taskId }));
+          setCancelTaskError(null);
+        }
+      }
+      const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
+      const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
+      void Promise.all([
+        bridge.listExternalSessions(hostId).catch(() => null),
+        bridge.listProjects(hostId).catch(() => null),
+        bridge.listTasks(hostId).catch(() => null),
+      ]).then(([sessions, latestProjects, latestTasks]) => {
+        if (selectedHostIdRef.current !== hostId) return;
+        if (sessions !== null) {
+          setExternalSessionsByHost((prev) => ({ ...prev, [hostId]: sessions }));
+        }
+        const matchedFromServer =
+          latestTasks?.find(
+            (t) =>
+              isNonTerminal(t) &&
+              t.externalTakeover?.externalId === summary.externalId &&
+              t.externalTakeover?.harness === summary.harness,
+          ) ?? null;
+
+        if (latestProjects !== null) {
+          if ((liveProjectsVerRef.current[hostId] ?? 0) === projectsVerBefore) {
+            setProjectsByHost((prev) => ({ ...prev, [hostId]: latestProjects }));
+          } else if (matchedFromServer) {
+            const matchedProj = latestProjects.find(
+              (p) => p.projectId === matchedFromServer.projectId,
+            );
+            if (matchedProj) {
+              setProjectsByHost((prev) => {
+                const cur = prev[hostId] ?? [];
+                return cur.some((p) => p.projectId === matchedProj.projectId)
+                  ? prev
+                  : { ...prev, [hostId]: [...cur, matchedProj] };
+              });
+            }
+          }
+        }
+        if (latestTasks !== null) {
+          if ((liveTasksVerRef.current[hostId] ?? 0) === tasksVerBefore) {
+            setTasksByHost((prev) => ({ ...prev, [hostId]: latestTasks }));
+          } else if (matchedFromServer) {
+            setTasksByHost((prev) => {
+              const cur = prev[hostId] ?? [];
+              return cur.some((t) => t.taskId === matchedFromServer.taskId)
+                ? prev
+                : { ...prev, [hostId]: [matchedFromServer, ...cur] };
+            });
+          }
+          if (matchedFromServer) {
+            setActiveProjectIdByHost((prev) => ({
+              ...prev,
+              [hostId]: matchedFromServer.projectId,
+            }));
+            setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: matchedFromServer.taskId }));
+            setCancelTaskError(null);
+          }
+        }
+      });
+    },
+    [bridge],
+  );
   const handleOpenIdeSettingsForDiff = useCallback(() => {
     handleOpenDoctorSettings('settings');
   }, [handleOpenDoctorSettings]);
@@ -1987,6 +2269,7 @@ export function PairingWorkspaceView() {
 
   const projectSidebarNode = activeHost ? (
     <ProjectSidebar
+      hostId={activeHost.hostId}
       hostAlias={activeHost.alias}
       projects={activeProjects}
       projectsLoading={projectsLoading}
@@ -2014,6 +2297,16 @@ export function PairingWorkspaceView() {
         activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
       }
       onOpenQuotaSettings={handleOpenQuotaSettings}
+      externalSessions={activeExternalSessions}
+      externalScanPhase={externalScanPhase}
+      externalScanError={externalScanError}
+      selectedExternalId={previewExternalSession?.externalId ?? null}
+      onRefreshExternalSessions={handleRefreshExternalSessions}
+      onCancelExternalScan={handleCancelExternalScan}
+      onSelectExternalSession={handleSelectExternalSession}
+      onReconnectHost={() => {
+        void handleReconnectNow();
+      }}
     />
   ) : null;
 
@@ -2497,6 +2790,27 @@ export function PairingWorkspaceView() {
                 ? '任务正在执行中，请先中断后再回滚或交付'
                 : undefined
             }
+            onReleaseExternalSession={async (opts) => {
+              return bridge.sendCommand(
+                activeHost.hostId,
+                {
+                  type: 'release_external_session',
+                  task_id: activeTask.taskId,
+                },
+                opts,
+              );
+            }}
+            onSyncExternalSessionDelta={async (opts) => {
+              return bridge.sendCommand(
+                activeHost.hostId,
+                {
+                  type: 'sync_external_session_delta',
+                  task_id: activeTask.taskId,
+                },
+                opts,
+              );
+            }}
+            onOpenTerminalRelogin={handleOpenTerminalRelogin}
           />
           {isMobile && effectiveMobileActivePane === 'diff' ? (
             <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
@@ -2864,6 +3178,25 @@ export function PairingWorkspaceView() {
           diffChangedFileCount={activeDiffFileCount}
           onOpenHostDoctor={handleOpenHostDoctorModal}
           onDispatchConflictResolutionTurn={handleDispatchConflictResolutionTurn}
+        />
+      ) : null}
+
+      {activeHost ? (
+        <ExternalSessionPreviewOverlay
+          open={Boolean(previewExternalSession)}
+          hostId={activeHost.hostId}
+          hostAlias={activeHost.alias}
+          session={previewExternalSession}
+          isOffline={
+            activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
+          }
+          onClose={() => setPreviewExternalSession(null)}
+          onReconnectHost={() => {
+            void handleReconnectNow();
+          }}
+          onLockStateUpdated={handleExternalLockStateUpdated}
+          onTakeoverSucceeded={handleExternalTakeoverSucceeded}
+          onJumpToTakenOverTask={handleJumpToTakenOverTask}
         />
       ) : null}
 

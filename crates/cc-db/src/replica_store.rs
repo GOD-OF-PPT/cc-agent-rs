@@ -8,8 +8,8 @@ use crate::host_store::{
 };
 use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
-    EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostSummary, ProjectSummary,
-    QuotaHealth, RiskLevel, SearchHit, TaskDetail,
+    EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind, HostSummary,
+    ProjectSummary, QuotaHealth, RiskLevel, SearchHit, TaskDetail,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -963,6 +963,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         session_trust_rules: Vec::new(),
         checkpoints: None,
         safe_switchback: None,
+        external_takeover: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1016,6 +1017,15 @@ fn enrich_replica_tasks_from_events(
              LIMIT 1",
         )
         .map_err(map_rusqlite_error)?;
+    let mut external_sync_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'external_session_synced'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1033,6 +1043,7 @@ fn enrich_replica_tasks_from_events(
                         .or_else(|| Some("default".to_owned()));
                     task.session_trust_rules = created.session_trust_rules;
                     task.safe_switchback = created.safe_switchback;
+                    task.external_takeover = created.external_takeover;
                     task.created_at_ms = created.created_at_ms;
                 }
             }
@@ -1081,6 +1092,41 @@ fn enrich_replica_tasks_from_events(
                     rmp_serde::from_slice::<DomainEvent>(&blob)
                 {
                     task.safe_switchback = state;
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        match external_sync_stmt
+            .query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0))
+        {
+            Ok(blob) => {
+                if let Ok(DomainEvent::ExternalSessionSynced {
+                    external_id,
+                    harness,
+                    released,
+                    resume_command,
+                    ..
+                }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    let prev_cursor = task
+                        .external_takeover
+                        .as_ref()
+                        .map(|e| e.synced_cursor_bytes)
+                        .unwrap_or(0);
+                    let prev_cmd = task
+                        .external_takeover
+                        .as_ref()
+                        .map(|e| e.resume_command.clone())
+                        .unwrap_or_default();
+                    task.external_takeover = Some(Box::new(ExternalTakeoverInfo {
+                        external_id,
+                        harness,
+                        released,
+                        resume_command: resume_command.unwrap_or(prev_cmd),
+                        synced_cursor_bytes: prev_cursor,
+                    }));
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}

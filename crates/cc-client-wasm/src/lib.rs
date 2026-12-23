@@ -183,8 +183,22 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
         | DomainEvent::GoalIterated { .. }
-        | DomainEvent::AssetProduced { .. }
-        | DomainEvent::ExternalSessionSynced { .. } => {}
+        | DomainEvent::AssetProduced { .. } => {}
+        DomainEvent::ExternalSessionSynced {
+            external_id,
+            resume_command,
+            appended_entries,
+            ..
+        } => {
+            redact_in_place(external_id, redactor);
+            if let Some(cmd) = resume_command {
+                redact_in_place(cmd, redactor);
+            }
+            for entry in appended_entries {
+                redact_in_place(&mut entry.role, redactor);
+                redact_in_place(&mut entry.text, redactor);
+            }
+        }
         DomainEvent::ExecutorSwitched { to, channel_id, .. } => {
             redact_in_place(&mut to.model_id, redactor);
             if let Some(ch) = channel_id {
@@ -355,6 +369,10 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 if let Some(ch) = &mut sb.preferred_channel_id {
                     redact_in_place(ch, redactor);
                 }
+            }
+            if let Some(ext) = &mut task.external_takeover {
+                redact_in_place(&mut ext.external_id, redactor);
+                redact_in_place(&mut ext.resume_command, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

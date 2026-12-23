@@ -102,7 +102,6 @@ async function assertZeroM2FutureStubs(page: Page) {
     '团队与监督',
     '设计稿',
     '全局看板',
-    '外部会话',
     '审批待办',
     '额度条',
     'opus-5.5',

@@ -14,6 +14,9 @@ import type {
   DiffViewport,
   EffectiveSettings,
   EventEnvelope,
+  ExternalSessionPreview,
+  ExternalSessionSummary,
+  HarnessKind,
   HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
@@ -811,6 +814,28 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                       : t,
                   ),
                 );
+              } else if (ev.event.kind === 'external_session_synced' && ev.taskId) {
+                const extEv = ev.event;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? {
+                          ...t,
+                          externalTakeover: {
+                            externalId: extEv.external_id,
+                            harness: extEv.harness,
+                            released: extEv.released,
+                            resumeCommand:
+                              extEv.resume_command ?? t.externalTakeover?.resumeCommand ?? '',
+                            syncedCursorBytes: t.externalTakeover?.syncedCursorBytes ?? 0,
+                          },
+                          updatedAtMs: ev.tsMs,
+                        }
+                      : t,
+                  ),
+                );
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1209,6 +1234,26 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         );
       }
 
+      if (command.type === 'takeover_external_session') {
+        const rec = findStoredHost(hostId);
+        const hostAlias = rec?.summary.alias ?? hostId;
+        const prevSnap = liveSnapshots.get(hostId);
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          !prevSnap ||
+          prevSnap.routeTier === 'offline' ||
+          prevSnap.phase === 'offline';
+        if (isOffline) {
+          throw makeAppError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，需待宿主机恢复在线后校验外部终端锁状态再接管',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          );
+        }
+      }
+
       if (
         command.type === 'rollback_turn' ||
         command.type === 'dispose_task'
@@ -1242,6 +1287,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'resume_suspended_turn' ||
         command.type === 'switch_executor' ||
         command.type === 'cancel_safe_switchback' ||
+        command.type === 'release_external_session' ||
+        command.type === 'sync_external_session_delta' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1308,7 +1355,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                 : `切换执行器至 ${command.target.harness} · ${command.target.modelId}`
                               : command.type === 'cancel_safe_switchback'
                                 ? '取消安全点自动回切'
-                                : command.type === 'resolve_approval'
+                                : command.type === 'release_external_session'
+                                  ? '释放外部会话回本地终端 CLI'
+                                  : command.type === 'sync_external_session_delta'
+                                    ? '按字节游标同步外部终端新增对话'
+                                    : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
                                       ? '拒绝执行'
@@ -1340,6 +1391,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'resume_suspended_turn' ||
                 command.type === 'switch_executor' ||
                 command.type === 'cancel_safe_switchback' ||
+                command.type === 'release_external_session' ||
+                command.type === 'sync_external_session_delta' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||
@@ -1739,6 +1792,61 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         'retry_operation',
         '重试读取',
         hostId,
+      );
+    },
+    async listExternalSessions(hostId: string): Promise<ExternalSessionSummary[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<ExternalSessionSummary[]>('cc_list_external_sessions', {
+            hostId,
+          });
+        } catch (err) {
+          if (isStructuredAppError(err)) throw err;
+          const alias = findStoredHost(hostId)?.summary.alias ?? hostId;
+          throw makeAppError(
+            'INTERNAL_ERROR',
+            '扫描宿主机外部 CLI 会话失败，请重试',
+            'retry_operation',
+            '重试扫描',
+            alias,
+          );
+        }
+      }
+      return [];
+    },
+    async previewExternalSession(
+      hostId: string,
+      externalId: string,
+      harness: HarnessKind,
+    ): Promise<ExternalSessionPreview> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<ExternalSessionPreview>('cc_preview_external_session', {
+            hostId,
+            externalId,
+            harness,
+          });
+        } catch (err) {
+          if (isStructuredAppError(err)) throw err;
+          const alias = findStoredHost(hostId)?.summary.alias ?? hostId;
+          throw makeAppError(
+            'INTERNAL_ERROR',
+            '读取外部会话脱敏预览失败，请重试',
+            'retry_operation',
+            '重试预览',
+            alias,
+          );
+        }
+      }
+      const alias = findStoredHost(hostId)?.summary.alias ?? hostId;
+      throw makeAppError(
+        'PAIRING_HOST_UNREACHABLE',
+        '当前连接暂不支持读取外部会话脱敏预览，请确认宿主机在线后重试',
+        'reconnect_now',
+        '立即重连',
+        alias,
       );
     },
     async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {

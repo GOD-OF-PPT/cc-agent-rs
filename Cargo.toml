@@ -128,3 +128,15 @@ opt-level = "z"
 
 [profile.release.package.cc-relay]
 opt-level = "z"
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+
+[profile.dev.package.cc-crypto]
+opt-level = 2
+
+[profile.dev.package.cc-adapters]
+opt-level = 2

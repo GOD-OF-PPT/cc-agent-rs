@@ -127,7 +127,9 @@ pub fn evaluate_stale_causality(
             CausalityVerdict::Fresh
         }
         ClientCommand::SwitchExecutor { task_id, .. }
-        | ClientCommand::CancelSafeSwitchback { task_id } => {
+        | ClientCommand::CancelSafeSwitchback { task_id }
+        | ClientCommand::ReleaseExternalSession { task_id }
+        | ClientCommand::SyncExternalSessionDelta { task_id } => {
             if let Some(&(status, _)) = world.tasks.get(task_id)
                 && matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
             {

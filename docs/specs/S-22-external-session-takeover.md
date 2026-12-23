@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**`M2` 里程碑收官总签收节点**）
 - **所属里程碑**：`M2`（闭环 **`SR-10-CPU` 零拷贝扫描** 与 **`M2` 5/5 里程碑收官**）
 - **前置依赖切片**：`S-10`, `S-18`, `S-19`, `S-21`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`（Auto `/goal` 签收；**`M2` 5/5 里程碑收官**）
 - **预计代码增量**：`~1,200 LoC`（`crates/cc-adapters/src/external_scanner.rs`、`crates/cc-engine/src/{external_takeover.rs,stream_pump.rs}`、`apps/client/src/features/external-sessions/`、`apps/client/e2e/s22-external-session-takeover.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs}`、`crates/cc-adapters/src/external_scanner.rs`、`crates/cc-engine/src/{external_takeover.rs,stream_pump.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{external-sessions,tasks,stream}/`、`apps/client/e2e/s22-external-session-takeover.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -99,22 +99,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-22-external-discovery-and-lock-guard`：左栏「外部会话」区发现多条四大 CLI 外部会话（含 1 条 `活跃占用中` 与 1 条 `可接管`），点击活跃会话触发 `EXTERNAL_SESSION_LOCKED` 只读脱敏预览（确认脱敏后 0 密钥原文、主按钮置 `Guarded`），释放外部锁点击 `[刷新锁状态]` 后解锁；
-- [ ] `scenario-22-takeover-release-and-delta-sync`：一键接管外部会话进入受管任务续写 → 点击 `[释放回本地终端 CLI]` 展示官方续跑命令 → 模拟外部终端追加新对话后触发差量追平，断言 `delta_items` 准确且 0 重复、0 漏消息；
-- [ ] `scenario-22-zero-copy-5mib-redaction-bench`（Rust 性能与安全门禁，闭环 `SR-10-CPU`）：对 `5 MiB` 含混合密钥前缀（测试中通过 `concat!` 构造）的外部 JSONL 日志执行零拷贝 `Cow<'a, str>` 扫描与脱敏，断言耗时 `< 40 ms`（`> 300 MiB/s` 级吞吐）、0 密钥泄露、0 `serde_json::Value`。
+- [x] `scenario-22-external-discovery-and-lock-guard`：左栏「外部会话」区发现多条四大 CLI 外部会话（含 1 条 `活跃占用中` 与 1 条 `可接管`），点击活跃会话触发 `EXTERNAL_SESSION_LOCKED` 只读脱敏预览（确认脱敏后 0 密钥原文、主按钮置 `Guarded`），释放外部锁点击 `[刷新锁状态]` 后解锁；
+- [x] `scenario-22-takeover-release-and-delta-sync`：一键接管外部会话进入受管任务续写 → 点击 `[释放回本地终端 CLI]` 展示官方续跑命令 → 模拟外部终端追加新对话后触发差量追平，断言 `delta_items` 准确且 0 重复、0 漏消息；
+- [x] `scenario-22-zero-copy-5mib-redaction-bench`（Rust 性能与安全门禁，闭环 `SR-10-CPU`）：对 `5 MiB` 含混合密钥前缀（测试中通过 `concat!` 构造）的外部 JSONL 日志执行零拷贝 `Cow<'a, str>` 扫描与脱敏，断言耗时 `< 40 ms`（`> 300 MiB/s` 级吞吐）、0 密钥泄露、0 `serde_json::Value`。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含增量扫描降噪、5 MiB 零拷贝脱敏基准、TOCTOU 活跃锁防护、接管/释放与字节游标差量追平）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`
-  - [ ] **`M2` 里程碑出口总检**：四大 Harness 全满贯、`opus-5.5` 额度治理、无损 `/handoff` + `Safe-Point Switchback` 与外部会话接管释放全部闭环，且 `M3` Goal/Team/Design/Cron 入口 0% 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含增量扫描降噪、5 MiB 零拷贝脱敏基准、TOCTOU 活跃锁防护、接管/释放与字节游标差量追平）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B`（实测 `381,821 B`）+ `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`
+  - [x] **`M2` 里程碑出口总检**：四大 Harness 全满贯、`opus-5.5` 额度治理、无损 `/handoff` + `Safe-Point Switchback` 与外部会话接管释放全部闭环，且 `M3` Goal/Team/Design/Cron 入口 0% 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`9c24b76`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（Final Round 4 `a98b8a4e-4d75-441f-aa24-f4e02ba1db19`：`VERDICT: PASS`，0 defects；历经 R1–R4 全量核验）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（Final Round 4 `3e247076-7986-4d1c-a016-da562059e428`：`VERDICT: PASS`，0 violations；`0` `unsafe`、`0` `#[allow(...)]`、`0` `serde_json::Value`、`WASM 381,821 B < 409,600 B`、`132/132` Vitest、`0` UI 静态违规）
+- **视觉截图抽检结论（4 象限）**：`PASS`（8 张 `@2x` 实机截图经高分辨视觉抽检全量通过：`s22-external-preview-lock-guard-{desktop,ios}-{dark,light}.png` 与 `s22-takeover-release-delta-sync-{desktop,ios}-{dark,light}.png`，零溢出、零裁切、暗/亮对比清晰、iOS 热区达标、**`M2` 5/5 里程碑出口 0% `M3`/`M4` 占位 UI**）

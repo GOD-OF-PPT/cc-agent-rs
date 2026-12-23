@@ -44,6 +44,10 @@ import type {
   EquivalenceGroup,
   EventEnvelope,
   ExecutorTriple,
+  ExternalPreviewEntry,
+  ExternalSessionPreview,
+  ExternalSessionSummary,
+  ExternalTakeoverInfo,
   HostConnectionSnapshot,
   HostDoctorReport,
   HarnessChannelDescriptor,
@@ -153,6 +157,29 @@ export interface PairingFixtureController {
   setHandoffSwitchLatencyMs(ms: number): void;
   addTaskLineageItems(taskId: string, items: string[], hostId?: string): void;
   getTaskSafeSwitchback(hostId: string, taskId: string): SafeSwitchbackState | null;
+  // S-22 external CLI incremental discovery, lock guard, takeover/release & cursor delta sync controls
+  seedExternalSessions(
+    sessions: Array<{
+      summary: Omit<ExternalSessionSummary, 'takenOverTaskId'> & {
+        takenOverTaskId?: string | null;
+      };
+      entries: ExternalPreviewEntry[];
+      resumeCommand?: string;
+      truncated?: boolean;
+    }>,
+    hostId?: string,
+  ): void;
+  setExternalSessionLocked(externalId: string, locked: boolean, hostId?: string): void;
+  appendExternalSessionEntries(
+    externalId: string,
+    entries: ExternalPreviewEntry[],
+    deltaBytes?: number,
+    hostId?: string,
+  ): void;
+  setExternalScanLatencyMs(ms: number): void;
+  setExternalActionLatencyMs(ms: number): void;
+  setFailNextExternalScan(fail: boolean): void;
+  setForceRaceLockOnNextTakeover(externalId: string | null): void;
 }
 
 interface PendingPairingState {
@@ -622,6 +649,60 @@ export function createFixtureBridge(): ClientBridge {
   const taskArtifactsByScope = new Map<string, Map<string, string>>();
   let evaluatingSwitchback = false;
 
+  interface FixtureExternalSessionRecord {
+    summary: ExternalSessionSummary;
+    entries: ExternalPreviewEntry[];
+    syncedEntryCount: number;
+    resumeCommand: string;
+    truncated: boolean;
+  }
+
+  const externalSessionsByHost = new Map<string, Map<string, FixtureExternalSessionRecord>>();
+  let externalScanLatencyMs = 20;
+  let externalActionLatencyMs = 30;
+  let failNextExternalScan = false;
+  let forceRaceLockExternalId: string | null = null;
+
+  const buildOfficialResumeCommand = (harness: HarnessKind, externalId: string): string => {
+    switch (harness) {
+      case 'claude':
+        return `claude --resume ${externalId}`;
+      case 'codex':
+        return `codex resume ${externalId}`;
+      case 'droid':
+        return `droid --resume ${externalId}`;
+      case 'agy':
+        return `agy --resume ${externalId}`;
+    }
+  };
+
+  const defaultTripleForExternalHarness = (harness: HarnessKind): ExecutorTriple => {
+    switch (harness) {
+      case 'claude':
+        return { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' };
+      case 'codex':
+        return { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' };
+      case 'droid':
+        return { harness: 'droid', modelId: 'claude-opus-5-5', effort: 'high' };
+      case 'agy':
+        return { harness: 'agy', modelId: 'claude-opus-4-6', effort: 'high' };
+    }
+  };
+
+  const sanitizePreviewText = (raw: string): string =>
+    raw
+      .replace(new RegExp(`(?:${'sk-' + 'proj-'}|${'sk-' + 'ant-'}|${'gh' + 'p_'}|${'AK' + 'IA'})[A-Za-z0-9_-]{6,}`, 'g'), '[REDACTED]')
+      .replace(/Bearer\s+[A-Za-z0-9._-]{8,}/g, 'Bearer [REDACTED]');
+
+  const ensureHostExternalMap = (hostId: string): Map<string, FixtureExternalSessionRecord> => {
+    let map = externalSessionsByHost.get(hostId);
+    if (!map) {
+      map = new Map();
+      externalSessionsByHost.set(hostId, map);
+    }
+    return map;
+  };
+
   const ensureLineageSet = (scopeKey: string): Set<string> => {
     let set = lineageByScope.get(scopeKey);
     if (!set) {
@@ -773,6 +854,21 @@ export function createFixtureBridge(): ClientBridge {
             next = {
               ...next,
               safeSwitchback: ev.event.state ?? undefined,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          } else if (ev.event.kind === 'external_session_synced') {
+            const extEv = ev.event;
+            const prevExt = next.externalTakeover;
+            next = {
+              ...next,
+              externalTakeover: {
+                externalId: extEv.external_id,
+                harness: extEv.harness,
+                released: extEv.released,
+                resumeCommand: extEv.resume_command ?? prevExt?.resumeCommand ?? '',
+                syncedCursorBytes: prevExt?.syncedCursorBytes ?? 0,
+              },
               updatedAtMs: ev.tsMs,
             };
             mutated = true;
@@ -3108,6 +3204,458 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'takeover_external_session') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          throw makeError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，需待宿主机恢复在线后校验外部终端锁状态再接管',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          );
+        }
+        await delay(externalActionLatencyMs);
+        const hostMap = ensureHostExternalMap(hostId);
+        const key = `${command.harness}:${command.external_id}`;
+        const record =
+          hostMap.get(key) ??
+          Array.from(hostMap.values()).find(
+            (r) =>
+              r.summary.externalId === command.external_id && r.summary.harness === command.harness,
+          );
+        if (!record) {
+          throw makeError(
+            'INTERNAL_ERROR',
+            '未找到目标外部终端会话，可能已被移除，请刷新扫描后重试',
+            'retry_operation',
+            '刷新扫描',
+            hostAlias,
+          );
+        }
+        if (forceRaceLockExternalId === command.external_id) {
+          forceRaceLockExternalId = null;
+          record.summary = { ...record.summary, lockedByExternal: true };
+        }
+        if (record.summary.lockedByExternal) {
+          throw {
+            code: 'EXTERNAL_SESSION_LOCKED',
+            hostId: hostAlias,
+            harness: command.harness,
+            summary: '原终端仍在使用该会话，已切换为只读预览以防冲突',
+            recovery: { kind: 'refresh_lock_state', label: '刷新锁状态' },
+          } satisfies AppError;
+        }
+
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const existingTaken = existingTasks.find(
+          (t) =>
+            t.externalTakeover?.externalId === command.external_id &&
+            t.externalTakeover?.harness === command.harness,
+        );
+
+        if (existingTaken) {
+          const deltaEntries = record.entries.slice(record.syncedEntryCount).map((e) => ({
+            ...e,
+            text: sanitizePreviewText(e.text),
+          }));
+          record.syncedEntryCount = record.entries.length;
+          record.summary = { ...record.summary, takenOverTaskId: existingTaken.taskId };
+          const updatedExt: ExternalTakeoverInfo = {
+            externalId: command.external_id,
+            harness: command.harness,
+            released: false,
+            resumeCommand: record.resumeCommand,
+            syncedCursorBytes: record.summary.byteLen,
+          };
+          const updatedTask: TaskDetail = {
+            ...existingTaken,
+            externalTakeover: updatedExt,
+            updatedAtMs: now,
+          };
+          tasksByHost.set(
+            hostId,
+            existingTasks.map((t) => (t.taskId === existingTaken.taskId ? updatedTask : t)),
+          );
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: updatedTask.projectId,
+              taskId: updatedTask.taskId,
+              sessionId: `sess-${updatedTask.taskId}-external`,
+              tsMs: now,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'task_created',
+                task: { ...updatedTask, defaultTriple: { ...updatedTask.defaultTriple } },
+              },
+            },
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: updatedTask.projectId,
+              taskId: updatedTask.taskId,
+              sessionId: `sess-${updatedTask.taskId}-external`,
+              tsMs: now,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'external_session_synced',
+                external_id: command.external_id,
+                harness: command.harness,
+                locked_by_external: false,
+                delta_items: deltaEntries.length,
+                released: false,
+                resume_command: record.resumeCommand,
+                appended_entries: deltaEntries,
+              },
+            },
+          ]);
+          return { clientCmdId, queuedOffline: false };
+        }
+
+        // Auto-match or register project for the external session's repository path
+        const hostProjects = projectsByHost.get(hostId) ?? [];
+        const normalizedRepoPath = normalizeDisplayRepoPath(record.summary.repoPath);
+        const existingProject = hostProjects.find(
+          (p) => normalizeDisplayRepoPath(p.repoPath) === normalizedRepoPath,
+        );
+        const eventsToEmit: EventEnvelope[] = [];
+        let project: ProjectSummary;
+        if (existingProject) {
+          project = existingProject;
+        } else {
+          const derivedName =
+            normalizedRepoPath.split('/').filter(Boolean).pop() ?? `repo-${projectCounter}`;
+          project = {
+            projectId: `proj-${String(projectCounter++).padStart(2, '0')}`,
+            name: derivedName,
+            repoPath: normalizedRepoPath,
+            githubRepo: null,
+            defaultBranch: record.summary.branchName ?? 'main',
+            safeCommands: [],
+            deployCommand: null,
+            maxConcurrent: 3,
+            fallbackChain: cloneDefaultProjectFallbackChain(),
+            createdAtMs: now,
+          };
+          projectsByHost.set(hostId, [...hostProjects, project]);
+          eventsToEmit.push({
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: project.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'project_registered',
+              project: {
+                ...project,
+                safeCommands: [...project.safeCommands],
+                fallbackChain: (project.fallbackChain ?? []).map((t) => ({ ...t })),
+              },
+            },
+          });
+        }
+
+        const taskId = `task-ext-${String(taskCounter++).padStart(3, '0')}`;
+        const initialEntries = record.entries.slice(-12).map((e) => ({
+          ...e,
+          text: sanitizePreviewText(e.text),
+        }));
+        record.syncedEntryCount = record.entries.length;
+        record.summary = { ...record.summary, takenOverTaskId: taskId };
+
+        const extInfo: ExternalTakeoverInfo = {
+          externalId: command.external_id,
+          harness: command.harness,
+          released: false,
+          resumeCommand: record.resumeCommand,
+          syncedCursorBytes: record.summary.byteLen,
+        };
+        const branchName = record.summary.branchName ?? project.defaultBranch;
+        const createdTask: TaskDetail = {
+          hostId,
+          taskId,
+          projectId: project.projectId,
+          title: record.summary.title || `接管外部会话 · ${command.external_id}`,
+          workMode: 'main_dir',
+          status: 'paused_standby',
+          lastTurnSeq: 0,
+          permissionLevel: 'supervised',
+          defaultTriple: defaultTripleForExternalHarness(command.harness),
+          channelId: 'default',
+          disposalPolicy: 'keep_worktree',
+          branchName,
+          baseBranch: branchName,
+          worktreePath: normalizedRepoPath,
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          externalTakeover: extInfo,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+        tasksByHost.set(hostId, [createdTask, ...existingTasks]);
+
+        eventsToEmit.push(
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: project.projectId,
+            taskId,
+            sessionId: `sess-${taskId}-external`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_created',
+              task: { ...createdTask, defaultTriple: { ...createdTask.defaultTriple } },
+            },
+          },
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: project.projectId,
+            taskId,
+            sessionId: `sess-${taskId}-external`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'external_session_synced',
+              external_id: command.external_id,
+              harness: command.harness,
+              locked_by_external: false,
+              delta_items: initialEntries.length,
+              released: false,
+              resume_command: record.resumeCommand,
+              appended_entries: initialEntries,
+            },
+          },
+        );
+        emitEventBatch(hostId, eventsToEmit);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'release_external_session') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = 512;
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: '释放外部会话回本地终端 CLI',
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(externalActionLatencyMs);
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask || !targetTask.externalTakeover) {
+          throw makeError(
+            'INTERNAL_ERROR',
+            '当前任务不是外部接管会话，无法执行释放',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        if (streamEngine.isTurnRunning() || targetTask.status === 'running') {
+          throw makeError(
+            'TURN_EXECUTION_FAILED',
+            '当前轮次正在执行中，请先等待完成或中断后再释放回本地终端',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+        const ext = targetTask.externalTakeover;
+        const resumeCmd =
+          ext.resumeCommand || buildOfficialResumeCommand(ext.harness, ext.externalId);
+        const updatedTask: TaskDetail = {
+          ...targetTask,
+          externalTakeover: {
+            ...ext,
+            released: true,
+            resumeCommand: resumeCmd,
+          },
+          updatedAtMs: now,
+        };
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) => (t.taskId === command.task_id ? updatedTask : t)),
+        );
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-external`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'external_session_synced',
+              external_id: ext.externalId,
+              harness: ext.harness,
+              locked_by_external: false,
+              delta_items: 0,
+              released: true,
+              resume_command: resumeCmd,
+              appended_entries: [],
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'sync_external_session_delta') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = 512;
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: '按字节游标同步外部终端新增对话',
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(externalActionLatencyMs);
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask || !targetTask.externalTakeover) {
+          throw makeError(
+            'INTERNAL_ERROR',
+            '当前任务未关联外部 CLI 会话，无法按游标追平增量',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        const ext = targetTask.externalTakeover;
+        const hostMap = ensureHostExternalMap(hostId);
+        const record =
+          hostMap.get(`${ext.harness}:${ext.externalId}`) ??
+          Array.from(hostMap.values()).find((r) => r.summary.externalId === ext.externalId);
+        const deltaEntries = record
+          ? record.entries.slice(record.syncedEntryCount).map((e) => ({
+              ...e,
+              text: sanitizePreviewText(e.text),
+            }))
+          : [];
+        if (record) {
+          record.syncedEntryCount = record.entries.length;
+        }
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+        const nextCursorBytes = record ? record.summary.byteLen : ext.syncedCursorBytes;
+        const resumeCmd =
+          ext.resumeCommand || buildOfficialResumeCommand(ext.harness, ext.externalId);
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) =>
+            t.taskId === command.task_id
+              ? {
+                  ...t,
+                  externalTakeover: {
+                    ...ext,
+                    syncedCursorBytes: nextCursorBytes,
+                    resumeCommand: resumeCmd,
+                  },
+                  updatedAtMs: now,
+                }
+              : t,
+          ),
+        );
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-external`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'external_session_synced',
+              external_id: ext.externalId,
+              harness: ext.harness,
+              locked_by_external: record?.summary.lockedByExternal ?? false,
+              delta_items: deltaEntries.length,
+              released: ext.released,
+              resume_command: resumeCmd,
+              appended_entries: deltaEntries,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (command.type === 'cancel_task') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         await delay(taskCancelLatencyMs);
@@ -3531,6 +4079,98 @@ export function createFixtureBridge(): ClientBridge {
       return `# Authoritative /handoff (${norm})\n\n- 已按 S-21 契约读取受限目录 \`.agents/task/\` 下脱敏完整交接文档。\n`;
     },
 
+    async listExternalSessions(hostId: string): Promise<ExternalSessionSummary[]> {
+      const hostAlias = hosts.find((h) => h.hostId === hostId)?.alias ?? DEFAULT_HOST_ALIAS;
+      const snap = snapshotsByHost.get(hostId);
+      await delay(externalScanLatencyMs);
+      if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+        throw makeError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线，需待宿主机恢复在线后校验外部终端锁状态再接管',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        );
+      }
+      if (failNextExternalScan) {
+        failNextExternalScan = false;
+        throw makeError(
+          'INTERNAL_ERROR',
+          '扫描宿主机外部终端会话失败，已保留上次缓存列表，请重试',
+          'retry_operation',
+          '重试扫描',
+          hostAlias,
+        );
+      }
+      const hostMap = externalSessionsByHost.get(hostId);
+      if (!hostMap) return [];
+      const hostTasks = tasksByHost.get(hostId) ?? [];
+      return Array.from(hostMap.values())
+        .map((rec) => {
+          const matchedTask = hostTasks.find(
+            (t) =>
+              t.externalTakeover?.externalId === rec.summary.externalId &&
+              t.externalTakeover?.harness === rec.summary.harness,
+          );
+          return {
+            ...rec.summary,
+            takenOverTaskId: matchedTask?.taskId ?? rec.summary.takenOverTaskId ?? null,
+          };
+        })
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+    },
+
+    async previewExternalSession(
+      hostId: string,
+      externalId: string,
+      harness: HarnessKind,
+    ): Promise<ExternalSessionPreview> {
+      const hostAlias = hosts.find((h) => h.hostId === hostId)?.alias ?? DEFAULT_HOST_ALIAS;
+      const snap = snapshotsByHost.get(hostId);
+      await delay(externalScanLatencyMs);
+      if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+        throw makeError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线，需待宿主机恢复在线后校验外部终端锁状态再接管',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        );
+      }
+      const hostMap = externalSessionsByHost.get(hostId);
+      const record =
+        hostMap?.get(`${harness}:${externalId}`) ??
+        Array.from(hostMap?.values() ?? []).find(
+          (r) => r.summary.externalId === externalId && r.summary.harness === harness,
+        );
+      if (!record) {
+        throw makeError(
+          'INTERNAL_ERROR',
+          '外部会话日志不存在或已被原终端清理，请刷新列表',
+          'retry_operation',
+          '刷新扫描',
+          hostAlias,
+        );
+      }
+      const matchedTask = (tasksByHost.get(hostId) ?? []).find(
+        (t) =>
+          t.externalTakeover?.externalId === record.summary.externalId &&
+          t.externalTakeover?.harness === record.summary.harness,
+      );
+      return {
+        summary: {
+          ...record.summary,
+          takenOverTaskId: matchedTask?.taskId ?? record.summary.takenOverTaskId ?? null,
+        },
+        entries: record.entries.slice(-24).map((e) => ({
+          ...e,
+          text: sanitizePreviewText(e.text),
+        })),
+        truncated: record.truncated || record.entries.length > 24,
+        resumeCommand: record.resumeCommand,
+      };
+    },
+
     async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
       return { hits: [], offlinePartial: false };
     },
@@ -3723,6 +4363,11 @@ export function createFixtureBridge(): ClientBridge {
       handoffSeqByScope.clear();
       lineageByScope.clear();
       taskArtifactsByScope.clear();
+      externalSessionsByHost.clear();
+      externalScanLatencyMs = 20;
+      externalActionLatencyMs = 30;
+      failNextExternalScan = false;
+      forceRaceLockExternalId = null;
     },
 
     setLatencyMs(ms: number) {
@@ -4388,6 +5033,78 @@ export function createFixtureBridge(): ClientBridge {
     getTaskSafeSwitchback(hostId: string, taskId: string): SafeSwitchbackState | null {
       const task = (tasksByHost.get(hostId) ?? []).find((t) => t.taskId === taskId);
       return task?.safeSwitchback ? { ...task.safeSwitchback } : null;
+    },
+
+    seedExternalSessions(sessions, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(targetHostId, DEFAULT_HOST_ALIAS, 'macos');
+      const hostMap = ensureHostExternalMap(targetHostId);
+      hostMap.clear();
+      for (const item of sessions) {
+        const key = `${item.summary.harness}:${item.summary.externalId}`;
+        hostMap.set(key, {
+          summary: {
+            ...item.summary,
+            takenOverTaskId: item.summary.takenOverTaskId ?? null,
+          },
+          entries: item.entries.map((e) => ({ ...e, text: sanitizePreviewText(e.text) })),
+          syncedEntryCount: 0,
+          resumeCommand:
+            item.resumeCommand ??
+            buildOfficialResumeCommand(item.summary.harness, item.summary.externalId),
+          truncated: Boolean(item.truncated),
+        });
+      }
+    },
+
+    setExternalSessionLocked(externalId: string, locked: boolean, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const hostMap = externalSessionsByHost.get(targetHostId);
+      if (!hostMap) return;
+      for (const rec of hostMap.values()) {
+        if (rec.summary.externalId === externalId) {
+          rec.summary = { ...rec.summary, lockedByExternal: locked, updatedAtMs: Date.now() };
+        }
+      }
+    },
+
+    appendExternalSessionEntries(
+      externalId: string,
+      entries: ExternalPreviewEntry[],
+      deltaBytes = 2048,
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const hostMap = externalSessionsByHost.get(targetHostId);
+      if (!hostMap) return;
+      for (const rec of hostMap.values()) {
+        if (rec.summary.externalId === externalId) {
+          const sanitized = entries.map((e) => ({ ...e, text: sanitizePreviewText(e.text) }));
+          rec.entries = [...rec.entries, ...sanitized];
+          rec.summary = {
+            ...rec.summary,
+            messageCount: rec.summary.messageCount + sanitized.length,
+            byteLen: rec.summary.byteLen + Math.max(128, deltaBytes),
+            updatedAtMs: Date.now(),
+          };
+        }
+      }
+    },
+
+    setExternalScanLatencyMs(ms: number) {
+      externalScanLatencyMs = Math.max(0, ms);
+    },
+
+    setExternalActionLatencyMs(ms: number) {
+      externalActionLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextExternalScan(fail: boolean) {
+      failNextExternalScan = fail;
+    },
+
+    setForceRaceLockOnNextTakeover(externalId: string | null) {
+      forceRaceLockExternalId = externalId;
     },
   };
 

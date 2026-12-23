@@ -61,6 +61,7 @@ import { RollbackConfirmCard } from './RollbackConfirmCard';
 import { ShellExecRow } from './ShellExecRow';
 import { ThinkingBlock } from './ThinkingBlock';
 import { HandoffDividerCard } from '../handoff';
+import '../external-sessions/ExternalSessions.css';
 import {
   QuotaDetailOverlay,
   formatResetCountdown,
@@ -124,6 +125,7 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'task_status_changed',
   'handoff_prepared',
   'executor_switched',
+  'external_session_synced',
 ]);
 
 const HARNESS_LABEL: Record<HarnessKind, string> = {
@@ -3066,6 +3068,62 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                 bridge.readTaskArtifact(host.hostId, taskId, relPath)
               }
             />
+          </div>
+        );
+      }
+
+      if (block.kind === 'external_sync_banner') {
+        const harnessName = HARNESS_LABEL[block.harness] ?? block.harness;
+        const summaryCopy =
+          block.deltaItems > 0 ? (
+            <>
+              已从原终端差量追平{' '}
+              <span className="cc-tabular-num" data-testid="stream-external-sync-delta-count">
+                {block.deltaItems}
+              </span>{' '}
+              条新增对话，无消息断层
+            </>
+          ) : block.releaseTransition ? (
+            '已释放回本地终端 CLI（可随时按游标追平新增对话）'
+          ) : (
+            '已与原终端日志对齐，暂无新增对话'
+          );
+        return (
+          <div className="cc-stream-row-pad">
+            <section
+              className={`cc-ext-sync-block${block.releaseTransition ? ' cc-ext-sync-block--released' : ''}`}
+              role="status"
+              data-testid="stream-external-sync-banner"
+              data-delta-items={block.deltaItems}
+              data-released={block.released ? 'true' : 'false'}
+            >
+              <div className="cc-ext-sync-head">
+                <Badge tone={block.harness} dot>
+                  <span translate="no">{harnessName}</span>
+                </Badge>
+                <span>{summaryCopy}</span>
+              </div>
+              {block.appendedEntries.length > 0 ? (
+                <div className="cc-ext-sync-entries">
+                  {block.appendedEntries.map((entry, idx) => (
+                    <article
+                      key={`${block.id}-entry-${idx}`}
+                      className="cc-ext-sync-entry"
+                      data-testid="stream-external-sync-entry"
+                    >
+                      <span className="cc-ext-sync-entry-role">
+                        {entry.role === 'user'
+                          ? '外部终端 · 用户'
+                          : entry.role === 'assistant'
+                            ? '外部终端 · 助手'
+                            : '外部终端 · 工具'}
+                      </span>
+                      <p className="cc-ext-sync-entry-text">{entry.text}</p>
+                    </article>
+                  ))}
+                </div>
+              ) : null}
+            </section>
           </div>
         );
       }

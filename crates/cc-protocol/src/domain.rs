@@ -711,6 +711,9 @@ pub struct TaskDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub safe_switchback: Option<SafeSwitchbackState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external_takeover: Option<Box<ExternalTakeoverInfo>>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1010,6 +1013,64 @@ pub enum PairingHostEvent {
     DeviceRevoked {
         revoked_notice: PairingRevokedNotice,
     },
+}
+
+/// Summary of an externally discovered local CLI session (`S-22` §五 / `UC-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSessionSummary {
+    pub external_id: String,
+    pub harness: HarnessKind,
+    pub repo_path: String,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    pub message_count: u32,
+    pub byte_len: u64,
+    pub updated_at_ms: i64,
+    pub locked_by_external: bool,
+    #[serde(default)]
+    pub taken_over_task_id: Option<String>,
+}
+
+/// Redacted single dialogue entry extracted zero-copy from an external CLI log (`S-22` §五 / `SR-10-CPU`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalPreviewEntry {
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub ts_ms: Option<i64>,
+}
+
+/// Read-only redacted preview payload returned by `ClientBridge::previewExternalSession` (`S-22` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSessionPreview {
+    pub summary: ExternalSessionSummary,
+    #[serde(default)]
+    pub entries: Vec<ExternalPreviewEntry>,
+    #[serde(default)]
+    pub truncated: bool,
+    pub resume_command: String,
+}
+
+/// Persisted external-takeover metadata projected onto `TaskDetail.external_takeover` (`S-22` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTakeoverInfo {
+    pub external_id: String,
+    pub harness: HarnessKind,
+    #[serde(default)]
+    pub released: bool,
+    pub resume_command: String,
+    #[serde(default)]
+    pub synced_cursor_bytes: u64,
 }
 
 /// Single-sourced connection, route-tier, and offline mailbox events (`S-05` / `CS-09`).

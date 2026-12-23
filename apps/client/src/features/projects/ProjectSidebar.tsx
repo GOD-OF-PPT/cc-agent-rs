@@ -2,6 +2,7 @@ import { memo, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'rea
 import type {
   AppError,
   EffectiveSettings,
+  ExternalSessionSummary,
   ProjectSummary,
   QuotaSnapshotDto,
   TaskDetail,
@@ -16,6 +17,7 @@ import {
   MiddleTruncate,
   Skeleton,
 } from '../../design-system';
+import { ExternalSessionsRailSection } from '../external-sessions';
 import { SidebarQuotaHealthBar } from '../quota';
 import { getTaskStatusMeta } from '../tasks/taskValidation';
 import './Projects.css';
@@ -39,6 +41,7 @@ export interface PendingOfflineTaskView {
 }
 
 export interface ProjectSidebarProps {
+  hostId?: string;
   hostAlias: string;
   projects: ProjectSummary[];
   projectsLoading: boolean;
@@ -64,9 +67,18 @@ export interface ProjectSidebarProps {
   effectiveSettings?: EffectiveSettings | null;
   isOffline?: boolean;
   onOpenQuotaSettings?: () => void;
+  externalSessions?: readonly ExternalSessionSummary[];
+  externalScanPhase?: 'idle' | 'silent' | 'inline' | 'stalled';
+  externalScanError?: AppError | null;
+  selectedExternalId?: string | null;
+  onRefreshExternalSessions?: () => void;
+  onCancelExternalScan?: () => void;
+  onSelectExternalSession?: (session: ExternalSessionSummary) => void;
+  onReconnectHost?: () => void;
 }
 
 export const ProjectSidebar = memo(function ProjectSidebar({
+  hostId,
   hostAlias,
   projects,
   projectsLoading,
@@ -92,6 +104,14 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   effectiveSettings = null,
   isOffline = false,
   onOpenQuotaSettings,
+  externalSessions = [],
+  externalScanPhase = 'idle',
+  externalScanError = null,
+  selectedExternalId = null,
+  onRefreshExternalSessions,
+  onCancelExternalScan,
+  onSelectExternalSession,
+  onReconnectHost,
 }: ProjectSidebarProps) {
   const handleTreeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -453,6 +473,22 @@ export const ProjectSidebar = memo(function ProjectSidebar({
             })}
           </div>
         )}
+
+        {onRefreshExternalSessions && onCancelExternalScan && onSelectExternalSession ? (
+          <ExternalSessionsRailSection
+            hostId={hostId}
+            hostAlias={hostAlias}
+            sessions={externalSessions}
+            scanPhase={externalScanPhase}
+            scanError={externalScanError}
+            isOffline={isOffline}
+            selectedExternalId={selectedExternalId}
+            onRefreshScan={onRefreshExternalSessions}
+            onCancelScan={onCancelExternalScan}
+            onSelectSession={onSelectExternalSession}
+            onReconnectHost={onReconnectHost}
+          />
+        ) : null}
       </div>
 
       <SidebarQuotaHealthBar

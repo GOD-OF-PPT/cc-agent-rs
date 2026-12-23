@@ -89,7 +89,10 @@ async fn scenario_06_happy_stream_steer_interrupt_over_36b_aead_with_vps_stopped
                 | Ok(StreamCommandOutcome::TurnRolledBack { event_seq, .. })
                 | Ok(StreamCommandOutcome::TaskDisposed { event_seq, .. })
                 | Ok(StreamCommandOutcome::ExecutorSwitched { event_seq, .. })
-                | Ok(StreamCommandOutcome::SafeSwitchbackCancelled { event_seq, .. }) => Ok((
+                | Ok(StreamCommandOutcome::SafeSwitchbackCancelled { event_seq, .. })
+                | Ok(StreamCommandOutcome::ExternalSessionTakenOver { event_seq, .. })
+                | Ok(StreamCommandOutcome::ExternalSessionReleased { event_seq, .. })
+                | Ok(StreamCommandOutcome::ExternalSessionDeltaSynced { event_seq, .. }) => Ok((
                     CommandAck {
                         client_cmd_id: cmd_id,
                         queued_offline: false,

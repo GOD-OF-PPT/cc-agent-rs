@@ -10,6 +10,11 @@ import type {
   EffectiveSettings,
   EquivalenceGroup,
   EventEnvelope,
+  ExternalPreviewEntry,
+  ExternalSessionPreview,
+  ExternalSessionSummary,
+  ExternalTakeoverInfo,
+  HarnessKind,
   HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
@@ -33,6 +38,10 @@ import type {
 export type {
   ConnectionHostEvent,
   EquivalenceGroup,
+  ExternalPreviewEntry,
+  ExternalSessionPreview,
+  ExternalSessionSummary,
+  ExternalTakeoverInfo,
   HostConnectionSnapshot,
   OfflineQueueItem,
   OfflineSkippedNotice,
@@ -188,6 +197,14 @@ export interface ClientBridge {
 
   /** Restricted read-only `.agents/task/` redacted artifact reader (`S-21` §三/§五). */
   readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string>;
+
+  /** External local CLI session incremental discovery & zero-copy redacted preview (`S-22` §五). */
+  listExternalSessions(hostId: string): Promise<ExternalSessionSummary[]>;
+  previewExternalSession(
+    hostId: string,
+    externalId: string,
+    harness: HarnessKind,
+  ): Promise<ExternalSessionPreview>;
 
   /** Global search (Desktop local FTS5 `<10ms`; iOS online hybrid / offline hot cache, `FD-1` §1.3). */
   searchGlobal(

@@ -9,6 +9,7 @@ pub mod claude;
 pub mod codex;
 pub mod doctor;
 pub mod droid_acp;
+pub mod external_scanner;
 pub mod harness;
 pub mod mock;
 pub mod process_guard;
@@ -38,6 +39,11 @@ pub use doctor::{
     DEFAULT_OVERALL_TIMEOUT, DEFAULT_PER_TOOL_TIMEOUT, DOCTOR_TOOL_ORDER, DoctorProbeConfig,
     HostDoctorProber, extract_semantic_version, official_auth_hint, official_install_hint,
     tool_binary_name,
+};
+pub use external_scanner::{
+    DEFAULT_PREVIEW_ENTRY_LIMIT, DiscoveredExternalSession, EXTERNAL_SCAN_BUF_BYTES,
+    ExternalDeltaRead, ExternalScannerConfig, ExternalSessionScanner, ZeroCopyScanReport,
+    build_official_resume_command, scan_jsonl_file_zero_copy,
 };
 pub use harness::{
     AdapterCancelToken, AdapterError, ApprovalWaitOutcome, ChannelProfileConfig, EventSink,

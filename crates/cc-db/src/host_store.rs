@@ -3,10 +3,11 @@ use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
     AppError, ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention,
     DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent,
-    EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport,
-    PermissionLevel, ProjectSummary, QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSlot,
-    RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, TaskDetail, TaskStatus,
-    TurnCheckpointSummary, WorkMode, builtin_equivalence_groups,
+    EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, ExternalPreviewEntry,
+    ExternalTakeoverInfo, HarnessKind, HostDoctorReport, PermissionLevel, ProjectSummary,
+    QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSlot, RollbackStrategy, SafeSwitchbackState,
+    SearchHit, SessionTrustRule, TaskDetail, TaskStatus, TurnCheckpointSummary, WorkMode,
+    builtin_equivalence_groups,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -333,6 +334,75 @@ pub struct CrossHarnessHandoffCommit {
     pub updated_at_ms: i64,
 }
 
+/// Durable external takeover metadata persisted inside `sessions.lineage_bridge_json` under
+/// `"externalTakeover"` (`S-22` §五, zero schema migration).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredExternalTakeoverMeta {
+    pub external_id: String,
+    pub harness: HarnessKind,
+    pub released: bool,
+    pub resume_command: String,
+    pub synced_cursor_bytes: u64,
+    pub log_path: Option<String>,
+}
+
+impl StoredExternalTakeoverMeta {
+    pub fn to_public_info(&self) -> ExternalTakeoverInfo {
+        ExternalTakeoverInfo {
+            external_id: self.external_id.clone(),
+            harness: self.harness,
+            released: self.released,
+            resume_command: self.resume_command.clone(),
+            synced_cursor_bytes: self.synced_cursor_bytes,
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "externalId".to_owned(),
+            serde_json::Value::String(self.external_id.clone()),
+        );
+        obj.insert(
+            "harness".to_owned(),
+            serde_json::Value::String(harness_kind_str(self.harness).to_owned()),
+        );
+        obj.insert("released".to_owned(), serde_json::Value::Bool(self.released));
+        obj.insert(
+            "resumeCommand".to_owned(),
+            serde_json::Value::String(self.resume_command.clone()),
+        );
+        obj.insert(
+            "syncedCursorBytes".to_owned(),
+            serde_json::Value::Number(serde_json::Number::from(self.synced_cursor_bytes)),
+        );
+        if let Some(ref lp) = self.log_path {
+            obj.insert("logPath".to_owned(), serde_json::Value::String(lp.clone()));
+        }
+        serde_json::Value::Object(obj)
+    }
+}
+
+/// Atomic external-session takeover commit payload (`S-22` §一/§五, zero schema migration).
+#[derive(Debug, Clone)]
+pub struct ExternalTakeoverCommit {
+    pub auto_register_project: Option<ProjectSummary>,
+    pub task: TaskDetail,
+    pub meta: StoredExternalTakeoverMeta,
+    pub initial_entries: Vec<ExternalPreviewEntry>,
+    pub updated_at_ms: i64,
+}
+
+/// Atomic external-session release / byte-cursor delta sync payload (`S-22` §一/§五).
+#[derive(Debug, Clone)]
+pub struct ExternalSessionSyncCommit {
+    pub task_id: String,
+    pub meta: StoredExternalTakeoverMeta,
+    pub locked_by_external: bool,
+    pub appended_entries: Vec<ExternalPreviewEntry>,
+    pub updated_at_ms: i64,
+}
+
 /// L2 Host SSoT Seam (`docs/roadmap-rs.md` §2.3 & `S-03` §3).
 pub trait HostStore: Send + Sync + 'static {
     fn commit_idempotent(
@@ -429,6 +499,10 @@ pub trait HostStore: Send + Sync + 'static {
     fn list_task_sessions(
         &self,
         task_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredSessionRecord>, DbError>> + Send;
+
+    fn list_all_sessions(
+        &self,
     ) -> impl Future<Output = Result<Vec<StoredSessionRecord>, DbError>> + Send;
 
     fn upsert_session(
@@ -564,7 +638,27 @@ pub trait HostStore: Send + Sync + 'static {
         state: Option<SafeSwitchbackState>,
         updated_at_ms: i64,
     ) -> impl Future<Output = Result<CommitOutcome, DbError>> + Send;
+
+    /// Atomically takes over an external CLI session (`S-22`): deduplicates concurrent takeovers
+    /// by `(harness, external_id)`, optionally registers the local repo, creates `sessions(session_kind = 'external_takeover')`,
+    /// and emits `TaskCreated` + `ExternalSessionSynced` in one SQLite transaction.
+    fn commit_external_takeover_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: ExternalTakeoverCommit,
+    ) -> impl Future<Output = Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError>> + Send;
+
+    /// Atomically persists an external session release or byte-cursor delta catch-up (`S-22`).
+    fn commit_external_session_sync_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: ExternalSessionSyncCommit,
+    ) -> impl Future<Output = Result<CommitOutcome, DbError>> + Send;
 }
+
+type ExternalTakeoverCommitResult = Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError>;
 
 enum WriterCommand {
     CommitIdempotent {
@@ -653,6 +747,18 @@ enum WriterCommand {
         updated_at_ms: i64,
         reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
     },
+    CommitExternalTakeoverIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        req: Box<ExternalTakeoverCommit>,
+        reply: oneshot::Sender<ExternalTakeoverCommitResult>,
+    },
+    CommitExternalSessionSyncIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        req: Box<ExternalSessionSyncCommit>,
+        reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -723,6 +829,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
         result: Result<CommitOutcome, DbError>,
     },
+    CommitExternalTakeoverIdempotent {
+        reply: oneshot::Sender<ExternalTakeoverCommitResult>,
+        result: ExternalTakeoverCommitResult,
+    },
+    CommitExternalSessionSyncIdempotent {
+        reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
+        result: Result<CommitOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -771,6 +885,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::CommitSafeSwitchbackUpdateIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitExternalTakeoverIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitExternalSessionSyncIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -877,6 +997,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::CommitSafeSwitchbackUpdateIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitExternalTakeoverIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitExternalSessionSyncIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1715,6 +1849,32 @@ impl HostStore for SqliteHostStore {
         .map_err(|e| DbError::WriteFailed(format!("list_task_sessions join: {e}")))?
     }
 
+    async fn list_all_sessions(&self) -> Result<Vec<StoredSessionRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+                            channel_id, permission_level, external_thread_id, context_usage_pct,
+                            lineage_bridge_json, switched_from_id, switched_to_id, status, updated_at_ms
+                     FROM sessions
+                     ORDER BY updated_at_ms DESC, session_id DESC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], parse_session_row)
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_all_sessions join: {e}")))?
+    }
+
     async fn upsert_session(&self, session: StoredSessionRecord) -> Result<bool, DbError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_writer(WriterCommand::UpsertSession {
@@ -2125,6 +2285,40 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn commit_external_takeover_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: ExternalTakeoverCommit,
+    ) -> Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitExternalTakeoverIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_external_session_sync_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: ExternalSessionSyncCommit,
+    ) -> Result<CommitOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitExternalSessionSyncIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -2333,6 +2527,46 @@ fn parse_safe_switchback_from_lineage(raw: &str) -> Option<SafeSwitchbackState> 
     serde_json::from_value::<SafeSwitchbackState>(sb.clone()).ok()
 }
 
+pub fn parse_external_takeover_meta_from_lineage(raw: &str) -> Option<StoredExternalTakeoverMeta> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return None;
+    }
+    let val = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    let ext = val.get("externalTakeover")?.as_object()?;
+    let external_id = ext.get("externalId")?.as_str()?.trim().to_owned();
+    if external_id.is_empty() {
+        return None;
+    }
+    let harness_str = ext.get("harness")?.as_str()?;
+    let harness = parse_harness_kind(harness_str);
+    let released = ext
+        .get("released")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let resume_command = ext
+        .get("resumeCommand")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let synced_cursor_bytes = ext
+        .get("syncedCursorBytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let log_path = ext
+        .get("logPath")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    Some(StoredExternalTakeoverMeta {
+        external_id,
+        harness,
+        released,
+        resume_command,
+        synced_cursor_bytes,
+        log_path,
+    })
+}
+
 fn patch_lineage_json_field(
     existing_json: &str,
     field: &str,
@@ -2379,6 +2613,10 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
     let safe_switchback = active_lineage_json
         .as_deref()
         .and_then(parse_safe_switchback_from_lineage);
+    let external_takeover = active_lineage_json
+        .as_deref()
+        .and_then(parse_external_takeover_meta_from_lineage)
+        .map(|m| Box::new(m.to_public_info()));
     Ok(TaskDetail {
         host_id: host_id.to_owned(),
         task_id: row.get(0)?,
@@ -2398,6 +2636,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         session_trust_rules,
         checkpoints: None,
         safe_switchback,
+        external_takeover,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -2805,6 +3044,44 @@ fn execute_live_write_batch(
                 }
                 pending_replies
                     .push(PendingReply::CommitSafeSwitchbackUpdateIdempotent { reply, result });
+            }
+            WriterCommand::CommitExternalTakeoverIdempotent {
+                cmd_id,
+                client_pubkey,
+                req,
+                reply,
+            } => {
+                let result = execute_external_takeover_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *req,
+                );
+                if matches!(result, Ok((CommitOutcome::Applied { .. }, _, _))) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::CommitExternalTakeoverIdempotent { reply, result });
+            }
+            WriterCommand::CommitExternalSessionSyncIdempotent {
+                cmd_id,
+                client_pubkey,
+                req,
+                reply,
+            } => {
+                let result = execute_external_session_sync_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *req,
+                );
+                if matches!(result, Ok(CommitOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::CommitExternalSessionSyncIdempotent { reply, result });
             }
             _ => {}
         }
@@ -4371,6 +4648,32 @@ fn execute_cross_harness_handoff_idempotent_tx(
         Err(e) => return Err(map_rusqlite_error(e)),
     };
 
+    // Carry forward `externalTakeover` metadata if the outgoing session was an external takeover
+    // so `S-22` taken-over tasks stay 100% compatible with `S-21` cross-harness `/handoff` (`S-22` §一 #3).
+    let carried_lineage_json = if let Some(ref prev_sid) = existing_sid {
+        let prev_lineage: Option<String> = sp
+            .query_row(
+                "SELECT lineage_bridge_json FROM sessions WHERE session_id = ?1",
+                params![prev_sid],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(ext_meta) = prev_lineage
+            .as_deref()
+            .and_then(parse_external_takeover_meta_from_lineage)
+        {
+            patch_lineage_json_field(
+                &req.lineage_bridge_json,
+                "externalTakeover",
+                Some(ext_meta.to_json_value()),
+            )
+        } else {
+            req.lineage_bridge_json.clone()
+        }
+    } else {
+        req.lineage_bridge_json.clone()
+    };
+
     let new_sid = format!("sess-{}", Uuid::now_v7());
     sp.execute(
         "INSERT INTO sessions(
@@ -4386,7 +4689,7 @@ fn execute_cross_harness_handoff_idempotent_tx(
             effort_level_str(req.target.effort),
             resolved_channel,
             perm_s,
-            req.lineage_bridge_json,
+            carried_lineage_json,
             existing_sid.as_deref(),
             req.updated_at_ms
         ],
@@ -4628,6 +4931,423 @@ fn execute_safe_switchback_update_idempotent_tx(
         "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
          VALUES (?1, ?2, ?3, ?4)",
         params![cmd_id_str, client_pubkey, seq_i64, updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(CommitOutcome::Applied {
+        envelope: Box::new(envelope),
+    })
+}
+
+fn execute_external_takeover_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    req: ExternalTakeoverCommit,
+) -> Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                let existing_task_id: String = tx
+                    .query_row(
+                        "SELECT COALESCE(task_id, '') FROM event_log WHERE event_seq = ?1",
+                        params![seq],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or_else(|_| req.task.task_id.clone());
+                return Ok((
+                    CommitOutcome::Duplicate {
+                        result_seq: seq.max(0) as u64,
+                    },
+                    existing_task_id,
+                    Vec::new(),
+                ));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+
+    // Single-writer dedup across concurrent desktop + mobile takeovers (`S-22` §4.2 row 2):
+    // scan active non-terminal implementer sessions for matching `(harness, external_id)`.
+    let existing_active: Option<(String, String, String, String)> = {
+        let mut stmt = sp
+            .prepare_cached(
+                "SELECT t.task_id, t.project_id, s.session_id, s.lineage_bridge_json
+                 FROM tasks t
+                 JOIN sessions s ON s.task_id = t.task_id
+                 WHERE t.status NOT IN ('completed', 'cancelled')
+                   AND s.role_slot = 'implementer'
+                   AND s.status != 'switched_out'
+                 ORDER BY t.updated_at_ms DESC",
+            )
+            .map_err(map_rusqlite_error)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .map_err(map_rusqlite_error)?;
+        let mut matched = None;
+        for row in rows.flatten() {
+            if let Some(meta) = parse_external_takeover_meta_from_lineage(&row.3)
+                && meta.harness == req.meta.harness
+                && meta.external_id == req.meta.external_id
+            {
+                matched = Some(row);
+                break;
+            }
+        }
+        matched
+    };
+
+    if let Some((existing_tid, existing_pid, existing_sid, existing_lineage)) = existing_active {
+        let prev_meta = parse_external_takeover_meta_from_lineage(&existing_lineage);
+        if prev_meta.as_ref().is_some_and(|m| !m.released) {
+            // Concurrent takeover on an already actively taken-over session -> single-winner convergence!
+            let latest_seq: i64 = sp
+                .query_row(
+                    "SELECT COALESCE(MAX(event_seq), 0) FROM event_log WHERE task_id = ?1",
+                    params![existing_tid],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            sp.execute(
+                "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![cmd_id_str, client_pubkey, latest_seq, req.updated_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+            sp.commit().map_err(map_rusqlite_error)?;
+            return Ok((
+                CommitOutcome::Duplicate {
+                    result_seq: latest_seq.max(0) as u64,
+                },
+                existing_tid,
+                Vec::new(),
+            ));
+        }
+
+        // Previously released -> re-takeover with byte-cursor delta catch-up (`released: false`)!
+        let mut next_meta = req.meta.clone();
+        next_meta.released = false;
+        let patched_lineage = patch_lineage_json_field(
+            &existing_lineage,
+            "externalTakeover",
+            Some(next_meta.to_json_value()),
+        );
+        sp.execute(
+            "UPDATE sessions
+             SET lineage_bridge_json = ?2, updated_at_ms = ?3
+             WHERE session_id = ?1 AND status != 'switched_out'",
+            params![existing_sid, patched_lineage, req.updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+        sp.execute(
+            "UPDATE tasks SET updated_at_ms = ?2 WHERE task_id = ?1",
+            params![existing_tid, req.updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+
+        let delta_items = u32::try_from(req.initial_entries.len()).unwrap_or(u32::MAX);
+        let sync_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(existing_pid),
+            Some(existing_tid.clone()),
+            Some(existing_sid),
+            req.updated_at_ms,
+            Some(cmd_id),
+            DomainEvent::ExternalSessionSynced {
+                external_id: next_meta.external_id,
+                harness: next_meta.harness,
+                locked_by_external: false,
+                delta_items,
+                released: false,
+                resume_command: Some(next_meta.resume_command),
+                appended_entries: req.initial_entries,
+            },
+        )?;
+        let seq_i64 = i64::try_from(sync_env.event_seq)
+            .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+        sp.execute(
+            "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![cmd_id_str, client_pubkey, seq_i64, req.updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+        sp.commit().map_err(map_rusqlite_error)?;
+        return Ok((
+            CommitOutcome::Applied {
+                envelope: Box::new(sync_env.clone()),
+            },
+            existing_tid,
+            vec![sync_env],
+        ));
+    }
+
+    // Brand-new takeover: optionally register local repo if not already present, create Task + Session.
+    let mut envelopes = Vec::with_capacity(3);
+    let mut task = req.task;
+    if let Some(proj) = req.auto_register_project {
+        let existing_proj_id: Option<String> = sp
+            .query_row(
+                "SELECT project_id FROM projects WHERE repo_path = ?1 LIMIT 1",
+                params![proj.repo_path],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(pid) = existing_proj_id {
+            task.project_id = pid;
+        } else {
+            let safe_json = serde_json::to_string(&proj.safe_commands)
+                .unwrap_or_else(|_| "[]".to_owned());
+            let fallback_json = serde_json::to_string(&proj.fallback_chain)
+                .unwrap_or_else(|_| "[]".to_owned());
+            sp.execute(
+                "INSERT INTO projects(
+                    project_id, name, repo_path, github_repo, default_branch,
+                    safe_commands_json, deploy_command, max_concurrent, fallback_chain_json, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    proj.project_id,
+                    proj.name,
+                    proj.repo_path,
+                    proj.github_repo,
+                    proj.default_branch,
+                    safe_json,
+                    proj.deploy_command,
+                    i64::from(proj.max_concurrent),
+                    fallback_json,
+                    proj.created_at_ms
+                ],
+            )
+            .map_err(map_rusqlite_error)?;
+            task.project_id = proj.project_id.clone();
+            let proj_env = insert_event_row(
+                &sp,
+                host_id,
+                Some(proj.project_id.clone()),
+                None,
+                None,
+                req.updated_at_ms,
+                Some(cmd_id),
+                DomainEvent::ProjectRegistered { project: proj },
+            )?;
+            envelopes.push(proj_env);
+        }
+    }
+
+    let mut meta = req.meta;
+    meta.released = false;
+    task.external_takeover = Some(Box::new(meta.to_public_info()));
+    let triple_json = serde_json::to_string(&task.default_triple)
+        .map_err(|e| DbError::WriteFailed(format!("serialize triple: {e}")))?;
+    let trust_json = serde_json::to_string(&task.session_trust_rules)
+        .unwrap_or_else(|_| "[]".to_owned());
+    sp.execute(
+        "INSERT INTO tasks(
+            task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path,
+            status, last_turn_seq, permission_level, default_triple_json, disposal_policy,
+            session_trust_rules_json, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        params![
+            task.task_id,
+            task.project_id,
+            task.title,
+            work_mode_str(task.work_mode),
+            task.branch_name,
+            task.base_branch,
+            task.worktree_path,
+            task_status_str(task.status),
+            i64::from(task.last_turn_seq),
+            permission_level_str(task.permission_level),
+            triple_json,
+            disposal_policy_str(task.disposal_policy),
+            trust_json,
+            task.created_at_ms,
+            task.updated_at_ms
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let session_id = format!("sess-{}", Uuid::now_v7());
+    let lineage_json = patch_lineage_json_field("{}", "externalTakeover", Some(meta.to_json_value()));
+    sp.execute(
+        "INSERT INTO sessions(
+            session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+            channel_id, permission_level, external_thread_id, context_usage_pct,
+            lineage_bridge_json, status, updated_at_ms
+         ) VALUES (?1, ?2, 'implementer', 'external_takeover', ?3, ?4, ?5, ?6, ?7, ?8, 0.0, ?9, 'idle', ?10)",
+        params![
+            session_id,
+            task.task_id,
+            harness_kind_str(task.default_triple.harness),
+            task.default_triple.model_id,
+            effort_level_str(task.default_triple.effort),
+            task.channel_id.as_deref().unwrap_or("default"),
+            permission_level_str(task.permission_level),
+            meta.external_id,
+            lineage_json,
+            req.updated_at_ms
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let created_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(task.project_id.clone()),
+        Some(task.task_id.clone()),
+        Some(session_id.clone()),
+        req.updated_at_ms,
+        Some(cmd_id),
+        DomainEvent::TaskCreated { task: task.clone() },
+    )?;
+    envelopes.push(created_env);
+
+    let delta_items = u32::try_from(req.initial_entries.len()).unwrap_or(u32::MAX);
+    let sync_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(task.project_id.clone()),
+        Some(task.task_id.clone()),
+        Some(session_id),
+        req.updated_at_ms,
+        Some(cmd_id),
+        DomainEvent::ExternalSessionSynced {
+            external_id: meta.external_id,
+            harness: meta.harness,
+            locked_by_external: false,
+            delta_items,
+            released: false,
+            resume_command: Some(meta.resume_command),
+            appended_entries: req.initial_entries,
+        },
+    )?;
+    envelopes.push(sync_env.clone());
+
+    let seq_i64 = i64::try_from(sync_env.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, req.updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok((
+        CommitOutcome::Applied {
+            envelope: Box::new(sync_env),
+        },
+        task.task_id,
+        envelopes,
+    ))
+}
+
+fn execute_external_session_sync_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    req: ExternalSessionSyncCommit,
+) -> Result<CommitOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(CommitOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let project_id: Option<String> = sp
+        .query_row(
+            "SELECT project_id FROM tasks WHERE task_id = ?1",
+            params![req.task_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let active_row: Option<(String, String)> = sp
+        .query_row(
+            "SELECT session_id, lineage_bridge_json
+             FROM sessions
+             WHERE task_id = ?1 AND role_slot = 'implementer' AND status != 'switched_out'
+             ORDER BY updated_at_ms DESC, session_id DESC
+             LIMIT 1",
+            params![req.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+
+    let session_id = if let Some((sid, existing_json)) = active_row {
+        let patched = patch_lineage_json_field(
+            &existing_json,
+            "externalTakeover",
+            Some(req.meta.to_json_value()),
+        );
+        sp.execute(
+            "UPDATE sessions
+             SET lineage_bridge_json = ?2, updated_at_ms = ?3
+             WHERE session_id = ?1 AND status != 'switched_out'",
+            params![sid, patched, req.updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+        Some(sid)
+    } else {
+        None
+    };
+
+    sp.execute(
+        "UPDATE tasks SET updated_at_ms = ?2 WHERE task_id = ?1",
+        params![req.task_id, req.updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let delta_items = u32::try_from(req.appended_entries.len()).unwrap_or(u32::MAX);
+    let envelope = insert_event_row(
+        &sp,
+        host_id,
+        project_id,
+        Some(req.task_id),
+        session_id,
+        req.updated_at_ms,
+        Some(cmd_id),
+        DomainEvent::ExternalSessionSynced {
+            external_id: req.meta.external_id,
+            harness: req.meta.harness,
+            locked_by_external: req.locked_by_external,
+            delta_items,
+            released: req.meta.released,
+            resume_command: Some(req.meta.resume_command),
+            appended_entries: req.appended_entries,
+        },
+    )?;
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, req.updated_at_ms],
     )
     .map_err(map_rusqlite_error)?;
     sp.commit().map_err(map_rusqlite_error)?;
@@ -5293,6 +6013,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::CommitSafeSwitchbackUpdateIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitExternalTakeoverIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitExternalSessionSyncIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

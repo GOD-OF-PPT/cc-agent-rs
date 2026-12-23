@@ -5,6 +5,7 @@ pub mod approval_manager;
 pub mod asset_store;
 pub mod checkpoint;
 pub mod disposal;
+pub mod external_takeover;
 pub mod file_index;
 pub mod handoff;
 pub mod lease;
@@ -38,6 +39,12 @@ pub use disposal::{
     DisposalExecutionOutcome, GhPrAttemptOutcome, GhPrCreateRequest, GhPrProvider,
     ScriptedGhPrProvider, SystemGhPrProvider, build_compare_pr_url,
     build_merge_conflict_resolution_prompt, execute_task_disposal,
+};
+pub use external_takeover::{
+    ExternalSyncOutcome, ExternalTakeoverOutcome, ReleaseExternalSessionCtx,
+    SyncExternalSessionDeltaCtx, TakeoverExternalSessionCtx, collect_external_session_index,
+    list_external_sessions, preview_external_session, release_external_session,
+    sync_external_session_delta, takeover_external_session,
 };
 pub use cc_adapters::{
     AgyAcpAdapter, AgyAcpAdapterConfig, ClaudeAdapter, ClaudeAdapterConfig, HostDoctorProber,

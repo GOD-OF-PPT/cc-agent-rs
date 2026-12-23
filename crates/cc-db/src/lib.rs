@@ -8,11 +8,12 @@ pub mod replica_store;
 
 pub use error::DbError;
 pub use host_store::{
-    CommitOutcome, CrossHarnessHandoffCommit, HOST_SCHEMA_SQL, HostMutation, HostStore,
-    MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT, NewHostEvent, SHORT_QUERY_SCAN_LIMIT,
-    SUPPORTED_USER_VERSION, SqliteHostStore, StoredApprovalRecord, StoredQuotaSnapshotRecord,
-    StoredSessionRecord, StoredTaskAssetRecord, StoredTurnCheckpointRecord,
-    is_valid_task_status_transition,
+    CommitOutcome, CrossHarnessHandoffCommit, ExternalSessionSyncCommit, ExternalTakeoverCommit,
+    HOST_SCHEMA_SQL, HostMutation, HostStore, MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT, NewHostEvent,
+    SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, SqliteHostStore, StoredApprovalRecord,
+    StoredExternalTakeoverMeta, StoredQuotaSnapshotRecord, StoredSessionRecord,
+    StoredTaskAssetRecord, StoredTurnCheckpointRecord, is_valid_task_status_transition,
+    parse_external_takeover_meta_from_lineage,
 };
 pub use replica_store::{
     CLIENT_REPLICA_SCHEMA_SQL, ClientReplicaStore, SqliteClientReplicaStore,

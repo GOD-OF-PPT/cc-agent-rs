@@ -12,6 +12,7 @@ import type {
 import { Badge, Button, ErrorBanner, Kbd, MiddleTruncate, ResponsiveOverlay } from '../../design-system';
 import { SessionTrustOverlay } from '../approvals';
 import { ExecutorHandoffOverlay } from '../handoff';
+import '../external-sessions/ExternalSessions.css';
 import {
   LAB_MOCK_ENABLED,
   MOCK_DEV_MODEL_ID,
@@ -80,6 +81,13 @@ export interface TaskWorkspaceHeaderProps {
   ptyActive?: boolean;
   onOpenDisposeTask?: () => void;
   disposeDisabledReason?: string;
+  onReleaseExternalSession?: (options?: {
+    preferOfflineMailbox?: boolean;
+  }) => Promise<{ queuedOffline: boolean }>;
+  onSyncExternalSessionDelta?: (options?: {
+    preferOfflineMailbox?: boolean;
+  }) => Promise<{ queuedOffline: boolean }>;
+  onOpenTerminalRelogin?: (commandText: string) => void;
 }
 
 export function TaskWorkspaceHeader({
@@ -113,6 +121,9 @@ export function TaskWorkspaceHeader({
   ptyActive = false,
   onOpenDisposeTask,
   disposeDisabledReason,
+  onReleaseExternalSession,
+  onSyncExternalSessionDelta,
+  onOpenTerminalRelogin,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
   const [uncontrolledHandoffOpen, setUncontrolledHandoffOpen] = useState(false);
@@ -134,15 +145,58 @@ export function TaskWorkspaceHeader({
   const [channelSwitchError, setChannelSwitchError] = useState<AppError | null>(null);
   const [cancelSwitchbackPhase, setCancelSwitchbackPhase] = useState<'idle' | 'silent' | 'inline' | 'stalled'>('idle');
   const [cancelSwitchbackError, setCancelSwitchbackError] = useState<AppError | null>(null);
+  const [extReleasePhase, setExtReleasePhase] = useState<'idle' | 'silent' | 'inline' | 'stalled'>('idle');
+  const [extReleaseError, setExtReleaseError] = useState<AppError | null>(null);
+  const [extSyncPhase, setExtSyncPhase] = useState<'idle' | 'silent' | 'inline' | 'stalled'>('idle');
+  const [extSyncError, setExtSyncError] = useState<AppError | null>(null);
+  const [resumeCopied, setResumeCopied] = useState(false);
+  const [resumeCopyFallback, setResumeCopyFallback] = useState(false);
   const trustAnchorRef = useRef<HTMLDivElement | null>(null);
   const handoffAnchorRef = useRef<HTMLDivElement | null>(null);
   const channelAnchorRef = useRef<HTMLDivElement | null>(null);
+  const resumeCmdCodeRef = useRef<HTMLElement | null>(null);
   const channelSwitchSeqRef = useRef(0);
   const channelInlineTimerRef = useRef<number | null>(null);
   const channelStalledTimerRef = useRef<number | null>(null);
   const cancelSbSeqRef = useRef(0);
   const cancelSbInlineTimerRef = useRef<number | null>(null);
   const cancelSbStalledTimerRef = useRef<number | null>(null);
+  const extReleaseSeqRef = useRef(0);
+  const extReleaseInlineTimerRef = useRef<number | null>(null);
+  const extReleaseStalledTimerRef = useRef<number | null>(null);
+  const extSyncSeqRef = useRef(0);
+  const extSyncInlineTimerRef = useRef<number | null>(null);
+  const extSyncStalledTimerRef = useRef<number | null>(null);
+  const resumeCopyTimerRef = useRef<number | null>(null);
+
+  const clearExtReleaseTimers = useCallback(() => {
+    if (extReleaseInlineTimerRef.current !== null) {
+      window.clearTimeout(extReleaseInlineTimerRef.current);
+      extReleaseInlineTimerRef.current = null;
+    }
+    if (extReleaseStalledTimerRef.current !== null) {
+      window.clearTimeout(extReleaseStalledTimerRef.current);
+      extReleaseStalledTimerRef.current = null;
+    }
+  }, []);
+
+  const clearExtSyncTimers = useCallback(() => {
+    if (extSyncInlineTimerRef.current !== null) {
+      window.clearTimeout(extSyncInlineTimerRef.current);
+      extSyncInlineTimerRef.current = null;
+    }
+    if (extSyncStalledTimerRef.current !== null) {
+      window.clearTimeout(extSyncStalledTimerRef.current);
+      extSyncStalledTimerRef.current = null;
+    }
+  }, []);
+
+  const clearResumeCopyTimer = useCallback(() => {
+    if (resumeCopyTimerRef.current !== null) {
+      window.clearTimeout(resumeCopyTimerRef.current);
+      resumeCopyTimerRef.current = null;
+    }
+  }, []);
 
   const clearCancelSbTimers = useCallback(() => {
     if (cancelSbInlineTimerRef.current !== null) {
@@ -169,8 +223,13 @@ export function TaskWorkspaceHeader({
   useEffect(() => {
     channelSwitchSeqRef.current += 1;
     cancelSbSeqRef.current += 1;
+    extReleaseSeqRef.current += 1;
+    extSyncSeqRef.current += 1;
     clearChannelTimers();
     clearCancelSbTimers();
+    clearExtReleaseTimers();
+    clearExtSyncTimers();
+    clearResumeCopyTimer();
     setChannelPickerOpen(false);
     setUncontrolledHandoffOpen(false);
     setChannelSwitchPhase('idle');
@@ -178,16 +237,41 @@ export function TaskWorkspaceHeader({
     setChannelSwitchError(null);
     setCancelSwitchbackPhase('idle');
     setCancelSwitchbackError(null);
-  }, [task.hostId, task.taskId, clearChannelTimers, clearCancelSbTimers]);
+    setExtReleasePhase('idle');
+    setExtReleaseError(null);
+    setExtSyncPhase('idle');
+    setExtSyncError(null);
+    setResumeCopied(false);
+    setResumeCopyFallback(false);
+  }, [
+    task.hostId,
+    task.taskId,
+    clearChannelTimers,
+    clearCancelSbTimers,
+    clearExtReleaseTimers,
+    clearExtSyncTimers,
+    clearResumeCopyTimer,
+  ]);
 
   useEffect(
     () => () => {
       channelSwitchSeqRef.current += 1;
       cancelSbSeqRef.current += 1;
+      extReleaseSeqRef.current += 1;
+      extSyncSeqRef.current += 1;
       clearChannelTimers();
       clearCancelSbTimers();
+      clearExtReleaseTimers();
+      clearExtSyncTimers();
+      clearResumeCopyTimer();
     },
-    [clearChannelTimers, clearCancelSbTimers],
+    [
+      clearChannelTimers,
+      clearCancelSbTimers,
+      clearExtReleaseTimers,
+      clearExtSyncTimers,
+      clearResumeCopyTimer,
+    ],
   );
 
   const statusMeta = getTaskStatusMeta(task.status);
@@ -214,6 +298,123 @@ export function TaskWorkspaceHeader({
   const showHandoffSwitcher = !isMockTask && Boolean(onSwitchExecutor);
   const isTerminalTask = task.status === 'completed' || task.status === 'cancelled';
   const safeSwitchback = task.safeSwitchback ?? null;
+  const externalTakeover = task.externalTakeover ?? null;
+  const releaseExternalDisabledReason = isTerminalTask
+    ? '当前任务已结束，无法释放回本地终端'
+    : isTurnRunning
+      ? '当前轮次正在执行中，请先等待完成或中断后再释放回本地终端'
+      : undefined;
+
+  const dispatchReleaseExternalSession = useCallback(
+    async (preferOfflineMailbox = false) => {
+      if (!onReleaseExternalSession) return;
+      const seq = ++extReleaseSeqRef.current;
+      clearExtReleaseTimers();
+      setExtReleaseError(null);
+      setExtReleasePhase('silent');
+
+      extReleaseInlineTimerRef.current = window.setTimeout(() => {
+        extReleaseInlineTimerRef.current = null;
+        if (extReleaseSeqRef.current === seq) setExtReleasePhase('inline');
+      }, CHANNEL_INLINE_DELAY_MS);
+      extReleaseStalledTimerRef.current = window.setTimeout(() => {
+        extReleaseStalledTimerRef.current = null;
+        if (extReleaseSeqRef.current === seq) setExtReleasePhase('stalled');
+      }, CHANNEL_STALLED_DELAY_MS);
+
+      try {
+        await onReleaseExternalSession({ preferOfflineMailbox });
+        if (extReleaseSeqRef.current !== seq) return;
+        clearExtReleaseTimers();
+        setExtReleasePhase('idle');
+      } catch (err) {
+        if (extReleaseSeqRef.current !== seq) return;
+        clearExtReleaseTimers();
+        setExtReleasePhase('idle');
+        setExtReleaseError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'INTERNAL_ERROR',
+                hostId: hostAlias,
+                harness: activeHarness,
+                summary: '释放外部会话回本地终端失败，已保持受管状态不丢数据，请重试',
+                recovery: { kind: 'retry_operation', label: '重试释放' },
+              },
+        );
+      }
+    },
+    [onReleaseExternalSession, clearExtReleaseTimers, hostAlias, activeHarness],
+  );
+
+  const dispatchSyncExternalDelta = useCallback(
+    async (preferOfflineMailbox = false) => {
+      if (!onSyncExternalSessionDelta) return;
+      const seq = ++extSyncSeqRef.current;
+      clearExtSyncTimers();
+      setExtSyncError(null);
+      setExtSyncPhase('silent');
+
+      extSyncInlineTimerRef.current = window.setTimeout(() => {
+        extSyncInlineTimerRef.current = null;
+        if (extSyncSeqRef.current === seq) setExtSyncPhase('inline');
+      }, CHANNEL_INLINE_DELAY_MS);
+      extSyncStalledTimerRef.current = window.setTimeout(() => {
+        extSyncStalledTimerRef.current = null;
+        if (extSyncSeqRef.current === seq) setExtSyncPhase('stalled');
+      }, CHANNEL_STALLED_DELAY_MS);
+
+      try {
+        await onSyncExternalSessionDelta({ preferOfflineMailbox });
+        if (extSyncSeqRef.current !== seq) return;
+        clearExtSyncTimers();
+        setExtSyncPhase('idle');
+      } catch (err) {
+        if (extSyncSeqRef.current !== seq) return;
+        clearExtSyncTimers();
+        setExtSyncPhase('idle');
+        setExtSyncError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'INTERNAL_ERROR',
+                hostId: hostAlias,
+                harness: activeHarness,
+                summary: '按游标追平外部新增对话失败，原字节游标已安全保留，请重试',
+                recovery: { kind: 'retry_operation', label: '重试同步' },
+              },
+        );
+      }
+    },
+    [onSyncExternalSessionDelta, clearExtSyncTimers, hostAlias, activeHarness],
+  );
+
+  const handleCopyResumeCommand = useCallback(async (resumeCmd: string) => {
+    clearResumeCopyTimer();
+    setResumeCopyFallback(false);
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(resumeCmd);
+        setResumeCopied(true);
+        resumeCopyTimerRef.current = window.setTimeout(() => {
+          resumeCopyTimerRef.current = null;
+          setResumeCopied(false);
+        }, 2_000);
+        return;
+      }
+    } catch {
+      // Fall through to manual range selection fallback (`S-22` §三 row 6)
+    }
+    setResumeCopied(false);
+    setResumeCopyFallback(true);
+    if (resumeCmdCodeRef.current && typeof window !== 'undefined' && typeof document !== 'undefined') {
+      const range = document.createRange();
+      range.selectNodeContents(resumeCmdCodeRef.current);
+      const sel = window.getSelection();
+      sel?.removeAllRanges();
+      sel?.addRange(range);
+    }
+  }, [clearResumeCopyTimer]);
 
   const dispatchCancelSafeSwitchback = useCallback(
     async (preferOfflineMailbox = false) => {
@@ -430,6 +631,14 @@ export function TaskWorkspaceHeader({
             <Badge tone="neutral" data-testid="task-header-permission">
               {getPermissionLevelLabel(task.permissionLevel)}
             </Badge>
+            {externalTakeover ? (
+              <Badge
+                tone={externalTakeover.released ? 'warning' : 'accent'}
+                data-testid="task-header-external-badge"
+              >
+                {externalTakeover.released ? '已释放至终端' : '外部接管'}
+              </Badge>
+            ) : null}
             {trustRules.length >= 1 && onRevokeSessionTrust ? (
               <div ref={trustAnchorRef}>
                 <Button
@@ -479,6 +688,39 @@ export function TaskWorkspaceHeader({
               data-testid="task-header-open-doctor-btn"
             >
               打开环境体检
+            </Button>
+          ) : null}
+          {externalTakeover && !externalTakeover.released && !isTerminalTask && onReleaseExternalSession ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={extReleasePhase !== 'idle'}
+              loadingDelayMs={150}
+              loadingLabel="正在释放回本地终端…"
+              disabled={Boolean(releaseExternalDisabledReason) || extReleasePhase !== 'idle'}
+              disabledReason={releaseExternalDisabledReason}
+              onClick={() => {
+                void dispatchReleaseExternalSession(isOffline);
+              }}
+              data-testid="task-header-release-external-btn"
+            >
+              释放回本地终端 CLI
+            </Button>
+          ) : null}
+          {externalTakeover && !externalTakeover.released && !isTerminalTask && onSyncExternalSessionDelta ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              loading={extSyncPhase !== 'idle'}
+              loadingDelayMs={150}
+              loadingLabel="正在按游标追平外部新增对话…"
+              disabled={extSyncPhase !== 'idle'}
+              onClick={() => {
+                void dispatchSyncExternalDelta(isOffline);
+              }}
+              data-testid="task-header-sync-external-btn"
+            >
+              同步外部增量
             </Button>
           ) : null}
           {task.status !== 'cancelled' && onOpenDisposeTask ? (
@@ -578,6 +820,198 @@ export function TaskWorkspaceHeader({
             </span>
           </Button>
         </div>
+      ) : null}
+
+      {externalTakeover && externalTakeover.released ? (
+        <div
+          className="cc-ext-released-card"
+          role="status"
+          data-testid="task-external-released-card"
+        >
+          <div className="cc-ext-released-head">
+            <Badge tone="accent" dot>
+              已释放回本地终端
+            </Badge>
+            <span className="cc-ext-released-copy">
+              在原终端执行下方官方续跑命令即可无缝继续对话，回到此处随时可按游标同步增量
+            </span>
+          </div>
+          <div className="cc-ext-resume-cmd-row">
+            <code
+              ref={resumeCmdCodeRef}
+              className="cc-ext-resume-cmd"
+              translate="no"
+              data-testid="external-resume-command-text"
+            >
+              {externalTakeover.resumeCommand}
+            </code>
+            <div className="cc-ext-released-actions">
+              <Button
+                variant="primary"
+                size={isMobile ? 'md' : 'sm'}
+                onClick={() => {
+                  void handleCopyResumeCommand(externalTakeover.resumeCommand);
+                }}
+                data-testid="external-copy-resume-btn"
+              >
+                {resumeCopied
+                  ? '已复制'
+                  : isMobile
+                    ? '复制终端续跑命令'
+                    : '复制命令'}
+              </Button>
+              {!isMobile && onOpenTerminalRelogin ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={isOffline}
+                  disabledReason={isOffline ? '宿主机离线，暂无法打开内置终端' : undefined}
+                  onClick={() => onOpenTerminalRelogin(externalTakeover.resumeCommand)}
+                  data-testid="external-open-in-pty-btn"
+                >
+                  在内置终端打开
+                </Button>
+              ) : null}
+              {onSyncExternalSessionDelta ? (
+                <Button
+                  variant="secondary"
+                  size={isMobile ? 'md' : 'sm'}
+                  loading={extSyncPhase !== 'idle'}
+                  loadingDelayMs={150}
+                  loadingLabel="正在按游标追平外部新增对话…"
+                  disabled={extSyncPhase !== 'idle'}
+                  onClick={() => {
+                    void dispatchSyncExternalDelta(isOffline);
+                  }}
+                  data-testid="external-released-sync-delta-btn"
+                >
+                  同步外部增量
+                </Button>
+              ) : null}
+            </div>
+          </div>
+          {resumeCopyFallback ? (
+            <p className="cc-ext-copy-fallback-hint" role="status">
+              剪贴板权限受限，已自动选中上方命令文本供手动复制。
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
+      {extReleasePhase === 'stalled' ? (
+        <div
+          className="cc-task-channel-status-row cc-task-channel-status-row--stalled"
+          role="alert"
+          data-testid="external-release-stalled-escape"
+        >
+          <span>释放回本地终端响应较慢（已等待 5s）</span>
+          <div className="cc-task-channel-stalled-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                extReleaseSeqRef.current += 1;
+                clearExtReleaseTimers();
+                void dispatchReleaseExternalSession(true);
+              }}
+              data-testid="external-release-stalled-queue-offline"
+            >
+              转入离线密文信箱排队
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                extReleaseSeqRef.current += 1;
+                clearExtReleaseTimers();
+                setExtReleasePhase('idle');
+              }}
+              data-testid="external-release-stalled-cancel"
+            >
+              取消并恢复
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {extReleaseError ? (
+        <ErrorBanner
+          summary={extReleaseError.summary}
+          hostLabel={extReleaseError.hostId ?? hostAlias}
+          harness={extReleaseError.harness ?? activeHarness}
+          recoveryLabel={
+            extReleaseError.code === 'MAILBOX_QUOTA_EXCEEDED' && onOpenOfflineQueue
+              ? '管理离线队列'
+              : extReleaseError.recovery.label || '重试释放'
+          }
+          onRecover={() => {
+            if (extReleaseError.code === 'MAILBOX_QUOTA_EXCEEDED' && onOpenOfflineQueue) {
+              setExtReleaseError(null);
+              onOpenOfflineQueue();
+              return;
+            }
+            void dispatchReleaseExternalSession(isOffline);
+          }}
+          data-testid="external-release-error-banner"
+        />
+      ) : null}
+
+      {extSyncPhase === 'stalled' ? (
+        <div
+          className="cc-task-channel-status-row cc-task-channel-status-row--stalled"
+          role="alert"
+          data-testid="external-sync-stalled-escape"
+        >
+          <span>按游标追平外部增量响应较慢（已等待 5s）</span>
+          <div className="cc-task-channel-stalled-actions">
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                extSyncSeqRef.current += 1;
+                clearExtSyncTimers();
+                void dispatchSyncExternalDelta(true);
+              }}
+              data-testid="external-sync-stalled-queue-offline"
+            >
+              转入离线密文信箱排队
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                extSyncSeqRef.current += 1;
+                clearExtSyncTimers();
+                setExtSyncPhase('idle');
+              }}
+              data-testid="external-sync-stalled-cancel"
+            >
+              取消并恢复
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      {extSyncError ? (
+        <ErrorBanner
+          summary={extSyncError.summary}
+          hostLabel={extSyncError.hostId ?? hostAlias}
+          harness={extSyncError.harness ?? activeHarness}
+          recoveryLabel={
+            extSyncError.code === 'MAILBOX_QUOTA_EXCEEDED' && onOpenOfflineQueue
+              ? '管理离线队列'
+              : extSyncError.recovery.label || '重试同步'
+          }
+          onRecover={() => {
+            if (extSyncError.code === 'MAILBOX_QUOTA_EXCEEDED' && onOpenOfflineQueue) {
+              setExtSyncError(null);
+              onOpenOfflineQueue();
+              return;
+            }
+            void dispatchSyncExternalDelta(isOffline);
+          }}
+          data-testid="external-sync-error-banner"
+        />
       ) : null}
 
       {safeSwitchback && onCancelSafeSwitchback ? (

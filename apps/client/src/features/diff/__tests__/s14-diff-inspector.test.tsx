@@ -251,6 +251,10 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
     }),
     resolveAssetUrl: vi.fn(async () => ''),
     readTaskArtifact: vi.fn(async () => '# Handoff'),
+    listExternalSessions: vi.fn(async () => []),
+    previewExternalSession: vi.fn(async () => {
+      throw new Error('unused');
+    }),
     searchGlobal: vi.fn(async () => ({ hits: [], offlinePartial: false })),
     openInExternalIde: vi.fn(async (hostId, worktreePath, relPath, lineNo) => {
       openedIdeCalls.push({ hostId, worktreePath, relPath, lineNo });

@@ -481,6 +481,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         session_trust_rules: Vec::new(),
                         checkpoints: None,
                         safe_switchback: None,
+                        external_takeover: None,
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },
