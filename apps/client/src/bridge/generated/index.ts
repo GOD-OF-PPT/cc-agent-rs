@@ -59,6 +59,7 @@ export type { RiskLevel } from './RiskLevel';
 export type { RoleSlot } from './RoleSlot';
 export type { RollbackStrategy } from './RollbackStrategy';
 export type { RouteTier } from './RouteTier';
+export type { SafeSwitchbackState } from './SafeSwitchbackState';
 export type { SearchHit } from './SearchHit';
 export type { SessionTrustRule } from './SessionTrustRule';
 export type { SlashCommandItem } from './SlashCommandItem';

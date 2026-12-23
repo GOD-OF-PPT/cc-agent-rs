@@ -165,7 +165,17 @@ impl HarnessAdapter for MultiHarnessAdapter {
         session_anchor: &str,
         worktree: &std::path::Path,
     ) -> Result<Option<String>, AdapterError> {
-        match self.default_kind {
+        self.extract_authoritative_handoff_for(self.default_kind, session_anchor, worktree)
+            .await
+    }
+
+    async fn extract_authoritative_handoff_for(
+        &self,
+        harness: HarnessKind,
+        session_anchor: &str,
+        worktree: &std::path::Path,
+    ) -> Result<Option<String>, AdapterError> {
+        match harness {
             HarnessKind::Claude => {
                 self.claude
                     .extract_authoritative_handoff(session_anchor, worktree)

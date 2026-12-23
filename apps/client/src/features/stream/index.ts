@@ -35,6 +35,7 @@ export {
   toggleThinkingBlock,
   toggleToolBlock,
   toggleRolledBackBlock,
+  toggleHandoffDividerBlock,
   type StreamBlock,
   type StreamTimelineState,
   type UserPromptBlock,
@@ -47,4 +48,5 @@ export {
   type AssistantMessageBlock,
   type TurnErrorBlock,
   type RolledBackAttemptBlock,
+  type HandoffDividerBlock,
 } from './streamReducer';

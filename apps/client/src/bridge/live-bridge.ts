@@ -1241,6 +1241,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'cancel_task' ||
         command.type === 'resume_suspended_turn' ||
         command.type === 'switch_executor' ||
+        command.type === 'cancel_safe_switchback' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1300,8 +1301,14 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                           : command.type === 'resume_suspended_turn'
                             ? '恢复挂起轮次'
                             : command.type === 'switch_executor'
-                              ? `切换订阅通道至 ${command.channel_id?.trim() || 'default'}`
-                              : command.type === 'resolve_approval'
+                              ? command.channel_id &&
+                                command.channel_id.trim() !== 'default' &&
+                                !command.enable_safe_switchback
+                                ? `切换订阅通道至 ${command.channel_id.trim()}`
+                                : `切换执行器至 ${command.target.harness} · ${command.target.modelId}`
+                              : command.type === 'cancel_safe_switchback'
+                                ? '取消安全点自动回切'
+                                : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
                                       ? '拒绝执行'
@@ -1332,6 +1339,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'cancel_task' ||
                 command.type === 'resume_suspended_turn' ||
                 command.type === 'switch_executor' ||
+                command.type === 'cancel_safe_switchback' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||
@@ -1453,6 +1461,12 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           template: null,
         });
       }
+      fallbackItems.push({
+        name: '/handoff',
+        description: '提取权威交接包并无损热切至其他执行器（保留全部代码与技能血统）',
+        scope: 'builtin',
+        template: null,
+      });
       return fallbackItems;
     },
     async uploadAsset(
@@ -1677,6 +1691,55 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         }
       }
       return '';
+    },
+    async readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string> {
+      const norm = relPath.trim().replace(/\\/g, '/');
+      if (
+        !norm ||
+        relPath.includes('\0') ||
+        norm.startsWith('/') ||
+        norm.includes('..') ||
+        norm.includes('/./') ||
+        norm.includes('//') ||
+        !norm.startsWith('.agents/task/') ||
+        norm === '.agents/task/' ||
+        norm.endsWith('/') ||
+        norm.endsWith('/.')
+      ) {
+        throw makeAppError(
+          'INVALID_PROJECT_CONFIG',
+          '越权路径已被拦截：仅允许读取 .agents/task/ 下的任务交接产物',
+          'dismiss',
+          '我知道了',
+          hostId,
+        );
+      }
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          return await tauriInvoke<string>('cc_read_task_artifact', {
+            hostId,
+            taskId,
+            relPath: norm,
+          });
+        } catch (err) {
+          if (isStructuredAppError(err)) throw err;
+          throw makeAppError(
+            'HANDOFF_ARTIFACT_FAILED',
+            '读取完整交接文件失败，已保留脱敏摘要预览',
+            'retry_operation',
+            '重试读取',
+            hostId,
+          );
+        }
+      }
+      throw makeAppError(
+        'HANDOFF_ARTIFACT_FAILED',
+        '当前连接暂不支持拉取完整交接文件，请查看脱敏摘要',
+        'retry_operation',
+        '重试读取',
+        hostId,
+      );
     },
     async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
       return { hits: [], offlinePartial: true };

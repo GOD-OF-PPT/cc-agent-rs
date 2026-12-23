@@ -962,6 +962,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         pending_approval_count: 0,
         session_trust_rules: Vec::new(),
         checkpoints: None,
+        safe_switchback: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1006,6 +1007,15 @@ fn enrich_replica_tasks_from_events(
              LIMIT 1",
         )
         .map_err(map_rusqlite_error)?;
+    let mut switchback_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'safe_switchback_updated'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1022,6 +1032,7 @@ fn enrich_replica_tasks_from_events(
                         .filter(|s| !s.is_empty())
                         .or_else(|| Some("default".to_owned()));
                     task.session_trust_rules = created.session_trust_rules;
+                    task.safe_switchback = created.safe_switchback;
                     task.created_at_ms = created.created_at_ms;
                 }
             }
@@ -1057,6 +1068,19 @@ fn enrich_replica_tasks_from_events(
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                         .or_else(|| Some("default".to_owned()));
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        match switchback_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0))
+        {
+            Ok(blob) => {
+                if let Ok(DomainEvent::SafeSwitchbackUpdated { state }) =
+                    rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    task.safe_switchback = state;
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}

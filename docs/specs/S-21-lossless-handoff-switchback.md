@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**闭环 `GAS-02`**）
 - **所属里程碑**：`M2`（闭环 **`GAS-02`**，4/5）
 - **前置依赖切片**：`S-16`, `S-19`, `S-20`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`
 - **预计代码增量**：`~1,250 LoC`（`crates/cc-engine/src/handoff.rs`、`crates/cc-engine/src/{stream_pump.rs,slash_catalog.rs}`、`crates/cc-db/src/host_store.rs`、`apps/client/src/bridge/`、`apps/client/src/features/{handoff,stream,tasks}/`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/src/host_store.rs`、`crates/cc-engine/src/{handoff.rs,stream_pump.rs,slash_catalog.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{handoff,stream,tasks}/`、`apps/client/e2e/s21-lossless-handoff-switchback.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -99,22 +99,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-21-gas02-opus-handoff-and-switchback`（**闭环 `GAS-02`**）：`Claude · opus-5.5` 实施中途触达真实限流 → 暂停 + `BLAKE3` Preflight + Verbatim 权威 `/handoff`（及限流不可用时本地兜底合成对比）+ `Lineage Bridge` → 无缝切至 `Antigravity · claude-opus-5-5-high` 渲染交接分界线 → Claude 额度重置期间当前 Turn 正在运行（验证不中断）→ Turn 落定零待审批安全点自动反向切回 `Claude`；
-- [ ] `scenario-21-multi-hop-lineage-and-slash-handoff`：通过 Composer `/` 唤起 `/handoff` 经历 `Codex → AGY → Claude` 两跳接力，断言 `lineage_bridge_json` 与 `switched_from_id` / `switched_to_id` 链表完整不断链、Worktree 脏文件 `BLAKE3` 字节级零损、未发送草稿零丢失；
-- [ ] `scenario-21-handoff-failure-rollback`：注入只读/权限异常触发 `HANDOFF_ARTIFACT_FAILED`，断言原会话零损坏且 `<ErrorBanner />` 可重试。
+- [x] `scenario-21-gas02-opus-handoff-and-switchback`（**闭环 `GAS-02`**）：`Claude · opus-5.5` 实施中途触达真实限流 → 暂停 + `BLAKE3` Preflight + Verbatim 权威 `/handoff`（及限流不可用时本地兜底合成对比）+ `Lineage Bridge` → 无缝切至 `Antigravity · claude-opus-5-5-high` 渲染交接分界线 → Claude 额度重置期间当前 Turn 正在运行（验证不中断）→ Turn 落定零待审批安全点自动反向切回 `Claude`；
+- [x] `scenario-21-multi-hop-lineage-and-slash-handoff`：通过 Composer `/` 唤起 `/handoff` 经历 `Codex → AGY → Claude` 两跳接力，断言 `lineage_bridge_json` 与 `switched_from_id` / `switched_to_id` 链表完整不断链、Worktree 脏文件 `BLAKE3` 字节级零损、未发送草稿零丢失；
+- [x] `scenario-21-handoff-failure-rollback`：注入只读/权限异常触发 `HANDOFF_ARTIFACT_FAILED`，断言原会话零损坏且 `<ErrorBanner />` 可重试。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `GAS-02` 端到端集成测试、多跳 `Lineage Bridge`、Preflight `BLAKE3` 校验、权威 `/handoff` Verbatim 与兜底合成、`Safe-Point Switchback` 安全点锁）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`
-  - [ ] 桌面 Popover / 移动 Bottom Sheet、边界披露文案、交接分界线卡片、`userToggled` 免疫展开及 `/handoff` 斜杠菜单全绿，且 `S-22` 外部会话区 0% 渲染（`CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `GAS-02` 端到端集成测试、多跳 `Lineage Bridge`、Preflight `BLAKE3` 校验、权威 `/handoff` Verbatim 与兜底合成、`Safe-Point Switchback` 安全点锁）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`
+  - [x] 桌面 Popover / 移动 Bottom Sheet、边界披露文案、交接分界线卡片、`userToggled` 免疫展开及 `/handoff` 斜杠菜单全绿，且 `S-22` 外部会话区 0% 渲染（`CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`fda19f5`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（0 defects · R4 `0f30d8f6-9dd7-422d-98fb-67cff4563f13`；前序 R1 `b05b8e1f` / R2 `b722eee5` / R3 `eb5b5909` 缺陷已 100% 清零闭环）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（0 violations · R4 `a477d858-413f-48ed-a93c-6a77e05ecaa0`；`WASM_GZIP_BYTES=378602` / `ZERO_BANNED_CRATES_PASS` / `ZERO_PROD_LEAK_PASS` / `check-ui-standards` 0 violations）
+- **视觉截图抽检结论（4 象限）**：`PASS`（已高分辨率人工抽检 `Desktop 1440×900 Dark/Light` 与 `iOS 390×844 Dark/Light` 共 8 张 `@2x` 实机截图：桌面 360px 锚定 Popover 与 iOS Bottom Sheet、私有思维链不迁移披露、4 大执行器额度灯 `tabular-nums`、Safe-Point Switchback 微胶囊与时间线交接分界线展开态全部像素对齐、零溢流、零未来桩渲染）

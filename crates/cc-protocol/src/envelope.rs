@@ -2,8 +2,9 @@ use crate::domain::{
     ApprovalResolution, AssetState, ChangedFileSummary, ClientForm, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, EffectiveSettings, ExecutorTriple,
     GoalControlAction, HarnessKind, OfflineSkipReason, PermissionLevel, ProjectSummary,
-    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SessionTrustRule, SteerMode,
-    SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory, WorkMode,
+    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SafeSwitchbackState, SessionTrustRule,
+    SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory,
+    WorkMode,
 };
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,10 @@ pub enum ClientCommand {
         #[serde(default)]
         enable_safe_switchback: bool,
     },
+    /// Non-interrupting cancellation of an armed or pending safe-point switchback (`S-21` §三/§五).
+    CancelSafeSwitchback {
+        task_id: String,
+    },
     TakeoverExternalSession {
         external_id: String,
         harness: HarnessKind,
@@ -388,6 +393,8 @@ pub enum DomainEvent {
         from: ExecutorTriple,
         authoritative_verbatim: bool,
         artifact_path: String,
+        #[serde(default)]
+        preview_markdown: Option<String>,
     },
     ExecutorSwitched {
         from_session_id: String,
@@ -396,6 +403,10 @@ pub enum DomainEvent {
         #[serde(default)]
         channel_id: Option<String>,
         lineage_count: u32,
+    },
+    SafeSwitchbackUpdated {
+        #[serde(default)]
+        state: Option<SafeSwitchbackState>,
     },
     GoalIterated {
         iteration: u32,
@@ -510,6 +521,7 @@ impl DomainEvent {
             Self::QuotaUpdated { .. } => "quota_updated",
             Self::HandoffPrepared { .. } => "handoff_prepared",
             Self::ExecutorSwitched { .. } => "executor_switched",
+            Self::SafeSwitchbackUpdated { .. } => "safe_switchback_updated",
             Self::GoalIterated { .. } => "goal_iterated",
             Self::SupervisorNoted { .. } => "supervisor_noted",
             Self::AssetProduced { .. } => "asset_produced",
@@ -564,6 +576,10 @@ impl DomainEvent {
                 task.branch_name.as_deref().unwrap_or("")
             )),
             Self::TaskStatusChanged { reason, .. } => reason.clone(),
+            Self::HandoffPrepared {
+                preview_markdown: Some(preview),
+                ..
+            } if !preview.is_empty() => Some(preview.clone()),
             _ => None,
         }
     }

@@ -655,6 +655,18 @@ pub struct ProjectPathPreflight {
     pub suggested_name: Option<String>,
 }
 
+/// Armed or safe-point-pending automatic switchback state (`S-21` §五 / `domain-spec.md` §3.3 #4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SafeSwitchbackState {
+    pub preferred_triple: ExecutorTriple,
+    #[serde(default)]
+    pub preferred_channel_id: Option<String>,
+    #[serde(default)]
+    pub pending_safe_point: bool,
+}
+
 /// Fine-grained session trust rule scoped to a single task (`FD-3` §3.2 / `S-13` §五).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -696,6 +708,9 @@ pub struct TaskDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub checkpoints: Option<Vec<TurnCheckpointSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub safe_switchback: Option<SafeSwitchbackState>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]

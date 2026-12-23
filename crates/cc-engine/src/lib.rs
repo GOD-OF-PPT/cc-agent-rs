@@ -6,6 +6,7 @@ pub mod asset_store;
 pub mod checkpoint;
 pub mod disposal;
 pub mod file_index;
+pub mod handoff;
 pub mod lease;
 pub mod offline_guard;
 pub mod pairing;
@@ -46,6 +47,12 @@ pub use file_index::{
     ExpandedMentions, MAX_DIR_TREE_DEPTH, MAX_DIR_TREE_ENTRIES, MAX_INLINE_FILE_BYTES,
     MAX_MENTIONS_PER_TURN, OVERSIZED_PREVIEW_LINES, WorkspaceFileIndex, expand_context_mentions,
     parse_mention_query, truncate_utf8_at_char_boundary, validate_safe_relative_path,
+};
+pub use handoff::{
+    HANDOFF_DELETED_SENTINEL, HANDOFF_PREVIEW_MAX_BYTES, PreparedHandoffArtifact,
+    SessionLineageEnvelope, accumulate_lineage_bridge, build_handoff_turn_context,
+    build_preview_slice, capture_dirty_worktree_blake3, capture_git_diff_stat,
+    read_task_artifact_markdown, synthesize_fallback_handoff_markdown, write_handoff_artifacts,
 };
 pub use slash_catalog::list_scoped_slash_commands;
 pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseManager};

@@ -211,6 +211,7 @@ export function PairingWorkspaceView() {
   const [mailboxOpen, setMailboxOpen] = useState(false);
   const [upgradeGuideOpen, setUpgradeGuideOpen] = useState(false);
   const [disposalOpen, setDisposalOpen] = useState(false);
+  const [handoffOverlayOpen, setHandoffOverlayOpen] = useState(false);
   const [activeStreamRunning, setActiveStreamRunning] = useState(false);
   const [autoSubmitTurnInjection, setAutoSubmitTurnInjection] =
     useState<AutoSubmitTurnInjection | null>(null);
@@ -266,7 +267,8 @@ export function PairingWorkspaceView() {
       devicesOpen ||
       mailboxOpen ||
       upgradeGuideOpen ||
-      disposalOpen,
+      disposalOpen ||
+      handoffOverlayOpen,
   );
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
@@ -610,6 +612,7 @@ export function PairingWorkspaceView() {
         setMailboxOpen(false);
         setUpgradeGuideOpen(false);
         setDisposalOpen(false);
+        setHandoffOverlayOpen(false);
         setRevokeError(null);
         setRevokedNotice(notice);
         void refreshHostState();
@@ -824,6 +827,25 @@ export function PairingWorkspaceView() {
                       ...t,
                       defaultTriple: nextTriple,
                       channelId: nextChannel ?? t.channelId ?? 'default',
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
+            };
+          });
+        } else if (env.event.kind === 'safe_switchback_updated' && env.taskId) {
+          const nextSb = env.event.state ?? undefined;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      safeSwitchback: nextSb,
                       updatedAtMs: env.tsMs,
                     }
                   : t,
@@ -2101,6 +2123,7 @@ export function PairingWorkspaceView() {
 
   useEffect(() => {
     setDisposalOpen(false);
+    setHandoffOverlayOpen(false);
     const cachedRunning =
       activeHostIdForMemo && activeTaskScopeKey
         ? Boolean(getHostStreamCache(activeHostIdForMemo).timelines.get(activeTaskScopeKey)?.running)
@@ -2386,6 +2409,9 @@ export function PairingWorkspaceView() {
             task={activeTask}
             hostAlias={activeHost.alias}
             doctorReport={activeDoctor}
+            quotas={activeQuotas}
+            effectiveSettings={activeSettings}
+            project={activeProject}
             cancelling={cancellingTaskId === activeTask.taskId}
             cancelError={
               cancelTaskError &&
@@ -2429,6 +2455,31 @@ export function PairingWorkspaceView() {
                 opts,
               );
             }}
+            onSwitchExecutor={async (target, nextChannelId, enableSafeSwitchback, opts) => {
+              return bridge.sendCommand(
+                activeHost.hostId,
+                {
+                  type: 'switch_executor',
+                  task_id: activeTask.taskId,
+                  target,
+                  channel_id: nextChannelId,
+                  enable_safe_switchback: enableSafeSwitchback,
+                },
+                opts,
+              );
+            }}
+            onCancelSafeSwitchback={async (opts) => {
+              return bridge.sendCommand(
+                activeHost.hostId,
+                {
+                  type: 'cancel_safe_switchback',
+                  task_id: activeTask.taskId,
+                },
+                opts,
+              );
+            }}
+            handoffOpen={handoffOverlayOpen}
+            onHandoffOpenChange={setHandoffOverlayOpen}
             onOpenOfflineQueue={() => setMailboxOpen(true)}
             isMobile={isMobile}
             mobileActivePane={effectiveMobileActivePane}
@@ -2471,6 +2522,7 @@ export function PairingWorkspaceView() {
               onOpenOfflineQueue={handleOpenOfflineQueueModal}
               onOpenHostDoctor={handleOpenHostDoctorModal}
               onOpenQuotaSettings={handleOpenQuotaSettings}
+              onOpenHandoffSwitcher={() => setHandoffOverlayOpen(true)}
               onOpenDiffFile={handleOpenDiffFile}
               onOpenTerminalRelogin={handleOpenTerminalRelogin}
               onOpenMobileTerminalPane={handleOpenMobileTerminalPane}

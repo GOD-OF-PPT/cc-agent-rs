@@ -414,6 +414,9 @@ impl<S: HostStore> TurnApprovalHandler for ApprovalManager<S> {
                         permission_level: task.permission_level,
                         external_thread_id: Some(ext_id.trim().to_owned()),
                         context_usage_pct: 0.0,
+                        lineage_bridge_json: "{}".to_owned(),
+                        switched_from_id: None,
+                        switched_to_id: None,
                         status: "awaiting_approval".to_owned(),
                         updated_at_ms: created_at_ms,
                     })

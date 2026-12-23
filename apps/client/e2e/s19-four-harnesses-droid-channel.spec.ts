@@ -65,16 +65,13 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertZeroFutureStubs(page: Page) {
-  // CS-02 Zero-Stub redline: S-21 cross-harness `/handoff` hot-switch,
-  // S-22 external sessions, and S-23 Goal 2.0 HUD MUST NOT render.
-  // (S-20 sidebar quota bar & `opus-5.5` Equivalence Group shipped in S-20.)
+  // CS-02 Zero-Stub redline: S-22 external sessions and S-23 Goal 2.0 HUD MUST NOT render.
   const forbiddenTexts = [
     '团队与监督',
     '设计稿',
     '全局看板',
     '外部会话',
     '审批待办',
-    '一键热切',
   ];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {

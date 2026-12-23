@@ -22,6 +22,7 @@ import type {
   ProjectSummary,
   QuotaSnapshotDto,
   RouteTier,
+  SafeSwitchbackState,
   SearchHit,
   SlashCommandItem,
   TaskDetail,
@@ -41,6 +42,7 @@ export type {
   ProjectSummary,
   QuotaSnapshotDto,
   RouteTier,
+  SafeSwitchbackState,
 };
 
 /**
@@ -183,6 +185,9 @@ export interface ClientBridge {
 
   /** Zero-copy media asset URL resolver (`cc-asset://<blake3>` or decrypted Blob URL). */
   resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string>;
+
+  /** Restricted read-only `.agents/task/` redacted artifact reader (`S-21` §三/§五). */
+  readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string>;
 
   /** Global search (Desktop local FTS5 `<10ms`; iOS online hybrid / offline hot cache, `FD-1` §1.3). */
   searchGlobal(

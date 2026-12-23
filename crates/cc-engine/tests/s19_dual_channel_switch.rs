@@ -650,7 +650,7 @@ fn s19_droid_and_factory_slash_commands_are_strictly_isolated_to_droid() {
     assert!(!droid_names.contains(&"/codex-only"));
     assert!(!droid_names.contains(&"/claude-only"));
     assert!(!droid_names.contains(&"/agy-only"));
-    assert!(!droid_names.contains(&"/handoff"), "CS-02: /handoff belongs to S-21");
+    assert!(droid_names.contains(&"/handoff"), "S-21 unlocks /handoff in Group 1 builtins");
     assert!(!droid_names.contains(&"/goal"), "CS-02: /goal belongs to S-23");
 
     for other in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Agy] {

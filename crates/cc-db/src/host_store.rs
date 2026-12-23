@@ -5,8 +5,8 @@ use cc_protocol::{
     DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent,
     EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, HarnessKind, HostDoctorReport,
     PermissionLevel, ProjectSummary, QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSlot,
-    RollbackStrategy, SearchHit, SessionTrustRule, TaskDetail, TaskStatus, TurnCheckpointSummary,
-    WorkMode, builtin_equivalence_groups,
+    RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, TaskDetail, TaskStatus,
+    TurnCheckpointSummary, WorkMode, builtin_equivalence_groups,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -298,7 +298,7 @@ impl From<StoredQuotaSnapshotRecord> for QuotaSnapshotDto {
     }
 }
 
-/// Durable session anchor record stored in the existing `sessions` table (`S-11`, zero schema migration).
+/// Durable session anchor record stored in the existing `sessions` table (`S-11`/`S-21`, zero schema migration).
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSessionRecord {
     pub session_id: String,
@@ -310,7 +310,26 @@ pub struct StoredSessionRecord {
     pub permission_level: PermissionLevel,
     pub external_thread_id: Option<String>,
     pub context_usage_pct: f32,
+    pub lineage_bridge_json: String,
+    pub switched_from_id: Option<String>,
+    pub switched_to_id: Option<String>,
     pub status: String,
+    pub updated_at_ms: i64,
+}
+
+/// Atomic cross-harness lossless handoff commit payload (`S-21` §一/§五, zero schema migration).
+#[derive(Debug, Clone)]
+pub struct CrossHarnessHandoffCommit {
+    pub task_id: String,
+    pub from_triple: ExecutorTriple,
+    pub target: ExecutorTriple,
+    pub channel_id: String,
+    pub authoritative_verbatim: bool,
+    pub artifact_path: String,
+    pub preview_markdown: Option<String>,
+    pub lineage_bridge_json: String,
+    pub lineage_count: u32,
+    pub emit_safe_switchback: Option<Option<SafeSwitchbackState>>,
     pub updated_at_ms: i64,
 }
 
@@ -407,9 +426,27 @@ pub trait HostStore: Send + Sync + 'static {
         role_slot: RoleSlot,
     ) -> impl Future<Output = Result<Option<StoredSessionRecord>, DbError>> + Send;
 
+    fn list_task_sessions(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Vec<StoredSessionRecord>, DbError>> + Send;
+
     fn upsert_session(
         &self,
         session: StoredSessionRecord,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    fn update_session_lineage_bridge(
+        &self,
+        session_id: &str,
+        lineage_bridge_json: &str,
+        updated_at_ms: i64,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send;
+
+    fn mark_session_handoff_consumed(
+        &self,
+        session_id: &str,
+        updated_at_ms: i64,
     ) -> impl Future<Output = Result<bool, DbError>> + Send;
 
     fn reset_active_session(
@@ -502,6 +539,31 @@ pub trait HostStore: Send + Sync + 'static {
         task_id: &str,
         applied_at_ms: i64,
     ) -> impl Future<Output = Result<u64, DbError>> + Send;
+
+    /// Atomically commits a cross-harness lossless handoff (`S-21`): links `switched_from_id` /
+    /// `switched_to_id`, writes `lineage_bridge_json`, updates `tasks.default_triple_json`, and
+    /// appends `HandoffPrepared`, `ExecutorSwitched`, and optional `SafeSwitchbackUpdated` in one
+    /// SQLite transaction.
+    fn commit_cross_harness_handoff_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: CrossHarnessHandoffCommit,
+    ) -> impl Future<Output = Result<(CommitOutcome, Vec<EventEnvelope>), DbError>> + Send;
+
+    /// Atomically updates `safe_switchback` inside the active implementer session's
+    /// `lineage_bridge_json` and appends `DomainEvent::SafeSwitchbackUpdated` idempotently.
+    #[allow(clippy::too_many_arguments)]
+    fn commit_safe_switchback_update_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        session_id: Option<String>,
+        lineage_bridge_json: Option<String>,
+        state: Option<SafeSwitchbackState>,
+        updated_at_ms: i64,
+    ) -> impl Future<Output = Result<CommitOutcome, DbError>> + Send;
 }
 
 enum WriterCommand {
@@ -517,6 +579,17 @@ enum WriterCommand {
     },
     UpsertSession {
         session: Box<StoredSessionRecord>,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    UpdateSessionLineageBridge {
+        session_id: String,
+        lineage_bridge_json: String,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
+    MarkSessionHandoffConsumed {
+        session_id: String,
+        updated_at_ms: i64,
         reply: oneshot::Sender<Result<bool, DbError>>,
     },
     ResetActiveSession {
@@ -564,6 +637,22 @@ enum WriterCommand {
         applied_at_ms: i64,
         reply: oneshot::Sender<Result<u64, DbError>>,
     },
+    CommitCrossHarnessHandoffIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        req: Box<CrossHarnessHandoffCommit>,
+        reply: oneshot::Sender<Result<(CommitOutcome, Vec<EventEnvelope>), DbError>>,
+    },
+    CommitSafeSwitchbackUpdateIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        task_id: String,
+        session_id: Option<String>,
+        lineage_bridge_json: Option<String>,
+        state: Option<SafeSwitchbackState>,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -583,6 +672,14 @@ enum PendingReply {
         result: Result<Vec<EventEnvelope>, DbError>,
     },
     UpsertSession {
+        reply: oneshot::Sender<Result<bool, DbError>>,
+        result: Result<bool, DbError>,
+    },
+    UpdateSessionLineageBridge {
+        reply: oneshot::Sender<Result<bool, DbError>>,
+        result: Result<bool, DbError>,
+    },
+    MarkSessionHandoffConsumed {
         reply: oneshot::Sender<Result<bool, DbError>>,
         result: Result<bool, DbError>,
     },
@@ -618,6 +715,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<u64, DbError>>,
         result: Result<u64, DbError>,
     },
+    CommitCrossHarnessHandoffIdempotent {
+        reply: oneshot::Sender<Result<(CommitOutcome, Vec<EventEnvelope>), DbError>>,
+        result: Result<(CommitOutcome, Vec<EventEnvelope>), DbError>,
+    },
+    CommitSafeSwitchbackUpdateIdempotent {
+        reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
+        result: Result<CommitOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -630,6 +735,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::UpsertSession { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpdateSessionLineageBridge { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::MarkSessionHandoffConsumed { reply, result } => {
                 let _ = reply.send(result);
             }
             Self::ResetActiveSession { reply, result } => {
@@ -654,6 +765,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::RecordConvergedDedup { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitCrossHarnessHandoffIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitSafeSwitchbackUpdateIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -682,6 +799,20 @@ impl PendingReply {
                 };
                 let _ = reply.send(Err(err));
             }
+            Self::UpdateSessionLineageBridge { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::MarkSessionHandoffConsumed { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
             Self::ResetActiveSession { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
@@ -732,6 +863,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::RecordConvergedDedup { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitCrossHarnessHandoffIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitSafeSwitchbackUpdateIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1411,7 +1556,7 @@ impl HostStore for SqliteHostStore {
             if let Some(pid) = project_filter {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
                      FROM tasks
                      WHERE project_id = ?1
                      ORDER BY created_at_ms DESC, task_id DESC",
@@ -1426,7 +1571,7 @@ impl HostStore for SqliteHostStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
                      FROM tasks
                      ORDER BY created_at_ms DESC, task_id DESC",
                     )
@@ -1457,7 +1602,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
                  FROM tasks
                  WHERE task_id = ?1",
                 )
@@ -1488,7 +1633,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
                  FROM tasks
                  WHERE project_id = ?1
                    AND work_mode = 'main_dir'
@@ -1521,7 +1666,8 @@ impl HostStore for SqliteHostStore {
             let mut stmt = conn
                 .prepare_cached(
                     "SELECT session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
-                            channel_id, permission_level, external_thread_id, context_usage_pct, status, updated_at_ms
+                            channel_id, permission_level, external_thread_id, context_usage_pct,
+                            lineage_bridge_json, switched_from_id, switched_to_id, status, updated_at_ms
                      FROM sessions
                      WHERE task_id = ?1 AND role_slot = ?2 AND status != 'switched_out'
                      ORDER BY updated_at_ms DESC, session_id DESC
@@ -1538,10 +1684,73 @@ impl HostStore for SqliteHostStore {
         .map_err(|e| DbError::WriteFailed(format!("get_active_session join: {e}")))?
     }
 
+    async fn list_task_sessions(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<StoredSessionRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+                            channel_id, permission_level, external_thread_id, context_usage_pct,
+                            lineage_bridge_json, switched_from_id, switched_to_id, status, updated_at_ms
+                     FROM sessions
+                     WHERE task_id = ?1
+                     ORDER BY updated_at_ms ASC, session_id ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map(params![task_id], parse_session_row)
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_task_sessions join: {e}")))?
+    }
+
     async fn upsert_session(&self, session: StoredSessionRecord) -> Result<bool, DbError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.send_writer(WriterCommand::UpsertSession {
             session: Box::new(session),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn update_session_lineage_bridge(
+        &self,
+        session_id: &str,
+        lineage_bridge_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpdateSessionLineageBridge {
+            session_id: session_id.to_owned(),
+            lineage_bridge_json: lineage_bridge_json.to_owned(),
+            updated_at_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn mark_session_handoff_consumed(
+        &self,
+        session_id: &str,
+        updated_at_ms: i64,
+    ) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::MarkSessionHandoffConsumed {
+            session_id: session_id.to_owned(),
+            updated_at_ms,
             reply: reply_tx,
         })
         .await?;
@@ -1874,6 +2083,48 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn commit_cross_harness_handoff_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: CrossHarnessHandoffCommit,
+    ) -> Result<(CommitOutcome, Vec<EventEnvelope>), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitCrossHarnessHandoffIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_safe_switchback_update_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        session_id: Option<String>,
+        lineage_bridge_json: Option<String>,
+        state: Option<SafeSwitchbackState>,
+        updated_at_ms: i64,
+    ) -> Result<CommitOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitSafeSwitchbackUpdateIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            task_id,
+            session_id,
+            lineage_bridge_json,
+            state,
+            updated_at_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -2061,9 +2312,45 @@ fn parse_session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredSessionR
         permission_level: parse_permission_level(&perm_s),
         external_thread_id: row.get(9)?,
         context_usage_pct: usage_f64 as f32,
-        status: row.get(11)?,
-        updated_at_ms: row.get(12)?,
+        lineage_bridge_json: row.get(11)?,
+        switched_from_id: row.get(12)?,
+        switched_to_id: row.get(13)?,
+        status: row.get(14)?,
+        updated_at_ms: row.get(15)?,
     })
+}
+
+fn parse_safe_switchback_from_lineage(raw: &str) -> Option<SafeSwitchbackState> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return None;
+    }
+    let val = serde_json::from_str::<serde_json::Value>(trimmed).ok()?;
+    let sb = val.get("safeSwitchback")?;
+    if sb.is_null() {
+        return None;
+    }
+    serde_json::from_value::<SafeSwitchbackState>(sb.clone()).ok()
+}
+
+fn patch_lineage_json_field(
+    existing_json: &str,
+    field: &str,
+    value: Option<serde_json::Value>,
+) -> String {
+    let mut map = match serde_json::from_str::<serde_json::Value>(existing_json.trim()) {
+        Ok(serde_json::Value::Object(obj)) => obj,
+        _ => serde_json::Map::new(),
+    };
+    match value {
+        Some(v) => {
+            map.insert(field.to_owned(), v);
+        }
+        None => {
+            map.remove(field);
+        }
+    }
+    serde_json::to_string(&serde_json::Value::Object(map)).unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskDetail> {
@@ -2088,6 +2375,10 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .or_else(|| Some("default".to_owned()));
+    let active_lineage_json: Option<String> = row.get(17)?;
+    let safe_switchback = active_lineage_json
+        .as_deref()
+        .and_then(parse_safe_switchback_from_lineage);
     Ok(TaskDetail {
         host_id: host_id.to_owned(),
         task_id: row.get(0)?,
@@ -2106,6 +2397,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         pending_approval_count: u32::try_from(pending_count_i64).unwrap_or(0),
         session_trust_rules,
         checkpoints: None,
+        safe_switchback,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -2352,6 +2644,29 @@ fn execute_live_write_batch(
                 let result = upsert_session_tx(&mut tx, &session);
                 pending_replies.push(PendingReply::UpsertSession { reply, result });
             }
+            WriterCommand::UpdateSessionLineageBridge {
+                session_id,
+                lineage_bridge_json,
+                updated_at_ms,
+                reply,
+            } => {
+                let result = update_session_lineage_bridge_tx(
+                    &mut tx,
+                    &session_id,
+                    &lineage_bridge_json,
+                    updated_at_ms,
+                );
+                pending_replies
+                    .push(PendingReply::UpdateSessionLineageBridge { reply, result });
+            }
+            WriterCommand::MarkSessionHandoffConsumed {
+                session_id,
+                updated_at_ms,
+                reply,
+            } => {
+                let result = mark_session_handoff_consumed_tx(&mut tx, &session_id, updated_at_ms);
+                pending_replies.push(PendingReply::MarkSessionHandoffConsumed { reply, result });
+            }
             WriterCommand::ResetActiveSession {
                 task_id,
                 role_slot,
@@ -2444,6 +2759,52 @@ fn execute_live_write_batch(
                     applied_at_ms,
                 );
                 pending_replies.push(PendingReply::RecordConvergedDedup { reply, result });
+            }
+            WriterCommand::CommitCrossHarnessHandoffIdempotent {
+                cmd_id,
+                client_pubkey,
+                req,
+                reply,
+            } => {
+                let result = execute_cross_harness_handoff_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *req,
+                );
+                if matches!(result, Ok((CommitOutcome::Applied { .. }, _))) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::CommitCrossHarnessHandoffIdempotent { reply, result });
+            }
+            WriterCommand::CommitSafeSwitchbackUpdateIdempotent {
+                cmd_id,
+                client_pubkey,
+                task_id,
+                session_id,
+                lineage_bridge_json,
+                state,
+                updated_at_ms,
+                reply,
+            } => {
+                let result = execute_safe_switchback_update_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    task_id,
+                    session_id,
+                    lineage_bridge_json,
+                    state,
+                    updated_at_ms,
+                );
+                if matches!(result, Ok(CommitOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::CommitSafeSwitchbackUpdateIdempotent { reply, result });
             }
             _ => {}
         }
@@ -3878,6 +4239,403 @@ fn upsert_session_tx(
     Ok(true)
 }
 
+fn update_session_lineage_bridge_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    session_id: &str,
+    lineage_bridge_json: &str,
+    updated_at_ms: i64,
+) -> Result<bool, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let changed = sp
+        .execute(
+            "UPDATE sessions
+             SET lineage_bridge_json = ?2, updated_at_ms = ?3
+             WHERE session_id = ?1",
+            params![session_id, lineage_bridge_json, updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(changed > 0)
+}
+
+fn mark_session_handoff_consumed_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    session_id: &str,
+    updated_at_ms: i64,
+) -> Result<bool, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let current_json: Option<String> = sp
+        .query_row(
+            "SELECT lineage_bridge_json
+             FROM sessions
+             WHERE session_id = ?1 AND status != 'switched_out'",
+            params![session_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(existing_json) = current_json else {
+        return Ok(false);
+    };
+    let patched = patch_lineage_json_field(
+        &existing_json,
+        "handoffConsumed",
+        Some(serde_json::Value::Bool(true)),
+    );
+    let changed = sp
+        .execute(
+            "UPDATE sessions
+             SET lineage_bridge_json = ?2, updated_at_ms = ?3
+             WHERE session_id = ?1 AND status != 'switched_out'",
+            params![session_id, patched, updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(changed > 0)
+}
+
+fn execute_cross_harness_handoff_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    req: CrossHarnessHandoffCommit,
+) -> Result<(CommitOutcome, Vec<EventEnvelope>), DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok((
+                    CommitOutcome::Duplicate {
+                        result_seq: seq.max(0) as u64,
+                    },
+                    Vec::new(),
+                ));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let task_row: Option<(String, String, String)> = match sp.query_row(
+        "SELECT project_id, status, permission_level FROM tasks WHERE task_id = ?1",
+        params![req.task_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    let Some((project_id, status_s, perm_s)) = task_row else {
+        return Err(DbError::TaskNotFound(req.task_id));
+    };
+    if matches!(status_s.as_str(), "completed" | "cancelled") {
+        return Err(DbError::InvalidArgument(
+            "已完结任务不可切换执行器".to_owned(),
+        ));
+    }
+
+    let resolved_channel = {
+        let trimmed = req.channel_id.trim();
+        if trimmed.is_empty() {
+            "default".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
+    };
+    let triple_json =
+        serde_json::to_string(&req.target).map_err(|e| DbError::WriteFailed(e.to_string()))?;
+    sp.execute(
+        "UPDATE tasks
+         SET default_triple_json = ?2,
+             status = CASE WHEN status = 'failed' THEN 'paused_standby' ELSE status END,
+             updated_at_ms = ?3
+         WHERE task_id = ?1",
+        params![req.task_id, triple_json, req.updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let existing_sid: Option<String> = match sp.query_row(
+        "SELECT session_id FROM sessions
+         WHERE task_id = ?1 AND role_slot = 'implementer' AND status != 'switched_out'
+         ORDER BY updated_at_ms DESC, session_id DESC
+         LIMIT 1",
+        params![req.task_id],
+        |r| r.get(0),
+    ) {
+        Ok(s) => Some(s),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+
+    let new_sid = format!("sess-{}", Uuid::now_v7());
+    sp.execute(
+        "INSERT INTO sessions(
+            session_id, task_id, role_slot, session_kind, harness, model_id, effort_level,
+            channel_id, permission_level, external_thread_id, context_usage_pct,
+            lineage_bridge_json, switched_from_id, status, updated_at_ms
+         ) VALUES (?1, ?2, 'implementer', 'managed', ?3, ?4, ?5, ?6, ?7, NULL, 0.0, ?8, ?9, 'idle', ?10)",
+        params![
+            new_sid,
+            req.task_id,
+            harness_kind_str(req.target.harness),
+            req.target.model_id,
+            effort_level_str(req.target.effort),
+            resolved_channel,
+            perm_s,
+            req.lineage_bridge_json,
+            existing_sid.as_deref(),
+            req.updated_at_ms
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    if let Some(ref prev_sid) = existing_sid {
+        sp.execute(
+            "UPDATE sessions
+             SET status = 'switched_out', switched_to_id = ?2, updated_at_ms = ?3
+             WHERE session_id = ?1",
+            params![prev_sid, new_sid, req.updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+    }
+
+    let mut envelopes = Vec::with_capacity(3);
+    let handoff_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id.clone()),
+        Some(req.task_id.clone()),
+        existing_sid.clone().or_else(|| Some(new_sid.clone())),
+        req.updated_at_ms,
+        Some(cmd_id),
+        DomainEvent::HandoffPrepared {
+            from: req.from_triple,
+            authoritative_verbatim: req.authoritative_verbatim,
+            artifact_path: req.artifact_path,
+            preview_markdown: req.preview_markdown,
+        },
+    )?;
+    envelopes.push(handoff_env);
+
+    let switched_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id.clone()),
+        Some(req.task_id.clone()),
+        Some(new_sid.clone()),
+        req.updated_at_ms,
+        Some(cmd_id),
+        DomainEvent::ExecutorSwitched {
+            from_session_id: existing_sid.unwrap_or_else(|| new_sid.clone()),
+            to_session_id: new_sid.clone(),
+            to: req.target,
+            channel_id: Some(resolved_channel),
+            lineage_count: req.lineage_count,
+        },
+    )?;
+    envelopes.push(switched_env.clone());
+
+    let mut final_seq = switched_env.event_seq;
+    if let Some(next_sb) = req.emit_safe_switchback {
+        let sb_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(project_id),
+            Some(req.task_id),
+            Some(new_sid),
+            req.updated_at_ms,
+            Some(cmd_id),
+            DomainEvent::SafeSwitchbackUpdated { state: next_sb },
+        )?;
+        final_seq = sb_env.event_seq;
+        envelopes.push(sb_env);
+    }
+
+    let seq_i64 = i64::try_from(final_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, req.updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok((
+        CommitOutcome::Applied {
+            envelope: Box::new(switched_env),
+        },
+        envelopes,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_safe_switchback_update_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    task_id: String,
+    session_id: Option<String>,
+    lineage_bridge_json: Option<String>,
+    state: Option<SafeSwitchbackState>,
+    updated_at_ms: i64,
+) -> Result<CommitOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(CommitOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+
+    // Atomic SQLite single-writer guard (`S-21` §三 row 4 / §4.2):
+    // 1. When promoting `pending_safe_point = true`, require a non-`switched_out` session row
+    //    whose live `safeSwitchback` is still armed (`Some`) and not already pending, preventing
+    //    both post-`CancelSafeSwitchback` resurrection AND ghost promotion of archived sessions.
+    // 2. Patch ONLY the `safeSwitchback` key onto the live in-transaction `lineage_bridge_json`
+    //    row so concurrent `mark_session_handoff_consumed` updates are never clobbered.
+    let is_pending_promotion = state.as_ref().is_some_and(|s| s.pending_safe_point);
+    if is_pending_promotion {
+        let Some(sid) = session_id.as_deref() else {
+            return Ok(CommitOutcome::Duplicate { result_seq: 0 });
+        };
+        let current_json: Option<String> = sp
+            .query_row(
+                "SELECT lineage_bridge_json
+                 FROM sessions
+                 WHERE session_id = ?1 AND status != 'switched_out'",
+                params![sid],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(existing_json) = current_json else {
+            return Ok(CommitOutcome::Duplicate { result_seq: 0 });
+        };
+        let current_sb = parse_safe_switchback_from_lineage(&existing_json);
+        if current_sb.is_none() || current_sb.as_ref().is_some_and(|s| s.pending_safe_point) {
+            return Ok(CommitOutcome::Duplicate { result_seq: 0 });
+        }
+        let patched_val = serde_json::to_value(&state)
+            .map_err(|e| DbError::WriteFailed(format!("serialize safeSwitchback: {e}")))?;
+        let patched_json =
+            patch_lineage_json_field(&existing_json, "safeSwitchback", Some(patched_val));
+        sp.execute(
+            "UPDATE sessions
+             SET lineage_bridge_json = ?2, updated_at_ms = ?3
+             WHERE session_id = ?1 AND status != 'switched_out'",
+            params![sid, patched_json, updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+    } else if let Some(sid) = session_id.as_deref() {
+        let current_json: Option<String> = sp
+            .query_row(
+                "SELECT lineage_bridge_json
+                 FROM sessions
+                 WHERE session_id = ?1 AND status != 'switched_out'",
+                params![sid],
+                |r| r.get(0),
+            )
+            .ok();
+        if let Some(existing_json) = current_json {
+            let patch_val = match &state {
+                Some(sb) => Some(
+                    serde_json::to_value(sb).map_err(|e| {
+                        DbError::WriteFailed(format!("serialize safeSwitchback: {e}"))
+                    })?,
+                ),
+                None => None,
+            };
+            let patched_json = patch_lineage_json_field(&existing_json, "safeSwitchback", patch_val);
+            sp.execute(
+                "UPDATE sessions
+                 SET lineage_bridge_json = ?2, updated_at_ms = ?3
+                 WHERE session_id = ?1 AND status != 'switched_out'",
+                params![sid, patched_json, updated_at_ms],
+            )
+            .map_err(map_rusqlite_error)?;
+        } else if let Some(json) = &lineage_bridge_json {
+            // Fallback if session_id was concurrently switched out during CancelSafeSwitchback:
+            // clear `safeSwitchback` on the currently active implementer session if any.
+            let active_row: Option<(String, String)> = sp
+                .query_row(
+                    "SELECT session_id, lineage_bridge_json
+                     FROM sessions
+                     WHERE task_id = ?1 AND role_slot = 'implementer' AND status != 'switched_out'
+                     ORDER BY updated_at_ms DESC, session_id DESC
+                     LIMIT 1",
+                    params![task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .ok();
+            if let Some((active_sid, active_json)) = active_row {
+                let patch_val = match &state {
+                    Some(sb) => Some(
+                        serde_json::to_value(sb).map_err(|e| {
+                            DbError::WriteFailed(format!("serialize safeSwitchback: {e}"))
+                        })?,
+                    ),
+                    None => None,
+                };
+                let patched = patch_lineage_json_field(&active_json, "safeSwitchback", patch_val);
+                sp.execute(
+                    "UPDATE sessions
+                     SET lineage_bridge_json = ?2, updated_at_ms = ?3
+                     WHERE session_id = ?1 AND status != 'switched_out'",
+                    params![active_sid, patched, updated_at_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            } else {
+                let _ = json;
+            }
+        }
+    }
+
+    let project_id: Option<String> = sp
+        .query_row(
+            "SELECT project_id FROM tasks WHERE task_id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let envelope = insert_event_row(
+        &sp,
+        host_id,
+        project_id,
+        Some(task_id),
+        session_id,
+        updated_at_ms,
+        Some(cmd_id),
+        DomainEvent::SafeSwitchbackUpdated { state },
+    )?;
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(CommitOutcome::Applied {
+        envelope: Box::new(envelope),
+    })
+}
+
 fn reset_active_session_tx(
     tx: &mut rusqlite::Transaction<'_>,
     task_id: &str,
@@ -4507,6 +5265,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
         WriterCommand::UpsertSession { reply, .. } => {
             let _ = reply.send(Err(err));
         }
+        WriterCommand::UpdateSessionLineageBridge { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::MarkSessionHandoffConsumed { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
         WriterCommand::ResetActiveSession { reply, .. } => {
             let _ = reply.send(Err(err));
         }
@@ -4523,6 +5287,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::RecordConvergedDedup { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitCrossHarnessHandoffIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitSafeSwitchbackUpdateIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

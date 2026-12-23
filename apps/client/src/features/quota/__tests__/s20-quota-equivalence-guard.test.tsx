@@ -810,12 +810,13 @@ describe('S-20 Quota Health Bar, Shared Quota Guard & 3-Tier Deterministic Resol
     sendCmdSpy.mockResolvedValueOnce({ clientCmdId: 'cmd-switch-s20', queuedOffline: false });
     fireEvent.click(switchBtn);
     await waitFor(() => expect(sendCmdSpy).toHaveBeenCalledTimes(1));
+    // S-21 (GAS-02): cross-harness RATE_LIMIT_EXHAUSTED recovery CTA arms Safe-Point Switchback
     expect(sendCmdSpy.mock.calls[0]?.[1]).toEqual({
       type: 'switch_executor',
       task_id: task.taskId,
       target: { harness: 'agy', modelId: 'claude-opus-5-5-high', effort: 'high' },
       channel_id: 'default',
-      enable_safe_switchback: false,
+      enable_safe_switchback: true,
     });
     expect(textarea.value).toBe('切换后千万别丢我的未发补充说明');
 

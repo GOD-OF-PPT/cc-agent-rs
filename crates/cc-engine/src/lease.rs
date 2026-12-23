@@ -111,6 +111,21 @@ impl WorktreeLeaseManager {
         }
     }
 
+    /// Non-blocking attempt to acquire the sole `ExclusiveWriter` lease (`S-21` Safe-Point Switchback).
+    /// Returns `None` immediately if any active turn or exclusive writer holds the lease.
+    pub async fn try_acquire_exclusive_writer(
+        &self,
+        workspace_key: &str,
+    ) -> Option<ExclusiveWriteLeaseGuard> {
+        let slot = self.slot_for(workspace_key).await;
+        let permit = Arc::clone(&slot.writer_mutex).try_lock_owned().ok()?;
+        slot.active_writers.fetch_add(1, Ordering::AcqRel);
+        Some(ExclusiveWriteLeaseGuard {
+            slot,
+            _permit: permit,
+        })
+    }
+
     /// Acquires a `SharedReader` lease (`capacity = N`), never blocking other readers or writers.
     pub async fn acquire_shared_reader(&self, workspace_key: &str) -> SharedReadLeaseGuard {
         let slot = self.slot_for(workspace_key).await;

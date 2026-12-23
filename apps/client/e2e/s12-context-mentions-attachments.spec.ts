@@ -366,7 +366,7 @@ test.describe('S-12 Composer @Mentions, Scoped Slash Menu & 256 KiB Image Upload
         await dirOpt.click();
         await expect(page.getByTestId('composer-mention-chip')).toHaveCount(2);
 
-        // 3. `/` two-group strictly scoped slash menu (/undo unlocked in S-16; 0 /handoff, /goal, /codex-*)
+        // 3. `/` two-group strictly scoped slash menu (/undo unlocked in S-16, /handoff in S-21; 0 /goal, /codex-*)
         await textarea.fill('/');
         const slashPopover = page.getByTestId('slash-popover');
         await expect(slashPopover).toBeVisible();
@@ -375,10 +375,11 @@ test.describe('S-12 Composer @Mentions, Scoped Slash Menu & 256 KiB Image Upload
         await expect(page.getByTestId('slash-option-doctor')).toBeVisible();
         await expect(page.getByTestId('slash-option-new')).toBeVisible();
         await expect(page.getByTestId('slash-option-undo')).toBeVisible();
+        await expect(page.getByTestId('slash-option-handoff')).toBeVisible();
         await expect(page.getByTestId('slash-option-claude-compact-audit')).toBeVisible();
 
         const slashText = await slashPopover.innerText();
-        for (const forbidden of ['/handoff', '/goal', '/codex-patch-check']) {
+        for (const forbidden of ['/goal', '/codex-patch-check']) {
           expect(slashText).not.toContain(forbidden);
         }
 

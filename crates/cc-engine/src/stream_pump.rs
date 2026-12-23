@@ -15,6 +15,11 @@ use crate::checkpoint::{
 };
 use crate::disposal::{DeployLogEvent, GhPrProvider, SystemGhPrProvider, execute_task_disposal};
 use crate::file_index::{MAX_MENTIONS_PER_TURN, expand_context_mentions};
+use crate::handoff::{
+    SessionLineageEnvelope, accumulate_lineage_bridge, build_handoff_turn_context,
+    capture_dirty_worktree_blake3, capture_git_diff_stat, read_task_artifact_markdown,
+    synthesize_fallback_handoff_markdown, write_handoff_artifacts,
+};
 use crate::lease::WorktreeLeaseManager;
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
@@ -25,13 +30,14 @@ use cc_adapters::{
 };
 use cc_crypto::SecretRedactor;
 use cc_db::{
-    CommitOutcome, HostMutation, HostStore, NewHostEvent, StoredSessionRecord,
-    StoredTurnCheckpointRecord,
+    CommitOutcome, CrossHarnessHandoffCommit, HostMutation, HostStore, NewHostEvent,
+    StoredSessionRecord, StoredTurnCheckpointRecord,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope,
-    ExecutorTriple, OfflineSkipReason, PermissionLevel, RoleSlot, RollbackStrategy, TaskStatus,
+    ExecutorTriple, HarnessKind, OfflineSkipReason, PermissionLevel, QuotaHealth, RoleSlot,
+    RollbackStrategy, SafeSwitchbackState, TaskStatus,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -114,6 +120,16 @@ pub enum StreamCommandOutcome {
         channel_id: String,
         event_seq: u64,
     },
+    SafeSwitchbackCancelled {
+        task_id: String,
+        event_seq: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandoffTrigger {
+    ManualCommand,
+    AutoSafePointSwitchback,
 }
 
 struct ActiveTurnHandle {
@@ -179,6 +195,28 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     redactor: Arc<SecretRedactor>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
+}
+
+impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
+    fn clone(&self) -> Self {
+        Self {
+            host_id: self.host_id.clone(),
+            default_triple: self.default_triple.clone(),
+            store: Arc::clone(&self.store),
+            adapter: Arc::clone(&self.adapter),
+            approvals: Arc::clone(&self.approvals),
+            leases: Arc::clone(&self.leases),
+            git_bin: self.git_bin.clone(),
+            gh_provider: Arc::clone(&self.gh_provider),
+            remote_url_override: self.remote_url_override.clone(),
+            doctor_prober: self.doctor_prober.clone(),
+            max_transient_retries: self.max_transient_retries,
+            transient_retry_base_delay: self.transient_retry_base_delay,
+            redactor: Arc::clone(&self.redactor),
+            tasks: Arc::clone(&self.tasks),
+            broadcast_tx: self.broadcast_tx.clone(),
+        }
+    }
 }
 
 impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
@@ -461,7 +499,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 task_id,
                 target,
                 channel_id,
-                enable_safe_switchback: _,
+                enable_safe_switchback,
             } => {
                 self.handle_switch_executor(
                     env.client_cmd_id,
@@ -469,6 +507,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     task_id,
                     target,
                     channel_id,
+                    enable_safe_switchback,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::CancelSafeSwitchback { task_id } => {
+                self.handle_cancel_safe_switchback(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
                     now_ms,
                 )
                 .await
@@ -644,6 +692,28 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         .await?;
 
         let mut context_sections = Vec::new();
+        let mut pending_handoff_consume_sid: Option<String> = None;
+        if let Some(ref sess) = stored_session
+            && sess.external_thread_id.is_none()
+        {
+            let lineage = SessionLineageEnvelope::from_json_str(&sess.lineage_bridge_json);
+            if !lineage.handoff_consumed
+                && let Some(ref artifact_rel) = lineage.handoff_artifact_path
+                && let Ok(verbatim_md) = read_task_artifact_markdown(
+                    &resolved_worktree,
+                    artifact_rel,
+                    &self.redactor,
+                    Some(&self.host_id),
+                )
+            {
+                context_sections.push(build_handoff_turn_context(
+                    artifact_rel,
+                    &verbatim_md,
+                    &lineage,
+                ));
+                pending_handoff_consume_sid = Some(sess.session_id.clone());
+            }
+        }
         let redacted_missing_mentions = expanded_mentions.missing_paths;
         if !expanded_mentions.context_block.is_empty() {
             context_sections.push(expanded_mentions.context_block);
@@ -868,6 +938,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 permission_level: resolved_permission,
                 external_thread_id: external_thread_id.clone(),
                 context_usage_pct: 0.0,
+                lineage_bridge_json: stored_session
+                    .as_ref()
+                    .map(|s| s.lineage_bridge_json.clone())
+                    .unwrap_or_else(|| "{}".to_owned()),
+                switched_from_id: stored_session.as_ref().and_then(|s| s.switched_from_id.clone()),
+                switched_to_id: stored_session.as_ref().and_then(|s| s.switched_to_id.clone()),
                 status: "active".to_owned(),
                 updated_at_ms: now_ms,
             })
@@ -906,9 +982,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let ckpt_worktree = spec.worktree_path.clone();
         let max_transient_retries = self.max_transient_retries;
         let transient_retry_base_delay = self.transient_retry_base_delay;
+        let pump_for_switchback = self.clone();
 
         tokio::spawn(async move {
-            let _write_lease_guard = write_lease;
+            let write_lease_guard = write_lease;
             let mut steer_rx = steer_rx;
             let mut steer_open = true;
             let mut ts_cursor = now_ms + 1;
@@ -947,6 +1024,22 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                                         mutated_during_attempt = true;
                                     }
                                     redact_stream_event(&mut domain_event, &redactor);
+                                    let quota_for_switchback = match &domain_event {
+                                        DomainEvent::QuotaUpdated {
+                                            harness,
+                                            channel_id,
+                                            usage_pct,
+                                            health,
+                                            resets_at_ms,
+                                        } => Some((
+                                            *harness,
+                                            channel_id.clone(),
+                                            *usage_pct,
+                                            *health,
+                                            *resets_at_ms,
+                                        )),
+                                        _ => None,
+                                    };
                                     ts_cursor += 1;
                                     if let Ok(committed) = store
                                         .append_system_events(vec![NewHostEvent {
@@ -962,6 +1055,20 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                                         for env in committed {
                                             let _ = broadcast_tx.send(env);
                                         }
+                                    }
+                                    if let Some((q_harness, q_channel, q_pct, q_health, q_reset)) =
+                                        quota_for_switchback
+                                    {
+                                        let _ = pump_for_switchback
+                                            .evaluate_quota_event_for_switchback(
+                                                q_harness,
+                                                &q_channel,
+                                                q_pct,
+                                                q_health,
+                                                q_reset,
+                                                ts_cursor,
+                                            )
+                                            .await;
                                     }
                                 }
                                 None => break,
@@ -1205,10 +1312,24 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     permission_level: resolved_permission,
                     external_thread_id: persisted_ext_thread,
                     context_usage_pct: final_context_pct,
+                    lineage_bridge_json: "{}".to_owned(),
+                    switched_from_id: None,
+                    switched_to_id: None,
                     status: final_session_status.to_owned(),
                     updated_at_ms: ts_cursor,
                 })
                 .await;
+
+            // Mark first-turn handoff context consumed atomically via in-transaction JSON field
+            // patch (`mark_session_handoff_consumed`) so concurrent lock-free `CancelSafeSwitchback`
+            // or `pending_safe_point` promotions can NEVER be clobbered or resurrected!
+            if clear_suspended_turn
+                && let Some(consume_sid) = pending_handoff_consume_sid
+            {
+                let _ = store
+                    .mark_session_handoff_consumed(&consume_sid, ts_cursor)
+                    .await;
+            }
 
             if let Some(mut terminal_event) = terminal_event_opt {
                 // Unconditionally scrub all terminal outbound fields before WAL persistence & broadcast (`CS-10`)
@@ -1228,6 +1349,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         let _ = broadcast_tx.send(env);
                     }
                 }
+            }
+
+            // Release exclusive worktree write lease BEFORE attempting safe-point reverse switchback
+            // so `maybe_execute_pending_safe_switchback` can acquire the lease without deadlocking!
+            drop(write_lease_guard);
+
+            if final_session_status != "hibernated" {
+                let _ = pump_for_switchback
+                    .maybe_execute_pending_safe_switchback(&task_id, ts_cursor + 1)
+                    .await;
             }
         });
 
@@ -1741,6 +1872,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         }
                         return Err(wakeup_err);
                     }
+                } else {
+                    let _ = self
+                        .maybe_execute_pending_safe_switchback(&task_id, now_ms + 1)
+                        .await;
                 }
                 Ok(StreamCommandOutcome::ApprovalResolved {
                     approval_id,
@@ -2343,13 +2478,283 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         .await
     }
 
-    async fn handle_switch_executor(
+    /// Restricted read-only access to `.agents/task/` redacted artifacts (`S-21` §三/§五 `readTaskArtifact`).
+    pub async fn read_task_artifact(
+        &self,
+        task_id: &str,
+        rel_path: &str,
+    ) -> Result<String, AppError> {
+        let Some(task) = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，无法读取任务交接产物"));
+        };
+        let worktree = self.resolve_task_worktree(&task).await;
+        read_task_artifact_markdown(&worktree, rel_path, &self.redactor, Some(&self.host_id))
+    }
+
+    /// Records a subscription quota update into SQLite WAL (`quota_snapshots` + `event_log`),
+    /// broadcasts `DomainEvent::QuotaUpdated`, and evaluates all armed `Safe-Point Switchback`
+    /// tasks on this host (`S-21` §一 #2 / `GAS-02`).
+    pub async fn record_quota_update(
+        &self,
+        harness: HarnessKind,
+        channel_id: String,
+        usage_pct: f32,
+        health: QuotaHealth,
+        resets_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Vec<EventEnvelope>, AppError> {
+        let clean_channel = self
+            .redactor
+            .redact_cow(&crate::quota_router::normalize_channel_id(Some(&channel_id)))
+            .into_owned();
+        let mut emitted = self
+            .store
+            .append_system_events(vec![NewHostEvent {
+                project_id: None,
+                task_id: None,
+                session_id: None,
+                ts_ms: now_ms,
+                causality_cmd_id: None,
+                event: DomainEvent::QuotaUpdated {
+                    harness,
+                    channel_id: clean_channel.clone(),
+                    usage_pct,
+                    health,
+                    resets_at_ms,
+                },
+            }])
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        for env in &emitted {
+            let _ = self.broadcast_tx.send(env.clone());
+        }
+        let followups = self
+            .evaluate_quota_event_for_switchback(
+                harness,
+                &clean_channel,
+                usage_pct,
+                health,
+                resets_at_ms,
+                now_ms + 1,
+            )
+            .await?;
+        emitted.extend(followups);
+        Ok(emitted)
+    }
+
+    async fn resolve_task_worktree(&self, task: &cc_protocol::TaskDetail) -> PathBuf {
+        if let Some(ref wt) = task.worktree_path
+            && !wt.trim().is_empty()
+        {
+            return expand_tilde_path(wt.trim());
+        }
+        if let Ok(Some(proj)) = self.store.get_project(&task.project_id).await
+            && !proj.repo_path.trim().is_empty()
+        {
+            return expand_tilde_path(proj.repo_path.trim());
+        }
+        PathBuf::from(".")
+    }
+
+    async fn evaluate_quota_event_for_switchback(
+        &self,
+        harness: HarnessKind,
+        channel_id: &str,
+        usage_pct: f32,
+        health: QuotaHealth,
+        resets_at_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<Vec<EventEnvelope>, AppError> {
+        let settings = self
+            .store
+            .get_effective_settings()
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let eff_health = crate::quota_router::compute_effective_quota_health(
+            usage_pct,
+            health,
+            settings.quota_warning_pct,
+            resets_at_ms,
+            now_ms,
+            now_ms,
+        );
+        if eff_health != QuotaHealth::Healthy {
+            return Ok(Vec::new());
+        }
+
+        let norm_event_channel = crate::quota_router::normalize_channel_id(Some(channel_id));
+        let all_tasks = self
+            .store
+            .list_tasks(None)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let mut emitted = Vec::new();
+
+        for task in all_tasks {
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                continue;
+            }
+            let Some(sb) = task.safe_switchback.clone() else {
+                continue;
+            };
+            if sb.preferred_triple.harness != harness {
+                continue;
+            }
+            let pref_ch =
+                crate::quota_router::normalize_channel_id(sb.preferred_channel_id.as_deref());
+            if pref_ch != norm_event_channel {
+                continue;
+            }
+            if task.default_triple == sb.preferred_triple
+                && crate::quota_router::normalize_channel_id(task.channel_id.as_deref()) == pref_ch
+            {
+                continue;
+            }
+
+            let pending_approvals = self
+                .store
+                .list_pending_approvals(Some(&task.task_id))
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+            let busy = {
+                let guard = self.tasks.lock().await;
+                guard
+                    .get(&task.task_id)
+                    .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+            };
+
+            if busy || !pending_approvals.is_empty() {
+                // Safe-Point Redline (`domain-spec.md` §3.3 #4): NEVER interrupt an active turn or
+                // pending approval; atomically arm `pending_safe_point = true` ONLY if still armed
+                // in SQLite (preventing resurrection after a concurrent `CancelSafeSwitchback`).
+                if !sb.pending_safe_point {
+                    let deferred = self
+                        .mark_safe_switchback_pending_if_armed(&task.task_id, now_ms)
+                        .await;
+                    emitted.extend(deferred);
+                }
+            } else {
+                // At exact safe point right now: execute reverse lossless `/handoff` switchback
+                // with `HandoffTrigger::AutoSafePointSwitchback` (NEVER cancels active turns;
+                // atomically re-checks lease + pending approvals + armed state, deferring to
+                // `pending_safe_point = true` if a turn started concurrently).
+                let switch_res = self
+                    .execute_cross_harness_handoff(
+                        Uuid::now_v7(),
+                        "host-safe-switchback",
+                        task.task_id.clone(),
+                        sb.preferred_triple.clone(),
+                        Some(pref_ch),
+                        false,
+                        now_ms,
+                        HandoffTrigger::AutoSafePointSwitchback,
+                    )
+                    .await;
+                if let Ok((_, switch_envs)) = switch_res {
+                    emitted.extend(switch_envs);
+                }
+            }
+        }
+
+        Ok(emitted)
+    }
+
+    async fn maybe_execute_pending_safe_switchback(
+        &self,
+        task_id: &str,
+        now_ms: i64,
+    ) -> Result<(), AppError> {
+        let busy = {
+            let guard = self.tasks.lock().await;
+            guard
+                .get(task_id)
+                .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+        };
+        if busy {
+            return Ok(());
+        }
+        let pending_approvals = self
+            .store
+            .list_pending_approvals(Some(task_id))
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        if !pending_approvals.is_empty() {
+            return Ok(());
+        }
+        let Some(task) = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Ok(());
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Ok(());
+        }
+        let Some(sb) = task.safe_switchback.clone() else {
+            return Ok(());
+        };
+        let pref_ch = crate::quota_router::normalize_channel_id(sb.preferred_channel_id.as_deref());
+        let mut ready_to_switchback = sb.pending_safe_point;
+        if !ready_to_switchback {
+            let settings = self
+                .store
+                .get_effective_settings()
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+            if let Ok(snapshots) = self.store.list_quota_snapshots().await
+                && let Some(snap) = snapshots.iter().find(|q| {
+                    q.harness == sb.preferred_triple.harness
+                        && crate::quota_router::normalize_channel_id(Some(&q.channel_id))
+                            == pref_ch
+                })
+            {
+                let eff_health = crate::quota_router::compute_effective_quota_health(
+                    snap.usage_pct,
+                    snap.health,
+                    settings.quota_warning_pct,
+                    snap.resets_at_ms,
+                    snap.updated_at_ms,
+                    now_ms,
+                );
+                ready_to_switchback = eff_health == QuotaHealth::Healthy;
+            }
+        }
+        if !ready_to_switchback {
+            return Ok(());
+        }
+
+        let _ = self
+            .execute_cross_harness_handoff(
+                Uuid::now_v7(),
+                "host-safe-switchback",
+                task_id.to_owned(),
+                sb.preferred_triple,
+                Some(pref_ch),
+                false,
+                now_ms,
+                HandoffTrigger::AutoSafePointSwitchback,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn handle_cancel_safe_switchback(
         &self,
         cmd_id: Uuid,
         client_pubkey: &str,
         task_id: String,
-        mut target: ExecutorTriple,
-        channel_id: Option<String>,
         now_ms: i64,
     ) -> Result<StreamCommandOutcome, AppError> {
         if let Some(result_seq) = self
@@ -2361,24 +2766,81 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
         }
 
-        // Fast non-mutating busy check so switching while a turn is actively running fails cleanly.
-        {
-            let guard = self.tasks.lock().await;
-            if guard
-                .get(&task_id)
-                .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
-            {
-                return Err(AppError::from_code(
-                    ErrorCode::TurnExecutionFailed,
-                    Some(self.host_id.clone()),
-                    Some(target.harness),
-                )
-                .with_summary("当前任务正在执行中，请等待本轮完成或中断后再切换订阅通道"));
-            }
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，无法取消自动回切"));
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(task.default_triple.harness),
+            )
+            .with_summary("已完结任务无法修改自动回切状态"));
         }
 
-        // Serialize concurrent dual-device switches via per-task exclusive write lease (`S-19` §4.2)
-        let _write_lease = self.leases.acquire_exclusive_writer(&task_id).await;
+        // Non-interrupting control command (`S-21` §三 row 4): intentionally does NOT acquire
+        // `_write_lease` and NEVER cancels an active streaming turn!
+        let active_session = self
+            .store
+            .get_active_session(&task_id, RoleSlot::Implementer)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let (sid_opt, updated_json_opt) = if let Some(sess) = active_session {
+            let mut lineage = SessionLineageEnvelope::from_json_str(&sess.lineage_bridge_json);
+            lineage.safe_switchback = None;
+            let json = lineage.to_json_string()?;
+            (Some(sess.session_id), Some(json))
+        } else {
+            (None, None)
+        };
+
+        let commit = self
+            .store
+            .commit_safe_switchback_update_idempotent(
+                cmd_id,
+                client_pubkey,
+                task_id.clone(),
+                sid_opt,
+                updated_json_opt,
+                None,
+                now_ms,
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match commit {
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            CommitOutcome::Applied { envelope } => {
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::SafeSwitchbackCancelled { task_id, event_seq })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_switch_executor(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        mut target: ExecutorTriple,
+        channel_id: Option<String>,
+        enable_safe_switchback: bool,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
         if let Some(result_seq) = self
             .store
             .find_dedup_seq(cmd_id)
@@ -2387,19 +2849,391 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         {
             return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
         }
-        {
-            let guard = self.tasks.lock().await;
-            if guard
-                .get(&task_id)
-                .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+
+        let Some(pre_task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(target.harness),
+            )
+            .with_summary("目标任务不存在，请刷新任务列表后重试"));
+        };
+
+        if matches!(pre_task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(pre_task.default_triple.harness),
+            )
+            .with_summary("已完结任务不可切换执行器"));
+        }
+
+        let is_same_harness_pre = target.harness == pre_task.default_triple.harness;
+
+        if is_same_harness_pre {
+            // Preserve `S-19` same-harness zero-handoff channel switch fast busy guard.
             {
+                let guard = self.tasks.lock().await;
+                if guard
+                    .get(&task_id)
+                    .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+                {
+                    return Err(AppError::from_code(
+                        ErrorCode::TurnExecutionFailed,
+                        Some(self.host_id.clone()),
+                        Some(target.harness),
+                    )
+                    .with_summary("当前任务正在执行中，请等待本轮完成或中断后再切换订阅通道"));
+                }
+            }
+
+            let _write_lease = self.leases.acquire_exclusive_writer(&task_id).await;
+            if let Some(result_seq) = self
+                .store
+                .find_dedup_seq(cmd_id)
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+            {
+                return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+            }
+            {
+                let guard = self.tasks.lock().await;
+                if guard
+                    .get(&task_id)
+                    .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+                {
+                    return Err(AppError::from_code(
+                        ErrorCode::TurnExecutionFailed,
+                        Some(self.host_id.clone()),
+                        Some(target.harness),
+                    )
+                    .with_summary("当前任务正在执行中，请等待本轮完成或中断后再切换订阅通道"));
+                }
+            }
+
+            let Some(task) = self
+                .store
+                .get_task(&task_id)
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+            else {
                 return Err(AppError::from_code(
-                    ErrorCode::TurnExecutionFailed,
+                    ErrorCode::InvalidProjectConfig,
                     Some(self.host_id.clone()),
                     Some(target.harness),
                 )
-                .with_summary("当前任务正在执行中，请等待本轮完成或中断后再切换订阅通道"));
+                .with_summary("目标任务不存在，请刷新任务列表后重试"));
+            };
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                return Err(AppError::from_code(
+                    ErrorCode::InvalidProjectConfig,
+                    Some(self.host_id.clone()),
+                    Some(task.default_triple.harness),
+                )
+                .with_summary("已完结任务不可切换执行器"));
             }
+
+            let next_channel = match channel_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(ch) => self.redactor.redact_cow(ch).into_owned(),
+                None => {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidProjectConfig,
+                        Some(self.host_id.clone()),
+                        Some(target.harness),
+                    )
+                    .with_summary("请指定要切换的订阅通道名称"));
+                }
+            };
+            if target.model_id.trim().is_empty() {
+                target.model_id = task.default_triple.model_id.clone();
+            } else {
+                target.model_id = self.redactor.redact_cow(target.model_id.trim()).into_owned();
+            }
+            let cached_doctor = self.store.get_host_doctor_report().await.ok().flatten();
+            target.effort = crate::quota_router::clamp_effort_for_harness(
+                target.harness,
+                &target.model_id,
+                target.effort,
+                cached_doctor.as_ref(),
+            );
+            if let Some(ref report) = cached_doctor {
+                let harness_channels: Vec<&str> = report
+                    .channels
+                    .iter()
+                    .filter(|c| c.harness == target.harness)
+                    .map(|c| c.channel_id.as_str())
+                    .collect();
+                if !harness_channels.is_empty()
+                    && next_channel != "default"
+                    && !harness_channels.contains(&next_channel.as_str())
+                {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidProjectConfig,
+                        Some(self.host_id.clone()),
+                        Some(target.harness),
+                    )
+                    .with_summary("宿主机未配置目标订阅通道，请先在环境体检中核对通道配置"));
+                }
+            }
+
+            let active_session = self
+                .store
+                .get_active_session(&task_id, RoleSlot::Implementer)
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+            let current_channel = active_session
+                .as_ref()
+                .map(|s| crate::quota_router::normalize_channel_id(Some(&s.channel_id)))
+                .unwrap_or_else(|| {
+                    crate::quota_router::normalize_channel_id(task.channel_id.as_deref())
+                });
+            if active_session.is_some()
+                && task.default_triple == target
+                && current_channel == next_channel
+            {
+                let result_seq = self
+                    .store
+                    .record_converged_dedup(cmd_id, client_pubkey, &task_id, now_ms)
+                    .await
+                    .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+                return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+            }
+
+            let commit = self
+                .store
+                .commit_idempotent(
+                    cmd_id,
+                    client_pubkey,
+                    HostMutation::SwitchSessionChannel {
+                        task_id: task_id.clone(),
+                        target: target.clone(),
+                        channel_id: next_channel.clone(),
+                        updated_at_ms: now_ms,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+            return match commit {
+                CommitOutcome::Duplicate { result_seq } => {
+                    Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                }
+                CommitOutcome::Applied { envelope } => {
+                    let seq = envelope.event_seq;
+                    let _ = self.broadcast_tx.send(*envelope);
+                    Ok(StreamCommandOutcome::ExecutorSwitched {
+                        task_id,
+                        to: target,
+                        channel_id: next_channel,
+                        event_seq: seq,
+                    })
+                }
+            };
+        }
+
+        let (outcome, _) = self
+            .execute_cross_harness_handoff(
+                cmd_id,
+                client_pubkey,
+                task_id,
+                target,
+                channel_id,
+                enable_safe_switchback,
+                now_ms,
+                HandoffTrigger::ManualCommand,
+            )
+            .await?;
+        Ok(outcome)
+    }
+
+    async fn mark_safe_switchback_pending_if_armed(
+        &self,
+        task_id: &str,
+        now_ms: i64,
+    ) -> Vec<EventEnvelope> {
+        let Ok(Some(task)) = self.store.get_task(task_id).await else {
+            return Vec::new();
+        };
+        let Some(sb) = task.safe_switchback else {
+            return Vec::new();
+        };
+        if sb.pending_safe_point {
+            return Vec::new();
+        }
+        let Ok(Some(sess)) = self
+            .store
+            .get_active_session(task_id, RoleSlot::Implementer)
+            .await
+        else {
+            return Vec::new();
+        };
+        let mut lineage = SessionLineageEnvelope::from_json_str(&sess.lineage_bridge_json);
+        let Some(current_sb) = lineage.safe_switchback.clone() else {
+            return Vec::new();
+        };
+        if current_sb.pending_safe_point {
+            return Vec::new();
+        }
+        let next_sb = SafeSwitchbackState {
+            pending_safe_point: true,
+            ..current_sb
+        };
+        lineage.safe_switchback = Some(next_sb.clone());
+        let Ok(updated_json) = lineage.to_json_string() else {
+            return Vec::new();
+        };
+        if let Ok(CommitOutcome::Applied { envelope }) = self
+            .store
+            .commit_safe_switchback_update_idempotent(
+                Uuid::now_v7(),
+                "host-safe-switchback",
+                task_id.to_owned(),
+                Some(sess.session_id),
+                Some(updated_json),
+                Some(next_sb),
+                now_ms,
+            )
+            .await
+        {
+            let env = *envelope;
+            let _ = self.broadcast_tx.send(env.clone());
+            return vec![env];
+        }
+        Vec::new()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_cross_harness_handoff(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        mut target: ExecutorTriple,
+        channel_id: Option<String>,
+        enable_safe_switchback: bool,
+        now_ms: i64,
+        trigger: HandoffTrigger,
+    ) -> Result<(StreamCommandOutcome, Vec<EventEnvelope>), AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok((
+                StreamCommandOutcome::DuplicateIgnored { result_seq },
+                Vec::new(),
+            ));
+        }
+
+        let _write_lease = match trigger {
+            HandoffTrigger::ManualCommand => {
+                // Guard (`S-21` §二 row 7): block manual cross-harness switch while any pending approval awaits decision.
+                let pending_approvals = self
+                    .store
+                    .list_pending_approvals(Some(&task_id))
+                    .await
+                    .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+                if !pending_approvals.is_empty() {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidProjectConfig,
+                        Some(self.host_id.clone()),
+                        Some(target.harness),
+                    )
+                    .with_summary("请先处理当前待决权限审批，再执行跨执行器热切换"));
+                }
+
+                // Step 1 Safe Pause (`S-21` §一 Step 1): if a turn is running (with 0 pending approvals),
+                // cooperatively pause it via `AdapterCancelToken` and wait for `_write_lease` so no
+                // in-flight file writes remain before Preflight BLAKE3 snapshot.
+                let cancel_opt = {
+                    let guard = self.tasks.lock().await;
+                    guard
+                        .get(&task_id)
+                        .and_then(|s| s.active.as_ref())
+                        .map(|h| h.cancel.clone())
+                };
+                if let Some(cancel_tok) = cancel_opt {
+                    cancel_tok.cancel();
+                }
+
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.leases.acquire_exclusive_writer(&task_id),
+                )
+                .await
+                .map_err(|_| {
+                    AppError::from_code(
+                        ErrorCode::TurnExecutionFailed,
+                        Some(self.host_id.clone()),
+                        Some(target.harness),
+                    )
+                    .with_summary("等待当前轮次安全暂停超时，请稍后重试热切换")
+                })?
+            }
+            HandoffTrigger::AutoSafePointSwitchback => {
+                // Safe-Point Redline (`domain-spec.md` §3.3 #4): NEVER cancel an active turn!
+                // Non-blockingly try to acquire `_write_lease`; if busy, defer cleanly to pending safe point.
+                let Some(lease) = self.leases.try_acquire_exclusive_writer(&task_id).await else {
+                    let deferred = self
+                        .mark_safe_switchback_pending_if_armed(&task_id, now_ms)
+                        .await;
+                    return Ok((
+                        StreamCommandOutcome::DuplicateIgnored { result_seq: 0 },
+                        deferred,
+                    ));
+                };
+                lease
+            }
+        };
+
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok((
+                StreamCommandOutcome::DuplicateIgnored { result_seq },
+                Vec::new(),
+            ));
+        }
+
+        let pending_after_lease = self
+            .store
+            .list_pending_approvals(Some(&task_id))
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        if trigger == HandoffTrigger::AutoSafePointSwitchback {
+            let busy_under_lease = {
+                let guard = self.tasks.lock().await;
+                guard
+                    .get(&task_id)
+                    .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+            };
+            if busy_under_lease || !pending_after_lease.is_empty() {
+                drop(_write_lease);
+                let deferred = self
+                    .mark_safe_switchback_pending_if_armed(&task_id, now_ms)
+                    .await;
+                return Ok((
+                    StreamCommandOutcome::DuplicateIgnored { result_seq: 0 },
+                    deferred,
+                ));
+            }
+        } else if !pending_after_lease.is_empty() {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(target.harness),
+            )
+            .with_summary("请先处理当前待决权限审批，再执行跨执行器热切换"));
         }
 
         let Some(task) = self
@@ -2415,46 +3249,38 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             )
             .with_summary("目标任务不存在，请刷新任务列表后重试"));
         };
-
         if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
             return Err(AppError::from_code(
                 ErrorCode::InvalidProjectConfig,
                 Some(self.host_id.clone()),
                 Some(task.default_triple.harness),
             )
-            .with_summary("当前任务已处于终态，无法切换执行器或订阅通道"));
+            .with_summary("已完结任务不可切换执行器"));
         }
 
-        let is_same_harness = target.harness == task.default_triple.harness;
+        // TOCTOU race guard against concurrent `CancelSafeSwitchback`: re-verify under `_write_lease`
+        // that `safe_switchback` is still armed before performing an automatic switchback!
+        if trigger == HandoffTrigger::AutoSafePointSwitchback && task.safe_switchback.is_none() {
+            return Ok((
+                StreamCommandOutcome::DuplicateIgnored { result_seq: 0 },
+                Vec::new(),
+            ));
+        }
+
         let next_channel = match channel_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(ch) => self.redactor.redact_cow(ch).into_owned(),
-            None if is_same_harness => {
-                return Err(AppError::from_code(
-                    ErrorCode::InvalidProjectConfig,
-                    Some(self.host_id.clone()),
-                    Some(target.harness),
-                )
-                .with_summary("请指定要切换的订阅通道名称"));
-            }
             None => "default".to_owned(),
         };
-
         if target.model_id.trim().is_empty() {
-            if is_same_harness {
-                target.model_id = task.default_triple.model_id.clone();
-            } else {
-                return Err(AppError::from_code(
-                    ErrorCode::InvalidProjectConfig,
-                    Some(self.host_id.clone()),
-                    Some(target.harness),
-                )
-                .with_summary("请指定目标执行器的模型 ID"));
-            }
-        } else {
-            target.model_id = self.redactor.redact_cow(target.model_id.trim()).into_owned();
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(target.harness),
+            )
+            .with_summary("请指定目标执行器的模型 ID"));
         }
+        target.model_id = self.redactor.redact_cow(target.model_id.trim()).into_owned();
 
-        // Validate channel existence & clamp effort against persisted Host Doctor report when available.
         let cached_doctor = self.store.get_host_doctor_report().await.ok().flatten();
         target.effort = crate::quota_router::clamp_effort_for_harness(
             target.harness,
@@ -2482,11 +3308,6 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             }
         }
 
-        // Dual-device race convergence (`S-20` §4.2 row 1): if a sibling device already switched
-        // this task's active implementer session to the exact requested `(harness, model_id, effort, channel_id)`
-        // while we waited on `_write_lease`, converge as a true single-winner no-op (`DuplicateIgnored`)
-        // with ZERO duplicate `ExecutorSwitched` WAL rows and ZERO duplicate session creation!
-        // (If `/new` just reset the task so no active session exists yet, proceed to create one cleanly.)
         let active_session = self
             .store
             .get_active_session(&task_id, RoleSlot::Implementer)
@@ -2495,7 +3316,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let current_channel = active_session
             .as_ref()
             .map(|s| crate::quota_router::normalize_channel_id(Some(&s.channel_id)))
-            .unwrap_or_else(|| crate::quota_router::normalize_channel_id(task.channel_id.as_deref()));
+            .unwrap_or_else(|| {
+                crate::quota_router::normalize_channel_id(task.channel_id.as_deref())
+            });
+
+        // Dual-device race convergence (`S-20` §4.2 row 1): if sibling device already switched to
+        // the exact requested target while waiting on `_write_lease`, converge as single-winner no-op.
         if active_session.is_some()
             && task.default_triple == target
             && current_channel == next_channel
@@ -2505,57 +3331,286 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 .record_converged_dedup(cmd_id, client_pubkey, &task_id, now_ms)
                 .await
                 .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
-            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+            return Ok((
+                StreamCommandOutcome::DuplicateIgnored { result_seq },
+                Vec::new(),
+            ));
         }
 
-        let mutation = if is_same_harness {
-            HostMutation::SwitchSessionChannel {
-                task_id: task_id.clone(),
-                target: target.clone(),
-                channel_id: next_channel.clone(),
-                updated_at_ms: now_ms,
+        let source_triple = task.default_triple.clone();
+        let worktree = self.resolve_task_worktree(&task).await;
+
+        // Step 1b: Capture Preflight dirty-worktree BLAKE3 snapshot (excluding `.git/` & `.agents/task/`).
+        let before_blake3 = capture_dirty_worktree_blake3(
+            &self.git_bin,
+            &worktree,
+            Some(&self.host_id),
+            Some(source_triple.harness),
+        )
+        .await?;
+
+        // Step 2: Determine authoritative `/handoff` eligibility vs deterministic local fallback synthesis.
+        let recent_events = self
+            .store
+            .fetch_events_before(&task_id, u64::MAX, 80)
+            .await
+            .unwrap_or_default();
+        let warning_pct = self
+            .store
+            .get_effective_settings()
+            .await
+            .map(|s| s.quota_warning_pct)
+            .unwrap_or(80);
+        let source_quota_snap = self
+            .store
+            .list_quota_snapshots()
+            .await
+            .ok()
+            .and_then(|snaps| {
+                snaps.into_iter().find(|q| {
+                    q.harness == source_triple.harness
+                        && crate::quota_router::normalize_channel_id(Some(&q.channel_id))
+                            == current_channel
+                })
+            });
+        let source_quota_exhausted = source_quota_snap.as_ref().is_some_and(|q| {
+            crate::quota_router::compute_effective_quota_health(
+                q.usage_pct,
+                q.health,
+                warning_pct,
+                q.resets_at_ms,
+                q.updated_at_ms,
+                now_ms,
+            ) == QuotaHealth::Exhausted
+        });
+        let source_failed_unavailable = recent_events.first().is_some_and(|env| match &env.event {
+            DomainEvent::TurnFailed {
+                category: cc_protocol::TurnErrorCategory::AuthExpired,
+                ..
+            } => true,
+            DomainEvent::TurnFailed {
+                category: cc_protocol::TurnErrorCategory::RateLimitExhausted,
+                ..
+            } => {
+                // If quota window reset or a fresher non-exhausted snapshot superseded this failure,
+                // the source harness is healthy again and eligible for authoritative `/handoff`.
+                let recovered_since_failure = source_quota_snap.as_ref().is_some_and(|q| {
+                    let reset_passed = q
+                        .resets_at_ms
+                        .is_some_and(|r| env.ts_ms < r && r <= now_ms);
+                    let fresher_healthy = q.updated_at_ms > env.ts_ms && !source_quota_exhausted;
+                    reset_passed || fresher_healthy
+                });
+                !recovered_since_failure
+            }
+            _ => false,
+        });
+        let source_doctor_unavailable = cached_doctor.as_ref().is_some_and(|rep| {
+            let items: Vec<cc_protocol::HostToolProbeItem> =
+                serde_json::from_str(&rep.tools_json).unwrap_or_default();
+            let tool_kind = match source_triple.harness {
+                HarnessKind::Claude => cc_protocol::HostToolKind::Claude,
+                HarnessKind::Codex => cc_protocol::HostToolKind::Codex,
+                HarnessKind::Agy => cc_protocol::HostToolKind::Agy,
+                HarnessKind::Droid => cc_protocol::HostToolKind::Droid,
+            };
+            items.iter().any(|item| {
+                item.tool == tool_kind
+                    && (!item.installed
+                        || item.auth_state == cc_protocol::HostToolAuthState::AuthRequired)
+            })
+        });
+
+        let source_ext_anchor = active_session
+            .as_ref()
+            .and_then(|s| s.external_thread_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (final_markdown, authoritative_verbatim) = if let Some(anchor) = source_ext_anchor
+            && !source_failed_unavailable
+            && !source_quota_exhausted
+            && !source_doctor_unavailable
+        {
+            match self
+                .adapter
+                .extract_authoritative_handoff_for(source_triple.harness, anchor, &worktree)
+                .await
+            {
+                Ok(Some(raw)) if !raw.trim().is_empty() => {
+                    // Verbatim preservation (`domain-spec.md` §3.3 #1): scrub secrets ONLY!
+                    (self.redactor.redact_cow(&raw).into_owned(), true)
+                }
+                _ => {
+                    let diff_stat = capture_git_diff_stat(&self.git_bin, &worktree).await;
+                    (
+                        synthesize_fallback_handoff_markdown(
+                            &task.title,
+                            task.branch_name.as_deref(),
+                            &source_triple,
+                            &target,
+                            &recent_events,
+                            &diff_stat,
+                            &before_blake3,
+                            &self.redactor,
+                        ),
+                        false,
+                    )
+                }
             }
         } else {
-            HostMutation::SwitchSessionTarget {
-                task_id: task_id.clone(),
-                target: target.clone(),
-                channel_id: next_channel.clone(),
-                updated_at_ms: now_ms,
-            }
+            let diff_stat = capture_git_diff_stat(&self.git_bin, &worktree).await;
+            (
+                synthesize_fallback_handoff_markdown(
+                    &task.title,
+                    task.branch_name.as_deref(),
+                    &source_triple,
+                    &target,
+                    &recent_events,
+                    &diff_stat,
+                    &before_blake3,
+                    &self.redactor,
+                ),
+                false,
+            )
         };
 
-        let commit = self
+        let existing_sessions = self
             .store
-            .commit_idempotent(cmd_id, client_pubkey, mutation)
+            .list_task_sessions(&task_id)
+            .await
+            .unwrap_or_default();
+        let mut handoff_seq = (existing_sessions
+            .iter()
+            .filter(|s| s.role_slot == RoleSlot::Implementer && s.status == "switched_out")
+            .count() as u32)
+            + 1;
+        while worktree
+            .join(".agents")
+            .join("task")
+            .join(format!("handoff-{handoff_seq}.md"))
+            .exists()
+        {
+            handoff_seq += 1;
+        }
+
+        let (artifact_path, preview_markdown) = write_handoff_artifacts(
+            &worktree,
+            handoff_seq,
+            &final_markdown,
+            Some(&self.host_id),
+            Some(source_triple.harness),
+        )?;
+
+        // Step 4 Preflight Post-Check: verify worktree dirty source files are 100% byte-identical
+        // BEFORE mutating SQLite (`S-21` §一 Step 4).
+        let after_blake3 = capture_dirty_worktree_blake3(
+            &self.git_bin,
+            &worktree,
+            Some(&self.host_id),
+            Some(source_triple.harness),
+        )
+        .await?;
+        if before_blake3 != after_blake3 {
+            return Err(AppError::from_code(
+                ErrorCode::HandoffArtifactFailed,
+                Some(self.host_id.clone()),
+                Some(source_triple.harness),
+            ));
+        }
+
+        // Step 3: Multi-hop cumulative Lineage Bridge & Safe-Point Switchback state resolution.
+        let prev_lineage = active_session
+            .as_ref()
+            .map(|s| SessionLineageEnvelope::from_json_str(&s.lineage_bridge_json))
+            .unwrap_or_default();
+        let prev_safe_switchback = prev_lineage.safe_switchback.clone();
+        let next_safe_switchback = if enable_safe_switchback {
+            if let Some(prev_sb) = prev_safe_switchback.clone() {
+                let prev_ch = crate::quota_router::normalize_channel_id(
+                    prev_sb.preferred_channel_id.as_deref(),
+                );
+                if prev_sb.preferred_triple == target && prev_ch == next_channel {
+                    None
+                } else {
+                    Some(prev_sb)
+                }
+            } else {
+                Some(SafeSwitchbackState {
+                    preferred_triple: source_triple.clone(),
+                    preferred_channel_id: Some(current_channel.clone()),
+                    pending_safe_point: false,
+                })
+            }
+        } else {
+            None
+        };
+        let emit_safe_switchback = if prev_safe_switchback != next_safe_switchback {
+            Some(next_safe_switchback.clone())
+        } else {
+            None
+        };
+
+        let next_lineage = accumulate_lineage_bridge(
+            &worktree,
+            &prev_lineage,
+            artifact_path.clone(),
+            next_safe_switchback,
+            &self.redactor,
+        );
+        let lineage_count = next_lineage.lineage_count();
+        let lineage_bridge_json = next_lineage.to_json_string()?;
+
+        let (commit, envelopes) = self
+            .store
+            .commit_cross_harness_handoff_idempotent(
+                cmd_id,
+                client_pubkey,
+                CrossHarnessHandoffCommit {
+                    task_id: task_id.clone(),
+                    from_triple: source_triple,
+                    target: target.clone(),
+                    channel_id: next_channel.clone(),
+                    authoritative_verbatim,
+                    artifact_path,
+                    preview_markdown: Some(preview_markdown),
+                    lineage_bridge_json,
+                    lineage_count,
+                    emit_safe_switchback,
+                    updated_at_ms: now_ms,
+                },
+            )
             .await
             .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
 
         match commit {
-            CommitOutcome::Duplicate { result_seq } => {
-                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
-            }
+            CommitOutcome::Duplicate { result_seq } => Ok((
+                StreamCommandOutcome::DuplicateIgnored { result_seq },
+                Vec::new(),
+            )),
             CommitOutcome::Applied { envelope } => {
                 let seq = envelope.event_seq;
-                if !is_same_harness
-                    && let DomainEvent::ExecutorSwitched {
-                        ref to_session_id, ..
-                    } = envelope.event
+                if let DomainEvent::ExecutorSwitched {
+                    ref to_session_id, ..
+                } = envelope.event
                 {
-                    // Fresh Session Default (`domain-spec.md` §3.3 rule 3): reset in-memory thread
-                    // anchor to `None` & point to the new session so the new Harness never tries
-                    // to `--resume` the previous Harness's external thread ID!
                     let mut guard = self.tasks.lock().await;
                     let state = guard.entry(task_id.clone()).or_default();
                     state.session_id = Some(to_session_id.clone());
                     state.external_thread_id = None;
                 }
-                let _ = self.broadcast_tx.send(*envelope);
-                Ok(StreamCommandOutcome::ExecutorSwitched {
-                    task_id,
-                    to: target,
-                    channel_id: next_channel,
-                    event_seq: seq,
-                })
+                for env in &envelopes {
+                    let _ = self.broadcast_tx.send(env.clone());
+                }
+                Ok((
+                    StreamCommandOutcome::ExecutorSwitched {
+                        task_id,
+                        to: target,
+                        channel_id: next_channel,
+                        event_seq: seq,
+                    },
+                    envelopes,
+                ))
             }
         }
     }
@@ -2815,8 +3870,25 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(fb, redactor);
             }
         }
-        DomainEvent::HandoffPrepared { artifact_path, .. } => {
+        DomainEvent::HandoffPrepared {
+            from,
+            artifact_path,
+            preview_markdown,
+            ..
+        } => {
+            redact_in_place(&mut from.model_id, redactor);
             redact_in_place(artifact_path, redactor);
+            if let Some(preview) = preview_markdown {
+                redact_in_place(preview, redactor);
+            }
+        }
+        DomainEvent::SafeSwitchbackUpdated { state } => {
+            if let Some(sb) = state {
+                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
+                if let Some(ch) = &mut sb.preferred_channel_id {
+                    redact_in_place(ch, redactor);
+                }
+            }
         }
         DomainEvent::SupervisorNoted { note, .. } => {
             redact_in_place(note, redactor);
@@ -2866,6 +3938,12 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(&mut rule.rule_id, redactor);
                 redact_in_place(&mut rule.kind, redactor);
                 redact_in_place(&mut rule.pattern, redactor);
+            }
+            if let Some(sb) = &mut task.safe_switchback {
+                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
+                if let Some(ch) = &mut sb.preferred_channel_id {
+                    redact_in_place(ch, redactor);
+                }
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

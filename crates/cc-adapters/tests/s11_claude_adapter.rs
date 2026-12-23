@@ -662,4 +662,77 @@ printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id"
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn claude_extract_authoritative_handoff_is_readonly_verbatim_redacted_and_bounded() {
+        let tmp = unique_temp_dir("claude_handoff");
+        let worktree = tmp.join("wt");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+        let args_log = tmp.join("handoff_args.txt");
+        let secret_token = ["sk", "ant", "api03", "ClaudeHandoffSecret99887766"].join("-");
+
+        let script = format!(
+            r##"#!/bin/sh
+printf '%s\n' "$@" > "{args}"
+IFS= read -r _prompt
+printf '%s\n' '{{"type":"system","subtype":"init","session_id":"claude-anchor-s21"}}'
+printf '%s\n' '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"# Authoritative Claude /handoff\n- 100% Verbatim 原文保留\n- Token: {secret}\n"}}]}}}}'
+printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"duration_ms":30}}'
+"##,
+            args = args_log.display(),
+            secret = secret_token,
+        );
+        let fake_claude = write_executable_script(&tmp, "claude-handoff-ok", &script);
+        let adapter = ClaudeAdapter::new(ClaudeAdapterConfig::with_binary(fake_claude));
+
+        // Empty anchor returns Ok(None) without spawning
+        assert_eq!(
+            adapter
+                .extract_authoritative_handoff("   ", &worktree)
+                .await
+                .expect("empty anchor"),
+            None
+        );
+
+        let extracted = adapter
+            .extract_authoritative_handoff("claude-anchor-s21", &worktree)
+            .await
+            .expect("extract ok")
+            .expect("verbatim handoff text");
+        assert!(extracted.contains("# Authoritative Claude /handoff"));
+        assert!(extracted.contains("100% Verbatim 原文保留"));
+        assert!(
+            !extracted.contains(&secret_token),
+            "secret leaked into authoritative handoff: {extracted}"
+        );
+        assert!(extracted.contains("[REDACTED]"));
+
+        // Verify strict read-only flags & `--resume` anchor passed to Claude CLI
+        let recorded_args = std::fs::read_to_string(&args_log).expect("recorded args");
+        assert!(recorded_args.contains("--resume\nclaude-anchor-s21"));
+        assert!(recorded_args.contains("--permission-mode\nplan"));
+        assert!(recorded_args.contains("--disallowedTools\nBash,Edit,MultiEdit,Write,NotebookEdit"));
+
+        // Hung CLI respects bounded handoff_timeout, reaps process tree, and returns Ok(None)
+        let hang_script = r#"#!/bin/sh
+sleep 30
+"#;
+        let fake_hang = write_executable_script(&tmp, "claude-handoff-hang", hang_script);
+        let hang_adapter = ClaudeAdapter::new(
+            ClaudeAdapterConfig::with_binary(fake_hang)
+                .with_handoff_timeout(Duration::from_millis(200)),
+        );
+        let started = Instant::now();
+        let timed_out = hang_adapter
+            .extract_authoritative_handoff("claude-anchor-s21", &worktree)
+            .await
+            .expect("timeout returns Ok(None) for local fallback");
+        assert_eq!(timed_out, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded handoff timeout must reap quickly"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

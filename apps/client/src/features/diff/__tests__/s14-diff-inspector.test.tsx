@@ -250,6 +250,7 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
       return makeSampleViewport(relPath);
     }),
     resolveAssetUrl: vi.fn(async () => ''),
+    readTaskArtifact: vi.fn(async () => '# Handoff'),
     searchGlobal: vi.fn(async () => ({ hits: [], offlinePartial: false })),
     openInExternalIde: vi.fn(async (hostId, worktreePath, relPath, lineNo) => {
       openedIdeCalls.push({ hostId, worktreePath, relPath, lineNo });

@@ -189,14 +189,14 @@ describe('S-12 EngineeringStreamView Composer mentions, scoped slash menu, chunk
     expect(chip.textContent).toContain('task_manager.rs');
     expect(chip.textContent).toContain(':L10-40');
 
-    // 2. Type `/` at line start -> Group 1 has /doctor, /new & /undo (unlocked in S-16); zero /handoff /goal; Claude-only in Group 2
+    // 2. Type `/` at line start -> Group 1 has /doctor, /new, /undo (S-16) & /handoff (S-21); zero /goal; Claude-only in Group 2
     fireEvent.change(textarea, { target: { value: '/', selectionStart: 1 } });
     const slashPopover = await screen.findByTestId('slash-popover');
     expect(screen.getByTestId('slash-option-doctor')).toBeTruthy();
     expect(screen.getByTestId('slash-option-new')).toBeTruthy();
     expect(screen.getByTestId('slash-option-undo')).toBeTruthy();
+    expect(screen.getByTestId('slash-option-handoff')).toBeTruthy();
     expect(screen.getByTestId('slash-option-claude-compact-audit')).toBeTruthy();
-    expect(slashPopover.textContent).not.toContain('/handoff');
     expect(slashPopover.textContent).not.toContain('/goal');
     expect(slashPopover.textContent).not.toContain('/codex-patch-check');
 

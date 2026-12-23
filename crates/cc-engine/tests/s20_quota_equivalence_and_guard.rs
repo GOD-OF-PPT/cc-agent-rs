@@ -932,13 +932,16 @@ async fn s20_cross_harness_switch_dual_device_race_and_fresh_session_isolation()
     let threads = seen_threads.lock().await.clone();
     assert_eq!(threads, vec![None, None]);
 
-    // Verify replay produces zero premature `HandoffPrepared` events (`CS-02`) and updates replica task triple
+    // Verify replay produces strictly ONE HandoffPrepared (S-21) + ONE ExecutorSwitched across
+    // the dual-device concurrent switch race and updates the replica task triple cleanly.
     let all_events = store.replay_since(0, 200).await.expect("replay");
-    assert!(
-        !all_events
-            .iter()
-            .any(|e| matches!(e.event, DomainEvent::HandoffPrepared { .. })),
-        "CS-02: HandoffPrepared belongs to S-21"
+    let handoff_count = all_events
+        .iter()
+        .filter(|e| matches!(e.event, DomainEvent::HandoffPrepared { .. }))
+        .count();
+    assert_eq!(
+        handoff_count, 1,
+        "S-21: cross-harness dual-device switch must emit strictly ONE HandoffPrepared"
     );
     let switch_events: Vec<&str> = all_events
         .iter()

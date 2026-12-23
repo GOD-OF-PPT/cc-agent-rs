@@ -65,17 +65,14 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertZeroFutureStubs(page: Page) {
-  // CS-02 Zero-Stub redline for S-20:
-  // S-21 manual topbar cross-harness `/handoff` Popover & `Safe-Point Switchback`,
+  // CS-02 Zero-Stub redline:
   // S-22 external sessions, S-23 Goal 2.0 HUD, and S-30 global quota dashboard MUST NOT render.
+  // (S-21 cross-harness `/handoff` Popover & Safe-Point Switchback shipped in S-21.)
   const forbiddenTexts = [
     '团队与监督',
     'Goal 2.0',
     '外部会话',
-    'Safe-Point Switchback',
-    '安全点回切',
     '全局额度大盘',
-    '一键热切',
   ];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {

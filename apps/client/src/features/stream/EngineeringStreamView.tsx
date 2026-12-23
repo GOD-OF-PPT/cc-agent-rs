@@ -60,6 +60,7 @@ import { ReadOnlyToolGroupCapsule } from './ReadOnlyToolGroupCapsule';
 import { RollbackConfirmCard } from './RollbackConfirmCard';
 import { ShellExecRow } from './ShellExecRow';
 import { ThinkingBlock } from './ThinkingBlock';
+import { HandoffDividerCard } from '../handoff';
 import {
   QuotaDetailOverlay,
   formatResetCountdown,
@@ -86,6 +87,7 @@ import {
   reconcileOfflineQueuedApprovals,
   reconcileOfflineQueuedPrompts,
   removeOfflineQueuedPrompt,
+  toggleHandoffDividerBlock,
   toggleRolledBackBlock,
   toggleThinkingBlock,
   toggleToolBlock,
@@ -120,6 +122,7 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'message_delta',
   'message_completed',
   'task_status_changed',
+  'handoff_prepared',
   'executor_switched',
 ]);
 
@@ -327,6 +330,7 @@ export interface EngineeringStreamViewProps {
   onOpenOfflineQueue?: () => void;
   onOpenHostDoctor?: () => void;
   onOpenQuotaSettings?: () => void;
+  onOpenHandoffSwitcher?: () => void;
   onOpenDiffFile?: (relPath: string) => void;
   /** Desktop `HARNESS_AUTH_EXPIRED` recovery: open right-pane PTY & prefill `agy login` / `claude login` without newline (`S-17` §三 row 4). */
   onOpenTerminalRelogin?: (commandText: string) => void;
@@ -361,6 +365,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   onOpenOfflineQueue,
   onOpenHostDoctor,
   onOpenQuotaSettings,
+  onOpenHandoffSwitcher,
   onOpenDiffFile,
   onOpenTerminalRelogin,
   onOpenMobileTerminalPane,
@@ -1505,6 +1510,13 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         return;
       }
 
+      if (item.name === '/handoff') {
+        const { nextText } = replaceComposerTriggerRange(draft, activeTrigger, '');
+        setDraft(nextText);
+        onOpenHandoffSwitcher?.();
+        return;
+      }
+
       if (item.name === '/undo') {
         if (!supportsTurnRollback || isTaskCancelled) return;
         const { nextText } = replaceComposerTriggerRange(draft, activeTrigger, '');
@@ -1568,6 +1580,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       draft,
       setDraft,
       onOpenHostDoctor,
+      onOpenHandoffSwitcher,
       isTaskCancelled,
       executeResetTaskSession,
       supportsTurnRollback,
@@ -2087,7 +2100,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             task_id: taskId,
             target: rec.target,
             channel_id: rec.channelId,
-            enable_safe_switchback: false,
+            enable_safe_switchback: rec.tier.kind !== 'standby_channel',
           },
           preferOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
         );
@@ -2626,6 +2639,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           toggled.kind === 'readonly_tool_group' ||
           toggled.kind === 'file_edit_row' ||
           toggled.kind === 'shell_exec_row' ||
+          toggled.kind === 'handoff_divider' ||
           toggled.kind === 'rolled_back_group')
       ) {
         let scopeMap = toggledBlocksRef.current.get(targetScope);
@@ -2660,6 +2674,13 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const handleToggleRolledBackBlock = useCallback(
     (blockId: string) => {
       recordToggleAndCommit(blockId, (prev) => toggleRolledBackBlock(prev, blockId));
+    },
+    [recordToggleAndCommit],
+  );
+
+  const handleToggleHandoffDivider = useCallback(
+    (blockId: string) => {
+      recordToggleAndCommit(blockId, (prev) => toggleHandoffDividerBlock(prev, blockId));
     },
     [recordToggleAndCommit],
   );
@@ -3026,6 +3047,29 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         );
       }
 
+      if (block.kind === 'handoff_divider') {
+        return (
+          <div className="cc-stream-row-pad">
+            <HandoffDividerCard
+              key={`${host.hostId}:${taskId}:${block.id}`}
+              blockId={block.id}
+              from={block.from}
+              to={block.to}
+              channelId={block.channelId}
+              authoritativeVerbatim={block.authoritativeVerbatim}
+              artifactPath={block.artifactPath}
+              previewMarkdown={block.previewMarkdown}
+              lineageCount={block.lineageCount}
+              expanded={block.expanded}
+              onToggleExpand={() => handleToggleHandoffDivider(block.id)}
+              onReadFullArtifact={(relPath) =>
+                bridge.readTaskArtifact(host.hostId, taskId, relPath)
+              }
+            />
+          </div>
+        );
+      }
+
       if (block.kind === 'rolled_back_group') {
         const renderRolledBackGroup = (group: Extract<StreamBlock, { kind: 'rolled_back_group' }>): ReactNode => (
           <section
@@ -3074,6 +3118,26 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                   }
                   if (child.kind === 'assistant_message') {
                     return <MarkdownMessage key={child.id} block={child} />;
+                  }
+                  if (child.kind === 'handoff_divider') {
+                    return (
+                      <HandoffDividerCard
+                        key={`${host.hostId}:${taskId}:${child.id}`}
+                        blockId={child.id}
+                        from={child.from}
+                        to={child.to}
+                        channelId={child.channelId}
+                        authoritativeVerbatim={child.authoritativeVerbatim}
+                        artifactPath={child.artifactPath}
+                        previewMarkdown={child.previewMarkdown}
+                        lineageCount={child.lineageCount}
+                        expanded={child.expanded}
+                        onToggleExpand={() => handleToggleHandoffDivider(child.id)}
+                        onReadFullArtifact={(relPath) =>
+                          bridge.readTaskArtifact(host.hostId, taskId, relPath)
+                        }
+                      />
+                    );
                   }
                   if (child.kind === 'readonly_tool_group') {
                     return (
@@ -3888,6 +3952,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       handleToggleThinking,
       handleToggleToolBlock,
       handleToggleRolledBackBlock,
+      handleToggleHandoffDivider,
+      bridge,
       handleSubmitApprovalDecision,
       handleRevokeOfflineApproval,
       handleSyncLatestApprovalState,

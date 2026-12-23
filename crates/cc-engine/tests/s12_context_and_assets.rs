@@ -380,13 +380,15 @@ fn slash_catalog_strictly_isolates_active_harness_and_excludes_future_stubs() {
         claude_names.contains(&"/undo"),
         "S-16 unlocks /undo in Group 1 builtins"
     );
+    assert!(
+        claude_names.contains(&"/handoff"),
+        "S-21 unlocks /handoff in Group 1 builtins"
+    );
     // CS-02 Zero-Stub: no future slice commands
-    for forbidden in ["/handoff", "/goal"] {
-        assert!(
-            !claude_names.contains(&forbidden),
-            "Future unimplemented command {forbidden} must not appear yet"
-        );
-    }
+    assert!(
+        !claude_names.contains(&"/goal"),
+        "Future unimplemented command /goal must not appear yet"
+    );
 
     let codex_cmds = list_scoped_slash_commands(&tmp, HarnessKind::Codex, &redactor);
     let codex_names: Vec<&str> = codex_cmds.iter().map(|c| c.name.as_str()).collect();
@@ -478,6 +480,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         pending_approval_count: 0,
                         session_trust_rules: Vec::new(),
                         checkpoints: None,
+                        safe_switchback: None,
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },

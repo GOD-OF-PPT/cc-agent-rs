@@ -366,5 +366,17 @@ pub trait HarnessAdapter: Send + Sync + 'static {
         worktree: &Path,
     ) -> impl Future<Output = Result<Option<String>, AdapterError>> + Send;
 
+    /// Source-harness-aware authoritative `/handoff` extraction (`S-21`).
+    /// Single-harness adapters default to `extract_authoritative_handoff`; multi-harness
+    /// routers override this to dispatch to the exact source CLI runtime.
+    fn extract_authoritative_handoff_for(
+        &self,
+        _harness: HarnessKind,
+        session_anchor: &str,
+        worktree: &Path,
+    ) -> impl Future<Output = Result<Option<String>, AdapterError>> + Send {
+        self.extract_authoritative_handoff(session_anchor, worktree)
+    }
+
     fn probe_quota(&self) -> impl Future<Output = Result<Vec<QuotaSample>, AdapterError>> + Send;
 }

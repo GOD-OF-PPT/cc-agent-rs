@@ -56,6 +56,8 @@ const DEFAULT_CLAUDE_CONTEXT_WINDOW: f64 = 200_000.0;
 const POST_RESULT_EXIT_GRACE: Duration = Duration::from_secs(2);
 /// Default capability probe timeout (`claude --version`).
 const DEFAULT_CAPABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default read-only `/handoff` extraction timeout (`S-21` §一 Step 2).
+const DEFAULT_HANDOFF_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Runtime configuration for [`ClaudeAdapter`].
 #[derive(Clone)]
@@ -76,6 +78,8 @@ pub struct ClaudeAdapterConfig {
     pub include_partial_messages: bool,
     /// Timeout for `probe_capabilities` (`claude --version`).
     pub probe_timeout: Duration,
+    /// Timeout for read-only `extract_authoritative_handoff` (`/handoff` extraction).
+    pub handoff_timeout: Duration,
     /// Per-subscription isolated `CLAUDE_CONFIG_DIR` mapping (`channel_id -> PathBuf`, `S-19` / `B-03`).
     pub channel_dirs: HashMap<String, PathBuf>,
 }
@@ -107,6 +111,7 @@ impl ClaudeAdapterConfig {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             include_partial_messages: true,
             probe_timeout: DEFAULT_CAPABILITY_PROBE_TIMEOUT,
+            handoff_timeout: DEFAULT_HANDOFF_TIMEOUT,
             channel_dirs: HashMap::new(),
         }
     }
@@ -122,8 +127,14 @@ impl ClaudeAdapterConfig {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             include_partial_messages: true,
             probe_timeout: DEFAULT_CAPABILITY_PROBE_TIMEOUT,
+            handoff_timeout: DEFAULT_HANDOFF_TIMEOUT,
             channel_dirs: HashMap::new(),
         }
+    }
+
+    pub fn with_handoff_timeout(mut self, timeout: Duration) -> Self {
+        self.handoff_timeout = timeout;
+        self
     }
 
     pub fn with_pids_dir(mut self, pids_dir: PathBuf) -> Self {
@@ -1240,8 +1251,25 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 redact_in_place(fb, redactor);
             }
         }
-        DomainEvent::HandoffPrepared { artifact_path, .. } => {
+        DomainEvent::HandoffPrepared {
+            from,
+            artifact_path,
+            preview_markdown,
+            ..
+        } => {
+            redact_in_place(&mut from.model_id, redactor);
             redact_in_place(artifact_path, redactor);
+            if let Some(preview) = preview_markdown {
+                redact_in_place(preview, redactor);
+            }
+        }
+        DomainEvent::SafeSwitchbackUpdated { state } => {
+            if let Some(sb) = state {
+                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
+                if let Some(ch) = &mut sb.preferred_channel_id {
+                    redact_in_place(ch, redactor);
+                }
+            }
         }
         DomainEvent::SupervisorNoted { note, .. } => redact_in_place(note, redactor),
         DomainEvent::OfflineCommandSkipped { restored_draft, .. } => {
@@ -1289,6 +1317,12 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 redact_in_place(&mut rule.rule_id, redactor);
                 redact_in_place(&mut rule.kind, redactor);
                 redact_in_place(&mut rule.pattern, redactor);
+            }
+            if let Some(sb) = &mut task.safe_switchback {
+                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
+                if let Some(ch) = &mut sb.preferred_channel_id {
+                    redact_in_place(ch, redactor);
+                }
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {
@@ -2652,10 +2686,171 @@ impl HarnessAdapter for ClaudeAdapter {
 
     async fn extract_authoritative_handoff(
         &self,
-        _session_anchor: &str,
-        _worktree: &Path,
+        session_anchor: &str,
+        worktree: &Path,
     ) -> Result<Option<String>, AdapterError> {
-        Ok(None)
+        let anchor = session_anchor.trim();
+        if anchor.is_empty() {
+            return Ok(None);
+        }
+        let Some(binary) = self.resolve_binary() else {
+            return Err(AdapterError::NotInstalled {
+                detail: "宿主机未检测到已安装的 Claude Code CLI".to_owned(),
+            });
+        };
+
+        let mut cmd = Command::new(&binary);
+        cmd.args([
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--resume",
+            anchor,
+            "--permission-mode",
+            "plan",
+            "--disallowedTools",
+            "Bash,Edit,MultiEdit,Write,NotebookEdit",
+        ]);
+        if worktree.is_dir() {
+            cmd.current_dir(worktree);
+        }
+        if let Some(ref home) = self.config.home_dir {
+            cmd.env("HOME", home);
+            cmd.env("USERPROFILE", home);
+        }
+        cmd.env("NO_COLOR", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        configure_tokio_command_process_group(&mut cmd);
+
+        let mut child = cmd.spawn().map_err(|e| AdapterError::ExecutionFailed {
+            detail: self.redact(&format!("启动 Claude Code 只读 /handoff 进程失败：{e}")),
+        })?;
+        let guard: Arc<dyn crate::process_guard::ProcessTreeGuard> = Arc::from(
+            create_native_process_tree_guard(self.config.pids_dir.clone()).map_err(|e| {
+                AdapterError::ExecutionFailed {
+                    detail: format!("创建 ProcessTreeGuard 失败：{e}"),
+                }
+            })?,
+        );
+        if let Some(pid) = child.id()
+            && let Err(attach_err) = guard.attach(pid)
+        {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(AdapterError::ExecutionFailed {
+                detail: format!("绑定 ProcessTreeGuard 失败：{attach_err}"),
+            });
+        }
+
+        let Some(mut child_stdin) = child.stdin.take() else {
+            terminate_guard_async(Arc::clone(&guard)).await;
+            let _ = child.wait().await;
+            return Ok(None);
+        };
+        let Some(stdout) = child.stdout.take() else {
+            drop(child_stdin);
+            terminate_guard_async(Arc::clone(&guard)).await;
+            let _ = child.wait().await;
+            return Ok(None);
+        };
+
+        let mut reader = BoundedLineReader::new(stdout, self.config.max_line_bytes);
+        let extracted = tokio::time::timeout(self.config.handoff_timeout, async {
+            if write_stdin_user_frame(&mut child_stdin, "/handoff")
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            drop(child_stdin);
+
+            let mut streamed = String::new();
+            let mut assistant_text = String::new();
+            let mut result_text: Option<String> = None;
+            let mut result_is_error = false;
+
+            while let Ok(Some(line)) = reader.next_line().await {
+                let bytes = match line {
+                    BoundedLine::Complete(b) => b,
+                    BoundedLine::Truncated { prefix, .. } => prefix,
+                };
+                let Ok(text_line) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                let trimmed = text_line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(env) = serde_json::from_str::<ClaudeStreamEnvelope<'_>>(trimmed) else {
+                    continue;
+                };
+                match env.kind.as_ref() {
+                    "stream_event" => {
+                        if let Some(se) = env.event
+                            && se.kind.as_ref() == "content_block_delta"
+                            && let Some(delta) = se.delta
+                            && delta.kind.as_ref() == "text_delta"
+                            && let Some(t) = delta.text
+                        {
+                            streamed.push_str(&t);
+                        }
+                    }
+                    "assistant" => {
+                        if let Some(msg) = env.message {
+                            for blk in msg.content {
+                                if blk.kind.as_ref() == "text"
+                                    && let Some(t) = blk.text
+                                {
+                                    assistant_text.push_str(&t);
+                                }
+                            }
+                        }
+                    }
+                    "result" => {
+                        result_is_error = env.is_error;
+                        if !env.is_error
+                            && let Some(res) = env.result
+                            && !res.trim().is_empty()
+                        {
+                            result_text = Some(res.into_owned());
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+
+            if result_is_error {
+                return None;
+            }
+            let chosen = if !assistant_text.trim().is_empty() {
+                assistant_text
+            } else if !streamed.trim().is_empty() {
+                streamed
+            } else {
+                result_text.unwrap_or_default()
+            };
+            if chosen.trim().is_empty() {
+                None
+            } else {
+                Some(chosen)
+            }
+        })
+        .await;
+
+        terminate_guard_async(Arc::clone(&guard)).await;
+        let _ = tokio::time::timeout(POST_RESULT_EXIT_GRACE, child.wait()).await;
+
+        match extracted {
+            Ok(Some(raw)) => Ok(Some(self.redactor.redact_cow(&raw).into_owned())),
+            Ok(None) | Err(_) => Ok(None),
+        }
     }
 
     async fn probe_quota(&self) -> Result<Vec<QuotaSample>, AdapterError> {

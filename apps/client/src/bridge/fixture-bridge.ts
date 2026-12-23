@@ -27,6 +27,7 @@ import {
   clampEffortForHarness,
   cloneBuiltinEquivalenceGroups,
   cloneDefaultProjectFallbackChain,
+  computeEffectiveQuotaHealth,
   normalizeChannelId,
 } from '../features/quota/quotaResolution';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
@@ -42,6 +43,7 @@ import type {
   EffectiveSettings,
   EquivalenceGroup,
   EventEnvelope,
+  ExecutorTriple,
   HostConnectionSnapshot,
   HostDoctorReport,
   HarnessChannelDescriptor,
@@ -58,6 +60,7 @@ import type {
   ProjectSummary,
   QuotaSnapshotDto,
   RouteTier,
+  SafeSwitchbackState,
   SearchHit,
   SlashCommandItem,
   TaskDetail,
@@ -145,6 +148,11 @@ export interface PairingFixtureController {
     snapshot: Omit<QuotaSnapshotDto, 'updatedAtMs'> & { updatedAtMs?: number },
     hostId?: string,
   ): void;
+  // S-21 lossless /handoff, multi-hop Lineage Bridge & Safe-Point Switchback controls
+  setFailNextHandoffSwitch(fail: boolean): void;
+  setHandoffSwitchLatencyMs(ms: number): void;
+  addTaskLineageItems(taskId: string, items: string[], hostId?: string): void;
+  getTaskSafeSwitchback(hostId: string, taskId: string): SafeSwitchbackState | null;
 }
 
 interface PendingPairingState {
@@ -607,6 +615,30 @@ export function createFixtureBridge(): ClientBridge {
   >();
   let channelSwitchLatencyMs = 40;
   let failNextChannelSwitch = false;
+  let handoffSwitchLatencyMs = 40;
+  let failNextHandoffSwitch = false;
+  const handoffSeqByScope = new Map<string, number>();
+  const lineageByScope = new Map<string, Set<string>>();
+  const taskArtifactsByScope = new Map<string, Map<string, string>>();
+  let evaluatingSwitchback = false;
+
+  const ensureLineageSet = (scopeKey: string): Set<string> => {
+    let set = lineageByScope.get(scopeKey);
+    if (!set) {
+      set = new Set(['AGENTS.md', 'CLAUDE.md', '/tdd', 'cc-local-orchestrator']);
+      lineageByScope.set(scopeKey, set);
+    }
+    return set;
+  };
+
+  const ensureArtifactMap = (scopeKey: string): Map<string, string> => {
+    let map = taskArtifactsByScope.get(scopeKey);
+    if (!map) {
+      map = new Map();
+      taskArtifactsByScope.set(scopeKey, map);
+    }
+    return map;
+  };
 
   const resolveChannelsForHost = (hostId: string): HarnessChannelDescriptor[] => {
     const overrides = channelsOverrideByHost.get(hostId);
@@ -737,6 +769,13 @@ export function createFixtureBridge(): ClientBridge {
               updatedAtMs: ev.tsMs,
             };
             mutated = true;
+          } else if (ev.event.kind === 'safe_switchback_updated') {
+            next = {
+              ...next,
+              safeSwitchback: ev.event.state ?? undefined,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
           }
         }
         return next;
@@ -755,6 +794,242 @@ export function createFixtureBridge(): ClientBridge {
     if (wildcardSubs) {
       for (const cb of wildcardSubs) cb(events);
     }
+
+    // S-21 Safe-Point Switchback evaluator: runs after live delivery so quota recovery mid-turn
+    // sets `pendingSafePoint = true` without interrupting, and fires reverse `/handoff` cleanly
+    // at the exact safe point (`!isTurnRunning && pendingApprovalCount === 0`).
+    if (!evaluatingSwitchback) {
+      evaluatingSwitchback = true;
+      try {
+        const warningPct = settingsByHost.get(hostId)?.quotaWarningPct ?? 80;
+        const currentTasks = tasksByHost.get(hostId) ?? [];
+        for (const ev of events) {
+          if (ev.event.kind === 'quota_updated') {
+            const q = ev.event;
+            const normCh = normalizeChannelId(q.channel_id);
+            const isHealthy =
+              computeEffectiveQuotaHealth(
+                q.usage_pct,
+                q.health,
+                warningPct,
+                q.resets_at_ms ?? null,
+                ev.tsMs,
+                Date.now(),
+              ) === 'healthy';
+            if (!isHealthy) continue;
+            for (const t of currentTasks) {
+              if (t.status === 'completed' || t.status === 'cancelled') continue;
+              const sb = t.safeSwitchback;
+              if (!sb) continue;
+              if (
+                sb.preferredTriple.harness !== q.harness ||
+                normalizeChannelId(sb.preferredChannelId) !== normCh
+              ) {
+                continue;
+              }
+              const busy = streamEngine.isTurnRunning() || (t.pendingApprovalCount ?? 0) > 0;
+              if (busy) {
+                if (!sb.pendingSafePoint) {
+                  emitEventBatch(hostId, [
+                    {
+                      hostId,
+                      eventSeq: ++doctorEventSeq,
+                      projectId: t.projectId,
+                      taskId: t.taskId,
+                      sessionId: null,
+                      tsMs: Date.now(),
+                      causalityCmdId: null,
+                      event: {
+                        kind: 'safe_switchback_updated',
+                        state: { ...sb, pendingSafePoint: true },
+                      },
+                    },
+                  ]);
+                }
+              } else {
+                performCrossHarnessHandoffSync(
+                  hostId,
+                  t,
+                  sb.preferredTriple,
+                  normCh,
+                  false,
+                  nextCmdId(),
+                );
+              }
+            }
+          } else if (
+            (ev.event.kind === 'turn_completed' || ev.event.kind === 'approval_resolved') &&
+            ev.taskId
+          ) {
+            const t = (tasksByHost.get(hostId) ?? []).find((item) => item.taskId === ev.taskId);
+            if (
+              t &&
+              t.status !== 'completed' &&
+              t.status !== 'cancelled' &&
+              t.safeSwitchback?.pendingSafePoint &&
+              !streamEngine.isTurnRunning() &&
+              (t.pendingApprovalCount ?? 0) === 0
+            ) {
+              performCrossHarnessHandoffSync(
+                hostId,
+                t,
+                t.safeSwitchback.preferredTriple,
+                normalizeChannelId(t.safeSwitchback.preferredChannelId),
+                false,
+                nextCmdId(),
+              );
+            }
+          }
+        }
+      } finally {
+        evaluatingSwitchback = false;
+      }
+    }
+  };
+
+  const performCrossHarnessHandoffSync = (
+    hostId: string,
+    targetTask: TaskDetail,
+    rawTarget: ExecutorTriple,
+    nextChannel: string,
+    enableSafeSwitchback: boolean,
+    clientCmdId: string,
+  ): void => {
+    const scopeKey = `${hostId}:${targetTask.taskId}`;
+    const fromTriple = { ...targetTask.defaultTriple };
+    const currentChannel = normalizeChannelId(targetTask.channelId);
+    const toTriple: ExecutorTriple = {
+      harness: rawTarget.harness,
+      modelId: rawTarget.modelId.trim(),
+      effort: clampEffortForHarness(
+        rawTarget.harness,
+        rawTarget.modelId.trim(),
+        rawTarget.effort,
+        doctorByHost.get(hostId) ?? null,
+      ),
+    };
+    const nextSeq = (handoffSeqByScope.get(scopeKey) ?? 0) + 1;
+    handoffSeqByScope.set(scopeKey, nextSeq);
+    const artifactPath = `.agents/task/handoff-${nextSeq}.md`;
+    const sourceQuota = (quotasByHost.get(hostId) ?? []).find(
+      (q) =>
+        q.harness === fromTriple.harness && normalizeChannelId(q.channelId) === currentChannel,
+    );
+    const warningPct = settingsByHost.get(hostId)?.quotaWarningPct ?? DEFAULT_QUOTA_WARNING_PCT;
+    const sourceQuotaExhausted = sourceQuota
+      ? computeEffectiveQuotaHealth(
+          sourceQuota.usagePct,
+          sourceQuota.health,
+          warningPct,
+          sourceQuota.resetsAtMs ?? null,
+          sourceQuota.updatedAtMs,
+          Date.now(),
+        ) === 'exhausted'
+      : false;
+    const sourceAuth = harnessAuthOverrideByHost.get(hostId)?.[fromTriple.harness];
+    const authoritativeVerbatim =
+      !sourceQuotaExhausted &&
+      sourceAuth?.authState !== 'auth_required' &&
+      sourceAuth?.installed !== false;
+
+    const lineageSet = ensureLineageSet(scopeKey);
+    const lineageCount = lineageSet.size;
+    const lineageList = Array.from(lineageSet).join(', ');
+
+    const fullMarkdown = authoritativeVerbatim
+      ? `# Authoritative /handoff (${fromTriple.harness} -> ${toTriple.harness})\n\n- 原文保留：100% Verbatim 交接摘要，工作区源码 BLAKE3 校验无损一致。\n- 当前分支：\`${targetTask.branchName ?? 'main'}\`\n- 已桥接血统（${lineageCount} 项）：${lineageList}\n\n## 完整后续执行清单\n1. 继续在同隔离 Worktree 推进当前任务实现。\n2. 保持既有单测与 E2E 门禁全绿。\n`
+      : `# Fallback Handoff Summary (Local Event Log + Git Diff)\n\n- 触发原因：源执行器 ${fromTriple.harness} 配额已耗尽或不可用，由宿主机基于本地事件流与 Git Diff 确定性合成。\n- 当前分支：\`${targetTask.branchName ?? 'main'}\`\n- 已桥接血统（${lineageCount} 项）：${lineageList}\n- Worktree 脏文件 BLAKE3 校验：100% 字节无损一致。\n`;
+
+    const artifacts = ensureArtifactMap(scopeKey);
+    artifacts.set(artifactPath, fullMarkdown);
+    artifacts.set('.agents/task/handoff.md', fullMarkdown);
+
+    const prevSb = targetTask.safeSwitchback;
+    const nextSb: SafeSwitchbackState | undefined = enableSafeSwitchback
+      ? prevSb
+        ? prevSb.preferredTriple.harness === toTriple.harness &&
+          prevSb.preferredTriple.modelId === toTriple.modelId &&
+          normalizeChannelId(prevSb.preferredChannelId) === nextChannel
+          ? undefined
+          : prevSb
+        : {
+            preferredTriple: fromTriple,
+            preferredChannelId: currentChannel,
+            pendingSafePoint: false,
+          }
+      : undefined;
+
+    const now = Date.now();
+    const existingTasks = tasksByHost.get(hostId) ?? [];
+    tasksByHost.set(
+      hostId,
+      existingTasks.map((t) =>
+        t.taskId === targetTask.taskId
+          ? {
+              ...t,
+              defaultTriple: toTriple,
+              channelId: nextChannel,
+              safeSwitchback: nextSb,
+              status: t.status === 'failed' ? 'paused_standby' : t.status,
+              updatedAtMs: now,
+            }
+          : t,
+      ),
+    );
+
+    const fromSessionId = `sess-${targetTask.taskId}-${fromTriple.harness}-${nextSeq - 1}`;
+    const toSessionId = `sess-${targetTask.taskId}-${toTriple.harness}-${nextSeq}`;
+    const outEvents: EventEnvelope[] = [
+      {
+        hostId,
+        eventSeq: ++doctorEventSeq,
+        projectId: targetTask.projectId,
+        taskId: targetTask.taskId,
+        sessionId: fromSessionId,
+        tsMs: now,
+        causalityCmdId: clientCmdId,
+        event: {
+          kind: 'handoff_prepared',
+          from: fromTriple,
+          authoritative_verbatim: authoritativeVerbatim,
+          artifact_path: artifactPath,
+          preview_markdown: fullMarkdown.slice(0, 8192),
+        },
+      },
+      {
+        hostId,
+        eventSeq: ++doctorEventSeq,
+        projectId: targetTask.projectId,
+        taskId: targetTask.taskId,
+        sessionId: toSessionId,
+        tsMs: now,
+        causalityCmdId: clientCmdId,
+        event: {
+          kind: 'executor_switched',
+          from_session_id: fromSessionId,
+          to_session_id: toSessionId,
+          to: toTriple,
+          lineage_count: lineageCount,
+          channel_id: nextChannel,
+        },
+      },
+    ];
+    if (Boolean(prevSb) !== Boolean(nextSb) || prevSb?.pendingSafePoint !== nextSb?.pendingSafePoint) {
+      outEvents.push({
+        hostId,
+        eventSeq: ++doctorEventSeq,
+        projectId: targetTask.projectId,
+        taskId: targetTask.taskId,
+        sessionId: toSessionId,
+        tsMs: now,
+        causalityCmdId: clientCmdId,
+        event: {
+          kind: 'safe_switchback_updated',
+          state: nextSb ?? null,
+        },
+      });
+    }
+    emitEventBatch(hostId, outEvents);
   };
 
   const nextCmdId = (): string =>
@@ -2580,6 +2855,71 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'cancel_safe_switchback') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '目标任务不存在，无法取消自动回切',
+            'sync_latest_events',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: '取消安全点自动回切',
+            byteLen: 256,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+        const clientCmdId = nextCmdId();
+        const now = Date.now();
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) =>
+            t.taskId === command.task_id ? { ...t, safeSwitchback: undefined, updatedAtMs: now } : t,
+          ),
+        );
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'safe_switchback_updated',
+              state: null,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (command.type === 'switch_executor') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         const isOffline =
@@ -2597,7 +2937,17 @@ export function createFixtureBridge(): ClientBridge {
             hostAlias,
           );
         }
+        if (targetTask.status === 'completed' || targetTask.status === 'cancelled') {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '已完结任务不可切换执行器',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
         const nextChannel = command.channel_id?.trim() || 'default';
+        const isSameHarness = command.target.harness === targetTask.defaultTriple.harness;
         if (isOffline) {
           const existing = queueByHost.get(hostId) ?? [];
           const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
@@ -2616,7 +2966,9 @@ export function createFixtureBridge(): ClientBridge {
           const item: OfflineQueueItem = {
             clientCmdId,
             hostId,
-            summaryLabel: `切换订阅通道至 ${nextChannel}`,
+            summaryLabel: isSameHarness
+              ? `切换订阅通道至 ${nextChannel}`
+              : `切换执行器至 ${command.target.harness} · ${command.target.modelId}`,
             byteLen: payloadBytes,
             createdAtMs: now,
             expiresAtMs: now + MAILBOX_TTL_MS,
@@ -2630,6 +2982,52 @@ export function createFixtureBridge(): ClientBridge {
             items: nextQueue.map((i) => ({ ...i })),
           });
           return { clientCmdId, queuedOffline: true };
+        }
+
+        if (!isSameHarness) {
+          if ((targetTask.pendingApprovalCount ?? 0) > 0) {
+            throw makeError(
+              'INVALID_PROJECT_CONFIG',
+              '请先处理当前待决权限审批，再执行跨执行器热切换',
+              'dismiss',
+              '我知道了',
+              hostAlias,
+            );
+          }
+          await delay(handoffSwitchLatencyMs);
+          if (failNextHandoffSwitch) {
+            failNextHandoffSwitch = false;
+            throw makeError(
+              'HANDOFF_ARTIFACT_FAILED',
+              '跨执行器交接包生成失败，已安全保持原执行器会话不变',
+              'retry_handoff_switch',
+              '重试切换',
+              hostAlias,
+            );
+          }
+          if (!command.target.modelId.trim()) {
+            throw makeError(
+              'INVALID_PROJECT_CONFIG',
+              '请指定目标执行器的模型 ID',
+              'retry_operation',
+              '我知道了',
+              hostAlias,
+            );
+          }
+          if (streamEngine.isTurnRunning()) {
+            // Step 1 Safe Pause: settle active fixture turn before cross-harness handoff
+            streamEngine.createController().completeActiveTurn({ taskId: targetTask.taskId });
+          }
+          const clientCmdId = nextCmdId();
+          performCrossHarnessHandoffSync(
+            hostId,
+            targetTask,
+            command.target,
+            nextChannel,
+            Boolean(command.enable_safe_switchback),
+            clientCmdId,
+          );
+          return { clientCmdId, queuedOffline: false };
         }
 
         await delay(channelSwitchLatencyMs);
@@ -2661,7 +3059,6 @@ export function createFixtureBridge(): ClientBridge {
             hostAlias,
           );
         }
-        const isSameHarness = command.target.harness === targetTask.defaultTriple.harness;
         const toTriple = {
           harness: command.target.harness,
           modelId: command.target.modelId.trim(),
@@ -2689,24 +3086,21 @@ export function createFixtureBridge(): ClientBridge {
         );
         const clientCmdId = nextCmdId();
         const fromSessionId = `sess-${targetTask.taskId}-implementer`;
-        const toSessionId = isSameHarness
-          ? fromSessionId
-          : `sess-${targetTask.taskId}-${toTriple.harness}-${now}`;
         emitEventBatch(hostId, [
           {
             hostId,
             eventSeq: ++doctorEventSeq,
             projectId: targetTask.projectId,
             taskId: targetTask.taskId,
-            sessionId: toSessionId,
+            sessionId: fromSessionId,
             tsMs: now,
             causalityCmdId: clientCmdId,
             event: {
               kind: 'executor_switched',
               from_session_id: fromSessionId,
-              to_session_id: toSessionId,
+              to_session_id: fromSessionId,
               to: toTriple,
-              lineage_count: isSameHarness ? 0 : 1,
+              lineage_count: 0,
               channel_id: nextChannel,
             },
           },
@@ -2903,6 +3297,12 @@ export function createFixtureBridge(): ClientBridge {
               },
             ]
           : []),
+        {
+          name: '/handoff',
+          description: '提取权威交接包并无损热切至其他执行器（保留全部代码与技能血统）',
+          scope: 'builtin',
+          template: null,
+        },
         {
           name: '/tdd',
           description: '仓库技能：按红绿重构顺序驱动垂直切片测试',
@@ -3101,6 +3501,36 @@ export function createFixtureBridge(): ClientBridge {
       );
     },
 
+    async readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string> {
+      const hostAlias = hosts.find((h) => h.hostId === hostId)?.alias ?? DEFAULT_HOST_ALIAS;
+      const norm = relPath.trim().replace(/\\/g, '/');
+      if (
+        !norm ||
+        relPath.includes('\0') ||
+        norm.startsWith('/') ||
+        norm.includes('..') ||
+        norm.includes('/./') ||
+        norm.includes('//') ||
+        !norm.startsWith('.agents/task/') ||
+        norm === '.agents/task/' ||
+        norm.endsWith('/') ||
+        norm.endsWith('/.')
+      ) {
+        throw makeError(
+          'INVALID_PROJECT_CONFIG',
+          '越权路径已被拦截：仅允许读取 .agents/task/ 下的任务交接产物',
+          'dismiss',
+          '我知道了',
+          hostAlias,
+        );
+      }
+      await delay(30);
+      const scopeKey = `${hostId}:${taskId}`;
+      const content = taskArtifactsByScope.get(scopeKey)?.get(norm);
+      if (content) return content;
+      return `# Authoritative /handoff (${norm})\n\n- 已按 S-21 契约读取受限目录 \`.agents/task/\` 下脱敏完整交接文档。\n`;
+    },
+
     async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
       return { hits: [], offlinePartial: false };
     },
@@ -3288,6 +3718,11 @@ export function createFixtureBridge(): ClientBridge {
       channelsOverrideByHost.clear();
       channelSwitchLatencyMs = 40;
       failNextChannelSwitch = false;
+      handoffSwitchLatencyMs = 40;
+      failNextHandoffSwitch = false;
+      handoffSeqByScope.clear();
+      lineageByScope.clear();
+      taskArtifactsByScope.clear();
     },
 
     setLatencyMs(ms: number) {
@@ -3932,6 +4367,27 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    setFailNextHandoffSwitch(fail: boolean) {
+      failNextHandoffSwitch = fail;
+    },
+
+    setHandoffSwitchLatencyMs(ms: number) {
+      handoffSwitchLatencyMs = Math.max(0, ms);
+    },
+
+    addTaskLineageItems(taskId: string, items: string[], hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const set = ensureLineageSet(`${targetHostId}:${taskId}`);
+      for (const item of items) {
+        if (item.trim()) set.add(item.trim());
+      }
+    },
+
+    getTaskSafeSwitchback(hostId: string, taskId: string): SafeSwitchbackState | null {
+      const task = (tasksByHost.get(hostId) ?? []).find((t) => t.taskId === taskId);
+      return task?.safeSwitchback ? { ...task.safeSwitchback } : null;
     },
   };
 

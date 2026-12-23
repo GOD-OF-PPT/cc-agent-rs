@@ -19,11 +19,11 @@ pub use domain::{
     OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
     PairingHostEvent, PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft,
     ProjectPathPreflight, ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot,
-    RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SearchHit, SessionTrustRule,
-    SlashCommandItem, SteerMode, SupervisorTrigger, SyntaxTokenKind, TaskDetail, TaskStatus,
-    ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
-    WorktreeGcCandidate, builtin_equivalence_groups, builtin_project_fallback_chain,
-    default_quota_warning_pct,
+    RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SafeSwitchbackState, SearchHit,
+    SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger, SyntaxTokenKind, TaskDetail,
+    TaskStatus, ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode,
+    WorkspaceFileMatch, WorktreeGcCandidate, builtin_equivalence_groups,
+    builtin_project_fallback_chain, default_quota_warning_pct,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -241,6 +241,7 @@ mod tests {
         QuotaSnapshotDto::export_all(&cfg).expect("export QuotaSnapshotDto");
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
         RouteTier::export_all(&cfg).expect("export RouteTier");
+        SafeSwitchbackState::export_all(&cfg).expect("export SafeSwitchbackState");
         SearchHit::export_all(&cfg).expect("export SearchHit");
         SessionTrustRule::export_all(&cfg).expect("export SessionTrustRule");
         SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
@@ -442,6 +443,7 @@ mod tests {
             pending_approval_count: 0,
             session_trust_rules: Vec::new(),
             checkpoints: None,
+            safe_switchback: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -859,5 +861,73 @@ mod tests {
         )
         .expect("decode legacy ProjectSummary");
         assert!(legacy_project.fallback_chain.is_empty());
+    }
+
+    #[test]
+    fn s21_handoff_and_safe_switchback_protocol_roundtrip() {
+        let err = AppError::from_code(
+            ErrorCode::HandoffArtifactFailed,
+            Some("host-mac".into()),
+            Some(HarnessKind::Claude),
+        );
+        assert_eq!(err.code, ErrorCode::HandoffArtifactFailed);
+        assert_eq!(
+            serde_json::to_string(&err.code).expect("ser code"),
+            "\"HANDOFF_ARTIFACT_FAILED\""
+        );
+        assert_eq!(
+            err.summary,
+            "跨执行器交接包生成失败，已安全保持原执行器会话不变"
+        );
+        assert_eq!(err.recovery.label, "重试切换");
+
+        let sb = SafeSwitchbackState {
+            preferred_triple: ExecutorTriple {
+                harness: HarnessKind::Claude,
+                model_id: "claude-opus-5-5".into(),
+                effort: EffortLevel::High,
+            },
+            preferred_channel_id: Some("default".into()),
+            pending_safe_point: true,
+        };
+        let events = [
+            DomainEvent::HandoffPrepared {
+                from: sb.preferred_triple.clone(),
+                authoritative_verbatim: true,
+                artifact_path: ".agents/task/handoff-1.md".into(),
+                preview_markdown: Some("# Verbatim Handoff".into()),
+            },
+            DomainEvent::SafeSwitchbackUpdated {
+                state: Some(sb.clone()),
+            },
+            DomainEvent::SafeSwitchbackUpdated { state: None },
+        ];
+        for ev in events {
+            let (bytes, comp) = FrameCodec::encode_named(&ev).expect("rmp encode");
+            let decoded: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("rmp decode");
+            assert_eq!(decoded, ev);
+        }
+
+        // Legacy HandoffPrepared JSON without preview_markdown defaults cleanly to None
+        let legacy_handoff: DomainEvent = serde_json::from_str(
+            r#"{"kind":"handoff_prepared","from":{"harness":"claude","modelId":"claude-opus-5-5","effort":"high"},"authoritative_verbatim":true,"artifact_path":".agents/task/handoff-1.md"}"#,
+        )
+        .expect("decode legacy handoff");
+        assert!(matches!(
+            legacy_handoff,
+            DomainEvent::HandoffPrepared {
+                preview_markdown: None,
+                ..
+            }
+        ));
+
+        // CancelSafeSwitchback command roundtrip
+        let cancel_cmd = ClientCommand::CancelSafeSwitchback {
+            task_id: "task-21".into(),
+        };
+        let (cmd_bytes, cmd_comp) = FrameCodec::encode_named(&cancel_cmd).expect("encode cmd");
+        let decoded_cmd: ClientCommand =
+            FrameCodec::decode_named(&cmd_bytes, cmd_comp).expect("decode cmd");
+        assert_eq!(decoded_cmd, cancel_cmd);
     }
 }

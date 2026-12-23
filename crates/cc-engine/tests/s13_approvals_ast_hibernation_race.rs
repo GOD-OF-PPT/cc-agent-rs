@@ -158,6 +158,7 @@ mod unix_s13_vertical_tests {
             pending_approval_count: 0,
             session_trust_rules: Vec::new(),
             checkpoints: None,
+            safe_switchback: None,
             created_at_ms: now_ms + 2,
             updated_at_ms: now_ms + 2,
         };

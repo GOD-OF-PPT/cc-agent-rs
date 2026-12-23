@@ -19,7 +19,7 @@ export interface ButtonProps {
   armToConfirm?: ArmToConfirmConfig;
   onClick?: () => void;
   className?: string;
-  role?: 'tab' | 'radio' | 'option' | 'menuitem';
+  role?: 'tab' | 'radio' | 'option' | 'menuitem' | 'switch';
   'aria-label'?: string;
   'aria-haspopup'?: 'listbox' | 'menu' | 'dialog' | boolean;
   'aria-selected'?: boolean;

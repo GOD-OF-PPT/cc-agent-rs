@@ -53,7 +53,10 @@ export type S06ScenarioId =
   | 'scenario-19-droid-boot-timeout-and-codex-auth-recovery'
   | 'scenario-20-quota-tiers-and-shared-guard'
   | 'scenario-20-false-rate-limit-zero-switch'
-  | 'scenario-20-three-tier-resolution-and-settings';
+  | 'scenario-20-three-tier-resolution-and-settings'
+  | 'scenario-21-gas02-opus-handoff-and-switchback'
+  | 'scenario-21-multi-hop-lineage-and-slash-handoff'
+  | 'scenario-21-handoff-failure-rollback';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -93,8 +96,8 @@ export interface StreamFixtureController {
     },
   ): void;
   setStreamMode(opts: StreamFixtureModeOptions): void;
-  startThinkingStream(prompt?: string): void;
-  burstMessageDeltas(count: number): void;
+  startThinkingStream(prompt?: string, taskId?: string): void;
+  burstMessageDeltas(count: number, taskId?: string): void;
   completeActiveTurn(opts?: { includeCodeBlock?: boolean; tps?: number; taskId?: string }): void;
   advanceS11ToolScenario(taskId?: string): void;
   triggerClaudeAuthExpired(prompt?: string, taskId?: string): void;
@@ -3958,6 +3961,162 @@ export class S06StreamScenarioEngine {
           ]);
           return;
         }
+
+        if (scenarioId === 'scenario-21-gas02-opus-handoff-and-switchback') {
+          const now = Date.now();
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          const prompt = '实现 GAS-02 Opus 5.5 限流无损热切与安全点自动回切';
+          const claudeOpus: ExecutorTriple = {
+            harness: 'claude',
+            modelId: 'claude-opus-5-5',
+            effort: 'high',
+          };
+          this.activeTurnSeq = null;
+          this.activeTurnHarness = 'claude';
+          this.suspendedTurnsByTask.set(taskId, {
+            turnSeq,
+            prompt,
+            mentions: [],
+            assetHashes: [],
+            harness: 'claude',
+            modelId: 'claude-opus-5-5',
+            reason: 'auth_expired',
+          });
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'claude',
+              channel_id: 'default',
+              usage_pct: 100,
+              health: 'exhausted',
+              resets_at_ms: now + 900_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'agy',
+              channel_id: 'default',
+              usage_pct: 18,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'droid',
+              channel_id: 'default',
+              usage_pct: 62,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'codex',
+              channel_id: 'default',
+              usage_pct: 24,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple: claudeOpus,
+              prompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_failed',
+              turn_seq: turnSeq,
+              category: 'rate_limit_exhausted',
+              error: makeAppError(
+                'RATE_LIMIT_EXHAUSTED',
+                `当前执行器订阅配额已耗尽，任务已安全挂起（${this.hooks.defaultHostAlias} · Claude）`,
+                'open_host_doctor',
+                '打开环境体检',
+                this.hooks.defaultHostAlias,
+                'claude',
+              ),
+              retryable: false,
+            }),
+          ]);
+          return;
+        }
+
+        if (
+          scenarioId === 'scenario-21-multi-hop-lineage-and-slash-handoff' ||
+          scenarioId === 'scenario-21-handoff-failure-rollback'
+        ) {
+          const now = Date.now();
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          const triple = this.hooks.getTaskTriple?.(hostId, taskId) ?? {
+            harness: 'codex',
+            modelId: 'gpt-6.2-sol',
+            effort: 'xhigh',
+          };
+          this.activeTurnSeq = null;
+          this.activeTurnHarness = triple.harness;
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'claude',
+              channel_id: 'default',
+              usage_pct: 22,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'agy',
+              channel_id: 'default',
+              usage_pct: 16,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'codex',
+              channel_id: 'default',
+              usage_pct: 30,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'quota_updated',
+              harness: 'droid',
+              channel_id: 'default',
+              usage_pct: 40,
+              health: 'healthy',
+              resets_at_ms: now + 3_600_000,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple,
+              prompt: '验证工作区脏文件 BLAKE3 预检与跨跳 Lineage Bridge 传承',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text: '已在当前隔离 Worktree 完成阶段实现，可随时通过 `/handoff` 或顶栏热切至其他执行器继续。',
+              tps: 84.2,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: turnSeq,
+              token_in: 412,
+              token_out: 186,
+              context_usage_pct: 21.4,
+              duration_ms: 820,
+            }),
+          ]);
+          return;
+        }
       },
 
       advanceS11ToolScenario: (taskId?: string) => {
@@ -4017,18 +4176,26 @@ export class S06StreamScenarioEngine {
         if (opts.backfillDelayMs !== undefined) this.backfillDelayMs = Math.max(0, opts.backfillDelayMs);
       },
 
-      startThinkingStream: (prompt = '验证流式 5 行渐隐思考块、粘性追底锁与手动展开永久免疫') => {
+      startThinkingStream: (
+        prompt = '验证流式 5 行渐隐思考块、粘性追底锁与手动展开永久免疫',
+        taskId?: string,
+      ) => {
         this.hooks.ensureDefaultHostOnline();
         this.gated = true;
-        this.startTurnExecution(this.hooks.defaultHostId, this.hooks.defaultTaskId, prompt, null);
+        this.startTurnExecution(
+          this.hooks.defaultHostId,
+          taskId ?? this.hooks.defaultTaskId,
+          prompt,
+          null,
+        );
       },
 
-      burstMessageDeltas: (count: number) => {
+      burstMessageDeltas: (count: number, taskId?: string) => {
         this.clearActiveTimers();
         const hostId = this.hooks.defaultHostId;
-        const taskId = this.hooks.defaultTaskId;
+        const targetTaskId = taskId ?? this.activeTurnTaskId ?? this.hooks.defaultTaskId;
         for (let i = 1; i <= count; i += 1) {
-          this.emitSingle(hostId, taskId, {
+          this.emitSingle(hostId, targetTaskId, {
             kind: 'message_delta',
             text: `高频流式输出增量 #${String(i).padStart(2, '0')} · 校验阅读位置纹丝不动。\n`,
           });

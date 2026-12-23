@@ -50,6 +50,7 @@ pub enum ErrorCode {
     PtySpawnFailed,
     RollbackCheckpointExpired,
     DisposalDeployFailed,
+    HandoffArtifactFailed,
     InternalError,
 }
 
@@ -304,6 +305,11 @@ impl AppError {
                 "代码已合并并推送，但部署命令执行失败，请查看输出日志",
                 "retry_deploy_command",
                 "重试部署命令",
+            ),
+            ErrorCode::HandoffArtifactFailed => (
+                "跨执行器交接包生成失败，已安全保持原执行器会话不变",
+                "retry_handoff_switch",
+                "重试切换",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

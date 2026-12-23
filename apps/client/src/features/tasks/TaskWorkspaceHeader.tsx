@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { AppError, HarnessKind, HostDoctorReport, TaskDetail } from '../../bridge/generated';
+import type {
+  AppError,
+  EffectiveSettings,
+  ExecutorTriple,
+  HarnessKind,
+  HostDoctorReport,
+  ProjectSummary,
+  QuotaSnapshotDto,
+  TaskDetail,
+} from '../../bridge/generated';
 import { Badge, Button, ErrorBanner, Kbd, MiddleTruncate, ResponsiveOverlay } from '../../design-system';
 import { SessionTrustOverlay } from '../approvals';
+import { ExecutorHandoffOverlay } from '../handoff';
 import {
   LAB_MOCK_ENABLED,
   MOCK_DEV_MODEL_ID,
@@ -33,6 +43,9 @@ export interface TaskWorkspaceHeaderProps {
   task: TaskDetail;
   hostAlias: string;
   doctorReport?: HostDoctorReport | null;
+  quotas?: readonly QuotaSnapshotDto[];
+  effectiveSettings?: EffectiveSettings | null;
+  project?: ProjectSummary | null;
   cancelling: boolean;
   cancelError: AppError | null;
   onCancelTask: () => void;
@@ -45,6 +58,17 @@ export interface TaskWorkspaceHeaderProps {
     nextChannelId: string,
     options?: { preferOfflineMailbox?: boolean },
   ) => Promise<{ queuedOffline: boolean }>;
+  onSwitchExecutor?: (
+    target: ExecutorTriple,
+    channelId: string,
+    enableSafeSwitchback: boolean,
+    options?: { preferOfflineMailbox?: boolean },
+  ) => Promise<{ queuedOffline: boolean }>;
+  onCancelSafeSwitchback?: (options?: {
+    preferOfflineMailbox?: boolean;
+  }) => Promise<{ queuedOffline: boolean }>;
+  handoffOpen?: boolean;
+  onHandoffOpenChange?: (open: boolean) => void;
   onOpenOfflineQueue?: () => void;
   isMobile?: boolean;
   mobileActivePane?: 'stream' | 'diff' | 'pty';
@@ -62,6 +86,9 @@ export function TaskWorkspaceHeader({
   task,
   hostAlias,
   doctorReport = null,
+  quotas = [],
+  effectiveSettings = null,
+  project = null,
   cancelling,
   cancelError,
   onCancelTask,
@@ -71,6 +98,10 @@ export function TaskWorkspaceHeader({
   isTurnRunning = false,
   isOffline = false,
   onSwitchChannel,
+  onSwitchExecutor,
+  onCancelSafeSwitchback,
+  handoffOpen: controlledHandoffOpen,
+  onHandoffOpenChange,
   onOpenOfflineQueue,
   isMobile = false,
   mobileActivePane = 'stream',
@@ -84,15 +115,45 @@ export function TaskWorkspaceHeader({
   disposeDisabledReason,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
+  const [uncontrolledHandoffOpen, setUncontrolledHandoffOpen] = useState(false);
+  const handoffOpen = controlledHandoffOpen ?? uncontrolledHandoffOpen;
+  const setHandoffOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved = typeof next === 'function' ? next(handoffOpen) : next;
+      if (onHandoffOpenChange) {
+        onHandoffOpenChange(resolved);
+      } else {
+        setUncontrolledHandoffOpen(resolved);
+      }
+    },
+    [handoffOpen, onHandoffOpenChange],
+  );
   const [channelPickerOpen, setChannelPickerOpen] = useState(false);
   const [channelSwitchPhase, setChannelSwitchPhase] = useState<'idle' | 'silent' | 'inline' | 'stalled'>('idle');
   const [pendingTargetChannel, setPendingTargetChannel] = useState<string | null>(null);
   const [channelSwitchError, setChannelSwitchError] = useState<AppError | null>(null);
+  const [cancelSwitchbackPhase, setCancelSwitchbackPhase] = useState<'idle' | 'silent' | 'inline' | 'stalled'>('idle');
+  const [cancelSwitchbackError, setCancelSwitchbackError] = useState<AppError | null>(null);
   const trustAnchorRef = useRef<HTMLDivElement | null>(null);
+  const handoffAnchorRef = useRef<HTMLDivElement | null>(null);
   const channelAnchorRef = useRef<HTMLDivElement | null>(null);
   const channelSwitchSeqRef = useRef(0);
   const channelInlineTimerRef = useRef<number | null>(null);
   const channelStalledTimerRef = useRef<number | null>(null);
+  const cancelSbSeqRef = useRef(0);
+  const cancelSbInlineTimerRef = useRef<number | null>(null);
+  const cancelSbStalledTimerRef = useRef<number | null>(null);
+
+  const clearCancelSbTimers = useCallback(() => {
+    if (cancelSbInlineTimerRef.current !== null) {
+      window.clearTimeout(cancelSbInlineTimerRef.current);
+      cancelSbInlineTimerRef.current = null;
+    }
+    if (cancelSbStalledTimerRef.current !== null) {
+      window.clearTimeout(cancelSbStalledTimerRef.current);
+      cancelSbStalledTimerRef.current = null;
+    }
+  }, []);
 
   const clearChannelTimers = useCallback(() => {
     if (channelInlineTimerRef.current !== null) {
@@ -107,19 +168,26 @@ export function TaskWorkspaceHeader({
 
   useEffect(() => {
     channelSwitchSeqRef.current += 1;
+    cancelSbSeqRef.current += 1;
     clearChannelTimers();
+    clearCancelSbTimers();
     setChannelPickerOpen(false);
+    setUncontrolledHandoffOpen(false);
     setChannelSwitchPhase('idle');
     setPendingTargetChannel(null);
     setChannelSwitchError(null);
-  }, [task.taskId, clearChannelTimers]);
+    setCancelSwitchbackPhase('idle');
+    setCancelSwitchbackError(null);
+  }, [task.hostId, task.taskId, clearChannelTimers, clearCancelSbTimers]);
 
   useEffect(
     () => () => {
       channelSwitchSeqRef.current += 1;
+      cancelSbSeqRef.current += 1;
       clearChannelTimers();
+      clearCancelSbTimers();
     },
-    [clearChannelTimers],
+    [clearChannelTimers, clearCancelSbTimers],
   );
 
   const statusMeta = getTaskStatusMeta(task.status);
@@ -143,7 +211,55 @@ export function TaskWorkspaceHeader({
   const committedChannelId = task.channelId?.trim() || 'default';
   const displayedChannelId = pendingTargetChannel ?? committedChannelId;
   const showChannelSwitcher = !isMockTask && Boolean(onSwitchChannel) && channelsForHarness.length >= 2;
+  const showHandoffSwitcher = !isMockTask && Boolean(onSwitchExecutor);
   const isTerminalTask = task.status === 'completed' || task.status === 'cancelled';
+  const safeSwitchback = task.safeSwitchback ?? null;
+
+  const dispatchCancelSafeSwitchback = useCallback(
+    async (preferOfflineMailbox = false) => {
+      if (!onCancelSafeSwitchback) return;
+      const seq = ++cancelSbSeqRef.current;
+      clearCancelSbTimers();
+      setCancelSwitchbackError(null);
+      setCancelSwitchbackPhase('silent');
+
+      cancelSbInlineTimerRef.current = window.setTimeout(() => {
+        cancelSbInlineTimerRef.current = null;
+        if (cancelSbSeqRef.current === seq) {
+          setCancelSwitchbackPhase('inline');
+        }
+      }, CHANNEL_INLINE_DELAY_MS);
+      cancelSbStalledTimerRef.current = window.setTimeout(() => {
+        cancelSbStalledTimerRef.current = null;
+        if (cancelSbSeqRef.current === seq) {
+          setCancelSwitchbackPhase('stalled');
+        }
+      }, CHANNEL_STALLED_DELAY_MS);
+
+      try {
+        await onCancelSafeSwitchback({ preferOfflineMailbox });
+        if (cancelSbSeqRef.current !== seq) return;
+        clearCancelSbTimers();
+        setCancelSwitchbackPhase('idle');
+      } catch (err) {
+        if (cancelSbSeqRef.current !== seq) return;
+        clearCancelSbTimers();
+        setCancelSwitchbackPhase('idle');
+        setCancelSwitchbackError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'TURN_EXECUTION_FAILED',
+                hostId: hostAlias,
+                harness: activeHarness,
+                summary: '取消自动回切失败，请重试',
+                recovery: { kind: 'retry_operation', label: '重试取消' },
+              },
+        );
+      }
+    },
+    [onCancelSafeSwitchback, clearCancelSbTimers, hostAlias, activeHarness],
+  );
   const channelSwitchDisabledReason = isTerminalTask
     ? '当前任务已结束，无法切换订阅通道'
     : isTurnRunning
@@ -224,27 +340,63 @@ export function TaskWorkspaceHeader({
             </Badge>
           </div>
           <div className="cc-task-header-meta">
-            <span className="cc-task-header-executor-badge">
-              <Badge
-                tone={executorBadgeTone}
-                dot
-                data-testid="task-header-executor-badge"
-              >
-                {isMockTask ? (
-                  <span translate="no">Mock</span>
-                ) : (
-                  <span className="cc-task-header-executor-label" translate="no">
-                    <span>{getHarnessDisplayName(activeHarness)}</span>
-                    <span aria-hidden="true">{' · '}</span>
-                    <span className="cc-task-header-model-truncate">
-                      <MiddleTruncate text={task.defaultTriple.modelId} />
-                    </span>
-                    <span aria-hidden="true">{' · '}</span>
-                    <span>{task.defaultTriple.effort}</span>
+            {showHandoffSwitcher ? (
+              <div className="cc-task-handoff-trigger-wrap" ref={handoffAnchorRef}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="cc-task-handoff-trigger"
+                  aria-expanded={handoffOpen}
+                  aria-haspopup="dialog"
+                  aria-label="切换执行器"
+                  onClick={() => setHandoffOpen((prev) => !prev)}
+                  data-testid="task-header-handoff-trigger"
+                >
+                  <span className="cc-task-header-executor-badge">
+                    <Badge
+                      tone={executorBadgeTone}
+                      dot
+                      data-testid="task-header-executor-badge"
+                    >
+                      <span className="cc-task-header-executor-label" translate="no">
+                        <span>{getHarnessDisplayName(activeHarness)}</span>
+                        <span aria-hidden="true">{' · '}</span>
+                        <span className="cc-task-header-model-truncate">
+                          <MiddleTruncate text={task.defaultTriple.modelId} />
+                        </span>
+                        <span aria-hidden="true">{' · '}</span>
+                        <span>{task.defaultTriple.effort}</span>
+                      </span>
+                    </Badge>
                   </span>
-                )}
-              </Badge>
-            </span>
+                  <span className="cc-task-handoff-chevron" aria-hidden="true">
+                    ▾
+                  </span>
+                </Button>
+              </div>
+            ) : (
+              <span className="cc-task-header-executor-badge">
+                <Badge
+                  tone={executorBadgeTone}
+                  dot
+                  data-testid="task-header-executor-badge"
+                >
+                  {isMockTask ? (
+                    <span translate="no">Mock</span>
+                  ) : (
+                    <span className="cc-task-header-executor-label" translate="no">
+                      <span>{getHarnessDisplayName(activeHarness)}</span>
+                      <span aria-hidden="true">{' · '}</span>
+                      <span className="cc-task-header-model-truncate">
+                        <MiddleTruncate text={task.defaultTriple.modelId} />
+                      </span>
+                      <span aria-hidden="true">{' · '}</span>
+                      <span>{task.defaultTriple.effort}</span>
+                    </span>
+                  )}
+                </Badge>
+              </span>
+            )}
             {showChannelSwitcher ? (
               <div className="cc-task-channel-trigger-wrap" ref={channelAnchorRef}>
                 <Button
@@ -428,6 +580,101 @@ export function TaskWorkspaceHeader({
         </div>
       ) : null}
 
+      {safeSwitchback && onCancelSafeSwitchback ? (
+        <div
+          className={`cc-safe-switchback-pill${
+            safeSwitchback.pendingSafePoint ? ' cc-safe-switchback-pill--pending' : ''
+          }`}
+          role="status"
+          data-testid="task-header-safe-switchback-pill"
+          data-pending-safe-point={safeSwitchback.pendingSafePoint ? 'true' : 'false'}
+        >
+          <span className="cc-safe-switchback-pill-text">
+            <Badge tone={safeSwitchback.pendingSafePoint ? 'success' : 'accent'} dot>
+              {safeSwitchback.pendingSafePoint ? '待安全点回切' : '已开启自动回切'}
+            </Badge>
+            <span>
+              {safeSwitchback.pendingSafePoint ? (
+                <>
+                  首选{' '}
+                  <span translate="no">
+                    {getHarnessDisplayName(safeSwitchback.preferredTriple.harness)}
+                  </span>{' '}
+                  额度已恢复 · 将在本轮落定后自动切回
+                </>
+              ) : (
+                <>
+                  待首选{' '}
+                  <span translate="no">
+                    {getHarnessDisplayName(safeSwitchback.preferredTriple.harness)}
+                  </span>{' '}
+                  额度恢复后，在安全点自动切回
+                </>
+              )}
+            </span>
+          </span>
+          <div className="cc-safe-switchback-pill-actions">
+            {cancelSwitchbackPhase === 'inline' ? (
+              <span data-testid="cancel-safe-switchback-inline">正在取消自动回切…</span>
+            ) : null}
+            {cancelSwitchbackPhase === 'stalled' ? (
+              <>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    void dispatchCancelSafeSwitchback(true);
+                  }}
+                  data-testid="cancel-safe-switchback-queue-offline"
+                >
+                  转入离线信箱
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    cancelSbSeqRef.current += 1;
+                    clearCancelSbTimers();
+                    setCancelSwitchbackPhase('idle');
+                  }}
+                  data-testid="cancel-safe-switchback-abort"
+                >
+                  取消等待
+                </Button>
+              </>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                loading={cancelSwitchbackPhase !== 'idle'}
+                loadingDelayMs={150}
+                loadingLabel="正在取消…"
+                disabled={cancelSwitchbackPhase !== 'idle'}
+                onClick={() => {
+                  void dispatchCancelSafeSwitchback(isOffline);
+                }}
+                data-testid="cancel-safe-switchback-btn"
+              >
+                取消自动回切
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {cancelSwitchbackError ? (
+        <ErrorBanner
+          summary={cancelSwitchbackError.summary}
+          hostLabel={cancelSwitchbackError.hostId ?? hostAlias}
+          harness={cancelSwitchbackError.harness ?? activeHarness}
+          recoveryLabel={cancelSwitchbackError.recovery.label || '重试取消'}
+          onRecover={() => {
+            void dispatchCancelSafeSwitchback(isOffline);
+          }}
+          data-testid="cancel-safe-switchback-error"
+        />
+      ) : null}
+
       {channelSwitchPhase === 'inline' && pendingTargetChannel ? (
         <div
           className="cc-task-channel-status-row"
@@ -564,6 +811,25 @@ export function TaskWorkspaceHeader({
             })}
           </div>
         </ResponsiveOverlay>
+      ) : null}
+
+      {showHandoffSwitcher && onSwitchExecutor ? (
+        <ExecutorHandoffOverlay
+          open={handoffOpen}
+          onClose={() => setHandoffOpen(false)}
+          anchorRef={handoffAnchorRef}
+          task={task}
+          hostAlias={hostAlias}
+          doctorReport={doctorReport}
+          quotas={quotas}
+          effectiveSettings={effectiveSettings}
+          project={project}
+          isOffline={isOffline}
+          isMobile={isMobile}
+          onOpenHostDoctor={onOpenHostDoctor}
+          onOpenOfflineQueue={onOpenOfflineQueue}
+          onConfirmSwitch={onSwitchExecutor}
+        />
       ) : null}
 
       {onRevokeSessionTrust ? (

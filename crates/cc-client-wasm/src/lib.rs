@@ -281,8 +281,25 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(fb, redactor);
             }
         }
-        DomainEvent::HandoffPrepared { artifact_path, .. } => {
+        DomainEvent::HandoffPrepared {
+            from,
+            artifact_path,
+            preview_markdown,
+            ..
+        } => {
+            redact_in_place(&mut from.model_id, redactor);
             redact_in_place(artifact_path, redactor);
+            if let Some(preview) = preview_markdown {
+                redact_in_place(preview, redactor);
+            }
+        }
+        DomainEvent::SafeSwitchbackUpdated { state } => {
+            if let Some(sb) = state {
+                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
+                if let Some(ch) = &mut sb.preferred_channel_id {
+                    redact_in_place(ch, redactor);
+                }
+            }
         }
         DomainEvent::SupervisorNoted { note, .. } => {
             redact_in_place(note, redactor);
@@ -332,6 +349,12 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(&mut rule.rule_id, redactor);
                 redact_in_place(&mut rule.kind, redactor);
                 redact_in_place(&mut rule.pattern, redactor);
+            }
+            if let Some(sb) = &mut task.safe_switchback {
+                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
+                if let Some(ch) = &mut sb.preferred_channel_id {
+                    redact_in_place(ch, redactor);
+                }
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

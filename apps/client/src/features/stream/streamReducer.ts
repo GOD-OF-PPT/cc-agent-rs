@@ -172,6 +172,24 @@ export interface ApprovalCardBlock {
   tsMs: number;
 }
 
+export interface HandoffDividerBlock {
+  kind: 'handoff_divider';
+  id: string;
+  eventSeq: number;
+  turnSeq: number | null;
+  from: ExecutorTriple | null;
+  to: ExecutorTriple | null;
+  channelId: string;
+  authoritativeVerbatim: boolean;
+  artifactPath: string | null;
+  previewMarkdown: string | null;
+  lineageCount: number;
+  expanded: boolean;
+  /** CS-05 / S-21 §三 row 3: once manually toggled, streaming updates NEVER auto-collapse it. */
+  userToggled: boolean;
+  tsMs: number;
+}
+
 export interface RolledBackAttemptBlock {
   kind: 'rolled_back_group';
   id: string;
@@ -195,6 +213,7 @@ export type StreamBlock =
   | SteerAnchorItem
   | AssistantMessageBlock
   | TurnErrorBlock
+  | HandoffDividerBlock
   | RolledBackAttemptBlock;
 
 export interface StreamTimelineState {
@@ -264,6 +283,27 @@ function applySingleEnvelope(
     return;
   }
 
+  if (domain.kind === 'handoff_prepared') {
+    ctx.transientRetryNotice = null;
+    blocks.push({
+      kind: 'handoff_divider',
+      id: `handoff-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: null,
+      from: domain.from,
+      to: null,
+      channelId: 'default',
+      authoritativeVerbatim: domain.authoritative_verbatim,
+      artifactPath: domain.artifact_path,
+      previewMarkdown: domain.preview_markdown ?? null,
+      lineageCount: 0,
+      expanded: false,
+      userToggled: false,
+      tsMs: ev.tsMs,
+    });
+    return;
+  }
+
   if (domain.kind === 'executor_switched') {
     ctx.transientRetryNotice = null;
     const targetChannel = domain.channel_id?.trim() ? domain.channel_id.trim() : 'default';
@@ -282,6 +322,41 @@ function applySingleEnvelope(
           resolvedBySwitch: { to: domain.to, channelId: targetChannel },
         };
       }
+    }
+    // Pair with a preceding `handoff_prepared` divider if present; otherwise create a cross-harness
+    // divider ONLY when switching sessions (`from_session_id !== to_session_id`, preserving S-19
+    // zero-handoff in-pool channel switches without a cross-harness divider).
+    let paired = false;
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'handoff_divider' && item.to === null) {
+        blocks[i] = {
+          ...item,
+          to: domain.to,
+          channelId: targetChannel,
+          lineageCount: domain.lineage_count,
+        };
+        paired = true;
+        break;
+      }
+    }
+    if (!paired && domain.from_session_id !== domain.to_session_id) {
+      blocks.push({
+        kind: 'handoff_divider',
+        id: `handoff-switch-seq-${ev.eventSeq}`,
+        eventSeq: ev.eventSeq,
+        turnSeq: null,
+        from: null,
+        to: domain.to,
+        channelId: targetChannel,
+        authoritativeVerbatim: false,
+        artifactPath: null,
+        previewMarkdown: null,
+        lineageCount: domain.lineage_count,
+        expanded: false,
+        userToggled: false,
+        tsMs: ev.tsMs,
+      });
     }
     return;
   }
@@ -1346,6 +1421,35 @@ export function toggleRolledBackBlock(
   };
 }
 
+function mapHandoffDividerToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (block.kind === 'handoff_divider' && block.id === blockId) {
+      return {
+        ...block,
+        expanded: !block.expanded,
+        userToggled: true,
+      };
+    }
+    if (block.kind === 'rolled_back_group') {
+      const nextChildren = mapHandoffDividerToggle(block.originalBlocks, blockId);
+      if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+        return { ...block, originalBlocks: nextChildren };
+      }
+    }
+    return block;
+  });
+}
+
+export function toggleHandoffDividerBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: mapHandoffDividerToggle(state.blocks, blockId),
+  };
+}
+
 export function isFailedShellExecBlock(block: StreamBlock | undefined): boolean {
   return (
     block?.kind === 'shell_exec_row' &&
@@ -1396,6 +1500,7 @@ function applySavedTogglesToList(
       updated.kind === 'file_edit_row' ||
       updated.kind === 'shell_exec_row' ||
       updated.kind === 'thinking' ||
+      updated.kind === 'handoff_divider' ||
       updated.kind === 'rolled_back_group'
     ) {
       if (updated.expanded === saved && updated.userToggled) return updated;

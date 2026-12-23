@@ -85,6 +85,12 @@ pub enum MockScenarioId {
     Scenario20FalseRateLimitZeroSwitch,
     /// `S-20` #3: Deterministic 3-tier resolution (standby channel -> `opus-5.5` equivalence -> project fallback -> countdown).
     Scenario20ThreeTierResolutionAndSettings,
+    /// `S-21` #1 (`GAS-02`): Opus 5.5 rate-limit lossless handoff + Lineage Bridge + Safe-Point Switchback.
+    Scenario21Gas02OpusHandoffAndSwitchback,
+    /// `S-21` #2: Multi-hop `Codex -> AGY -> Claude` Lineage Bridge & `/handoff` slash command.
+    Scenario21MultiHopLineageAndSlashHandoff,
+    /// `S-21` #3: `HANDOFF_ARTIFACT_FAILED` rollback preserving original session 100% intact.
+    Scenario21HandoffFailureRollback,
 }
 
 impl MockScenarioId {
@@ -133,6 +139,13 @@ impl MockScenarioId {
             Self::Scenario20ThreeTierResolutionAndSettings => {
                 "scenario-20-three-tier-resolution-and-settings"
             }
+            Self::Scenario21Gas02OpusHandoffAndSwitchback => {
+                "scenario-21-gas02-opus-handoff-and-switchback"
+            }
+            Self::Scenario21MultiHopLineageAndSlashHandoff => {
+                "scenario-21-multi-hop-lineage-and-slash-handoff"
+            }
+            Self::Scenario21HandoffFailureRollback => "scenario-21-handoff-failure-rollback",
         }
     }
 }
@@ -329,8 +342,25 @@ impl ScriptedMockHarness {
                     *fb = self.redact(fb);
                 }
             }
-            DomainEvent::HandoffPrepared { artifact_path, .. } => {
+            DomainEvent::HandoffPrepared {
+                from,
+                artifact_path,
+                preview_markdown,
+                ..
+            } => {
+                from.model_id = self.redact(&from.model_id);
                 *artifact_path = self.redact(artifact_path);
+                if let Some(preview) = preview_markdown {
+                    *preview = self.redact(preview);
+                }
+            }
+            DomainEvent::SafeSwitchbackUpdated { state } => {
+                if let Some(sb) = state {
+                    sb.preferred_triple.model_id = self.redact(&sb.preferred_triple.model_id);
+                    if let Some(ch) = &mut sb.preferred_channel_id {
+                        *ch = self.redact(ch);
+                    }
+                }
             }
             DomainEvent::SupervisorNoted { note, .. } => {
                 *note = self.redact(note);
@@ -381,6 +411,12 @@ impl ScriptedMockHarness {
                     rule.rule_id = self.redact(&rule.rule_id);
                     rule.kind = self.redact(&rule.kind);
                     rule.pattern = self.redact(&rule.pattern);
+                }
+                if let Some(sb) = &mut task.safe_switchback {
+                    sb.preferred_triple.model_id = self.redact(&sb.preferred_triple.model_id);
+                    if let Some(ch) = &mut sb.preferred_channel_id {
+                        *ch = self.redact(ch);
+                    }
                 }
             }
             DomainEvent::TaskStatusChanged { reason, .. } => {
@@ -1803,6 +1839,132 @@ impl HarnessAdapter for ScriptedMockHarness {
             });
         }
 
+        if scenario == MockScenarioId::Scenario21Gas02OpusHandoffAndSwitchback {
+            if spec.triple.harness == HarnessKind::Claude {
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::QuotaUpdated {
+                            harness: HarnessKind::Claude,
+                            channel_id: spec.channel_id.clone(),
+                            usage_pct: 100.0,
+                            health: QuotaHealth::Exhausted,
+                            resets_at_ms: Some(1_760_005_000_000),
+                        },
+                    )
+                    .await;
+                let err = AppError::from_code(
+                    ErrorCode::RateLimitExhausted,
+                    Some(spec.host_id.clone()),
+                    Some(HarnessKind::Claude),
+                );
+                return Ok(TurnOutcome::Failed {
+                    category: TurnErrorCategory::RateLimitExhausted,
+                    error: err,
+                    retryable: false,
+                    external_thread_id: spec
+                        .external_thread_id
+                        .clone()
+                        .or_else(|| Some("s21-gas02-claude-exhausted".to_owned())),
+                });
+            }
+
+            let has_handoff_ctx = spec
+                .expanded_context
+                .as_deref()
+                .is_some_and(|ctx| ctx.contains("<cc_handoff_context"));
+            let has_lineage_ctx = spec
+                .expanded_context
+                .as_deref()
+                .is_some_and(|ctx| ctx.contains("<cc_lineage_bridge>"));
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::ThinkingDelta {
+                        text: format!(
+                            "已承接跨执行器无损交接上下文（handoff={}, lineage={}），继续同 Worktree 实施…\n",
+                            has_handoff_ctx, has_lineage_ctx
+                        ),
+                    },
+                )
+                .await;
+            let reply = format!(
+                "GAS-02 无损接力已在 {:?} · {} 落定完成（handoff_injected={}, lineage_injected={}）。",
+                spec.triple.harness, spec.triple.model_id, has_handoff_ctx, has_lineage_ctx
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 94.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 310,
+                token_out: 128,
+                context_usage_pct: 14.0,
+                duration_ms: 180,
+                external_thread_id: Some(format!("s21-gas02-{:?}-thread", spec.triple.harness)),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario21MultiHopLineageAndSlashHandoff {
+            let reply = format!(
+                "多跳无损接力已由 {:?} · {} 承接，Lineage Bridge 血统与未发草稿保持完整。",
+                spec.triple.harness, spec.triple.model_id
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 88.5,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 220,
+                token_out: 92,
+                context_usage_pct: 11.2,
+                duration_ms: 140,
+                external_thread_id: Some(format!("s21-multihop-{:?}-thread", spec.triple.harness)),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario21HandoffFailureRollback {
+            let reply = format!(
+                "源执行器 {:?} · {} 会话保持完好，就绪等待交接失败回滚验证。",
+                spec.triple.harness, spec.triple.model_id
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 82.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 180,
+                token_out: 74,
+                context_usage_pct: 9.0,
+                duration_ms: 120,
+                external_thread_id: Some("s21-rollback-source-thread".to_owned()),
+            });
+        }
+
         if scenario == MockScenarioId::Scenario20ThreeTierResolutionAndSettings {
             let eff_channel = if spec.channel_id.trim().is_empty() {
                 "default".to_owned()
@@ -2051,9 +2213,21 @@ impl HarnessAdapter for ScriptedMockHarness {
 
     async fn extract_authoritative_handoff(
         &self,
-        _session_anchor: &str,
+        session_anchor: &str,
         _worktree: &Path,
     ) -> Result<Option<String>, AdapterError> {
+        let scenario = self.current_scenario();
+        if matches!(
+            scenario,
+            MockScenarioId::Scenario21Gas02OpusHandoffAndSwitchback
+                | MockScenarioId::Scenario21MultiHopLineageAndSlashHandoff
+        ) && !session_anchor.trim().is_empty()
+        {
+            return Ok(Some(format!(
+                "# Authoritative /handoff ({anchor})\n\n- Current objective: Preserve exact worktree diff and continue verification.\n- Pending verification: Run `cargo test --workspace` after completing the handoff.",
+                anchor = session_anchor.trim()
+            )));
+        }
         Ok(None)
     }
 

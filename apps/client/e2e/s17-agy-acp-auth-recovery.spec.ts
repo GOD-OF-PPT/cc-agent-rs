@@ -254,8 +254,9 @@ test.describe('S-17 AGY ACP Adapter, SoftPreempt & Auth Recovery + M1 Exit Audit
         const slashText = await page.getByTestId('slash-popover').innerText();
         expect(slashText).toContain('/agy-plan-audit');
         expect(slashText).toContain('/undo');
+        expect(slashText).toContain('/handoff');
         expect(slashText).not.toContain('/claude-compact-audit');
-        expect(slashText).not.toContain('/handoff');
+        expect(slashText).not.toContain('/goal');
         await composer.fill('');
 
         // Scenario 1: AGY ACP happy path + native image attachment + ReadOnly micro-capsule + ApprovalCard
