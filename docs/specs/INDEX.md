@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v2.9（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6` 已签收收官 + `M1` `11/11` 已签收收官 + `M2` `5/5` 已签收收官并闭环 `GAS-02` & `SR-10-CPU`，即将启动 `M3` `S-23`–`S-28` 整批写卡）
+- **文档版本**：v3.0（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5` 全部签收收官 + `M3` `S-23`–`S-28` 全套 6 张微规格卡整批前置审定完备，准备按序实施 `S-23` → `S-28`）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**，即将启动 `M3` `S-23`–`S-28` 整批前置写卡，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 全套 6 张规格卡已审定完备待按序实施**，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -112,12 +112,12 @@ flowchart TD
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-23`** | `S-23-goal-ratchet-verify-hud.md` | `GoalContract` 六原语、`Acceptance Ratchet` 不可篡改锁、独立 `Verify Gate`、安全点 `75%` 自动 `/handoff` 轮转、空转熔断与 `32px` 吸顶棘轮 HUD | `UC-12` / `B-05` | `UI-Visible` | 闭环 **`GAS-01`** | ⏳ 待写卡 |
-| **`S-24`** | `S-24-local-rmcp-plan-dag.md` | 本地 UDS/Named-Pipe `rmcp 3.16` Server、`mcp-stdio --task <id>` 作用域强隔离与 `submit_plan` 4 步 DAG 计划确认/批注卡 | `UC-13` / `B-04` | `UI-Visible` | `SR-09` (`P99<1ms`, 100% 隔离) | ⏳ 待写卡 |
-| **`S-25`** | `S-25-five-role-team-dispatch.md` | 5 角色 `Team Template` 解耦配置与派发（`dispatch` / `request_changes` / `propose_agents_md_sync` Diff 确认卡）及右栏「团队与监督」拓扑 Tab | `UC-13` / `B-04` | `UI-Visible` | 角色与 Harness 100% 解耦 | ⏳ 待写卡 |
-| **`S-26`** | `S-26-stateless-supervisor.md` | 独立只读监督者 `Stateless Wakeup`（空闲 0 进程、事件/15m 增量/20m 卡死三触发器、Single-Flight 并发合并锁与 `escalate_to_user` 置顶告警） | `UC-13` / `B-04` | `UI-Visible` | 监督零常驻进程 | ⏳ 待写卡 |
-| **`S-27`** | `S-27-zero-key-design-pipeline.md` | **零 Key 多模态设计稿闭环**：Codex 订阅 `generate_image` → `BLAKE3` 落盘 → 右栏「设计稿」Tab 双端预览与点击「采用」→ ACP `image` 块直传下游还原 | `UC-14` / `B-03` | `UI-Visible` | 闭环 **`GAS-03`** | ⏳ 待写卡 |
-| **`S-28`** | `S-28-local-cron-automation.md` | **宿主机本地 Cron 定时自动化独立闭环**：`croner` 本地引擎 + 独立定时任务创建/编辑/启停/立即试跑/历史跳转面板 + 关机错过窗口 `queue(合并补跑1次)/skip/run_once` 补偿 | `UC-15` / `B-07` | `UI-Visible` | 关机补偿零雪崩 | ⏳ 待写卡 |
+| **`S-23`** | [S-23-goal-ratchet-verify-hud.md](S-23-goal-ratchet-verify-hud.md) | `GoalContract` 六原语、`Acceptance Ratchet` 不可篡改锁、独立 `Verify Gate`、安全点 `75%` 自动 `/handoff` 轮转、空转熔断与 `32px` 吸顶棘轮 HUD | `UC-12` / `B-05` | `UI-Visible` | 闭环 **`GAS-01`** | ✅ 规格卡已审定 (`M3 1/6` 待实施) |
+| **`S-24`** | [S-24-local-rmcp-plan-dag.md](S-24-local-rmcp-plan-dag.md) | 本地 UDS/Named-Pipe `rmcp 3.16` Server、`mcp-stdio --task <id>` 作用域强隔离与 `submit_plan` 4 步 DAG 计划确认/批注卡 | `UC-13` / `B-04` | `UI-Visible` | `SR-09` (`P99<1ms`, 100% 隔离) | ✅ 规格卡已审定 (`M3 2/6` 待实施) |
+| **`S-25`** | [S-25-five-role-team-dispatch.md](S-25-five-role-team-dispatch.md) | 5 角色 `Team Template` 解耦配置与派发（`dispatch` / `request_changes` / `propose_agents_md_sync` Diff 确认卡）及右栏「团队与监督」拓扑 Tab | `UC-13` / `B-04` | `UI-Visible` | 角色与 Harness 100% 解耦 | ✅ 规格卡已审定 (`M3 3/6` 待实施) |
+| **`S-26`** | [S-26-stateless-supervisor.md](S-26-stateless-supervisor.md) | 独立只读监督者 `Stateless Wakeup`（空闲 0 进程、事件/15m 增量/20m 卡死三触发器、Single-Flight 并发合并锁与 `escalate_to_user` 置顶告警） | `UC-13` / `B-04` | `UI-Visible` | 监督零常驻进程 | ✅ 规格卡已审定 (`M3 4/6` 待实施) |
+| **`S-27`** | [S-27-zero-key-design-pipeline.md](S-27-zero-key-design-pipeline.md) | **零 Key 多模态设计稿闭环**：Codex 订阅 `generate_image` → `BLAKE3` 落盘 → 右栏「设计稿」Tab 双端预览与点击「采用」→ ACP `image` 块直传下游还原 | `UC-14` / `B-03` | `UI-Visible` | 闭环 **`GAS-03`** | ✅ 规格卡已审定 (`M3 5/6` 待实施) |
+| **`S-28`** | [S-28-local-cron-automation.md](S-28-local-cron-automation.md) | **宿主机本地 Cron 定时自动化独立闭环**：`croner` 本地引擎 + 独立定时任务创建/编辑/启停/立即试跑/历史跳转面板 + 关机错过窗口 `queue(合并补跑1次)/skip/run_once` 补偿 | `UC-15` / `B-07` | `UI-Visible` | 关机补偿零雪崩 | ✅ 规格卡已审定 (`M3 6/6` 待实施) |
 
 ### `M4` ~ `M5` 多宿主机掌控、归档垃圾回收、局域网直连与切流（`S-29` ~ `S-34`）
 
@@ -149,7 +149,12 @@ flowchart TD
 | **`S-20`** | 左栏底部额度健康条与明细浮层 + `Host Doctor & Settings` 等价模型组（`opus-5.5`）配置 + 项目设置降级链编辑器 + `RATE_LIMIT_EXHAUSTED` / `HARNESS_AUTH_EXPIRED` 一键切换同等价组/降级链横幅 | 任务顶栏任意手动跨执行器 `/handoff` 热切 Popover、`/handoff` 斜杠命令、`Safe-Point Switchback` 开关、外部会话区 |
 | **`S-21`** | 任务顶栏跨执行器 `/handoff` 热切 Popover / Bottom Sheet + Composer `/` 解锁 `/handoff` + 时间线交接分界线（权威/兜底徽标与摘要展开）+ `Safe-Point Switchback` 待回切胶囊 | 左栏「外部会话」区、Goal 2.0 HUD、团队/设计稿 Tab、Cron 面板、全局看板 |
 | **`S-22`** | 左栏「外部会话」增量发现区 + 零拷贝脱敏只读预览抽屉/Sheet + 活跃锁防护 + 一键接管/释放与差量追平（`M2` 收官） | Goal 2.0 HUD、团队/设计稿 Tab、Cron 面板、全局看板 |
-| **`S-23`–`S-28`** | `32px` Goal 2.0 棘轮 HUD + DAG 计划确认卡 + 右栏「团队与监督」「设计稿」Tab 显露 + 独立「定时自动化（Cron）」面板 | 多主机统一收件箱、7 列看板、归档 GC、`Cmd+K` |
+| **`S-23`** | Composer `/` 解锁 `/goal` + 顶栏 `[Goal 2.0]` 入口 + `GoalContract` 配置浮层 + 会话顶栏 `32px` 吸顶棘轮 HUD + 时间线 `GoalIterated` 轮次行（闭环 `GAS-01`） | DAG 计划确认卡、团队模板分页与选择器、右栏「团队与监督」「设计稿」Tab、监督告警条、定时自动化 Cron 面板、多主机统一收件箱与 7 列看板 |
+| **`S-24`** | 流内锚定 + 上滚吸顶联动 4 步 DAG 计划确认/修订批注卡（`PlanApprovalCard`，闭环 `SR-09`） | 右栏「团队与监督」Tab、团队模板分页与选择器、监督告警条、右栏「设计稿」Tab、Cron 面板、多主机收件箱与看板 |
+| **`S-25`** | 统一设置中心「团队模板」分页 + 新建任务团队模板选择器 + 右栏「团队与监督」拓扑 Tab + 流内锚定与吸顶联动 `AGENTS.md` Diff 确认卡 | 监督者三触发器自动巡检区与置顶升级告警条、右栏「设计稿」Tab、Cron 面板、多主机收件箱与看板 |
+| **`S-26`** | 右栏「团队与监督」Tab 完整无状态监督巡检专区（空闲 0 进程、倒计时、降频徽标、笔记流）+ 时间线 `SupervisorNoted` 巡检微胶囊 + 顶栏置顶 `SupervisorEscalationBanner` 与左栏升级徽标 | 右栏「设计稿」Tab、定时自动化 Cron 面板、多主机统一收件箱、7 列看板、归档 GC、`Cmd+K` |
+| **`S-27`** | 右栏「设计稿」Tab（零 Key Codex 生图 + 上传参考图 + 双端高清预览与采用）+ 流内锚定与吸顶联动 `DesignAssetStreamCard`（闭环 `GAS-03`） | 定时自动化 Cron 面板、多主机统一收件箱、7 列看板、归档 GC、`Cmd+K` |
+| **`S-28`** | 独立「定时自动化（Cron）」管理面板与新建/编辑表单（`200 ms` 未来 3 次预览、立即试跑、历史跳转、`queue/skip/run_once` 零雪崩补偿，`M3` 收官） | 多主机统一收件箱、单任务静音、7 列看板、全局额度大盘、归档 GC、`Cmd+K`、iOS `str0m` 局域网直连指示与 Face ID 门禁 |
 | **`S-29`–`S-32`** | 完整形态达成：多 Host 统一收件箱 + 静音免打扰 + 7 列看板 + 归档/Worktree GC 面板 + `⌘K` 全局 FTS5 面板 + 托盘角标 + iOS `str0m` 局域网直连指示 | —（全功能 100% 闭环） |
 
 ---
