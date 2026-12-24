@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**`M3` 里程碑收官总签收节点**）
 - **所属里程碑**：`M3`（6/6，闭环 **关机补偿零雪崩** 与 **`M3` 6/6 里程碑收官**）
 - **前置依赖切片**：`S-08`, `S-09`, `S-10`, `S-23`, `S-25`
-- **状态**：`Grilled`
+- **状态**：`✅ Signed-Off`
 - **预计代码增量**：`~1,200 LoC`（`crates/cc-engine/src/cron_scheduler.rs`、`crates/cc-db/src/host_store.rs`、`apps/client/src/features/cron/`、`apps/client/e2e/s28-local-cron-automation.spec.ts`）
 - **涉及包与目录**：`Cargo.toml`、`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/Cargo.toml`、`crates/cc-engine/src/{cron_scheduler.rs,stream_pump.rs,offline_guard.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{cron,projects,pairing,connection}/`、`apps/client/e2e/s28-local-cron-automation.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -112,22 +112,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-28-cron-crud-200ms-preview-and-manual-trial`：打开独立「定时自动化」面板 → 输入非法 Cron 触发 `200 ms` 行内预检阻断 → 选用 `每日 09:00` 预设实时展示未来 3 次触发时间 → 保存新建 → 点击 `[立即试跑]` 派生真实受控 `Task` 并通过历史列表 `[跳转任务会话]` 直达工程流 → 验证启停、编辑脏表单保护与 `Arm-to-Confirm` 删除；
-- [ ] `scenario-28-missed-window-coalesce-zero-avalanche`：使用可注入 `Clock` 模拟宿主机关机 24 小时错过每小时定时任务共 `24` 个窗口后开机，断言：① `queue` 策略**仅合并派生 `1` 个 `Task`**（`coalesced_missed_count == 24`）且下一次触发推进至未来整点；② `skip` 策略派生 `0` 个；③ `run_once` 容忍期内补跑 `1` 次即自动停用、超容忍期安全停用不乱跑；④ `max_runs` 达上限自动置 `enabled = false`；
-- [ ] `scenario-28-m3-milestone-exit-audit`（**`M3` 6/6 里程碑出口总检**）：校验 Goal 2.0 HUD（`GAS-01`）、本地 `rmcp` DAG 计划卡（`SR-09`）、5 角色团队拓扑与只读监督者、零 Key 设计稿采用与读图（`GAS-03`）及独立本地 Cron 面板全部闭环，且 `M4` 跨机收件箱、7 列全局看板、全局额度大盘、归档 GC 与 `⌘K` 面板 **0% 渲染**（严守 `CS-02`）。
+- [x] `scenario-28-cron-crud-200ms-preview-and-manual-trial`：打开独立「定时自动化」面板 → 输入非法 Cron 触发 `200 ms` 行内预检阻断 → 选用 `每日 09:00` 预设实时展示未来 3 次触发时间 → 保存新建 → 点击 `[立即试跑]` 派生真实受控 `Task` 并通过历史列表 `[跳转任务会话]` 直达工程流 → 验证启停、编辑脏表单保护与 `Arm-to-Confirm` 删除；
+- [x] `scenario-28-missed-window-coalesce-zero-avalanche`：使用可注入 `Clock` 模拟宿主机关机 24 小时错过每小时定时任务共 `24` 个窗口后开机，断言：① `queue` 策略**仅合并派生 `1` 个 `Task`**（`coalesced_missed_count == 24`）且下一次触发推进至未来整点；② `skip` 策略派生 `0` 个；③ `run_once` 容忍期内补跑 `1` 次即自动停用、超容忍期安全停用不乱跑；④ `max_runs` 达上限自动置 `enabled = false`；
+- [x] `scenario-28-m3-milestone-exit-audit`（**`M3` 6/6 里程碑出口总检**）：校验 Goal 2.0 HUD（`GAS-01`）、本地 `rmcp` DAG 计划卡（`SR-09`）、5 角色团队拓扑与只读监督者、零 Key 设计稿采用与读图（`GAS-03`）及独立本地 Cron 面板全部闭环，且 `M4` 跨机收件箱、7 列全局看板、全局额度大盘、归档 GC 与 `⌘K` 面板 **0% 渲染**（严守 `CS-02`）。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `croner 5.1.2` 5 段解析与未来 3 次预览、24h 休眠 `queue`/`skip`/`run_once` 零雪崩补偿、`max_runs` 自动停用、手动试跑与历史跳转关联测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、输入字号 `>= 16px`
-  - [ ] **`M3` 里程碑出口总检**：`S-23`–`S-28` 全部功能 100% 真闭环，且 `M4` 跨机收件箱、7 列全局看板、全局额度大盘、归档 GC 与 `⌘K` 0% 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `croner 5.1.2` 5 段解析与未来 3 次预览、24h 休眠 `queue`/`skip`/`run_once` 零雪崩补偿、`max_runs` 自动停用、手动试跑与历史跳转关联测试）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、输入字号 `>= 16px`
+  - [x] **`M3` 里程碑出口总检**：`S-23`–`S-28` 全部功能 100% 真闭环，且 `M4` 跨机收件箱、7 列全局看板、全局额度大盘、归档 GC 与 `⌘K` 0% 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`e0adc88`
+- **Spec Reviewer（对照本规格卡）**：`✅ PASS (R3, 0 defects — conv 5aeb49f5-1f91-4a83-89ed-8ccf61ea4562)`
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`✅ PASS (R3, 0 violations — conv 7ae0cdc8-5057-4852-b35f-0f5b20f266c1)`
+- **视觉截图抽检结论（4 象限）**：`✅ PASS`（4 象限 × 3 场景共 12 张 `@2x` 高清截图逐张核验通过：`640px` 桌面模态宽与嵌套 `altitude="overlay"` 层叠、桌面/iOS 吸底编辑栏无留白、3 次 `tabular-nums` 预览卡片、24h 合并补偿历史卡片移动端竖排零重叠、暗/浅高对比度、0% `M4` 占位泄露；**`M3` 6/6 里程碑正式收官**）

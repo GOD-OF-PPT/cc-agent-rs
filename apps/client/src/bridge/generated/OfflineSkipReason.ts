@@ -3,4 +3,4 @@
 /**
  * Causality guard reason for skipping a stale offline mailbox command (`FD-6` §6.2).
  */
-export type OfflineSkipReason = "approval_already_resolved" | "plan_already_decided" | "agents_md_sync_already_decided" | "escalation_already_resolved" | "task_terminal" | "turn_seq_stale";
+export type OfflineSkipReason = "approval_already_resolved" | "plan_already_decided" | "agents_md_sync_already_decided" | "escalation_already_resolved" | "cron_job_not_found" | "task_terminal" | "turn_seq_stale";

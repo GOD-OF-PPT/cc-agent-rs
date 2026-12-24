@@ -58,6 +58,8 @@ pub enum ErrorCode {
     InvalidTeamTemplate,
     BuiltinTemplateImmutable,
     AgentsMdBaselineConflict,
+    InvalidCronSchedule,
+    CronJobNotFound,
     InternalError,
 }
 
@@ -352,6 +354,16 @@ impl AppError {
                 "仓库根 AGENTS.md 在审批期间已被修改，已中止覆写以防丢失改动",
                 "sync_latest_state",
                 "同步最新状态",
+            ),
+            ErrorCode::InvalidCronSchedule => (
+                "定时规则无效，请检查 5 段 Cron 表达式或目标执行时间",
+                "focus_invalid_field",
+                "定位错误字段",
+            ),
+            ErrorCode::CronJobNotFound => (
+                "目标定时任务已不存在或已被其他设备删除",
+                "refresh_cron_jobs",
+                "刷新定时列表",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

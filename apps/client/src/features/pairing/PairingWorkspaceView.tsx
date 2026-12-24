@@ -3,6 +3,7 @@ import type {
   AppError,
   AuthorizedClientSummary,
   ChangedFileSummary,
+  CronJobSummary,
   DiffCommentItem,
   EffectiveSettings,
   ExternalSessionSummary,
@@ -81,6 +82,11 @@ import { ExternalSessionPreviewOverlay } from '../external-sessions';
 import { normalizeChannelId } from '../quota';
 import { TeamTopologyPanel } from '../team';
 import { DesignGalleryPanel } from '../design';
+import {
+  CRON_MAX_RECENT_RUNS,
+  CronAutomationOverlay,
+  sortCronJobsForDisplay,
+} from '../cron';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -247,6 +253,9 @@ export function PairingWorkspaceView() {
   const [disposalOpen, setDisposalOpen] = useState(false);
   const [handoffOverlayOpen, setHandoffOverlayOpen] = useState(false);
   const [goalOverlayOpen, setGoalOverlayOpen] = useState(false);
+  const [cronOverlayOpen, setCronOverlayOpen] = useState(false);
+  const [cronJobsByHost, setCronJobsByHost] = useState<Record<string, CronJobSummary[]>>({});
+  const [cronJobsLoading, setCronJobsLoading] = useState(false);
   const [restoredGoalDraftJson, setRestoredGoalDraftJson] = useState<string | null>(null);
   const [activeStreamRunning, setActiveStreamRunning] = useState(false);
   const [autoSubmitTurnInjection, setAutoSubmitTurnInjection] =
@@ -281,6 +290,7 @@ export function PairingWorkspaceView() {
   const liveSettingsVerRef = useRef<Record<string, number>>({});
   const liveQuotasVerRef = useRef<Record<string, number>>({});
   const liveTeamTemplatesVerRef = useRef<Record<string, number>>({});
+  const liveCronJobsVerRef = useRef<Record<string, number>>({});
   const liveProjectsVerRef = useRef<Record<string, number>>({});
   const liveTasksVerRef = useRef<Record<string, number>>({});
   const externalScanSeqRef = useRef(0);
@@ -313,6 +323,7 @@ export function PairingWorkspaceView() {
       upgradeGuideOpen ||
       disposalOpen ||
       handoffOverlayOpen ||
+      cronOverlayOpen ||
       Boolean(previewExternalSession),
   );
   const isMobileRef = useRef(isMobile);
@@ -448,6 +459,7 @@ export function PairingWorkspaceView() {
       const teamTemplatesVerBefore = liveTeamTemplatesVerRef.current[hostId] ?? 0;
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
+      const cronJobsVerBefore = liveCronJobsVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
       setSettingsLoading(true);
       setProjectsLoading(true);
@@ -468,6 +480,7 @@ export function PairingWorkspaceView() {
           nextProjects,
           nextTasks,
           nextExternalSessions,
+          nextCronJobs,
         ] = await Promise.all([
           bridge.listAuthorizedClients(hostId),
           bridge.getConnectionSnapshot(hostId),
@@ -494,9 +507,19 @@ export function PairingWorkspaceView() {
           bridge.listProjects(hostId),
           bridge.listTasks(hostId),
           bridge.listExternalSessions(hostId).catch(() => null),
+          bridge.listCronJobs(hostId).catch(() => null),
         ]);
         if (hostLoadSeqRef.current !== seq) return;
         setClients(nextClients);
+        if (
+          nextCronJobs !== null &&
+          (liveCronJobsVerRef.current[hostId] ?? 0) === cronJobsVerBefore
+        ) {
+          setCronJobsByHost((prev) => ({
+            ...prev,
+            [hostId]: sortCronJobsForDisplay(nextCronJobs),
+          }));
+        }
         if (
           nextTeamTemplates !== null &&
           (liveTeamTemplatesVerRef.current[hostId] ?? 0) === teamTemplatesVerBefore
@@ -758,6 +781,20 @@ export function PairingWorkspaceView() {
         setConsumedNotice(event.message);
       } else if (event.type === 'offline_command_skipped') {
         setSkippedNotice(event.notice);
+        if (event.notice.reason === 'cron_job_not_found') {
+          const skipHostId = event.notice.hostId;
+          void bridge
+            .listCronJobs(skipHostId)
+            .then((fresh) => {
+              liveCronJobsVerRef.current[skipHostId] =
+                (liveCronJobsVerRef.current[skipHostId] ?? 0) + 1;
+              setCronJobsByHost((prev) => ({
+                ...prev,
+                [skipHostId]: sortCronJobsForDisplay(fresh),
+              }));
+            })
+            .catch(() => {});
+        }
       }
     });
   }, [bridge]);
@@ -1230,6 +1267,37 @@ export function PairingWorkspaceView() {
               ...list.filter((a) => a.blake3Hex !== assetEv.blake3_hex),
             ].sort((a, b) => b.createdAtMs - a.createdAtMs);
             return { ...prev, [scope]: merged };
+          });
+        } else if (env.event.kind === 'cron_jobs_updated') {
+          const sorted = sortCronJobsForDisplay(env.event.jobs);
+          liveCronJobsVerRef.current[env.hostId] =
+            (liveCronJobsVerRef.current[env.hostId] ?? 0) + 1;
+          setCronJobsByHost((prev) => ({ ...prev, [env.hostId]: sorted }));
+        } else if (env.event.kind === 'cron_job_fired') {
+          const fired = env.event;
+          liveCronJobsVerRef.current[env.hostId] =
+            (liveCronJobsVerRef.current[env.hostId] ?? 0) + 1;
+          setCronJobsByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((j) => j.cronId === fired.cron_id)) return prev;
+            const nextList = list.map((j) => {
+              if (j.cronId !== fired.cron_id) return j;
+              if (j.payload.recentRuns.some((r) => r.runId === fired.run.runId)) return j;
+              const nextCount = j.runCount + 1;
+              const hitMax = j.maxRuns !== null && nextCount >= j.maxRuns;
+              return {
+                ...j,
+                runCount: nextCount,
+                enabled: hitMax ? false : j.enabled,
+                nextFireAtMs: hitMax ? null : j.nextFireAtMs,
+                lastFiredAtMs: fired.run.firedAtMs,
+                payload: {
+                  ...j.payload,
+                  recentRuns: [fired.run, ...j.payload.recentRuns].slice(0, CRON_MAX_RECENT_RUNS),
+                },
+              };
+            });
+            return { ...prev, [env.hostId]: sortCronJobsForDisplay(nextList) };
           });
         } else if (env.event.kind === 'safe_switchback_updated' && env.taskId) {
           const nextSb = env.event.state ?? undefined;
@@ -2710,6 +2778,68 @@ export function PairingWorkspaceView() {
     handleOpenDoctorSettings('doctor');
   }, [handleOpenDoctorSettings]);
 
+  const activeCronJobs = useMemo(
+    () => (activeHost ? (cronJobsByHost[activeHost.hostId] ?? []) : []),
+    [activeHost, cronJobsByHost],
+  );
+
+  const handleOpenCronAutomation = useCallback(() => {
+    if (isMobileRef.current) {
+      setMobileProjectsOpen(false);
+    }
+    setCronOverlayOpen(true);
+  }, []);
+
+  const handleRefreshCronJobs = useCallback(
+    async (projectId?: string) => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return;
+      const verBefore = liveCronJobsVerRef.current[hostId] ?? 0;
+      setCronJobsLoading(true);
+      try {
+        const list = await bridge.listCronJobs(hostId, projectId);
+        if ((liveCronJobsVerRef.current[hostId] ?? 0) === verBefore) {
+          setCronJobsByHost((prev) => {
+            if (!projectId) {
+              return {
+                ...prev,
+                [hostId]: sortCronJobsForDisplay(list),
+              };
+            }
+            const remainingOtherProjects = (prev[hostId] ?? []).filter(
+              (item) => item.projectId !== projectId,
+            );
+            return {
+              ...prev,
+              [hostId]: sortCronJobsForDisplay([...remainingOtherProjects, ...list]),
+            };
+          });
+        }
+      } finally {
+        setCronJobsLoading(false);
+      }
+    },
+    [bridge],
+  );
+
+  const handleJumpToCronTask = useCallback(
+    (projectId: string, taskId: string): boolean => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return false;
+      const hostTasks = tasksByHostRef.current[hostId] ?? [];
+      if (!hostTasks.some((t) => t.taskId === taskId)) {
+        return false;
+      }
+      setCronOverlayOpen(false);
+      handleSelectTask(projectId, taskId);
+      if (isMobileRef.current) {
+        setMobileActivePane('stream');
+      }
+      return true;
+    },
+    [handleSelectTask],
+  );
+
   const projectSidebarNode = activeHost ? (
     <ProjectSidebar
       hostId={activeHost.hostId}
@@ -2750,6 +2880,8 @@ export function PairingWorkspaceView() {
       onReconnectHost={() => {
         void handleReconnectNow();
       }}
+      cronJobs={activeCronJobs}
+      onOpenCronAutomation={handleOpenCronAutomation}
     />
   ) : null;
 
@@ -4089,6 +4221,24 @@ export function PairingWorkspaceView() {
           setSettingsOpen(false);
           setMailboxOpen(true);
         }}
+      />
+
+      <CronAutomationOverlay
+        open={cronOverlayOpen && Boolean(activeHost)}
+        onClose={() => setCronOverlayOpen(false)}
+        host={activeHost}
+        snapshot={activeSnapshot}
+        projects={activeProjects}
+        tasks={activeTasks}
+        teamTemplates={activeTeamTemplates}
+        effectiveSettings={activeSettings}
+        doctorReport={activeDoctor}
+        cronJobs={activeCronJobs}
+        cronJobsLoading={cronJobsLoading}
+        offlineQueueItems={activeQueue}
+        onRefreshCronJobs={handleRefreshCronJobs}
+        onRevokeOfflineCommand={handleRevokeOfflineItem}
+        onJumpToTask={handleJumpToCronTask}
       />
     </div>
   );

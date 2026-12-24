@@ -620,6 +620,8 @@ dependencies = [
  "cc-db",
  "cc-protocol",
  "cc-transport",
+ "chrono",
+ "croner",
  "dunce",
  "getrandom 0.4.4",
  "ignore",
@@ -935,6 +937,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "croner"
+version = "5.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a43a7a5e466026996d96573b8cdec6a2f634375d36c05353a78489409dd3d0f"
+dependencies = [
+ "chrono",
+ "jiff 1.1.1",
+ "serde",
 ]
 
 [[package]]

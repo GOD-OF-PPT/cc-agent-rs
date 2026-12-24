@@ -4,6 +4,7 @@
 pub mod approval_manager;
 pub mod asset_store;
 pub mod checkpoint;
+pub mod cron_scheduler;
 pub mod design_pipeline;
 pub mod disposal;
 pub mod external_takeover;
@@ -46,6 +47,14 @@ pub use checkpoint::{
     capture_post_turn_tree, capture_pre_turn_tree, checkpoint_ref_name, execute_turn_rollback,
     prune_checkpoint_refs, purge_task_checkpoint_namespace, resolve_git_dir,
     sanitize_checkpoint_task_id,
+};
+pub use cron_scheduler::{
+    CRON_DEFAULT_RUN_ONCE_GRACE_MS, CRON_MAX_MISSED_WINDOW_SCAN, CRON_MAX_PROMPT_CHARS,
+    CRON_MAX_RECENT_RUNS, CRON_MAX_TITLE_CHARS, CRON_PREVIEW_COUNT, CronClock,
+    CronReconcileDecision, CronTimezoneMode, ManualCronClock, SystemCronClock,
+    evaluate_cron_due_window, next_cron_fire_after_ms, parse_five_field_cron,
+    preview_cron_schedule, recompute_next_fire_for_enable, redact_cron_job_summary,
+    validate_and_prepare_cron_job_upsert,
 };
 pub use disposal::{
     DisposalExecutionOutcome, GhPrAttemptOutcome, GhPrCreateRequest, GhPrProvider,

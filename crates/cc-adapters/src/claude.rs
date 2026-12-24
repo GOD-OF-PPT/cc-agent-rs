@@ -1628,6 +1628,34 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 redact_in_place(p, redactor);
             }
         }
+        DomainEvent::CronJobsUpdated { jobs } => {
+            for job in jobs {
+                redact_in_place(&mut job.cron_id, redactor);
+                redact_in_place(&mut job.project_id, redactor);
+                if let Some(expr) = &mut job.schedule_expr {
+                    redact_in_place(expr, redactor);
+                }
+                redact_in_place(&mut job.payload.title, redactor);
+                redact_in_place(&mut job.payload.prompt, redactor);
+                if let Some(triple) = &mut job.payload.triple {
+                    redact_in_place(&mut triple.model_id, redactor);
+                }
+                if let Some(tpl) = &mut job.payload.team_template_id {
+                    redact_in_place(tpl, redactor);
+                }
+                for run in &mut job.payload.recent_runs {
+                    redact_in_place(&mut run.run_id, redactor);
+                    redact_in_place(&mut run.cron_id, redactor);
+                    redact_in_place(&mut run.task_id, redactor);
+                }
+            }
+        }
+        DomainEvent::CronJobFired { cron_id, run } => {
+            redact_in_place(cron_id, redactor);
+            redact_in_place(&mut run.run_id, redactor);
+            redact_in_place(&mut run.cron_id, redactor);
+            redact_in_place(&mut run.task_id, redactor);
+        }
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

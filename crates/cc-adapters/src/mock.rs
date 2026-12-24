@@ -861,6 +861,34 @@ impl ScriptedMockHarness {
                     *p = self.redact(p);
                 }
             }
+            DomainEvent::CronJobsUpdated { jobs } => {
+                for job in jobs {
+                    job.cron_id = self.redact(&job.cron_id);
+                    job.project_id = self.redact(&job.project_id);
+                    if let Some(expr) = &mut job.schedule_expr {
+                        *expr = self.redact(expr);
+                    }
+                    job.payload.title = self.redact(&job.payload.title);
+                    job.payload.prompt = self.redact(&job.payload.prompt);
+                    if let Some(triple) = &mut job.payload.triple {
+                        triple.model_id = self.redact(&triple.model_id);
+                    }
+                    if let Some(tpl) = &mut job.payload.team_template_id {
+                        *tpl = self.redact(tpl);
+                    }
+                    for run in &mut job.payload.recent_runs {
+                        run.run_id = self.redact(&run.run_id);
+                        run.cron_id = self.redact(&run.cron_id);
+                        run.task_id = self.redact(&run.task_id);
+                    }
+                }
+            }
+            DomainEvent::CronJobFired { cron_id, run } => {
+                *cron_id = self.redact(cron_id);
+                run.run_id = self.redact(&run.run_id);
+                run.cron_id = self.redact(&run.cron_id);
+                run.task_id = self.redact(&run.task_id);
+            }
             DomainEvent::GoalIterated {
                 verify_output_excerpt,
                 goal_state,

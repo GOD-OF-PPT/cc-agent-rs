@@ -6,6 +6,12 @@ import type {
   ClientCommand,
   ClientForm,
   ConnectionHostEvent,
+  CronJobPayload,
+  CronJobSummary,
+  CronMissedPolicy,
+  CronRunRecord,
+  CronSchedulePreview,
+  CronTriggerKind,
   DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
@@ -55,6 +61,12 @@ import type {
 export type {
   AgentsMdSyncProposalDto,
   ConnectionHostEvent,
+  CronJobPayload,
+  CronJobSummary,
+  CronMissedPolicy,
+  CronRunRecord,
+  CronSchedulePreview,
+  CronTriggerKind,
   EquivalenceGroup,
   ExternalPreviewEntry,
   ExternalSessionPreview,
@@ -232,6 +244,11 @@ export interface ClientBridge {
 
   /** Lists persisted visual/multimodal assets for a task (`S-27` §五 / `GAS-03`). */
   listTaskAssets(hostId: string, taskId: string): Promise<TaskAssetSummary[]>;
+
+  /** Lists Host-local Cron jobs (`S-28` §五, offline-first cached projection `< 2 ms`). */
+  listCronJobs(hostId: string, projectId?: string): Promise<CronJobSummary[]>;
+  /** 200ms inline 5-field Cron syntax check & next-3 fire timestamps preview (`S-28` §五). */
+  previewCronSchedule(hostId: string, scheduleExpr: string): Promise<CronSchedulePreview>;
 
   /** Restricted read-only `.agents/task/` redacted artifact reader (`S-21` §三/§五). */
   readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string>;

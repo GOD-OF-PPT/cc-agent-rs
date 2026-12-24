@@ -1,6 +1,7 @@
 import { memo, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import type {
   AppError,
+  CronJobSummary,
   EffectiveSettings,
   ExternalSessionSummary,
   ProjectSummary,
@@ -75,6 +76,8 @@ export interface ProjectSidebarProps {
   onCancelExternalScan?: () => void;
   onSelectExternalSession?: (session: ExternalSessionSummary) => void;
   onReconnectHost?: () => void;
+  cronJobs?: readonly CronJobSummary[];
+  onOpenCronAutomation?: () => void;
 }
 
 export const ProjectSidebar = memo(function ProjectSidebar({
@@ -112,6 +115,8 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   onCancelExternalScan,
   onSelectExternalSession,
   onReconnectHost,
+  cronJobs = [],
+  onOpenCronAutomation,
 }: ProjectSidebarProps) {
   const handleTreeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
@@ -494,6 +499,27 @@ export const ProjectSidebar = memo(function ProjectSidebar({
             })}
           </div>
         )}
+
+        {onOpenCronAutomation ? (
+          <div className="cc-project-cron-entry" data-testid="sidebar-cron-entry">
+            <Button
+              variant="secondary"
+              size="sm"
+              className="cc-project-cron-btn"
+              onClick={onOpenCronAutomation}
+              data-testid="sidebar-cron-automation-btn"
+            >
+              <span className="cc-project-cron-btn-inner">
+                <span>定时自动化</span>
+                {cronJobs.filter((j) => j.enabled).length > 0 ? (
+                  <Badge tone="accent" numeric data-testid="sidebar-cron-enabled-count">
+                    {cronJobs.filter((j) => j.enabled).length}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
+          </div>
+        ) : null}
 
         {onRefreshExternalSessions && onCancelExternalScan && onSelectExternalSession ? (
           <ExternalSessionsRailSection

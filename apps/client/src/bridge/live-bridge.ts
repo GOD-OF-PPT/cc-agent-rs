@@ -4,6 +4,11 @@ import {
   cloneBuiltinEquivalenceGroups,
 } from '../features/quota/quotaResolution';
 import { createBuiltinFlagshipTemplate } from '../features/team/teamValidation';
+import {
+  CRON_MAX_RECENT_RUNS,
+  evaluateLocalFiveFieldCronPreview,
+  sortCronJobsForDisplay,
+} from '../features/cron/cronValidation';
 import { IosThreeTableStorage } from './wasm-worker/ios-storage';
 import type {
   AppError,
@@ -12,6 +17,8 @@ import type {
   ClientCommand,
   ClientForm,
   ConnectionHostEvent,
+  CronJobSummary,
+  CronSchedulePreview,
   DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
@@ -44,6 +51,7 @@ const LIVE_HOSTS_STORAGE_KEY = 'cc-agent-live-hosts-v2';
 const LIVE_QUEUE_STORAGE_PREFIX = 'cc-agent-live-offline-queue-v2:';
 const LIVE_QUOTAS_STORAGE_PREFIX = 'cc-agent-live-quotas-v2:';
 const LIVE_TEAM_TEMPLATES_STORAGE_PREFIX = 'cc-agent-live-team-templates-v2:';
+const LIVE_CRON_JOBS_STORAGE_PREFIX = 'cc-agent-live-cron-jobs-v2:';
 
 interface TauriInternalsWindow {
   __TAURI_INTERNALS__?: {
@@ -436,6 +444,28 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   };
   const liveQuotas = new Map<string, QuotaSnapshotDto[]>();
   const liveTeamTemplates = new Map<string, TeamTemplateDto[]>();
+  const liveCronJobs = new Map<string, CronJobSummary[]>();
+
+  function readStoredCronJobs(hostId: string): CronJobSummary[] {
+    if (typeof localStorage === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(`${LIVE_CRON_JOBS_STORAGE_PREFIX}${hostId}`);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) ? (parsed as CronJobSummary[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function writeStoredCronJobs(hostId: string, items: CronJobSummary[]): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(`${LIVE_CRON_JOBS_STORAGE_PREFIX}${hostId}`, JSON.stringify(items));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
 
   function readStoredTeamTemplates(hostId: string): TeamTemplateDto[] {
     if (typeof localStorage === 'undefined') return [createBuiltinFlagshipTemplate()];
@@ -1139,6 +1169,32 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 ].sort((a, b) => b.createdAtMs - a.createdAtMs);
                 liveTaskAssets.set(scopeKey, nextList);
                 syncIosAdoptedPins(hostId, ev.taskId, nextList, false);
+              } else if (ev.event.kind === 'cron_jobs_updated') {
+                const sorted = sortCronJobsForDisplay(ev.event.jobs);
+                liveCronJobs.set(hostId, sorted);
+                writeStoredCronJobs(hostId, sorted);
+              } else if (ev.event.kind === 'cron_job_fired') {
+                const fired = ev.event;
+                const prevJobs = liveCronJobs.get(hostId) ?? readStoredCronJobs(hostId);
+                const nextJobs = prevJobs.map((j) => {
+                  if (j.cronId !== fired.cron_id) return j;
+                  if (j.payload.recentRuns.some((r) => r.runId === fired.run.runId)) return j;
+                  const nextCount = j.runCount + 1;
+                  const hitMax = j.maxRuns !== null && nextCount >= j.maxRuns;
+                  return {
+                    ...j,
+                    runCount: nextCount,
+                    enabled: hitMax ? false : j.enabled,
+                    nextFireAtMs: hitMax ? null : j.nextFireAtMs,
+                    lastFiredAtMs: fired.run.firedAtMs,
+                    payload: {
+                      ...j.payload,
+                      recentRuns: [fired.run, ...j.payload.recentRuns].slice(0, CRON_MAX_RECENT_RUNS),
+                    },
+                  };
+                });
+                liveCronJobs.set(hostId, nextJobs);
+                writeStoredCronJobs(hostId, nextJobs);
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1624,6 +1680,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'decide_agents_md_sync' ||
         command.type === 'resolve_supervisor_escalation' ||
         command.type === 'adopt_asset' ||
+        command.type === 'upsert_cron_job' ||
+        command.type === 'set_cron_job_enabled' ||
+        command.type === 'trigger_cron_now' ||
+        command.type === 'delete_cron_job' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1728,6 +1788,26 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                                   ? command.adopt
                                                     ? `采用视觉设计稿（${command.blake3_hex.slice(0, 10)}）`
                                                     : `淘汰视觉设计稿（${command.blake3_hex.slice(0, 10)}）`
+                                                  : command.type === 'upsert_cron_job'
+                                                    ? (() => {
+                                                        try {
+                                                          const parsed = JSON.parse(command.job_json) as {
+                                                            payload?: { title?: string };
+                                                          };
+                                                          const title = parsed.payload?.title?.trim();
+                                                          return title
+                                                            ? `保存本地定时任务：${title}`
+                                                            : '保存本地定时任务';
+                                                        } catch {
+                                                          return '保存本地定时任务';
+                                                        }
+                                                      })()
+                                                    : command.type === 'set_cron_job_enabled'
+                                                      ? `${command.enabled ? '启用' : '停用'}本地定时任务（${command.cron_id}）`
+                                                      : command.type === 'trigger_cron_now'
+                                                        ? `立即试跑本地定时任务（${command.cron_id}）`
+                                                        : command.type === 'delete_cron_job'
+                                                          ? `删除本地定时任务（${command.cron_id}）`
                                       : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
@@ -2147,6 +2227,49 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       const fallbackList = [...(liveTaskAssets.get(`${hostId}:${taskId}`) ?? [])];
       syncIosAdoptedPins(hostId, taskId, fallbackList, true);
       return fallbackList;
+    },
+    async listCronJobs(hostId: string, projectId?: string): Promise<CronJobSummary[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          const rows = await tauriInvoke<CronJobSummary[]>('cc_list_cron_jobs', {
+            hostId,
+            projectId: projectId ?? null,
+          });
+          if (Array.isArray(rows)) {
+            const sorted = sortCronJobsForDisplay(rows);
+            if (!projectId) {
+              liveCronJobs.set(hostId, sorted);
+              writeStoredCronJobs(hostId, sorted);
+            }
+            return sorted;
+          }
+        } catch {
+          // Fall back cleanly to local cached projection (`< 2 ms`)
+        }
+      }
+      const cached = liveCronJobs.get(hostId) ?? readStoredCronJobs(hostId);
+      if (!liveCronJobs.has(hostId) && cached.length > 0) {
+        liveCronJobs.set(hostId, cached);
+      }
+      const filtered = projectId ? cached.filter((j) => j.projectId === projectId) : cached;
+      return sortCronJobsForDisplay(filtered);
+    },
+    async previewCronSchedule(hostId: string, scheduleExpr: string): Promise<CronSchedulePreview> {
+      const snap = liveSnapshots.get(hostId);
+      const isOffline = !snap || snap.routeTier === 'offline' || snap.phase === 'offline';
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke && !isOffline) {
+        try {
+          return await tauriInvoke<CronSchedulePreview>('cc_preview_cron_schedule', {
+            hostId,
+            scheduleExpr,
+          });
+        } catch {
+          // Degrade to local 5-field standard Cron syntax validator & next-3 preview
+        }
+      }
+      return evaluateLocalFiveFieldCronPreview(scheduleExpr);
     },
     async readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string> {
       const norm = relPath.trim().replace(/\\/g, '/');

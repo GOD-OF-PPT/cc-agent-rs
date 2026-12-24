@@ -88,10 +88,12 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading"] }
 keepawake = { version = "0.6.1", default-features = false }
 
-# L4: Local zero-detour MCP orchestration server
+# L4: Local zero-detour MCP orchestration server & pure-Rust local Cron scheduler
 dunce = "1"
 rmcp = { version = "3.16.0", features = ["server", "client", "macros", "transport-io", "transport-async-rw"] }
 schemars = "1"
+croner = { version = "5.1.2", default-features = false, features = ["std", "chrono"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
 # L5: iOS E2EE PWA WASM runtime
 wasm-bindgen = "0.2.130"

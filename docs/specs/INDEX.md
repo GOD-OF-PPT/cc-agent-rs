@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v3.4（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5` 全部签收收官 + `M3` `S-23`–`S-27` 已签收闭环 `GAS-01`、`SR-09` & **`GAS-03`**（`M3 5/6`），按序推进 `S-28` 收官 `M3`）
+- **文档版本**：v3.5（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6` 全部签收收官，闭环 `GAS-01`、`SR-09`、`GAS-03` 与关机补偿零雪崩，待前置写全 `M4`–`M5` `S-29`–`S-34` 规格卡）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 全套 6 张规格卡已审定完备待按序实施**，以此类推），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 已 `6/6` 签收收官（闭环 `GAS-01`、`SR-09`、`GAS-03` 与本地 Cron 零雪崩补偿）**；下一阶段整批前置撰写 `M4`–`M5` `S-29`–`S-34` 规格卡），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -117,7 +117,7 @@ flowchart TD
 | **`S-25`** | [S-25-five-role-team-dispatch.md](S-25-five-role-team-dispatch.md) | 5 角色 `Team Template` 解耦配置与派发（`dispatch` / `request_changes` / `propose_agents_md_sync` Diff 确认卡）及右栏「团队与监督」拓扑 Tab | `UC-13` / `B-04` | `UI-Visible` | 角色与 Harness 100% 解耦 | ✅ 已签收收官 (`M3 3/6` · Auto `/goal`) |
 | **`S-26`** | [S-26-stateless-supervisor.md](S-26-stateless-supervisor.md) | 独立只读监督者 `Stateless Wakeup`（空闲 0 进程、事件/15m 增量/20m 卡死三触发器、Single-Flight 并发合并锁与 `escalate_to_user` 置顶告警） | `UC-13` / `B-04` | `UI-Visible` | 监督零常驻进程 | ✅ 已签收收官 (`M3 4/6` · Auto `/goal`) |
 | **`S-27`** | [S-27-zero-key-design-pipeline.md](S-27-zero-key-design-pipeline.md) | **零 Key 多模态设计稿闭环**：Codex 订阅 `generate_image` → `BLAKE3` 落盘 → 右栏「设计稿」Tab 双端预览与点击「采用」→ ACP `image` 块直传下游还原 | `UC-14` / `B-03` | `UI-Visible` | 闭环 **`GAS-03`** | ✅ 已签收收官 (`M3 5/6` · Auto `/goal` · `GAS-03`) |
-| **`S-28`** | [S-28-local-cron-automation.md](S-28-local-cron-automation.md) | **宿主机本地 Cron 定时自动化独立闭环**：`croner` 本地引擎 + 独立定时任务创建/编辑/启停/立即试跑/历史跳转面板 + 关机错过窗口 `queue(合并补跑1次)/skip/run_once` 补偿 | `UC-15` / `B-07` | `UI-Visible` | 关机补偿零雪崩 | ✅ 规格卡已审定 (`M3 6/6` 待实施) |
+| **`S-28`** | [S-28-local-cron-automation.md](S-28-local-cron-automation.md) | **宿主机本地 Cron 定时自动化独立闭环**：`croner` 本地引擎 + 独立定时任务创建/编辑/启停/立即试跑/历史跳转面板 + 关机错过窗口 `queue(合并补跑1次)/skip/run_once` 补偿 | `UC-15` / `B-07` | `UI-Visible` | 关机补偿零雪崩 | ✅ 已签收收官 (`M3 6/6` · Auto `/goal` · `M3` 里程碑收官) |
 
 ### `M4` ~ `M5` 多宿主机掌控、归档垃圾回收、局域网直连与切流（`S-29` ~ `S-34`）
 

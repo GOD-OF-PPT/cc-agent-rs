@@ -7,11 +7,12 @@ use crate::host_store::{
     parse_work_mode, permission_level_str, sanitize_usage_pct, task_status_str, work_mode_str,
 };
 use cc_protocol::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
-    EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind, HostSummary,
-    PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, ProjectSummary, QuotaHealth, RiskLevel,
-    RoleSlot, SearchHit, SupervisorNoteEntry, SupervisorStatusSnapshot, TaskAssetSummary,
-    TaskDetail, TaskTeamTopologySnapshot, TeamTemplateDto, builtin_team_templates,
+    ApprovalResolution, AssetState, AuthorizedClientSummary, CronJobSummary, DiffCommentItem,
+    DomainEvent, EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind,
+    HostSummary, PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, ProjectSummary, QuotaHealth,
+    RiskLevel, RoleSlot, SearchHit, SupervisorNoteEntry, SupervisorStatusSnapshot,
+    TaskAssetSummary, TaskDetail, TaskTeamTopologySnapshot, TeamTemplateDto,
+    builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -115,6 +116,12 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         host_id: &str,
         task_id: &str,
     ) -> impl Future<Output = Result<Vec<TaskAssetSummary>, DbError>> + Send;
+
+    fn list_cron_jobs(
+        &self,
+        host_id: &str,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<CronJobSummary>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -1100,6 +1107,76 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         })
         .await
         .map_err(|e| DbError::WriteFailed(format!("replica list_task_assets join: {e}")))?
+    }
+
+    async fn list_cron_jobs(
+        &self,
+        host_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<CronJobSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let hid = host_id.to_owned();
+        let pid_filter = project_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT event_seq, payload_rmp
+                     FROM replica_events
+                     WHERE host_id = ?1 AND kind = 'cron_jobs_updated'
+                     ORDER BY event_seq DESC
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            let (base_seq, mut jobs) = match stmt.query_row(params![&hid], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) {
+                Ok((seq, blob)) => match rmp_serde::from_slice::<DomainEvent>(&blob) {
+                    Ok(DomainEvent::CronJobsUpdated { jobs }) => (seq, jobs),
+                    _ => (seq, Vec::new()),
+                },
+                Err(rusqlite::Error::QueryReturnedNoRows) => (0i64, Vec::new()),
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+
+            if !jobs.is_empty() {
+                let mut fired_stmt = conn
+                    .prepare_cached(
+                        "SELECT payload_rmp
+                         FROM replica_events
+                         WHERE host_id = ?1 AND kind = 'cron_job_fired' AND event_seq > ?2
+                         ORDER BY event_seq ASC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let fired_rows = fired_stmt
+                    .query_map(params![&hid, base_seq], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(map_rusqlite_error)?;
+                for row in fired_rows {
+                    let blob = row.map_err(map_rusqlite_error)?;
+                    if let Ok(DomainEvent::CronJobFired { cron_id, run }) =
+                        rmp_serde::from_slice::<DomainEvent>(&blob)
+                        && let Some(job) = jobs.iter_mut().find(|j| j.cron_id == cron_id)
+                        && !job.payload.recent_runs.iter().any(|r| r.run_id == run.run_id)
+                    {
+                        job.run_count = job.run_count.saturating_add(1);
+                        job.last_fired_at_ms = Some(run.fired_at_ms);
+                        job.payload.recent_runs.insert(0, run);
+                        job.payload.recent_runs.truncate(20);
+                        if job.max_runs.is_some_and(|max| job.run_count >= max) {
+                            job.enabled = false;
+                            job.next_fire_at_ms = None;
+                        }
+                    }
+                }
+            }
+
+            if let Some(pid) = pid_filter.as_deref() {
+                jobs.retain(|j| j.project_id == pid);
+            }
+            Ok(jobs)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_cron_jobs join: {e}")))?
     }
 
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {

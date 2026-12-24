@@ -8,7 +8,7 @@ use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, GoalControlAction,
     OfflineSkipReason, TaskStatus, WireFrame,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Snapshot of current Host causal state consulted by `Stale Causality Guard` (`FD-6` §6.2).
@@ -30,10 +30,12 @@ pub struct CausalityWorldSnapshot {
     pub escalation_task_ids: HashMap<String, String>,
     /// `task_id -> (status, last_turn_seq)`.
     pub tasks: HashMap<String, (TaskStatus, u32)>,
+    /// Existing Host-local `cron_id` set hydrated for `S-28` offline causality guard (`FD-6`).
+    pub cron_ids: HashSet<String>,
 }
 
 impl CausalityWorldSnapshot {
-    /// Hydrates live approval pending states, plan states, AGENTS.md proposal states, supervisor escalation states, and task statuses from `HostStore` (`S-13` / `S-24` / `S-25` / `S-26` / `FD-6`).
+    /// Hydrates live approval pending states, plan states, AGENTS.md proposal states, supervisor escalation states, cron job ids, and task statuses from `HostStore` (`S-13` / `S-24` / `S-25` / `S-26` / `S-28` / `FD-6`).
     pub async fn from_host_store<S: HostStore>(store: &S) -> Result<Self, cc_db::DbError> {
         let mut snap = Self::default();
         for appr in store.list_pending_approvals(None).await? {
@@ -56,6 +58,9 @@ impl CausalityWorldSnapshot {
         for task in store.list_tasks(None).await? {
             snap.tasks
                 .insert(task.task_id, (task.status, task.last_turn_seq));
+        }
+        for job in store.list_cron_jobs(None).await? {
+            snap.cron_ids.insert(job.cron_id);
         }
         Ok(snap)
     }
@@ -274,6 +279,18 @@ pub fn evaluate_stale_causality(
                     reason: OfflineSkipReason::TaskTerminal,
                     restored_draft,
                     task_id: Some(task_id.clone()),
+                };
+            }
+            CausalityVerdict::Fresh
+        }
+        ClientCommand::TriggerCronNow { cron_id }
+        | ClientCommand::SetCronJobEnabled { cron_id, .. }
+        | ClientCommand::DeleteCronJob { cron_id } => {
+            if !world.cron_ids.contains(cron_id) {
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::CronJobNotFound,
+                    restored_draft: None,
+                    task_id: None,
                 };
             }
             CausalityVerdict::Fresh

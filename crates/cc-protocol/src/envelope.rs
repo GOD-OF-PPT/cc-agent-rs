@@ -265,6 +265,13 @@ pub enum ClientCommand {
     UpsertCronJob {
         job_json: String,
     },
+    SetCronJobEnabled {
+        cron_id: String,
+        enabled: bool,
+    },
+    DeleteCronJob {
+        cron_id: String,
+    },
     TriggerCronNow {
         cron_id: String,
     },
@@ -572,6 +579,14 @@ pub enum DomainEvent {
         #[serde(default)]
         error: Option<AppError>,
     },
+    CronJobsUpdated {
+        #[serde(default)]
+        jobs: Vec<crate::domain::CronJobSummary>,
+    },
+    CronJobFired {
+        cron_id: String,
+        run: crate::domain::CronRunRecord,
+    },
 }
 
 impl DomainEvent {
@@ -621,6 +636,8 @@ impl DomainEvent {
             Self::HostDoctorUpdated { .. } => "host_doctor_updated",
             Self::HostSettingsUpdated { .. } => "host_settings_updated",
             Self::TaskDisposed { .. } => "task_disposed",
+            Self::CronJobsUpdated { .. } => "cron_jobs_updated",
+            Self::CronJobFired { .. } => "cron_job_fired",
         }
     }
 
@@ -832,6 +849,35 @@ impl DomainEvent {
                     None
                 } else {
                     Some(parts.join(" "))
+                }
+            }
+            Self::CronJobsUpdated { jobs } if !jobs.is_empty() => {
+                let mut parts: Vec<&str> = Vec::new();
+                for job in jobs {
+                    if !job.payload.title.trim().is_empty() {
+                        parts.push(job.payload.title.as_str());
+                    }
+                    if !job.payload.prompt.trim().is_empty() {
+                        parts.push(job.payload.prompt.as_str());
+                    }
+                    if let Some(expr) = job.schedule_expr.as_deref()
+                        && !expr.trim().is_empty()
+                    {
+                        parts.push(expr);
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            }
+            Self::CronJobFired { cron_id, run } => {
+                let text = format!("{cron_id} {}", run.task_id);
+                if text.trim().is_empty() {
+                    None
+                } else {
+                    Some(text)
                 }
             }
             _ => None,

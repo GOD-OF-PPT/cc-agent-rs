@@ -63,6 +63,30 @@
   font-size: var(--text-caption);
 }
 
+/* S-28 Local Cron Automation Entry (left rail project area / mobile drawer bottom) */
+.cc-project-cron-entry {
+  display: flex;
+  flex-direction: column;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.cc-project-cron-btn {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.cc-project-cron-btn-inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+}
+
 /* Streaming Clone Job Cards */
 .cc-clone-jobs {
   display: flex;

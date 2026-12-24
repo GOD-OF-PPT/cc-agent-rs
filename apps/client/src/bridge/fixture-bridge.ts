@@ -42,6 +42,13 @@ import {
   sanitizeTemplateForSubmit,
   validateTeamTemplateDraft,
 } from '../features/team/teamValidation';
+import {
+  CRON_DEFAULT_RUN_ONCE_GRACE_MS,
+  CRON_MAX_RECENT_RUNS,
+  evaluateLocalFiveFieldCronPreview,
+  findNextLocalCronFireMs,
+  sortCronJobsForDisplay,
+} from '../features/cron/cronValidation';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AgentsMdSyncProposalDto,
@@ -51,6 +58,9 @@ import type {
   ClientCommand,
   ClientForm,
   ConnectionHostEvent,
+  CronJobSummary,
+  CronRunRecord,
+  CronSchedulePreview,
   DiffCommentItem,
   DiffViewport,
   EffectiveSettings,
@@ -286,6 +296,21 @@ export interface PairingFixtureController {
     taskId?: string,
     hostId?: string,
   ): void;
+  // S-28 Host-Local Cron Automation & Zero-Avalanche Compensation (`M3 6/6`)
+  setCronSaveLatencyMs(ms: number): void;
+  setFailNextCronCommand(code: AppError['code'] | null): void;
+  seedManyCronJobs(count: number, hostId?: string): void;
+  simulateRemoteCronJobMutated(
+    cronId: string,
+    action: 'updated' | 'deleted',
+    hostId?: string,
+  ): void;
+  runScenarioS28CronCrudPreviewAndManualTrial(hostId?: string): void;
+  runScenarioS28MissedWindowCoalesceZeroAvalanche(opts?: {
+    sleepHours?: number;
+    hostId?: string;
+  }): void;
+  runScenarioS28M3MilestoneExitAudit(hostId?: string, taskId?: string): void;
 }
 
 interface PendingPairingState {
@@ -762,6 +787,10 @@ export function createFixtureBridge(): ClientBridge {
   let designAdoptLatencyMs = 35;
   let failNextDesignAdopt: AppError['code'] | null = null;
   let designSeqCounter = 1;
+  const cronJobsByHost = new Map<string, CronJobSummary[]>();
+  let cronSaveLatencyMs = 35;
+  let failNextCronCommand: AppError['code'] | null = null;
+  let cronSeqCounter = 1;
 
   const buildStudioDesignSvgUrl = (
     title: string,
@@ -5377,6 +5406,472 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (
+        command.type === 'upsert_cron_job' ||
+        command.type === 'set_cron_job_enabled' ||
+        command.type === 'delete_cron_job' ||
+        command.type === 'trigger_cron_now'
+      ) {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOfflineNow = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+        if (isOfflineNow || options?.preferOfflineMailbox) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          if (currentUsed + 640 > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱容量已达 8 MiB 上限，请先清理部分离线指令后再试',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          let summaryLabel = '定时任务变更';
+          if (command.type === 'upsert_cron_job') {
+            try {
+              const parsed = JSON.parse(command.job_json) as { payload?: { title?: string } };
+              const title = parsed.payload?.title?.trim();
+              summaryLabel = title ? `保存本地定时任务：${title}` : '保存本地定时任务';
+            } catch {
+              summaryLabel = '保存本地定时任务';
+            }
+          } else if (command.type === 'set_cron_job_enabled') {
+            summaryLabel = `${command.enabled ? '启用' : '停用'}本地定时任务（${command.cron_id}）`;
+          } else if (command.type === 'trigger_cron_now') {
+            summaryLabel = `立即试跑本地定时任务（${command.cron_id}）`;
+          } else {
+            summaryLabel = `删除本地定时任务（${command.cron_id}）`;
+          }
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel,
+            byteLen: 640,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: isOfflineNow ? 'offline' : snap.phase,
+              routeTier: isOfflineNow ? 'offline' : snap.routeTier,
+              rttUs: isOfflineNow ? null : snap.rttUs,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 640,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(cronSaveLatencyMs);
+        if (failNextCronCommand) {
+          const code = failNextCronCommand;
+          failNextCronCommand = null;
+          throw makeError(
+            code,
+            code === 'CRON_JOB_NOT_FOUND'
+              ? '目标定时任务已不存在或已被其他设备删除'
+              : code === 'INVALID_CRON_SCHEDULE'
+                ? '定时规则无效，请检查 5 段 Cron 表达式或目标执行时间'
+                : '定时任务操作失败，请重试',
+            code === 'CRON_JOB_NOT_FOUND' ? 'refresh_cron_jobs' : 'retry_operation',
+            code === 'CRON_JOB_NOT_FOUND' ? '刷新定时列表' : '重试操作',
+            hostAlias,
+          );
+        }
+
+        const existingJobs = cronJobsByHost.get(hostId) ?? [];
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+
+        if (command.type === 'upsert_cron_job') {
+          let parsed: CronJobSummary;
+          try {
+            parsed = JSON.parse(command.job_json) as CronJobSummary;
+          } catch {
+            throw makeError(
+              'INVALID_CRON_SCHEDULE',
+              '定时任务配置格式无效，请检查表单字段后重试',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const projects = projectsByHost.get(hostId) ?? [];
+          if (!projects.some((p) => p.projectId === parsed.projectId)) {
+            throw makeError(
+              'INVALID_CRON_SCHEDULE',
+              '所属项目不存在，请刷新项目列表后重试',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const cleanTitle = parsed.payload.title.trim();
+          const cleanPrompt = parsed.payload.prompt.trim();
+          if (!cleanTitle || !cleanPrompt) {
+            throw makeError(
+              'INVALID_CRON_SCHEDULE',
+              '请填写完整的定时任务标题与执行指令 Prompt',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          if (parsed.maxRuns !== null && parsed.maxRuns <= 0) {
+            throw makeError(
+              'INVALID_CRON_SCHEDULE',
+              '最大执行次数 max_runs 必须大于等于 1，或留空表示不限次数',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const existing = existingJobs.find((j) => j.cronId === parsed.cronId);
+          const cleanExpr = parsed.scheduleExpr?.trim() || null;
+          let nextFireAtMs: number | null = null;
+          if (cleanExpr) {
+            const preview = evaluateLocalFiveFieldCronPreview(cleanExpr, now);
+            if (!preview.valid || preview.nextFireTimesMs.length === 0) {
+              throw makeError(
+                'INVALID_CRON_SCHEDULE',
+                preview.errorReason ?? 'Cron 表达式格式无效，请使用标准 5 段格式（分 时 日 月 周）',
+                'focus_invalid_field',
+                '定位错误字段',
+                hostAlias,
+              );
+            }
+            nextFireAtMs = parsed.enabled ? (preview.nextFireTimesMs[0] ?? null) : null;
+          } else if (parsed.runAtMs !== null) {
+            if ((!existing || parsed.enabled) && parsed.runAtMs <= now) {
+              throw makeError(
+                'INVALID_CRON_SCHEDULE',
+                '一次性定时执行时间必须晚于当前时间',
+                'focus_invalid_field',
+                '定位错误字段',
+                hostAlias,
+              );
+            }
+            nextFireAtMs = parsed.enabled ? parsed.runAtMs : null;
+          } else {
+            throw makeError(
+              'INVALID_CRON_SCHEDULE',
+              '请二选一配置标准 5 段 Cron 表达式或一次性执行时间 run_at',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+
+          const resolvedCronId = parsed.cronId.trim() || `cron-local-${cronSeqCounter++}`;
+          const preservedCount = existing?.runCount ?? 0;
+          const hitMax = parsed.maxRuns !== null && preservedCount >= parsed.maxRuns;
+          const savedJob: CronJobSummary = {
+            cronId: resolvedCronId,
+            projectId: parsed.projectId,
+            scheduleExpr: cleanExpr,
+            runAtMs: cleanExpr ? null : parsed.runAtMs,
+            missedPolicy: parsed.missedPolicy,
+            maxRuns: parsed.maxRuns,
+            runCount: preservedCount,
+            enabled: hitMax ? false : parsed.enabled,
+            payload: {
+              ...parsed.payload,
+              title: cleanTitle,
+              prompt: cleanPrompt,
+              recentRuns: existing ? [...existing.payload.recentRuns] : [],
+            },
+            lastFiredAtMs: existing?.lastFiredAtMs ?? null,
+            nextFireAtMs: hitMax ? null : nextFireAtMs,
+          };
+          const nextJobs = sortCronJobsForDisplay([
+            ...existingJobs.filter((j) => j.cronId !== savedJob.cronId),
+            savedJob,
+          ]);
+          cronJobsByHost.set(hostId, nextJobs);
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: savedJob.projectId,
+              taskId: null,
+              sessionId: null,
+              tsMs: now,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'cron_jobs_updated',
+                jobs: nextJobs,
+              },
+            },
+          ]);
+          return { clientCmdId, queuedOffline: false };
+        }
+
+        if (command.type === 'set_cron_job_enabled') {
+          const target = existingJobs.find((j) => j.cronId === command.cron_id);
+          if (!target) {
+            throw makeError(
+              'CRON_JOB_NOT_FOUND',
+              '目标定时任务已不存在或已被其他设备删除',
+              'refresh_cron_jobs',
+              '刷新定时列表',
+              hostAlias,
+            );
+          }
+          if (command.enabled && target.maxRuns !== null && target.runCount >= target.maxRuns) {
+            throw makeError(
+              'INVALID_CRON_SCHEDULE',
+              '该定时任务已达到最大执行次数上限，请编辑调高或清空最大次数后再启用',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const nextFire = command.enabled
+            ? target.scheduleExpr
+              ? findNextLocalCronFireMs(target.scheduleExpr, now)
+              : target.runAtMs
+            : null;
+          const updated: CronJobSummary = {
+            ...target,
+            enabled: command.enabled,
+            nextFireAtMs: nextFire,
+          };
+          const nextJobs = sortCronJobsForDisplay(
+            existingJobs.map((j) => (j.cronId === target.cronId ? updated : j)),
+          );
+          cronJobsByHost.set(hostId, nextJobs);
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: target.projectId,
+              taskId: null,
+              sessionId: null,
+              tsMs: now,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'cron_jobs_updated',
+                jobs: nextJobs,
+              },
+            },
+          ]);
+          return { clientCmdId, queuedOffline: false };
+        }
+
+        if (command.type === 'delete_cron_job') {
+          const target = existingJobs.find((j) => j.cronId === command.cron_id);
+          if (!target) {
+            throw makeError(
+              'CRON_JOB_NOT_FOUND',
+              '目标定时任务已不存在或已被其他设备删除',
+              'refresh_cron_jobs',
+              '刷新定时列表',
+              hostAlias,
+            );
+          }
+          const nextJobs = existingJobs.filter((j) => j.cronId !== target.cronId);
+          cronJobsByHost.set(hostId, nextJobs);
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: target.projectId,
+              taskId: null,
+              sessionId: null,
+              tsMs: now,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'cron_jobs_updated',
+                jobs: nextJobs,
+              },
+            },
+          ]);
+          return { clientCmdId, queuedOffline: false };
+        }
+
+        // command.type === 'trigger_cron_now'
+        const target = existingJobs.find((j) => j.cronId === command.cron_id);
+        if (!target) {
+          throw makeError(
+            'CRON_JOB_NOT_FOUND',
+            '目标定时任务已不存在或已被其他设备删除',
+            'refresh_cron_jobs',
+            '刷新定时列表',
+            hostAlias,
+          );
+        }
+        const hostTasks = tasksByHost.get(hostId) ?? [];
+        const settings = settingsByHost.get(hostId) ?? makeDefaultEffectiveSettings(hostId);
+        const resolvedPerm = target.payload.permissionLevel ?? settings.permissionLevel;
+        if (
+          target.payload.workMode === 'main_dir' &&
+          resolvedPerm !== 'read_only' &&
+          findActiveMainDirWriteTask(hostTasks, target.projectId)
+        ) {
+          throw makeError(
+            'WORKSPACE_MAIN_DIR_BUSY',
+            '当前主目录已有活跃写任务，为防文件踩踏已阻断定时任务启动',
+            'switch_to_worktree',
+            '改为隔离 Worktree 启动',
+            hostAlias,
+          );
+        }
+        const targetProject = (projectsByHost.get(hostId) ?? []).find(
+          (p) => p.projectId === target.projectId,
+        );
+        const newTaskId = `task-cron-${cronSeqCounter++}`;
+        const triple = target.payload.triple ?? settings.defaultTriple;
+        const baseBranch = targetProject?.defaultBranch ?? 'main';
+        const branchName =
+          target.payload.workMode === 'worktree'
+            ? deriveBranchPreview(target.payload.title)
+            : baseBranch;
+        const createdTask: TaskDetail = {
+          hostId,
+          taskId: newTaskId,
+          projectId: target.projectId,
+          title: target.payload.title,
+          workMode: target.payload.workMode,
+          status: 'running',
+          lastTurnSeq: 1,
+          permissionLevel: resolvedPerm,
+          defaultTriple: triple,
+          channelId: 'default',
+          disposalPolicy: settings.disposalPolicy,
+          branchName,
+          baseBranch,
+          worktreePath:
+            target.payload.workMode === 'worktree'
+              ? `/Users/dev/.cc-agent-rs/worktrees/${target.projectId}/${newTaskId}`
+              : null,
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+        tasksByHost.set(hostId, [createdTask, ...hostTasks]);
+        const run: CronRunRecord = {
+          runId: `cron-run-${cronSeqCounter++}`,
+          cronId: target.cronId,
+          taskId: createdTask.taskId,
+          triggerKind: 'manual_trial',
+          coalescedMissedCount: 0,
+          firedAtMs: now,
+        };
+        const nextCount = target.runCount + 1;
+        const hitMax = target.maxRuns !== null && nextCount >= target.maxRuns;
+        const updatedJob: CronJobSummary = {
+          ...target,
+          runCount: nextCount,
+          enabled: hitMax ? false : target.enabled,
+          lastFiredAtMs: now,
+          nextFireAtMs: hitMax
+            ? null
+            : target.enabled
+              ? target.nextFireAtMs && target.nextFireAtMs > now
+                ? target.nextFireAtMs
+                : target.scheduleExpr
+                  ? findNextLocalCronFireMs(target.scheduleExpr, now)
+                  : target.runAtMs
+              : null,
+          payload: {
+            ...target.payload,
+            recentRuns: [run, ...target.payload.recentRuns].slice(0, CRON_MAX_RECENT_RUNS),
+          },
+        };
+        const nextJobs = sortCronJobsForDisplay(
+          existingJobs.map((j) => (j.cronId === target.cronId ? updatedJob : j)),
+        );
+        cronJobsByHost.set(hostId, nextJobs);
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: createdTask.taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_created',
+              task: createdTask,
+            },
+          },
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: createdTask.taskId,
+            sessionId: `sess-${createdTask.taskId}`,
+            tsMs: now + 1,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'turn_started',
+              turn_seq: 1,
+              role: 'implementer',
+              triple,
+              prompt: target.payload.prompt,
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            },
+          },
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: createdTask.taskId,
+            sessionId: `sess-${createdTask.taskId}`,
+            tsMs: now + 2,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'message_completed',
+              full_text: `本地 Cron 立即试跑已派生独立 Worktree 任务并开始执行：${target.payload.prompt}`,
+              tps: 88,
+            },
+          },
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: createdTask.taskId,
+            sessionId: null,
+            tsMs: now + 3,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'cron_job_fired',
+              cron_id: target.cronId,
+              run,
+            },
+          },
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now + 4,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'cron_jobs_updated',
+              jobs: nextJobs,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (command.type === 'cancel_task') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         await delay(taskCancelLatencyMs);
@@ -5758,6 +6253,21 @@ export function createFixtureBridge(): ClientBridge {
       return [...(taskAssetsByScope.get(`${hostId}:${taskId}`) ?? [])];
     },
 
+    async listCronJobs(hostId: string, projectId?: string): Promise<CronJobSummary[]> {
+      const list = cronJobsByHost.get(hostId) ?? [];
+      const filtered = projectId ? list.filter((j) => j.projectId === projectId) : list;
+      return sortCronJobsForDisplay(filtered);
+    },
+
+    async previewCronSchedule(hostId: string, scheduleExpr: string): Promise<CronSchedulePreview> {
+      const snap = snapshotsByHost.get(hostId);
+      const isOffline = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+      if (!isOffline && cronSaveLatencyMs > 0) {
+        await delay(Math.min(cronSaveLatencyMs, 40));
+      }
+      return evaluateLocalFiveFieldCronPreview(scheduleExpr);
+    },
+
     async listChangedFiles(hostId: string, taskId: string): Promise<ChangedFileSummary[]> {
       return streamEngine.listChangedFiles(hostId, taskId);
     },
@@ -6097,6 +6607,10 @@ export function createFixtureBridge(): ClientBridge {
       designAdoptLatencyMs = 35;
       failNextDesignAdopt = null;
       designSeqCounter = 1;
+      cronJobsByHost.clear();
+      cronSaveLatencyMs = 35;
+      failNextCronCommand = null;
+      cronSeqCounter = 1;
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
       harnessAuthOverrideByHost.clear();
@@ -8355,6 +8869,313 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    setCronSaveLatencyMs(ms: number) {
+      cronSaveLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextCronCommand(code: AppError['code'] | null) {
+      failNextCronCommand = code;
+    },
+
+    seedManyCronJobs(count: number, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const projects = projectsByHost.get(targetHostId) ?? [];
+      const projectId = projects[0]?.projectId ?? 'proj-default';
+      const now = Date.now();
+      const jobs: CronJobSummary[] = [];
+      for (let i = 1; i <= count; i += 1) {
+        const expr = `${i % 60} ${(8 + Math.floor(i / 60)) % 24} * * 1-5`;
+        jobs.push({
+          cronId: `cron-bulk-${String(i).padStart(3, '0')}`,
+          projectId,
+          scheduleExpr: expr,
+          runAtMs: null,
+          missedPolicy: i % 3 === 0 ? 'skip' : 'queue',
+          maxRuns: 30,
+          runCount: i % 5,
+          enabled: i % 4 !== 0,
+          payload: {
+            title: `本地批量巡检任务 #${String(i).padStart(3, '0')}`,
+            prompt: `执行第 ${i} 号仓库健康检查与测试报告`,
+            workMode: 'worktree',
+            triple: null,
+            permissionLevel: 'supervised',
+            teamTemplateId: null,
+            graceWindowMs: null,
+            recentRuns: [],
+          },
+          lastFiredAtMs: now - i * 60_000,
+          nextFireAtMs: i % 4 !== 0 ? now + i * 300_000 : null,
+        });
+      }
+      const sorted = sortCronJobsForDisplay(jobs);
+      cronJobsByHost.set(targetHostId, sorted);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: { kind: 'cron_jobs_updated', jobs: sorted },
+        },
+      ]);
+    },
+
+    simulateRemoteCronJobMutated(
+      cronId: string,
+      action: 'updated' | 'deleted',
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const list = cronJobsByHost.get(targetHostId) ?? [];
+      const now = Date.now();
+      const nextJobs =
+        action === 'deleted'
+          ? list.filter((j) => j.cronId !== cronId)
+          : list.map((j) =>
+              j.cronId === cronId
+                ? {
+                    ...j,
+                    payload: {
+                      ...j.payload,
+                      title: `${j.payload.title}（iPhone 远端已更新）`,
+                    },
+                  }
+                : j,
+            );
+      cronJobsByHost.set(targetHostId, nextJobs);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: { kind: 'cron_jobs_updated', jobs: nextJobs },
+        },
+      ]);
+    },
+
+    runScenarioS28CronCrudPreviewAndManualTrial(hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      cronJobsByHost.set(targetHostId, []);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: Date.now(),
+          causalityCmdId: null,
+          event: { kind: 'cron_jobs_updated', jobs: [] },
+        },
+      ]);
+    },
+
+    runScenarioS28MissedWindowCoalesceZeroAvalanche(opts?: {
+      sleepHours?: number;
+      hostId?: string;
+    }) {
+      const targetHostId = opts?.hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const sleepHours = Math.max(2, opts?.sleepHours ?? 24);
+      const projects = projectsByHost.get(targetHostId) ?? [];
+      const project = projects[0];
+      if (!project) return;
+      const settings =
+        settingsByHost.get(targetHostId) ?? makeDefaultEffectiveSettings(targetHostId);
+      const now = Date.now();
+      const nextHourMs = now - (now % 3_600_000) + 3_600_000;
+
+      const coalescedTaskId = `task-cron-coalesced-${cronSeqCounter++}`;
+      const runOnceTaskId = `task-cron-runonce-${cronSeqCounter++}`;
+      const coalescedTask: TaskDetail = {
+        hostId: targetHostId,
+        taskId: coalescedTaskId,
+        projectId: project.projectId,
+        title: '每小时构建巡检（开机合并补偿）',
+        workMode: 'worktree',
+        status: 'under_review',
+        lastTurnSeq: 1,
+        permissionLevel: 'supervised',
+        defaultTriple: settings.defaultTriple,
+        channelId: 'default',
+        disposalPolicy: settings.disposalPolicy,
+        branchName: `cc/cron-coalesced-${sleepHours}h`,
+        baseBranch: project.defaultBranch,
+        worktreePath: `/Users/dev/.cc-agent-rs/worktrees/${project.projectId}/${coalescedTaskId}`,
+        pendingApprovalCount: 0,
+        sessionTrustRules: [],
+        createdAtMs: now - 5_000,
+        updatedAtMs: now - 1_000,
+      };
+      const runOnceTask: TaskDetail = {
+        ...coalescedTask,
+        taskId: runOnceTaskId,
+        title: '一次性版本发布核对（容忍期内补跑）',
+        branchName: 'cc/cron-runonce-grace',
+        worktreePath: `/Users/dev/.cc-agent-rs/worktrees/${project.projectId}/${runOnceTaskId}`,
+      };
+      const prevTasks = tasksByHost.get(targetHostId) ?? [];
+      tasksByHost.set(targetHostId, [coalescedTask, runOnceTask, ...prevTasks]);
+
+      const coalescedRun: CronRunRecord = {
+        runId: `cron-run-coalesced-${cronSeqCounter++}`,
+        cronId: 'cron-hourly-queue',
+        taskId: coalescedTaskId,
+        triggerKind: 'missed_coalesced',
+        coalescedMissedCount: sleepHours,
+        firedAtMs: now - 5_000,
+      };
+      const runOnceRun: CronRunRecord = {
+        runId: `cron-run-once-${cronSeqCounter++}`,
+        cronId: 'cron-once-grace',
+        taskId: runOnceTaskId,
+        triggerKind: 'missed_coalesced',
+        coalescedMissedCount: 1,
+        firedAtMs: now - 4_000,
+      };
+
+      const seededJobs: CronJobSummary[] = sortCronJobsForDisplay([
+        {
+          cronId: 'cron-hourly-queue',
+          projectId: project.projectId,
+          scheduleExpr: '0 * * * *',
+          runAtMs: null,
+          missedPolicy: 'queue',
+          maxRuns: 30,
+          runCount: 1,
+          enabled: true,
+          payload: {
+            title: '每小时构建健康巡检',
+            prompt: '运行 cargo test 并汇总健康报告',
+            workMode: 'worktree',
+            triple: settings.defaultTriple,
+            permissionLevel: 'supervised',
+            teamTemplateId: null,
+            graceWindowMs: null,
+            recentRuns: [coalescedRun],
+          },
+          lastFiredAtMs: now - 5_000,
+          nextFireAtMs: nextHourMs,
+        },
+        {
+          cronId: 'cron-hourly-skip',
+          projectId: project.projectId,
+          scheduleExpr: '0 * * * *',
+          runAtMs: null,
+          missedPolicy: 'skip',
+          maxRuns: null,
+          runCount: 0,
+          enabled: true,
+          payload: {
+            title: '每小时过期跳过日志采样',
+            prompt: '采集当前工作区增量状态',
+            workMode: 'worktree',
+            triple: settings.defaultTriple,
+            permissionLevel: 'read_only',
+            teamTemplateId: null,
+            graceWindowMs: null,
+            recentRuns: [],
+          },
+          lastFiredAtMs: null,
+          nextFireAtMs: nextHourMs,
+        },
+        {
+          cronId: 'cron-once-grace',
+          projectId: project.projectId,
+          scheduleExpr: null,
+          runAtMs: now - 2 * 3_600_000,
+          missedPolicy: 'run_once',
+          maxRuns: 1,
+          runCount: 1,
+          enabled: false,
+          payload: {
+            title: '一次性发版检查清单',
+            prompt: '核对 CHANGELOG 与版本号一致性',
+            workMode: 'worktree',
+            triple: settings.defaultTriple,
+            permissionLevel: 'supervised',
+            teamTemplateId: null,
+            graceWindowMs: CRON_DEFAULT_RUN_ONCE_GRACE_MS,
+            recentRuns: [runOnceRun],
+          },
+          lastFiredAtMs: now - 4_000,
+          nextFireAtMs: null,
+        },
+      ]);
+
+      cronJobsByHost.set(targetHostId, seededJobs);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: project.projectId,
+          taskId: coalescedTask.taskId,
+          sessionId: null,
+          tsMs: now - 5_000,
+          causalityCmdId: null,
+          event: { kind: 'task_created', task: coalescedTask },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: project.projectId,
+          taskId: runOnceTask.taskId,
+          sessionId: null,
+          tsMs: now - 4_000,
+          causalityCmdId: null,
+          event: { kind: 'task_created', task: runOnceTask },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: project.projectId,
+          taskId: coalescedTask.taskId,
+          sessionId: null,
+          tsMs: now - 3_000,
+          causalityCmdId: null,
+          event: { kind: 'cron_job_fired', cron_id: 'cron-hourly-queue', run: coalescedRun },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: project.projectId,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: { kind: 'cron_jobs_updated', jobs: seededJobs },
+        },
+      ]);
+    },
+
+    runScenarioS28M3MilestoneExitAudit(hostId?: string, taskId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      controller.runScenarioS28MissedWindowCoalesceZeroAvalanche({
+        sleepHours: 24,
+        hostId: targetHostId,
+      });
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTaskId = taskId ?? existingTasks[0]?.taskId;
+      if (targetTaskId) {
+        controller.runScenarioS23Gas01Cycle(targetTaskId, targetHostId);
+        controller.runScenarioS24SubmitPlan4StepDag(targetTaskId, targetHostId, {
+          seedScrollablePrecedingTurns: false,
+        });
+        controller.runScenarioS25FiveRoleDispatchAndLease(targetTaskId, targetHostId);
+        controller.runScenarioS26ThreeTriggersAndQuotaThrottle(targetTaskId, targetHostId);
+        controller.runScenarioS27Gas03FiveRoleCodexImageAdoptAgyPr(targetTaskId, targetHostId, {
+          seedScrollableTurns: false,
+        });
+      }
     },
   };
 

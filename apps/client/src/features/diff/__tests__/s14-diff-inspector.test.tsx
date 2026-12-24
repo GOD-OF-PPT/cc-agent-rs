@@ -252,6 +252,12 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
     }),
     resolveAssetUrl: vi.fn(async () => ''),
     listTaskAssets: vi.fn(async () => []),
+    listCronJobs: vi.fn(async () => []),
+    previewCronSchedule: vi.fn(async () => ({
+      valid: true,
+      errorReason: null,
+      nextFireTimesMs: [],
+    })),
     readTaskArtifact: vi.fn(async () => '# Handoff'),
     listExternalSessions: vi.fn(async () => []),
     previewExternalSession: vi.fn(async () => {

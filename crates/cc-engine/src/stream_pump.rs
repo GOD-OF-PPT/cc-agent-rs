@@ -13,6 +13,11 @@ use crate::checkpoint::{
     MAX_CHECKPOINT_WINDOW, capture_post_turn_tree, capture_pre_turn_tree, execute_turn_rollback,
     prune_checkpoint_refs, resolve_git_dir,
 };
+use crate::cron_scheduler::{
+    CronClock, CronReconcileDecision, SystemCronClock, evaluate_cron_due_window,
+    next_cron_fire_after_ms, parse_five_field_cron, preview_cron_schedule as engine_preview_cron,
+    recompute_next_fire_for_enable, redact_cron_job_summary, validate_and_prepare_cron_job_upsert,
+};
 use crate::design_pipeline::{
     MIN_DESIGN_PROMPT_CHARS, load_adopted_design_attachments, promote_uploaded_design_mockup,
     validate_and_persist_design_image,
@@ -52,6 +57,7 @@ use crate::supervisor_scheduler::{
     compute_supervisor_schedule_policy, evaluate_supervisor_tick, redact_supervisor_escalation,
     redact_supervisor_status,
 };
+use crate::task_manager::{TaskCommandOutcome, TaskManager, TaskManagerConfig};
 use crate::team_orchestrator::{
     McpAgentsMdProposalReply, McpAgentsMdProposalRequest, McpDispatchReply, McpDispatchRequest,
     McpEscalateToUserReply, McpEscalateToUserRequest, McpGenerateImageReply,
@@ -73,22 +79,25 @@ use cc_adapters::{
 use cc_crypto::SecretRedactor;
 use cc_db::{
     AdoptAssetCommitOutcome, AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome,
-    CrossHarnessHandoffCommit, DeleteTeamTemplateOutcome, DesignAssetCommitOutcome,
-    GoalControlCommit, HostMutation, HostStore, NewHostEvent, PlanDecisionCommit,
-    PlanDecisionOutcome, ResolveSupervisorEscalationCommit, ResolveSupervisorEscalationOutcome,
+    CrossHarnessHandoffCommit, DeleteCronJobOutcome, DeleteTeamTemplateOutcome,
+    DesignAssetCommitOutcome, GoalControlCommit, HostMutation, HostStore, NewHostEvent,
+    PlanDecisionCommit, PlanDecisionOutcome, RecordCronFiredCommit, RecordCronFiredOutcome,
+    ResolveSupervisorEscalationCommit, ResolveSupervisorEscalationOutcome, SetCronEnabledOutcome,
     StoredSessionRecord, StoredTurnCheckpointRecord, SupervisorPatrolCommit, TeamTopologyCommit,
+    UpsertCronJobOutcome,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, AssetState, ClientCommand, ClientCommandEnvelope, ContextMention,
-    DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope,
-    ExecutorTriple, ExternalSessionPreview, ExternalSessionSummary, GoalControlAction,
-    GoalRunStatus, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel,
-    PlanDecisionStatus, PlanStepStatus, QuotaHealth, QuotaSnapshotDto, RoleSessionRuntimeSummary,
-    RoleSlot, RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary,
-    SupervisorEscalationDto, SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger,
-    TaskAssetSummary, TaskStatus, TeamTemplateDto, builtin_team_templates,
+    CronJobSummary, CronRunRecord, CronSchedulePreview, CronTriggerKind, DiffCommentItem, DiffSide,
+    DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope, ExecutorTriple,
+    ExternalSessionPreview, ExternalSessionSummary, GoalControlAction, GoalRunStatus,
+    GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel, PlanDecisionStatus,
+    PlanStepStatus, QuotaHealth, QuotaSnapshotDto, RoleSessionRuntimeSummary, RoleSlot,
+    RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary, SupervisorEscalationDto,
+    SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, TaskAssetSummary, TaskDetail,
+    TaskStatus, TeamTemplateDto, WorkMode, builtin_team_templates,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -245,6 +254,30 @@ pub enum StreamCommandOutcome {
         already_converged: bool,
         event_seq: u64,
     },
+    CronJobUpserted {
+        job: Box<CronJobSummary>,
+        jobs: Vec<CronJobSummary>,
+        event_seq: u64,
+    },
+    CronJobEnabledChanged {
+        cron_id: String,
+        enabled: bool,
+        jobs: Vec<CronJobSummary>,
+        already_converged: bool,
+        event_seq: u64,
+    },
+    CronJobDeleted {
+        cron_id: String,
+        jobs: Vec<CronJobSummary>,
+        event_seq: u64,
+    },
+    CronJobTriggered {
+        cron_id: String,
+        run: CronRunRecord,
+        task: Box<TaskDetail>,
+        queued_for_slot: bool,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -371,11 +404,15 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     redactor: Arc<SecretRedactor>,
     daemon_bin: PathBuf,
     supervisor_clock: Arc<dyn SupervisorClock>,
+    cron_clock: Arc<dyn CronClock>,
+    task_manager: Option<Arc<TaskManager<S>>>,
     vapid_notifier: Arc<dyn VapidEscalationNotifier>,
     design_generator: Option<Arc<dyn DesignImageGenerator>>,
     scoped_mcp_servers: Arc<Mutex<HashMap<(String, String), LocalScopedMcpServerHandle>>>,
     team_runtime: Arc<Mutex<HashMap<String, TeamTaskRuntimeState>>>,
     agents_md_decision_lock: Arc<Mutex<()>>,
+    cron_dispatch_lock: Arc<Mutex<()>>,
+    queued_cron_prompts: Arc<Mutex<VecDeque<(String, String, String)>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
 }
@@ -401,11 +438,15 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             redactor: Arc::clone(&self.redactor),
             daemon_bin: self.daemon_bin.clone(),
             supervisor_clock: Arc::clone(&self.supervisor_clock),
+            cron_clock: Arc::clone(&self.cron_clock),
+            task_manager: self.task_manager.clone(),
             vapid_notifier: Arc::clone(&self.vapid_notifier),
             design_generator: self.design_generator.clone(),
             scoped_mcp_servers: Arc::clone(&self.scoped_mcp_servers),
             team_runtime: Arc::clone(&self.team_runtime),
             agents_md_decision_lock: Arc::clone(&self.agents_md_decision_lock),
+            cron_dispatch_lock: Arc::clone(&self.cron_dispatch_lock),
+            queued_cron_prompts: Arc::clone(&self.queued_cron_prompts),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
         }
@@ -449,11 +490,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             redactor: Arc::new(SecretRedactor::new()),
             daemon_bin: PathBuf::from("cc-daemon"),
             supervisor_clock: Arc::new(SystemSupervisorClock),
+            cron_clock: Arc::new(SystemCronClock),
+            task_manager: None,
             vapid_notifier: Arc::new(CoalescingVapidEscalationNotifier::new()),
             design_generator: None,
             scoped_mcp_servers: Arc::new(Mutex::new(HashMap::new())),
             team_runtime: Arc::new(Mutex::new(HashMap::new())),
             agents_md_decision_lock: Arc::new(Mutex::new(())),
+            cron_dispatch_lock: Arc::new(Mutex::new(())),
+            queued_cron_prompts: Arc::new(Mutex::new(VecDeque::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
         }
@@ -495,6 +540,40 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
     pub fn with_design_generator(mut self, generator: Arc<dyn DesignImageGenerator>) -> Self {
         self.design_generator = Some(generator);
         self
+    }
+
+    /// Injects a deterministic [`CronClock`] for zero-sleep `S-28` missed-window compensation tests.
+    pub fn with_cron_clock(mut self, clock: Arc<dyn CronClock>) -> Self {
+        self.cron_clock = clock;
+        self
+    }
+
+    /// Injects the Host [`TaskManager`] used when local Cron jobs spawn controlled Worktree/MainDir tasks (`S-28`).
+    pub fn with_task_manager(mut self, manager: Arc<TaskManager<S>>) -> Self {
+        self.task_manager = Some(manager);
+        self
+    }
+
+    /// Pure 200ms inline preview validating a 5-field Cron expression and computing its next 3 fire times (`S-28`).
+    pub fn preview_cron_schedule(&self, schedule_expr: &str, now_ms: i64) -> CronSchedulePreview {
+        engine_preview_cron(schedule_expr, now_ms, self.cron_clock.as_ref())
+    }
+
+    /// Lists all Host-local `CronJob` rules, optionally filtered by `project_id` (`S-28`),
+    /// applying defense-in-depth outbound `SecretRedactor` scrubbing (`CS-10`).
+    pub async fn list_cron_jobs(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<CronJobSummary>, AppError> {
+        let mut jobs = self
+            .store
+            .list_cron_jobs(project_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        for job in &mut jobs {
+            redact_cron_job_summary(job, &self.redactor);
+        }
+        Ok(jobs)
     }
 
     /// Returns total stateless wakeups executed for `RoleSlot::Supervisor` on `task_id` (`S-26`).
@@ -1429,6 +1508,43 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     task_id,
                     blake3_hex,
                     adopt,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::UpsertCronJob { job_json } => {
+                self.handle_upsert_cron_job(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    job_json,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::SetCronJobEnabled { cron_id, enabled } => {
+                self.handle_set_cron_job_enabled(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    cron_id,
+                    enabled,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::DeleteCronJob { cron_id } => {
+                self.handle_delete_cron_job(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    cron_id,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::TriggerCronNow { cron_id } => {
+                self.handle_trigger_cron_now(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    cron_id,
                     now_ms,
                 )
                 .await
@@ -2499,6 +2615,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         .await;
                 }
             }
+            let _ = pump_for_switchback
+                .drain_queued_cron_turns(ts_cursor + 3)
+                .await;
         });
 
         Ok(StreamCommandOutcome::TurnStarted {
@@ -9560,6 +9679,763 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             .with_summary("未找到对应设计稿资产，无法更新采用状态")),
         }
     }
+
+    fn resolve_task_manager(&self) -> Arc<TaskManager<S>> {
+        if let Some(ref tm) = self.task_manager {
+            return Arc::clone(tm);
+        }
+        let cfg = TaskManagerConfig {
+            git_bin: self.git_bin.clone(),
+            ..Default::default()
+        };
+        Arc::new(TaskManager::new(
+            self.host_id.clone(),
+            Arc::clone(&self.store),
+            Arc::clone(&self.leases),
+            cfg,
+        ))
+    }
+
+    async fn count_active_project_execution_slots(
+        &self,
+        project_id: &str,
+        exclude_task_id: Option<&str>,
+    ) -> usize {
+        let tasks = self
+            .store
+            .list_tasks(Some(project_id))
+            .await
+            .unwrap_or_default();
+        let active_in_mem: std::collections::HashSet<String> = {
+            let guard = self.tasks.lock().await;
+            guard
+                .iter()
+                .filter(|(_, st)| st.active.is_some())
+                .map(|(tid, _)| tid.clone())
+                .collect()
+        };
+        tasks
+            .into_iter()
+            .filter(|t| {
+                if exclude_task_id.is_some_and(|ex| ex == t.task_id) {
+                    return false;
+                }
+                matches!(
+                    t.status,
+                    TaskStatus::Running | TaskStatus::AwaitingApproval
+                ) || active_in_mem.contains(&t.task_id)
+            })
+            .count()
+    }
+
+    async fn has_conflicting_active_main_dir_write_task(
+        &self,
+        project_id: &str,
+        repo_path: Option<&str>,
+        exclude_task_id: &str,
+    ) -> bool {
+        let active_in_mem: std::collections::HashSet<String> = {
+            let guard = self.tasks.lock().await;
+            guard
+                .iter()
+                .filter(|(_, st)| st.active.is_some())
+                .map(|(tid, _)| tid.clone())
+                .collect()
+        };
+        let matching_project_ids: std::collections::HashSet<String> =
+            if let Some(target_repo) = repo_path {
+                let target_canon = std::fs::canonicalize(target_repo)
+                    .unwrap_or_else(|_| PathBuf::from(target_repo));
+                self.store
+                    .list_projects()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| {
+                        p.project_id == project_id
+                            || p.repo_path == target_repo
+                            || std::fs::canonicalize(&p.repo_path)
+                                .unwrap_or_else(|_| PathBuf::from(&p.repo_path))
+                                == target_canon
+                    })
+                    .map(|p| p.project_id)
+                    .collect()
+            } else {
+                let mut s = std::collections::HashSet::new();
+                s.insert(project_id.to_owned());
+                s
+            };
+        let all_tasks = self.store.list_tasks(None).await.unwrap_or_default();
+        all_tasks.into_iter().any(|other| {
+            other.task_id != exclude_task_id
+                && matching_project_ids.contains(&other.project_id)
+                && other.work_mode == WorkMode::MainDir
+                && other.permission_level != PermissionLevel::ReadOnly
+                && !matches!(
+                    other.status,
+                    TaskStatus::Completed | TaskStatus::Cancelled | TaskStatus::Failed
+                )
+                && (other.status != TaskStatus::Queued || active_in_mem.contains(&other.task_id))
+        })
+    }
+
+    /// Promotes queued Cron tasks whose owning project now has free `max_concurrent` slots
+    /// while strictly obeying the `main_dir` active write mutex (`S-28` §4.2 / `domain-spec.md` §1.2).
+    pub fn drain_queued_cron_turns<'a>(
+        &'a self,
+        now_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = usize> + Send + 'a>> {
+        Box::pin(async move {
+            let mut started = 0usize;
+            let pending_all: Vec<(String, String, String)> = {
+                let mut q = self.queued_cron_prompts.lock().await;
+                q.drain(..).collect()
+            };
+            let mut remaining: Vec<(String, String, String)> = Vec::new();
+            let mut promoted_main_dir_repos: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for (project_id, task_id, prompt) in pending_all {
+                let Some(task) = self.store.get_task(&task_id).await.ok().flatten() else {
+                    continue;
+                };
+                if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                    continue;
+                }
+                let project = self.store.get_project(&project_id).await.ok().flatten();
+                let max_concurrent = project
+                    .as_ref()
+                    .map(|p| p.max_concurrent.max(1) as usize)
+                    .unwrap_or(3);
+                let active = self
+                    .count_active_project_execution_slots(&project_id, Some(&task_id))
+                    .await;
+                if active >= max_concurrent {
+                    remaining.push((project_id, task_id, prompt));
+                    continue;
+                }
+                let needs_main_dir_mutex = task.work_mode == WorkMode::MainDir
+                    && task.permission_level != PermissionLevel::ReadOnly;
+                let repo_key = project
+                    .as_ref()
+                    .map(|p| p.repo_path.clone())
+                    .unwrap_or_else(|| project_id.clone());
+                if needs_main_dir_mutex
+                    && (promoted_main_dir_repos.contains(&repo_key)
+                        || self
+                            .has_conflicting_active_main_dir_write_task(
+                                &project_id,
+                                project.as_ref().map(|p| p.repo_path.as_str()),
+                                &task_id,
+                            )
+                            .await)
+                {
+                    remaining.push((project_id, task_id, prompt));
+                    continue;
+                }
+                if self
+                    .handle_send_turn(
+                        Uuid::now_v7(),
+                        "cron-scheduler",
+                        task_id.clone(),
+                        prompt.clone(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(task.last_turn_seq),
+                        now_ms,
+                    )
+                    .await
+                    .is_ok()
+                {
+                    if needs_main_dir_mutex {
+                        promoted_main_dir_repos.insert(repo_key);
+                    }
+                    started = started.saturating_add(1);
+                } else {
+                    remaining.push((project_id, task_id, prompt));
+                }
+            }
+            if !remaining.is_empty() {
+                let mut q = self.queued_cron_prompts.lock().await;
+                for item in remaining {
+                    q.push_back(item);
+                }
+            }
+            started
+        })
+    }
+
+    async fn handle_upsert_cron_job(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        job_json: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let candidate_id = serde_json::from_str::<CronJobSummary>(&job_json)
+            .ok()
+            .map(|j| j.cron_id.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let is_existing = if let Some(ref cid) = candidate_id {
+            self.store
+                .get_cron_job(cid)
+                .await
+                .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+                .is_some()
+        } else {
+            false
+        };
+
+        let prepared = validate_and_prepare_cron_job_upsert(
+            &job_json,
+            is_existing,
+            now_ms,
+            self.cron_clock.as_ref(),
+            &self.redactor,
+            Some(&self.host_id),
+        )?;
+
+        match self
+            .store
+            .upsert_cron_job_idempotent(cmd_id, client_pubkey, prepared, now_ms)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            UpsertCronJobOutcome::Applied {
+                mut job,
+                mut jobs,
+                mut envelope,
+            } => {
+                redact_cron_job_summary(&mut job, &self.redactor);
+                for item in &mut jobs {
+                    redact_cron_job_summary(item, &self.redactor);
+                }
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::CronJobUpserted {
+                    job,
+                    jobs,
+                    event_seq,
+                })
+            }
+            UpsertCronJobOutcome::ProjectNotFound => Err(AppError::from_code(
+                ErrorCode::InvalidCronSchedule,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("所属项目不存在，请刷新项目列表后重试")),
+            UpsertCronJobOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+        }
+    }
+
+    async fn handle_set_cron_job_enabled(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cron_id: String,
+        enabled: bool,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let Some(existing) = self
+            .store
+            .get_cron_job(&cron_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::CronJobNotFound,
+                Some(self.host_id.clone()),
+                None,
+            ));
+        };
+
+        let next_fire_when_enabled = if enabled {
+            recompute_next_fire_for_enable(
+                &existing,
+                now_ms,
+                self.cron_clock.as_ref(),
+                Some(&self.host_id),
+            )?
+        } else {
+            None
+        };
+
+        match self
+            .store
+            .set_cron_job_enabled_idempotent(
+                cmd_id,
+                client_pubkey,
+                &cron_id,
+                enabled,
+                next_fire_when_enabled,
+                now_ms,
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            SetCronEnabledOutcome::Applied {
+                mut jobs,
+                mut envelope,
+                ..
+            } => {
+                for item in &mut jobs {
+                    redact_cron_job_summary(item, &self.redactor);
+                }
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::CronJobEnabledChanged {
+                    cron_id,
+                    enabled,
+                    jobs,
+                    already_converged: false,
+                    event_seq,
+                })
+            }
+            SetCronEnabledOutcome::AlreadyConverged { result_seq, .. } => {
+                let jobs = self.list_cron_jobs(None).await.unwrap_or_default();
+                Ok(StreamCommandOutcome::CronJobEnabledChanged {
+                    cron_id,
+                    enabled,
+                    jobs,
+                    already_converged: true,
+                    event_seq: result_seq,
+                })
+            }
+            SetCronEnabledOutcome::MaxRunsReached => Err(AppError::from_code(
+                ErrorCode::InvalidCronSchedule,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("该定时任务已达到最大执行次数上限，请编辑调高或清空最大次数后再启用")),
+            SetCronEnabledOutcome::ExpiredOneShot => Err(AppError::from_code(
+                ErrorCode::InvalidCronSchedule,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("一次性定时任务已完成执行，请编辑设置新的未来时间后再启用")),
+            SetCronEnabledOutcome::NotFound => Err(AppError::from_code(
+                ErrorCode::CronJobNotFound,
+                Some(self.host_id.clone()),
+                None,
+            )),
+            SetCronEnabledOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+        }
+    }
+
+    async fn handle_delete_cron_job(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cron_id: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        match self
+            .store
+            .delete_cron_job_idempotent(cmd_id, client_pubkey, &cron_id, now_ms)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            DeleteCronJobOutcome::Deleted {
+                mut jobs,
+                mut envelope,
+            } => {
+                for item in &mut jobs {
+                    redact_cron_job_summary(item, &self.redactor);
+                }
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::CronJobDeleted {
+                    cron_id,
+                    jobs,
+                    event_seq,
+                })
+            }
+            DeleteCronJobOutcome::NotFound => Err(AppError::from_code(
+                ErrorCode::CronJobNotFound,
+                Some(self.host_id.clone()),
+                None,
+            )),
+            DeleteCronJobOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_cron_job_fire(
+        &self,
+        job: &CronJobSummary,
+        trigger_kind: CronTriggerKind,
+        coalesced_missed_count: u32,
+        next_fire_at_ms_if_enabled: Option<i64>,
+        disable_after_fire: bool,
+        cmd_id: Option<Uuid>,
+        client_pubkey: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(CronRunRecord, Box<TaskDetail>, bool, u64), AppError> {
+        let settings = self
+            .store
+            .get_effective_settings()
+            .await
+            .unwrap_or_else(|_| fallback_effective_settings(&self.host_id));
+        let triple = job
+            .payload
+            .triple
+            .clone()
+            .unwrap_or_else(|| settings.default_triple.clone());
+        let project = self
+            .store
+            .get_project(&job.project_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+            .ok_or_else(|| {
+                AppError::from_code(
+                    ErrorCode::InvalidCronSchedule,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+                .with_summary("定时任务所属项目不存在，请刷新项目列表")
+            })?;
+
+        let manager = self.resolve_task_manager();
+        let create_cmd = ClientCommandEnvelope {
+            client_cmd_id: Uuid::now_v7(),
+            host_id: self.host_id.clone(),
+            client_pubkey_hex: client_pubkey.unwrap_or("cron-scheduler").to_owned(),
+            issued_at_ms: now_ms,
+            command: ClientCommand::CreateTask {
+                project_id: job.project_id.clone(),
+                title: job.payload.title.clone(),
+                work_mode: job.payload.work_mode,
+                base_branch: Some(project.default_branch.clone()),
+                triple,
+                channel_id: None,
+                permission_level: job.payload.permission_level,
+                team_template_id: job.payload.team_template_id.clone(),
+            },
+            ed25519_sig_hex: None,
+        };
+        let (created_task, created_seq) = match manager.handle_command(create_cmd, now_ms).await? {
+            TaskCommandOutcome::TaskCreated { task, event_seq } => (task, event_seq),
+            TaskCommandOutcome::DuplicateIgnored { result_seq } => {
+                return Err(AppError::from_code(
+                    ErrorCode::InternalError,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+                .with_summary(format!("定时任务派发命中重复键（seq={result_seq}）")));
+            }
+            TaskCommandOutcome::TaskCancelled { .. } => {
+                return Err(AppError::from_code(
+                    ErrorCode::InternalError,
+                    Some(self.host_id.clone()),
+                    None,
+                ));
+            }
+        };
+
+        // Forward `TaskCreated` envelope onto stream pump subscribers so every client receives
+        // monotonic `TaskCreated` -> `CronJobFired` -> `CronJobsUpdated` -> `TurnStarted`.
+        if let Ok(replayed) = self
+            .store
+            .replay_since(created_seq.saturating_sub(1), 8)
+            .await
+        {
+            for mut env in replayed {
+                if env.event_seq == created_seq {
+                    redact_stream_event(&mut env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(env);
+                    break;
+                }
+            }
+        }
+
+        let run = CronRunRecord {
+            run_id: format!("cron-run-{}", Uuid::now_v7().simple()),
+            cron_id: job.cron_id.clone(),
+            task_id: created_task.task_id.clone(),
+            trigger_kind,
+            coalesced_missed_count,
+            fired_at_ms: now_ms,
+        };
+
+        let record_outcome = self
+            .store
+            .record_cron_job_fired(RecordCronFiredCommit {
+                cmd_id,
+                client_pubkey: client_pubkey.map(str::to_owned),
+                cron_id: job.cron_id.clone(),
+                run: run.clone(),
+                next_fire_at_ms_if_enabled,
+                force_disable: disable_after_fire,
+                ts_ms: now_ms,
+            })
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        let updated_seq = match record_outcome {
+            RecordCronFiredOutcome::Recorded {
+                mut fired_envelope,
+                mut updated_envelope,
+                ..
+            } => {
+                redact_stream_event(&mut fired_envelope.event, &self.redactor);
+                redact_stream_event(&mut updated_envelope.event, &self.redactor);
+                let seq = updated_envelope.event_seq;
+                let _ = self.broadcast_tx.send(*fired_envelope);
+                let _ = self.broadcast_tx.send(*updated_envelope);
+                seq
+            }
+            RecordCronFiredOutcome::NotFound => {
+                return Err(AppError::from_code(
+                    ErrorCode::CronJobNotFound,
+                    Some(self.host_id.clone()),
+                    None,
+                ));
+            }
+            RecordCronFiredOutcome::Duplicate { result_seq } => result_seq,
+        };
+
+        // Respect project `max_concurrent` concurrency cap (`S-28` Non-Goals / §4.2):
+        // if project slots are saturated, keep task cleanly `Queued` and promote once a slot frees.
+        let max_concurrent = project.max_concurrent.max(1) as usize;
+        let active_slots = self
+            .count_active_project_execution_slots(&job.project_id, Some(&created_task.task_id))
+            .await;
+
+        let queued_for_slot = if active_slots >= max_concurrent {
+            let mut q = self.queued_cron_prompts.lock().await;
+            q.push_back((
+                job.project_id.clone(),
+                created_task.task_id.clone(),
+                job.payload.prompt.clone(),
+            ));
+            true
+        } else {
+            let _ = self
+                .handle_send_turn(
+                    Uuid::now_v7(),
+                    client_pubkey.unwrap_or("cron-scheduler"),
+                    created_task.task_id.clone(),
+                    job.payload.prompt.clone(),
+                    Vec::new(),
+                    Vec::new(),
+                    Some(0),
+                    now_ms + 1,
+                )
+                .await;
+            false
+        };
+
+        Ok((run, created_task, queued_for_slot, updated_seq))
+    }
+
+    async fn handle_trigger_cron_now(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cron_id: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let _cron_lock = self.cron_dispatch_lock.lock().await;
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let Some(job) = self
+            .store
+            .get_cron_job(&cron_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::CronJobNotFound,
+                Some(self.host_id.clone()),
+                None,
+            ));
+        };
+
+        let next_if_enabled = if job.enabled {
+            if let Some(expr) = job.schedule_expr.as_deref() {
+                parse_five_field_cron(expr, None).ok().and_then(|cron| {
+                    next_cron_fire_after_ms(&cron, now_ms, self.cron_clock.timezone_mode())
+                })
+            } else {
+                job.next_fire_at_ms
+            }
+        } else {
+            None
+        };
+
+        let (run, task, queued_for_slot, event_seq) = self
+            .dispatch_cron_job_fire(
+                &job,
+                CronTriggerKind::ManualTrial,
+                0,
+                next_if_enabled,
+                false,
+                Some(cmd_id),
+                Some(client_pubkey),
+                now_ms,
+            )
+            .await?;
+
+        Ok(StreamCommandOutcome::CronJobTriggered {
+            cron_id,
+            run,
+            task,
+            queued_for_slot,
+            event_seq,
+        })
+    }
+
+    /// Boot/wake missed-window reconciliation state machine (`S-28` §一 #2, zero-avalanche):
+    /// - `Queue`: coalesces all `K >= 1` missed windows into strictly `1` task (`MissedCoalesced`, `coalesced_missed_count = K`) and advances `next_fire_at_ms > now_ms`.
+    /// - `Skip`: spawns `0` tasks and advances `next_fire_at_ms > now_ms`.
+    /// - `RunOnce`: fires `1` task & disables if within `grace_window_ms` (default `24h`), else disables without firing.
+    pub async fn reconcile_missed_cron_windows(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<CronRunRecord>, AppError> {
+        self.run_cron_reconcile_pass(now_ms, true).await
+    }
+
+    /// Periodic scheduler tick evaluating due local `CronJob`s and draining queued concurrency slots (`S-28`).
+    pub async fn tick_cron_scheduler(&self, now_ms: i64) -> Result<Vec<CronRunRecord>, AppError> {
+        let _ = self.drain_queued_cron_turns(now_ms).await;
+        self.run_cron_reconcile_pass(now_ms, false).await
+    }
+
+    async fn run_cron_reconcile_pass(
+        &self,
+        now_ms: i64,
+        treat_due_as_boot_recovery: bool,
+    ) -> Result<Vec<CronRunRecord>, AppError> {
+        let _cron_lock = self.cron_dispatch_lock.lock().await;
+        let jobs = self
+            .store
+            .list_cron_jobs(None)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let mut fired_runs = Vec::new();
+
+        for job in jobs {
+            match evaluate_cron_due_window(
+                &job,
+                now_ms,
+                self.cron_clock.as_ref(),
+                treat_due_as_boot_recovery,
+            ) {
+                CronReconcileDecision::NotDue => {}
+                CronReconcileDecision::SkipAndAdvance {
+                    next_fire_at_ms,
+                    enabled,
+                } => {
+                    if let Ok(Some(mut env)) = self
+                        .store
+                        .advance_cron_job_schedule(&job.cron_id, enabled, next_fire_at_ms, now_ms)
+                        .await
+                    {
+                        redact_stream_event(&mut env.event, &self.redactor);
+                        let _ = self.broadcast_tx.send(env);
+                    }
+                }
+                CronReconcileDecision::ExpireAndDisable => {
+                    if let Ok(Some(mut env)) = self
+                        .store
+                        .advance_cron_job_schedule(&job.cron_id, false, None, now_ms)
+                        .await
+                    {
+                        redact_stream_event(&mut env.event, &self.redactor);
+                        let _ = self.broadcast_tx.send(env);
+                    }
+                }
+                CronReconcileDecision::FireOnce {
+                    trigger_kind,
+                    coalesced_missed_count,
+                    next_fire_at_ms,
+                    disable_after_fire,
+                } => {
+                    match self
+                        .dispatch_cron_job_fire(
+                            &job,
+                            trigger_kind,
+                            coalesced_missed_count,
+                            next_fire_at_ms,
+                            disable_after_fire,
+                            None,
+                            None,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok((run, _, _, _)) => fired_runs.push(run),
+                        Err(err) if err.code == ErrorCode::WorkspaceMainDirBusy => {
+                            // Never trample an active `main_dir` write task (`S-28` §4.2);
+                            // advance schedule past missed window without spin-looping.
+                            let next_enabled = !disable_after_fire && next_fire_at_ms.is_some();
+                            if let Ok(Some(mut env)) = self
+                                .store
+                                .advance_cron_job_schedule(
+                                    &job.cron_id,
+                                    next_enabled,
+                                    if next_enabled { next_fire_at_ms } else { None },
+                                    now_ms,
+                                )
+                                .await
+                            {
+                                redact_stream_event(&mut env.event, &self.redactor);
+                                let _ = self.broadcast_tx.send(env);
+                            }
+                        }
+                        Err(_) => {
+                            // Isolate per-job dispatch error so sibling CronJobs still reconcile.
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(fired_runs)
+    }
 }
 
 fn fallback_effective_settings(host_id: &str) -> cc_protocol::EffectiveSettings {
@@ -9670,6 +10546,34 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             if let Some(p) = prompt {
                 redact_in_place(p, redactor);
             }
+        }
+        DomainEvent::CronJobsUpdated { jobs } => {
+            for job in jobs {
+                redact_in_place(&mut job.cron_id, redactor);
+                redact_in_place(&mut job.project_id, redactor);
+                if let Some(expr) = &mut job.schedule_expr {
+                    redact_in_place(expr, redactor);
+                }
+                redact_in_place(&mut job.payload.title, redactor);
+                redact_in_place(&mut job.payload.prompt, redactor);
+                if let Some(triple) = &mut job.payload.triple {
+                    redact_in_place(&mut triple.model_id, redactor);
+                }
+                if let Some(tpl) = &mut job.payload.team_template_id {
+                    redact_in_place(tpl, redactor);
+                }
+                for run in &mut job.payload.recent_runs {
+                    redact_in_place(&mut run.run_id, redactor);
+                    redact_in_place(&mut run.cron_id, redactor);
+                    redact_in_place(&mut run.task_id, redactor);
+                }
+            }
+        }
+        DomainEvent::CronJobFired { cron_id, run } => {
+            redact_in_place(cron_id, redactor);
+            redact_in_place(&mut run.run_id, redactor);
+            redact_in_place(&mut run.cron_id, redactor);
+            redact_in_place(&mut run.task_id, redactor);
         }
         DomainEvent::GoalIterated {
             verify_output_excerpt,

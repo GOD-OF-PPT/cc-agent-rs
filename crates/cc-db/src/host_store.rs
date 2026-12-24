@@ -2,8 +2,9 @@ use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
     AgentsMdSyncProposalDto, AppError, ApprovalResolution, AssetState, AuthorizedClientSummary,
-    ClientForm, ContextMention, DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide,
-    DisposalPolicy, DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple,
+    ClientForm, ContextMention, CronJobPayload, CronJobSummary, CronMissedPolicy, CronRunRecord,
+    CronTriggerKind, DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy,
+    DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple,
     ExternalPreviewEntry, ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind, HostDoctorReport,
     PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus, ProjectSummary,
     QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding,
@@ -711,6 +712,83 @@ pub enum AdoptAssetCommitOutcome {
     },
 }
 
+/// Sliding-window cap for `CronJobPayload.recent_runs` (`S-28` §一 #3).
+const CRON_MAX_RECENT_RUNS: usize = 20;
+
+/// Outcome of `HostStore::upsert_cron_job_idempotent` (`S-28` §五).
+#[derive(Debug, Clone)]
+pub enum UpsertCronJobOutcome {
+    Applied {
+        job: Box<CronJobSummary>,
+        jobs: Vec<CronJobSummary>,
+        envelope: Box<EventEnvelope>,
+    },
+    ProjectNotFound,
+    Duplicate {
+        result_seq: u64,
+    },
+}
+
+/// Outcome of `HostStore::set_cron_job_enabled_idempotent` (`S-28` §五).
+#[derive(Debug, Clone)]
+pub enum SetCronEnabledOutcome {
+    Applied {
+        job: Box<CronJobSummary>,
+        jobs: Vec<CronJobSummary>,
+        envelope: Box<EventEnvelope>,
+    },
+    AlreadyConverged {
+        job: Box<CronJobSummary>,
+        result_seq: u64,
+    },
+    MaxRunsReached,
+    ExpiredOneShot,
+    NotFound,
+    Duplicate {
+        result_seq: u64,
+    },
+}
+
+/// Outcome of `HostStore::delete_cron_job_idempotent` (`S-28` §五).
+#[derive(Debug, Clone)]
+pub enum DeleteCronJobOutcome {
+    Deleted {
+        jobs: Vec<CronJobSummary>,
+        envelope: Box<EventEnvelope>,
+    },
+    NotFound,
+    Duplicate {
+        result_seq: u64,
+    },
+}
+
+/// Atomic commit request when a local Cron job triggers and spawns a controlled `Task` (`S-28`).
+#[derive(Debug, Clone)]
+pub struct RecordCronFiredCommit {
+    pub cmd_id: Option<Uuid>,
+    pub client_pubkey: Option<String>,
+    pub cron_id: String,
+    pub run: CronRunRecord,
+    pub next_fire_at_ms_if_enabled: Option<i64>,
+    pub force_disable: bool,
+    pub ts_ms: i64,
+}
+
+/// Outcome of `HostStore::record_cron_job_fired` (`S-28`).
+#[derive(Debug, Clone)]
+pub enum RecordCronFiredOutcome {
+    Recorded {
+        job: Box<CronJobSummary>,
+        jobs: Vec<CronJobSummary>,
+        fired_envelope: Box<EventEnvelope>,
+        updated_envelope: Box<EventEnvelope>,
+    },
+    NotFound,
+    Duplicate {
+        result_seq: u64,
+    },
+}
+
 /// L2 Host SSoT Seam (`docs/roadmap-rs.md` §2.3 & `S-03` §3).
 pub trait HostStore: Send + Sync + 'static {
     fn commit_idempotent(
@@ -1127,6 +1205,64 @@ pub trait HostStore: Send + Sync + 'static {
     fn list_active_vapid_subscriptions(
         &self,
     ) -> impl Future<Output = Result<Vec<(String, String)>, DbError>> + Send;
+
+    /// Lists all Host-local `CronJob` records, optionally filtered by `project_id` (`S-28`).
+    fn list_cron_jobs(
+        &self,
+        project_id: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<CronJobSummary>, DbError>> + Send;
+
+    /// Fetches a single Host-local `CronJob` by `cron_id` (`S-28`).
+    fn get_cron_job(
+        &self,
+        cron_id: &str,
+    ) -> impl Future<Output = Result<Option<CronJobSummary>, DbError>> + Send;
+
+    /// Idempotently creates or updates a `CronJob` in `cron_jobs` (`S-28` §五).
+    /// When updating an existing `cron_id`, authoritative `run_count`, `last_fired_at_ms`, and `recent_runs` are preserved.
+    fn upsert_cron_job_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        job: CronJobSummary,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<UpsertCronJobOutcome, DbError>> + Send;
+
+    /// Idempotently enables or disables a `CronJob` and updates `next_fire_at_ms` (`S-28` §五).
+    fn set_cron_job_enabled_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cron_id: &str,
+        enabled: bool,
+        next_fire_at_ms_when_enabled: Option<i64>,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<SetCronEnabledOutcome, DbError>> + Send;
+
+    /// Idempotently deletes a `CronJob` rule without deleting historical tasks (`S-28` §三).
+    fn delete_cron_job_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cron_id: &str,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<DeleteCronJobOutcome, DbError>> + Send;
+
+    /// Atomically records a Cron trigger execution (`recent_runs` capped at 20, `max_runs` auto-disable)
+    /// and appends `CronJobFired` + `CronJobsUpdated` (`S-28` §一 #3).
+    fn record_cron_job_fired(
+        &self,
+        commit: RecordCronFiredCommit,
+    ) -> impl Future<Output = Result<RecordCronFiredOutcome, DbError>> + Send;
+
+    /// Advances `next_fire_at_ms` / `enabled` without spawning a task (`Skip` / expired `RunOnce`, `S-28`).
+    fn advance_cron_job_schedule(
+        &self,
+        cron_id: &str,
+        enabled: bool,
+        next_fire_at_ms: Option<i64>,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<Option<EventEnvelope>, DbError>> + Send;
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
@@ -1316,6 +1452,40 @@ enum WriterCommand {
         ts_ms: i64,
         reply: oneshot::Sender<Result<AdoptAssetCommitOutcome, DbError>>,
     },
+    UpsertCronJobIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        job: Box<CronJobSummary>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<UpsertCronJobOutcome, DbError>>,
+    },
+    SetCronJobEnabledIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        cron_id: String,
+        enabled: bool,
+        next_fire_at_ms_when_enabled: Option<i64>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<SetCronEnabledOutcome, DbError>>,
+    },
+    DeleteCronJobIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        cron_id: String,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<DeleteCronJobOutcome, DbError>>,
+    },
+    RecordCronJobFired {
+        req: Box<RecordCronFiredCommit>,
+        reply: oneshot::Sender<Result<RecordCronFiredOutcome, DbError>>,
+    },
+    AdvanceCronJobSchedule {
+        cron_id: String,
+        enabled: bool,
+        next_fire_at_ms: Option<i64>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1446,6 +1616,26 @@ enum PendingReply {
         reply: oneshot::Sender<Result<AdoptAssetCommitOutcome, DbError>>,
         result: Result<AdoptAssetCommitOutcome, DbError>,
     },
+    UpsertCronJobIdempotent {
+        reply: oneshot::Sender<Result<UpsertCronJobOutcome, DbError>>,
+        result: Result<UpsertCronJobOutcome, DbError>,
+    },
+    SetCronJobEnabledIdempotent {
+        reply: oneshot::Sender<Result<SetCronEnabledOutcome, DbError>>,
+        result: Result<SetCronEnabledOutcome, DbError>,
+    },
+    DeleteCronJobIdempotent {
+        reply: oneshot::Sender<Result<DeleteCronJobOutcome, DbError>>,
+        result: Result<DeleteCronJobOutcome, DbError>,
+    },
+    RecordCronJobFired {
+        reply: oneshot::Sender<Result<RecordCronFiredOutcome, DbError>>,
+        result: Result<RecordCronFiredOutcome, DbError>,
+    },
+    AdvanceCronJobSchedule {
+        reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
+        result: Result<Option<EventEnvelope>, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1539,6 +1729,21 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::CommitAdoptAssetIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertCronJobIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::SetCronJobEnabledIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::DeleteCronJobIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::RecordCronJobFired { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::AdvanceCronJobSchedule { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -1750,6 +1955,41 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::CommitAdoptAssetIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpsertCronJobIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::SetCronJobEnabledIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::DeleteCronJobIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::RecordCronJobFired { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::AdvanceCronJobSchedule { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -3744,6 +3984,124 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("list_active_vapid_subscriptions join: {e}")))?
     }
+
+    async fn list_cron_jobs(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<CronJobSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let project_id = project_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            load_cron_jobs_conn(&conn, project_id.as_deref())
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_cron_jobs join: {e}")))?
+    }
+
+    async fn get_cron_job(&self, cron_id: &str) -> Result<Option<CronJobSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let cron_id = cron_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            load_cron_job_by_id_conn(&conn, &cron_id)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_cron_job join: {e}")))?
+    }
+
+    async fn upsert_cron_job_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        job: CronJobSummary,
+        ts_ms: i64,
+    ) -> Result<UpsertCronJobOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertCronJobIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            job: Box::new(job),
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn set_cron_job_enabled_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cron_id: &str,
+        enabled: bool,
+        next_fire_at_ms_when_enabled: Option<i64>,
+        ts_ms: i64,
+    ) -> Result<SetCronEnabledOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::SetCronJobEnabledIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            cron_id: cron_id.to_owned(),
+            enabled,
+            next_fire_at_ms_when_enabled,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn delete_cron_job_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cron_id: &str,
+        ts_ms: i64,
+    ) -> Result<DeleteCronJobOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::DeleteCronJobIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            cron_id: cron_id.to_owned(),
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn record_cron_job_fired(
+        &self,
+        commit: RecordCronFiredCommit,
+    ) -> Result<RecordCronFiredOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::RecordCronJobFired {
+            req: Box::new(commit),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn advance_cron_job_schedule(
+        &self,
+        cron_id: &str,
+        enabled: bool,
+        next_fire_at_ms: Option<i64>,
+        ts_ms: i64,
+    ) -> Result<Option<EventEnvelope>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::AdvanceCronJobSchedule {
+            cron_id: cron_id.to_owned(),
+            enabled,
+            next_fire_at_ms,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -4751,6 +5109,97 @@ fn execute_live_write_batch(
                     appended_any = true;
                 }
                 pending_replies.push(PendingReply::CommitAdoptAssetIdempotent { reply, result });
+            }
+            WriterCommand::UpsertCronJobIdempotent {
+                cmd_id,
+                client_pubkey,
+                job,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_upsert_cron_job_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *job,
+                    ts_ms,
+                );
+                if matches!(result, Ok(UpsertCronJobOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::UpsertCronJobIdempotent { reply, result });
+            }
+            WriterCommand::SetCronJobEnabledIdempotent {
+                cmd_id,
+                client_pubkey,
+                cron_id,
+                enabled,
+                next_fire_at_ms_when_enabled,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_set_cron_job_enabled_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &cron_id,
+                    enabled,
+                    next_fire_at_ms_when_enabled,
+                    ts_ms,
+                );
+                if matches!(result, Ok(SetCronEnabledOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::SetCronJobEnabledIdempotent { reply, result });
+            }
+            WriterCommand::DeleteCronJobIdempotent {
+                cmd_id,
+                client_pubkey,
+                cron_id,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_delete_cron_job_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &cron_id,
+                    ts_ms,
+                );
+                if matches!(result, Ok(DeleteCronJobOutcome::Deleted { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::DeleteCronJobIdempotent { reply, result });
+            }
+            WriterCommand::RecordCronJobFired { req, reply } => {
+                let result = execute_record_cron_job_fired_tx(&mut tx, host_id, *req);
+                if matches!(result, Ok(RecordCronFiredOutcome::Recorded { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::RecordCronJobFired { reply, result });
+            }
+            WriterCommand::AdvanceCronJobSchedule {
+                cron_id,
+                enabled,
+                next_fire_at_ms,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_advance_cron_job_schedule_tx(
+                    &mut tx,
+                    host_id,
+                    &cron_id,
+                    enabled,
+                    next_fire_at_ms,
+                    ts_ms,
+                );
+                if matches!(result, Ok(Some(_))) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::AdvanceCronJobSchedule { reply, result });
             }
             _ => {}
         }
@@ -9239,6 +9688,567 @@ fn execute_adopt_asset_idempotent_tx(
     })
 }
 
+fn cron_missed_policy_str(policy: CronMissedPolicy) -> &'static str {
+    match policy {
+        CronMissedPolicy::Queue => "queue",
+        CronMissedPolicy::Skip => "skip",
+        CronMissedPolicy::RunOnce => "run_once",
+    }
+}
+
+fn parse_cron_missed_policy(raw: &str) -> CronMissedPolicy {
+    match raw {
+        "skip" => CronMissedPolicy::Skip,
+        "run_once" => CronMissedPolicy::RunOnce,
+        _ => CronMissedPolicy::Queue,
+    }
+}
+
+fn parse_cron_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CronJobSummary> {
+    let cron_id: String = row.get(0)?;
+    let project_id: String = row.get(1)?;
+    let schedule_expr: Option<String> = row.get(2)?;
+    let run_at_ms: Option<i64> = row.get(3)?;
+    let missed_policy_s: String = row.get(4)?;
+    let max_runs_i64: Option<i64> = row.get(5)?;
+    let run_count_i64: i64 = row.get(6)?;
+    let enabled_i64: i64 = row.get(7)?;
+    let payload_json: String = row.get(8)?;
+    let last_fired_at_ms: Option<i64> = row.get(9)?;
+    let next_fire_at_ms: Option<i64> = row.get(10)?;
+
+    let payload: CronJobPayload = serde_json::from_str(&payload_json).unwrap_or(CronJobPayload {
+        title: cron_id.clone(),
+        prompt: String::new(),
+        work_mode: WorkMode::Worktree,
+        triple: None,
+        permission_level: None,
+        team_template_id: None,
+        grace_window_ms: None,
+        recent_runs: Vec::new(),
+    });
+
+    Ok(CronJobSummary {
+        cron_id,
+        project_id,
+        schedule_expr,
+        run_at_ms,
+        missed_policy: parse_cron_missed_policy(&missed_policy_s),
+        max_runs: max_runs_i64.and_then(|v| u32::try_from(v).ok()),
+        run_count: u32::try_from(run_count_i64).unwrap_or(0),
+        enabled: enabled_i64 != 0,
+        payload,
+        last_fired_at_ms,
+        next_fire_at_ms,
+    })
+}
+
+fn load_cron_job_by_id_conn(
+    conn: &Connection,
+    cron_id: &str,
+) -> Result<Option<CronJobSummary>, DbError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT cron_id, project_id, schedule_expr, run_at_ms, missed_policy,
+                    max_runs, run_count, enabled, payload_json, last_fired_at_ms, next_fire_at_ms
+             FROM cron_jobs
+             WHERE cron_id = ?1",
+        )
+        .map_err(map_rusqlite_error)?;
+    match stmt.query_row(params![cron_id], parse_cron_job_row) {
+        Ok(job) => Ok(Some(job)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(map_rusqlite_error(e)),
+    }
+}
+
+fn load_cron_jobs_conn(
+    conn: &Connection,
+    project_id: Option<&str>,
+) -> Result<Vec<CronJobSummary>, DbError> {
+    let mut out = Vec::new();
+    if let Some(pid) = project_id {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT cron_id, project_id, schedule_expr, run_at_ms, missed_policy,
+                        max_runs, run_count, enabled, payload_json, last_fired_at_ms, next_fire_at_ms
+                 FROM cron_jobs
+                 WHERE project_id = ?1
+                 ORDER BY enabled DESC, COALESCE(next_fire_at_ms, 9223372036854775807) ASC, cron_id ASC",
+            )
+            .map_err(map_rusqlite_error)?;
+        let rows = stmt
+            .query_map(params![pid], parse_cron_job_row)
+            .map_err(map_rusqlite_error)?;
+        for row in rows {
+            out.push(row.map_err(map_rusqlite_error)?);
+        }
+    } else {
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT cron_id, project_id, schedule_expr, run_at_ms, missed_policy,
+                        max_runs, run_count, enabled, payload_json, last_fired_at_ms, next_fire_at_ms
+                 FROM cron_jobs
+                 ORDER BY enabled DESC, COALESCE(next_fire_at_ms, 9223372036854775807) ASC, cron_id ASC",
+            )
+            .map_err(map_rusqlite_error)?;
+        let rows = stmt
+            .query_map([], parse_cron_job_row)
+            .map_err(map_rusqlite_error)?;
+        for row in rows {
+            out.push(row.map_err(map_rusqlite_error)?);
+        }
+    }
+    Ok(out)
+}
+
+fn execute_upsert_cron_job_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    mut job: CronJobSummary,
+    ts_ms: i64,
+) -> Result<UpsertCronJobOutcome, DbError> {
+    {
+        let cmd_id_str = cmd_id.to_string();
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(UpsertCronJobOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let project_exists: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE project_id = ?1)",
+            params![&job.project_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map_err(map_rusqlite_error)?
+        != 0;
+    if !project_exists {
+        return Ok(UpsertCronJobOutcome::ProjectNotFound);
+    }
+
+    // S-28 §五: On edit of an existing `cron_id`, Host strictly ignores client-supplied runtime
+    // counters and preserves authoritative `run_count`, `last_fired_at_ms`, and `recent_runs`.
+    if let Some(existing) = load_cron_job_by_id_conn(tx, &job.cron_id)? {
+        job.run_count = existing.run_count;
+        job.last_fired_at_ms = existing.last_fired_at_ms;
+        job.payload.recent_runs = existing.payload.recent_runs;
+        if job.max_runs.is_some_and(|max| job.run_count >= max) {
+            job.enabled = false;
+            job.next_fire_at_ms = None;
+        }
+    } else {
+        job.run_count = 0;
+        job.last_fired_at_ms = None;
+        job.payload.recent_runs.clear();
+    }
+    if !job.enabled {
+        job.next_fire_at_ms = None;
+    }
+
+    let payload_json = serde_json::to_string(&job.payload)
+        .map_err(|e| DbError::WriteFailed(format!("serialize cron payload: {e}")))?;
+
+    tx.execute(
+        "INSERT INTO cron_jobs(
+            cron_id, project_id, schedule_expr, run_at_ms, missed_policy,
+            max_runs, run_count, enabled, payload_json, last_fired_at_ms, next_fire_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(cron_id) DO UPDATE SET
+            project_id = excluded.project_id,
+            schedule_expr = excluded.schedule_expr,
+            run_at_ms = excluded.run_at_ms,
+            missed_policy = excluded.missed_policy,
+            max_runs = excluded.max_runs,
+            run_count = excluded.run_count,
+            enabled = excluded.enabled,
+            payload_json = excluded.payload_json,
+            last_fired_at_ms = excluded.last_fired_at_ms,
+            next_fire_at_ms = excluded.next_fire_at_ms",
+        params![
+            &job.cron_id,
+            &job.project_id,
+            &job.schedule_expr,
+            job.run_at_ms,
+            cron_missed_policy_str(job.missed_policy),
+            job.max_runs.map(i64::from),
+            i64::from(job.run_count),
+            if job.enabled { 1i64 } else { 0i64 },
+            payload_json,
+            job.last_fired_at_ms,
+            job.next_fire_at_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let jobs = load_cron_jobs_conn(tx, None)?;
+    let envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(job.project_id.clone()),
+        None,
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::CronJobsUpdated { jobs: jobs.clone() },
+    )?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            cmd_id.to_string(),
+            client_pubkey,
+            envelope.event_seq as i64,
+            ts_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    Ok(UpsertCronJobOutcome::Applied {
+        job: Box::new(job),
+        jobs,
+        envelope: Box::new(envelope),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_set_cron_job_enabled_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    cron_id: &str,
+    enabled: bool,
+    next_fire_at_ms_when_enabled: Option<i64>,
+    ts_ms: i64,
+) -> Result<SetCronEnabledOutcome, DbError> {
+    {
+        let cmd_id_str = cmd_id.to_string();
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(SetCronEnabledOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let Some(mut existing) = load_cron_job_by_id_conn(tx, cron_id)? else {
+        return Ok(SetCronEnabledOutcome::NotFound);
+    };
+
+    if enabled {
+        if existing.max_runs.is_some_and(|max| existing.run_count >= max) {
+            return Ok(SetCronEnabledOutcome::MaxRunsReached);
+        }
+        if existing.schedule_expr.is_none()
+            && existing.run_at_ms.is_some_and(|at| at <= ts_ms)
+            && existing.run_count >= 1
+        {
+            return Ok(SetCronEnabledOutcome::ExpiredOneShot);
+        }
+    }
+
+    if existing.enabled == enabled {
+        let latest_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(event_seq), 0) FROM event_log",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_rusqlite_error)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![cmd_id.to_string(), client_pubkey, latest_seq, ts_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+        return Ok(SetCronEnabledOutcome::AlreadyConverged {
+            job: Box::new(existing),
+            result_seq: latest_seq.max(0) as u64,
+        });
+    }
+
+    let next_fire = if enabled {
+        next_fire_at_ms_when_enabled
+    } else {
+        None
+    };
+    existing.enabled = enabled;
+    existing.next_fire_at_ms = next_fire;
+
+    tx.execute(
+        "UPDATE cron_jobs SET enabled = ?2, next_fire_at_ms = ?3 WHERE cron_id = ?1",
+        params![cron_id, if enabled { 1i64 } else { 0i64 }, next_fire],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let jobs = load_cron_jobs_conn(tx, None)?;
+    let envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(existing.project_id.clone()),
+        None,
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::CronJobsUpdated { jobs: jobs.clone() },
+    )?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            cmd_id.to_string(),
+            client_pubkey,
+            envelope.event_seq as i64,
+            ts_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    Ok(SetCronEnabledOutcome::Applied {
+        job: Box::new(existing),
+        jobs,
+        envelope: Box::new(envelope),
+    })
+}
+
+fn execute_delete_cron_job_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    cron_id: &str,
+    ts_ms: i64,
+) -> Result<DeleteCronJobOutcome, DbError> {
+    {
+        let cmd_id_str = cmd_id.to_string();
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(DeleteCronJobOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let project_id: String = match tx.query_row(
+        "SELECT project_id FROM cron_jobs WHERE cron_id = ?1",
+        params![cron_id],
+        |r| r.get(0),
+    ) {
+        Ok(pid) => pid,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(DeleteCronJobOutcome::NotFound),
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+
+    tx.execute("DELETE FROM cron_jobs WHERE cron_id = ?1", params![cron_id])
+        .map_err(map_rusqlite_error)?;
+
+    let jobs = load_cron_jobs_conn(tx, None)?;
+    let envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(project_id),
+        None,
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::CronJobsUpdated { jobs: jobs.clone() },
+    )?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            cmd_id.to_string(),
+            client_pubkey,
+            envelope.event_seq as i64,
+            ts_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    Ok(DeleteCronJobOutcome::Deleted {
+        jobs,
+        envelope: Box::new(envelope),
+    })
+}
+
+fn execute_record_cron_job_fired_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    commit: RecordCronFiredCommit,
+) -> Result<RecordCronFiredOutcome, DbError> {
+    if let Some(cmd_id) = commit.cmd_id {
+        let cmd_id_str = cmd_id.to_string();
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(RecordCronFiredOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let Some(mut existing) = load_cron_job_by_id_conn(tx, &commit.cron_id)? else {
+        return Ok(RecordCronFiredOutcome::NotFound);
+    };
+
+    let new_run_count = existing.run_count.saturating_add(1);
+    existing.run_count = new_run_count;
+    existing.last_fired_at_ms = Some(commit.run.fired_at_ms);
+    existing.payload.recent_runs.insert(0, commit.run.clone());
+    existing.payload.recent_runs.truncate(CRON_MAX_RECENT_RUNS);
+
+    let hit_max_runs = existing.max_runs.is_some_and(|max| new_run_count >= max);
+    let next_enabled = existing.enabled && !commit.force_disable && !hit_max_runs;
+    existing.enabled = next_enabled;
+    existing.next_fire_at_ms = if next_enabled {
+        if commit.run.trigger_kind == CronTriggerKind::ManualTrial {
+            existing
+                .next_fire_at_ms
+                .filter(|&n| n > commit.ts_ms)
+                .or(commit.next_fire_at_ms_if_enabled)
+        } else {
+            commit.next_fire_at_ms_if_enabled
+        }
+    } else {
+        None
+    };
+
+    let payload_json = serde_json::to_string(&existing.payload)
+        .map_err(|e| DbError::WriteFailed(format!("serialize cron fired payload: {e}")))?;
+
+    tx.execute(
+        "UPDATE cron_jobs
+         SET run_count = ?2, enabled = ?3, payload_json = ?4, last_fired_at_ms = ?5, next_fire_at_ms = ?6
+         WHERE cron_id = ?1",
+        params![
+            &existing.cron_id,
+            i64::from(existing.run_count),
+            if existing.enabled { 1i64 } else { 0i64 },
+            payload_json,
+            existing.last_fired_at_ms,
+            existing.next_fire_at_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let jobs = load_cron_jobs_conn(tx, None)?;
+    let fired_envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(existing.project_id.clone()),
+        Some(commit.run.task_id.clone()),
+        None,
+        commit.ts_ms,
+        commit.cmd_id,
+        DomainEvent::CronJobFired {
+            cron_id: existing.cron_id.clone(),
+            run: commit.run,
+        },
+    )?;
+
+    let updated_envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(existing.project_id.clone()),
+        None,
+        None,
+        commit.ts_ms,
+        commit.cmd_id,
+        DomainEvent::CronJobsUpdated { jobs: jobs.clone() },
+    )?;
+
+    if let (Some(cmd_id), Some(client_pk)) = (commit.cmd_id, commit.client_pubkey.as_deref()) {
+        tx.execute(
+            "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                cmd_id.to_string(),
+                client_pk,
+                updated_envelope.event_seq as i64,
+                commit.ts_ms,
+            ],
+        )
+        .map_err(map_rusqlite_error)?;
+    }
+
+    Ok(RecordCronFiredOutcome::Recorded {
+        job: Box::new(existing),
+        jobs,
+        fired_envelope: Box::new(fired_envelope),
+        updated_envelope: Box::new(updated_envelope),
+    })
+}
+
+fn execute_advance_cron_job_schedule_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cron_id: &str,
+    enabled: bool,
+    next_fire_at_ms: Option<i64>,
+    ts_ms: i64,
+) -> Result<Option<EventEnvelope>, DbError> {
+    let project_id: String = match tx.query_row(
+        "SELECT project_id FROM cron_jobs WHERE cron_id = ?1",
+        params![cron_id],
+        |r| r.get(0),
+    ) {
+        Ok(pid) => pid,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+
+    tx.execute(
+        "UPDATE cron_jobs SET enabled = ?2, next_fire_at_ms = ?3 WHERE cron_id = ?1",
+        params![cron_id, if enabled { 1i64 } else { 0i64 }, next_fire_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let jobs = load_cron_jobs_conn(tx, None)?;
+    let envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(project_id),
+        None,
+        None,
+        ts_ms,
+        None,
+        DomainEvent::CronJobsUpdated { jobs },
+    )?;
+    Ok(Some(envelope))
+}
+
 fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
     match cmd {
         WriterCommand::CommitIdempotent { reply, .. } => {
@@ -9323,6 +10333,21 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::CommitAdoptAssetIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpsertCronJobIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::SetCronJobEnabledIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::DeleteCronJobIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::RecordCronJobFired { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::AdvanceCronJobSchedule { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

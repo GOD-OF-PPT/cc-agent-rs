@@ -27,7 +27,7 @@ export interface ResponsiveOverlayProps {
   title: string;
   altitude: 'popover' | 'overlay' | 'palette';
   desktopVariant: 'modal' | 'popover' | 'drawer';
-  desktopSize?: 'default' | 'wide';
+  desktopSize?: 'default' | 'medium' | 'wide';
   anchorRef?: RefObject<HTMLElement | null>;
   isDirty?: boolean;
   dirtyConfirm?: DirtyConfirmCopy;
@@ -326,7 +326,9 @@ export function ResponsiveOverlay({
           ? 'cc-overlay-panel--drawer'
           : desktopSize === 'wide'
             ? 'cc-overlay-panel--wide'
-            : '',
+            : desktopSize === 'medium'
+              ? 'cc-overlay-panel--medium'
+              : '',
     isAnchoredPopover ? 'cc-overlay-panel--anchored' : '',
   ]
     .filter(Boolean)

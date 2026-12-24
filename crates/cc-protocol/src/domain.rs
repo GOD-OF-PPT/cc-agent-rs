@@ -227,6 +227,7 @@ pub enum OfflineSkipReason {
     PlanAlreadyDecided,
     AgentsMdSyncAlreadyDecided,
     EscalationAlreadyResolved,
+    CronJobNotFound,
     TaskTerminal,
     TurnSeqStale,
 }
@@ -1483,6 +1484,98 @@ pub struct TaskAssetSummary {
     #[serde(default)]
     pub prompt: Option<String>,
     pub created_at_ms: i64,
+}
+
+/// Deterministic compensation strategy when the Host wakes up after missing Cron windows (`S-28` §五 / `domain-spec.md` §7.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum CronMissedPolicy {
+    #[default]
+    Queue,
+    Skip,
+    RunOnce,
+}
+
+/// Trigger source recorded on each Cron execution entry (`S-28` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum CronTriggerKind {
+    Scheduled,
+    MissedCoalesced,
+    ManualTrial,
+}
+
+/// Historical execution entry embedded inside `CronJobPayload.recent_runs` (capped at 20, `S-28` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct CronRunRecord {
+    pub run_id: String,
+    pub cron_id: String,
+    pub task_id: String,
+    pub trigger_kind: CronTriggerKind,
+    #[serde(default)]
+    pub coalesced_missed_count: u32,
+    pub fired_at_ms: i64,
+}
+
+/// Typed payload persisted in `cron_jobs.payload_json` (`S-28` §五, zero schema migration).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct CronJobPayload {
+    pub title: String,
+    pub prompt: String,
+    pub work_mode: WorkMode,
+    #[serde(default)]
+    pub triple: Option<ExecutorTriple>,
+    #[serde(default)]
+    pub permission_level: Option<PermissionLevel>,
+    #[serde(default)]
+    pub team_template_id: Option<String>,
+    #[serde(default)]
+    pub grace_window_ms: Option<i64>,
+    #[serde(default)]
+    pub recent_runs: Vec<CronRunRecord>,
+}
+
+/// Single-sourced Host-local Cron job summary (`S-28` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct CronJobSummary {
+    pub cron_id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub schedule_expr: Option<String>,
+    #[serde(default)]
+    pub run_at_ms: Option<i64>,
+    #[serde(default)]
+    pub missed_policy: CronMissedPolicy,
+    #[serde(default)]
+    pub max_runs: Option<u32>,
+    #[serde(default)]
+    pub run_count: u32,
+    pub enabled: bool,
+    pub payload: CronJobPayload,
+    #[serde(default)]
+    pub last_fired_at_ms: Option<i64>,
+    #[serde(default)]
+    pub next_fire_at_ms: Option<i64>,
+}
+
+/// 200ms schedule syntax check and next-3 fire timestamps preview (`S-28` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct CronSchedulePreview {
+    pub valid: bool,
+    #[serde(default)]
+    pub error_reason: Option<String>,
+    #[serde(default)]
+    pub next_fire_times_ms: Vec<i64>,
 }
 
 /// Single-sourced connection, route-tier, and offline mailbox events (`S-05` / `CS-09`).

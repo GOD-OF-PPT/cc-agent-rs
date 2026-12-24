@@ -76,7 +76,6 @@ async function assertZeroFutureStubs(page: Page) {
   const forbiddenTexts = [
     '团队与监督',
     '团队模板',
-    '定时自动化',
     '全局看板',
     '全局额度大盘',
   ];

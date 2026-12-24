@@ -83,8 +83,8 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertZeroFutureStubsAndZeroApiKey(page: Page) {
-  // CS-02 Zero-Stub redline for S-27: S-28 Cron & M4 Kanban/Quota Dashboard MUST be 0% rendered!
-  const forbiddenTexts = ['定时自动化', '全局看板', '全局额度大盘'];
+  // CS-02 Zero-Stub redline for M3: M4 Kanban/Quota Dashboard/Inbox MUST be 0% rendered!
+  const forbiddenTexts = ['全局看板', '全局额度大盘', '统一收件箱', '归档与清理'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

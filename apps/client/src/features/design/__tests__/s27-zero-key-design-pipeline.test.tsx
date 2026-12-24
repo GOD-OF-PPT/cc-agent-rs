@@ -120,6 +120,12 @@ function makeMockBridge(overrides: Partial<ClientBridge> = {}): ClientBridge {
     preflightProjectPath: vi.fn(),
     listTasks: vi.fn(async () => []),
     listTaskAssets: vi.fn(async () => []),
+    listCronJobs: vi.fn(async () => []),
+    previewCronSchedule: vi.fn(async () => ({
+      valid: true,
+      errorReason: null,
+      nextFireTimesMs: [],
+    })),
     sendCommand: vi.fn(async () => ({ clientCmdId: 'cmd-1', queuedOffline: false })),
     subscribeEvents: vi.fn(() => () => {}),
     subscribePairingEvents: vi.fn(() => () => {}),

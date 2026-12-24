@@ -385,6 +385,12 @@ describe('S-12 EngineeringStreamView Composer mentions, scoped slash menu, chunk
       ),
       resolveAssetUrl: resolveSpy,
       listTaskAssets: vi.fn(async () => []),
+      listCronJobs: vi.fn(async () => []),
+      previewCronSchedule: vi.fn(async () => ({
+        valid: true,
+        errorReason: null,
+        nextFireTimesMs: [],
+      })),
     };
 
     render(

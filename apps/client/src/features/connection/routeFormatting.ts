@@ -76,6 +76,8 @@ export function formatOfflineSkipReason(reason: OfflineSkipReason): string {
       return '离线期间该 AGENTS.md 规则同步提案已在其他终端完成裁决，已安全跳过并销毁中继密文。';
     case 'escalation_already_resolved':
       return '离线期间该监督升级告警已在其他终端完成处置，已安全跳过并销毁中继密文。';
+    case 'cron_job_not_found':
+      return '离线期间该本地定时任务已被其他终端删除，已安全跳过并销毁中继密文。';
     case 'task_terminal':
       return '离线期间目标任务已完结或取消，为防误操作已自动跳过该指令。';
     case 'turn_seq_stale':

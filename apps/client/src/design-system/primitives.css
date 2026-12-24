@@ -448,6 +448,11 @@
   box-shadow: var(--shadow-elevated);
 }
 
+.cc-overlay-panel--medium {
+  width: min(640px, 100%);
+  max-height: min(86vh, 780px);
+}
+
 .cc-overlay-panel--wide {
   width: min(720px, 100%);
   max-height: min(86vh, 780px);

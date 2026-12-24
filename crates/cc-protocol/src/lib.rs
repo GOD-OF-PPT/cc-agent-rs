@@ -11,7 +11,9 @@ pub mod relay;
 pub use domain::{
     AgentsMdSyncProposalDto, ApprovalResolution, AssetState, AuthorizedClientSummary,
     BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID, ChangedFileSummary, ClientForm, ConnectionHostEvent,
-    ConnectionPhase, ContextMention, DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide,
+    ConnectionPhase, ContextMention, CronJobPayload, CronJobSummary, CronMissedPolicy,
+    CronRunRecord, CronSchedulePreview, CronTriggerKind, DEFAULT_QUOTA_WARNING_PCT,
+    DiffCommentItem, DiffSide,
     DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail, EffectiveSettings,
     EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry, ExternalSessionPreview,
     ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
@@ -216,6 +218,12 @@ mod tests {
         ChangedFileSummary::export_all(&cfg).expect("export ChangedFileSummary");
         ClientCommandEnvelope::export_all(&cfg).expect("export ClientCommandEnvelope");
         ConnectionHostEvent::export_all(&cfg).expect("export ConnectionHostEvent");
+        CronJobPayload::export_all(&cfg).expect("export CronJobPayload");
+        CronJobSummary::export_all(&cfg).expect("export CronJobSummary");
+        CronMissedPolicy::export_all(&cfg).expect("export CronMissedPolicy");
+        CronRunRecord::export_all(&cfg).expect("export CronRunRecord");
+        CronSchedulePreview::export_all(&cfg).expect("export CronSchedulePreview");
+        CronTriggerKind::export_all(&cfg).expect("export CronTriggerKind");
         DiffCommentItem::export_all(&cfg).expect("export DiffCommentItem");
         DiffSyntaxSpan::export_all(&cfg).expect("export DiffSyntaxSpan");
         DiffViewport::export_all(&cfg).expect("export DiffViewport");
@@ -1525,5 +1533,117 @@ mod tests {
             let dec: ClientCommand = FrameCodec::decode_named(&bytes, comp).expect("decode s27 cmd");
             assert_eq!(dec, cmd);
         }
+    }
+
+    #[test]
+    fn s28_local_cron_protocol_round_trip_and_backward_compat() {
+        let run = CronRunRecord {
+            run_id: "run-001".into(),
+            cron_id: "cron-daily-check".into(),
+            task_id: "task-cron-1".into(),
+            trigger_kind: CronTriggerKind::MissedCoalesced,
+            coalesced_missed_count: 24,
+            fired_at_ms: 1_760_086_400_000,
+        };
+        let job = CronJobSummary {
+            cron_id: "cron-daily-check".into(),
+            project_id: "proj-1".into(),
+            schedule_expr: Some("0 9 * * 1-5".into()),
+            run_at_ms: None,
+            missed_policy: CronMissedPolicy::Queue,
+            max_runs: Some(30),
+            run_count: 4,
+            enabled: true,
+            payload: CronJobPayload {
+                title: "每日工作日巡检".into(),
+                prompt: "运行测试并汇总状态".into(),
+                work_mode: WorkMode::Worktree,
+                triple: Some(ExecutorTriple {
+                    harness: HarnessKind::Claude,
+                    model_id: "claude-sonnet-4-6".into(),
+                    effort: EffortLevel::High,
+                }),
+                permission_level: Some(PermissionLevel::Supervised),
+                team_template_id: None,
+                grace_window_ms: None,
+                recent_runs: vec![run.clone()],
+            },
+            last_fired_at_ms: Some(1_760_086_400_000),
+            next_fire_at_ms: Some(1_760_172_800_000),
+        };
+        let (job_bytes, job_comp) = FrameCodec::encode_named(&job).expect("encode cron job");
+        let job_dec: CronJobSummary =
+            FrameCodec::decode_named(&job_bytes, job_comp).expect("decode cron job");
+        assert_eq!(job_dec, job);
+
+        let preview = CronSchedulePreview {
+            valid: true,
+            error_reason: None,
+            next_fire_times_ms: vec![1_760_172_800_000, 1_760_259_200_000, 1_760_345_600_000],
+        };
+        let (p_bytes, p_comp) = FrameCodec::encode_named(&preview).expect("encode preview");
+        let p_dec: CronSchedulePreview =
+            FrameCodec::decode_named(&p_bytes, p_comp).expect("decode preview");
+        assert_eq!(p_dec, preview);
+
+        let ev_updated = DomainEvent::CronJobsUpdated {
+            jobs: vec![job.clone()],
+        };
+        assert_eq!(ev_updated.kind_name(), "cron_jobs_updated");
+        assert!(ev_updated.searchable_text().is_some_and(|s| s.contains("0 9 * * 1-5")));
+        let (u_bytes, u_comp) = FrameCodec::encode_named(&ev_updated).expect("encode updated");
+        let u_dec: DomainEvent =
+            FrameCodec::decode_named(&u_bytes, u_comp).expect("decode updated");
+        assert_eq!(u_dec, ev_updated);
+
+        let ev_fired = DomainEvent::CronJobFired {
+            cron_id: job.cron_id.clone(),
+            run,
+        };
+        assert_eq!(ev_fired.kind_name(), "cron_job_fired");
+        assert!(ev_fired.searchable_text().is_some_and(|s| s.contains("task-cron-1")));
+        let (f_bytes, f_comp) = FrameCodec::encode_named(&ev_fired).expect("encode fired");
+        let f_dec: DomainEvent =
+            FrameCodec::decode_named(&f_bytes, f_comp).expect("decode fired");
+        assert_eq!(f_dec, ev_fired);
+
+        // Backward compat: omitted optional defaults decode cleanly
+        let legacy_job: CronJobSummary = serde_json::from_str(
+            r#"{"cronId":"cron-legacy","projectId":"proj-1","enabled":true,"payload":{"title":"T","prompt":"P","workMode":"worktree"}}"#,
+        )
+        .expect("decode minimal CronJobSummary");
+        assert_eq!(legacy_job.missed_policy, CronMissedPolicy::Queue);
+        assert_eq!(legacy_job.run_count, 0);
+        assert!(legacy_job.payload.recent_runs.is_empty());
+
+        for cmd in [
+            ClientCommand::UpsertCronJob {
+                job_json: serde_json::to_string(&job).expect("json"),
+            },
+            ClientCommand::SetCronJobEnabled {
+                cron_id: job.cron_id.clone(),
+                enabled: false,
+            },
+            ClientCommand::DeleteCronJob {
+                cron_id: job.cron_id.clone(),
+            },
+            ClientCommand::TriggerCronNow {
+                cron_id: job.cron_id.clone(),
+            },
+        ] {
+            let (c_bytes, c_comp) = FrameCodec::encode_named(&cmd).expect("encode s28 cmd");
+            let c_dec: ClientCommand =
+                FrameCodec::decode_named(&c_bytes, c_comp).expect("decode s28 cmd");
+            assert_eq!(c_dec, cmd);
+        }
+
+        let skip_reason: OfflineSkipReason =
+            serde_json::from_str(r#""cron_job_not_found""#).expect("decode skip reason");
+        assert_eq!(skip_reason, OfflineSkipReason::CronJobNotFound);
+
+        let err_invalid = AppError::from_code(ErrorCode::InvalidCronSchedule, None, None);
+        assert_eq!(err_invalid.code, ErrorCode::InvalidCronSchedule);
+        let err_missing = AppError::from_code(ErrorCode::CronJobNotFound, None, None);
+        assert_eq!(err_missing.code, ErrorCode::CronJobNotFound);
     }
 }
