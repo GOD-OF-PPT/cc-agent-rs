@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v3.5（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6` 全部签收收官，闭环 `GAS-01`、`SR-09`、`GAS-03` 与关机补偿零雪崩，待前置写全 `M4`–`M5` `S-29`–`S-34` 规格卡）
+- **文档版本**：v3.6（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6` 全部签收收官 + `M4`–`M5` 全套 6 张微规格卡 `S-29`–`S-34` 整批审定锁版，按序推进 `S-29` → `S-34`）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 已 `6/6` 签收收官（闭环 `GAS-01`、`SR-09`、`GAS-03` 与本地 Cron 零雪崩补偿）**；下一阶段整批前置撰写 `M4`–`M5` `S-29`–`S-34` 规格卡），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 已 `6/6` 签收收官（闭环 `GAS-01`、`SR-09`、`GAS-03` 与本地 Cron 零雪崩补偿）**；**`M4`–`M5` `S-29`–`S-34` 全套 6 张规格卡已整批撰写审定，进入最终冲刺实施阶段**），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -123,12 +123,12 @@ flowchart TD
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-29`** | `S-29-multi-host-pool-and-inbox.md` | **跨 Win11 + Mac 多 Host 并发连接池、统一待办收件箱（审批/计划/采用/监督告警跨机置顶聚合）与单任务静音/全局免打扰控制** | `UC-16` / `B-04`, `B-07` | `UI-Visible` | `DG-3` 跨机 0 脑裂 | ⏳ 待写卡 |
-| **`S-30`** | `S-30-global-kanban-and-archive-gc.md` | **跨机 7 列全局看板与全局额度大盘（缓存切换 `<2 ms`）+ 已完成任务归档与过期 Worktree/大附件安全垃圾回收面板（未合并脏改动默认排除保护）** | `UC-16` / `B-07` | `UI-Visible` | 脏 Worktree 0 误删 | ⏳ 待写卡 |
-| **`S-31`** | `S-31-cmdk-fts5-native-shell.md` | `⌘/Ctrl+K` 全局命令与 FTS5 `trigram` `< 10 ms` 检索面板 + 桌面 OS Vibrancy/Mica、系统托盘实时角标与全局悬浮审批窗 | `UC-16` / `B-01` | `UI-Visible` | `SR-04` `<10ms`, `D2-11` | ⏳ 待写卡 |
-| **`S-32`** | `S-32-ios-str0m-lan-webauthn.md` | iOS 主屏幕 PWA 家庭 Wi-Fi 下自动升级 `str0m` WebRTC DataChannel 局域网直连（失败无感维持 WSS）+ WebAuthn / Face ID 本地解锁门禁 | `UC-16` / `B-06`, `B-07` | `UI-Visible` | `SR-03` 局域网零 VPS 流量 | ⏳ 待写卡 |
-| **`S-33`** | `S-33-adversarial-security-a11y.md` | 全栈对抗安全与故障注入总检（帧篡改/重放、信箱满额洪水、路径穿越、吊销秒踢、Playwright 四象限无障碍回归） | `UC-01`–`UC-16` / `B-01`–`B-07` | `UI-Visible` | `CS-10`, `CS-12` 零高危 | ⏳ 待写卡 |
-| **`S-34`** | `S-34-shadow-burnin-cutover.md` | 只读 v1 项目清单导入助手、7 天双轨影子压测遥测、`GAS-01`–`GAS-04` 最终签署与 v1 退役清单 | `UC-03`, `UC-16` / `B-02`, `B-04` | `UI-Visible` | `D2-01` 零停机切流 | ⏳ 待写卡 |
+| **`S-29`** | [S-29-multi-host-pool-and-inbox.md](S-29-multi-host-pool-and-inbox.md) | **跨 Win11 + Mac 多 Host 并发连接池、统一待办收件箱（审批/计划/采用/监督告警跨机置顶聚合）与单任务静音/全局免打扰控制** | `UC-16` / `B-04`, `B-07` | `UI-Visible` | `DG-3` 跨机 0 脑裂 | ✅ 规格卡已审定 (`M4 1/4` 待实施) |
+| **`S-30`** | [S-30-global-kanban-and-archive-gc.md](S-30-global-kanban-and-archive-gc.md) | **跨机 7 列全局看板与全局额度大盘（缓存切换 `<2 ms`）+ 已完成任务归档与过期 Worktree/大附件安全垃圾回收面板（未合并脏改动默认排除保护）** | `UC-16` / `B-07` | `UI-Visible` | 脏 Worktree 0 误删 | ✅ 规格卡已审定 (`M4 2/4` 待实施) |
+| **`S-31`** | [S-31-cmdk-fts5-native-shell.md](S-31-cmdk-fts5-native-shell.md) | `⌘/Ctrl+K` 全局命令与 FTS5 `trigram` `< 10 ms` 检索面板 + 桌面 OS Vibrancy/Mica、系统托盘实时角标与全局悬浮审批窗 | `UC-16` / `B-01` | `UI-Visible` | `SR-04` `<10ms`, `D2-11` | ✅ 规格卡已审定 (`M4 3/4` 待实施) |
+| **`S-32`** | [S-32-ios-str0m-lan-webauthn.md](S-32-ios-str0m-lan-webauthn.md) | iOS 主屏幕 PWA 家庭 Wi-Fi 下自动升级 `str0m` WebRTC DataChannel 局域网直连（失败无感维持 WSS）+ WebAuthn / Face ID 本地解锁门禁 | `UC-16` / `B-06`, `B-07` | `UI-Visible` | `SR-03` 局域网零 VPS 流量 | ✅ 规格卡已审定 (`M4 4/4` 待实施) |
+| **`S-33`** | [S-33-adversarial-security-a11y.md](S-33-adversarial-security-a11y.md) | 全栈对抗安全与故障注入总检（帧篡改/重放、信箱满额洪水、路径穿越、吊销秒踢、Playwright 四象限无障碍回归） | `UC-01`–`UC-16` / `B-01`–`B-07` | `UI-Visible` | `CS-10`, `CS-12` 零高危 | ✅ 规格卡已审定 (`M5 1/2` 待实施) |
+| **`S-34`** | [S-34-shadow-burnin-cutover.md](S-34-shadow-burnin-cutover.md) | 只读 v1 项目清单导入助手、7 天双轨影子压测遥测、`GAS-01`–`GAS-04` 最终签署与 v1 退役清单 | `UC-03`, `UC-16` / `B-02`, `B-04` | `UI-Visible` | `D2-01` 零停机切流 | ✅ 规格卡已审定 (`M5 2/2` 待实施) |
 
 ---
 
@@ -155,7 +155,12 @@ flowchart TD
 | **`S-26`** | 右栏「团队与监督」Tab 完整无状态监督巡检专区（空闲 0 进程、倒计时、降频徽标、笔记流）+ 时间线 `SupervisorNoted` 巡检微胶囊 + 顶栏置顶 `SupervisorEscalationBanner` 与左栏升级徽标 | 右栏「设计稿」Tab、定时自动化 Cron 面板、多主机统一收件箱、7 列看板、归档 GC、`Cmd+K` |
 | **`S-27`** | 右栏「设计稿」Tab（零 Key Codex 生图 + 上传参考图 + 双端高清预览与采用）+ 流内锚定与吸顶联动 `DesignAssetStreamCard`（闭环 `GAS-03`） | 定时自动化 Cron 面板、多主机统一收件箱、7 列看板、归档 GC、`Cmd+K` |
 | **`S-28`** | 独立「定时自动化（Cron）」管理面板与新建/编辑表单（`200 ms` 未来 3 次预览、立即试跑、历史跳转、`queue/skip/run_once` 零雪崩补偿，`M3` 收官） | 多主机统一收件箱、单任务静音、7 列看板、全局额度大盘、归档 GC、`Cmd+K`、iOS `str0m` 局域网直连指示与 Face ID 门禁 |
-| **`S-29`–`S-32`** | 完整形态达成：多 Host 统一收件箱 + 静音免打扰 + 7 列看板 + 归档/Worktree GC 面板 + `⌘K` 全局 FTS5 面板 + 托盘角标 + iOS `str0m` 局域网直连指示 | —（全功能 100% 闭环） |
+| **`S-29`** | 多宿主机切换状态条 + 跨机「统一待办收件箱」（桌面 Modal / iOS 根底栏 ① `收件箱` + ② `会话`）+ 单任务静音（`SetTaskMute`）与全局免打扰状态联动 | 7 列全局看板、全局额度大盘、归档与 Worktree GC 面板、`⌘K` 全局检索、桌面托盘悬浮审批窗、iOS `str0m` 直连指示、Face ID 门禁、安全基线自检、v1 导入与影子切流 |
+| **`S-30`** | 跨机 7 列全局看板（桌面切换 / iOS 根底栏 ③ `看板与主机`）+ 全局额度大盘（iOS 根底栏 ④ `额度与设置`）+ 终态任务归档（`ArchiveTask`）与脏保护 Worktree/大附件 GC 面板 | `⌘K` 全局 FTS5 检索、桌面 Vibrancy/托盘角标与悬浮审批窗、iOS `str0m` 局域网直连指示、Face ID 门禁、安全基线自检、v1 导入与影子切流 |
+| **`S-31`** | `⌘/Ctrl+K` 全局命令与 FTS5 `trigram` `< 10 ms` 检索面板（`altitude="palette"`，含底栏 `gordonhu2025@gmail.com`）+ 桌面左栏 OS Vibrancy/Mica、系统托盘实时角标与全局悬浮快捷审批窗 | iOS `str0m` 局域网直连指示、本机 WebAuthn / Face ID 解锁门禁、安全基线自检、v1 导入与影子切流 |
+| **`S-32`** | iOS 局域网 `str0m 0.26.0` WebRTC DataChannel 直连指示与探测 + 本机 `Client-Local` WebAuthn / Face ID 生物识别锁屏门禁（`M4` 收官） | 安全基线自检卡、只读 v1 项目清单导入助手、7 天影子压测遥测与切流核对单 |
+| **`S-33`** | `Host Doctor & Settings`「安全基线自检（6 项体征 + 一键收紧数据目录权限）」+ 全站对抗安全与四象限无障碍回归总检 | 只读 v1 项目清单导入助手、7 天影子压测遥测与 v1 切流退役核对单 |
+| **`S-34`** | 只读 v1 项目清单导入助手（严格 `O_RDONLY` 零改 `~/.cc-agent/`）+ 7 天影子压测遥测与 `GAS-01`–`GAS-04` 切流退役核对单（`M5` 与全项目 `34/34` 收官） | —（全项目 34 张微切片 100% 闭环，零空壳占位） |
 
 ---
 
