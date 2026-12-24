@@ -589,10 +589,11 @@
   gap: var(--space-2);
 }
 
-/* Mobile Segmented Switcher (`会话流 | Diff 审阅 | 终端`) */
+/* Mobile Segmented Switcher (`会话流 | Diff 审阅 | 终端 | 团队`) */
 .cc-mobile-pane-switcher {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: var(--space-1);
   padding: var(--space-1);
   border-radius: var(--radius-md);
@@ -608,6 +609,7 @@
   min-height: var(--control-h-sm);
   padding-left: var(--space-1);
   padding-right: var(--space-1);
+  font-size: var(--text-caption);
 }
 
 .cc-mobile-pane-tab-inner {
@@ -615,6 +617,7 @@
   align-items: center;
   justify-content: center;
   gap: var(--space-1);
+  white-space: nowrap;
 }
 
 /* Desktop TaskWorkspaceHeader Diff Toggle */

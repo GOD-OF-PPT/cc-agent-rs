@@ -124,6 +124,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-persis
             external_takeover: None,
             goal_state: None,
             active_plan: None,
+            team_topology: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -143,6 +144,7 @@ printf '%s\n' '{{"type":"result","subtype":"success","session_id":"claude-persis
                     permission_level: task.permission_level,
                     default_triple: triple.clone(),
                     channel_id: None,
+                    team_template_json: None,
                     created_at_ms: now_ms,
                     event: DomainEvent::TaskCreated { task },
                 },

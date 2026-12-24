@@ -212,7 +212,7 @@ async fn setup_host_with_tasks(
                         },
                         channel_id: Some("default".to_owned()),
                         permission_level: Some(PermissionLevel::Supervised),
-                        team_template_id: Some("team-default-5role".to_owned()),
+                        team_template_id: None,
                     },
                 ),
                 now_ms + idx as i64 + 10,
@@ -304,7 +304,30 @@ async fn scenario_24_sr09_rmcp_10x100_latency_and_scope_isolation() {
                 .expect("rmcp client handshake");
 
             let tools = client.list_tools(None).await.expect("list_tools");
-            assert_eq!(tools.tools.len(), 4);
+            let tool_names: std::collections::BTreeSet<String> = tools
+                .tools
+                .iter()
+                .map(|tool| tool.name.to_string())
+                .collect();
+            assert_eq!(
+                tools.tools.len(),
+                7,
+                "expected 4 S-24 + 3 S-25 scoped MCP tools, got {tool_names:?}"
+            );
+            for expected in [
+                "get_task_status",
+                "submit_plan",
+                "read_artifact",
+                "write_artifact",
+                "dispatch",
+                "request_changes",
+                "propose_agents_md_sync",
+            ] {
+                assert!(
+                    tool_names.contains(expected),
+                    "missing scoped MCP tool {expected}: {tool_names:?}"
+                );
+            }
 
             // Warm up prepared statement cache and UDS buffers before synchronized 10x100 run.
             for (w_tool, w_args) in [

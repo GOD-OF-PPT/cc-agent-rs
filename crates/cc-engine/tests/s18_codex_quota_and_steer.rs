@@ -279,6 +279,7 @@ async fn s18_codex_quota_persistence_live_steer_auth_resume_and_slash_isolation(
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple.clone(),
                 channel_id: None,
+                team_template_json: None,
                 created_at_ms: 1_760_000_000_001,
                 event: DomainEvent::TaskCreated {
                     task: TaskDetail {
@@ -303,6 +304,7 @@ async fn s18_codex_quota_persistence_live_steer_auth_resume_and_slash_isolation(
                         external_takeover: None,
                         goal_state: None,
                         active_plan: None,
+                        team_topology: None,
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },
@@ -615,6 +617,7 @@ while True:
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple.clone(),
                 channel_id: None,
+                team_template_json: None,
                 created_at_ms: 1_760_000_000_100,
                 event: DomainEvent::TaskCreated {
                     task: TaskDetail {
@@ -639,6 +642,7 @@ while True:
                         external_takeover: None,
                         goal_state: None,
                         active_plan: None,
+                        team_topology: None,
                         created_at_ms: 1_760_000_000_100,
                         updated_at_ms: 1_760_000_000_100,
                     },

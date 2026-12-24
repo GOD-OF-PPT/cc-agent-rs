@@ -3,6 +3,7 @@ import {
   DEFAULT_QUOTA_WARNING_PCT,
   cloneBuiltinEquivalenceGroups,
 } from '../features/quota/quotaResolution';
+import { createBuiltinFlagshipTemplate } from '../features/team/teamValidation';
 import type {
   AppError,
   AuthorizedClientSummary,
@@ -30,6 +31,7 @@ import type {
   SearchHit,
   SlashCommandItem,
   TaskDetail,
+  TeamTemplateDto,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
@@ -39,6 +41,7 @@ const MAILBOX_QUOTA_BYTES = 8 * 1024 * 1024;
 const LIVE_HOSTS_STORAGE_KEY = 'cc-agent-live-hosts-v2';
 const LIVE_QUEUE_STORAGE_PREFIX = 'cc-agent-live-offline-queue-v2:';
 const LIVE_QUOTAS_STORAGE_PREFIX = 'cc-agent-live-quotas-v2:';
+const LIVE_TEAM_TEMPLATES_STORAGE_PREFIX = 'cc-agent-live-team-templates-v2:';
 
 interface TauriInternalsWindow {
   __TAURI_INTERNALS__?: {
@@ -402,6 +405,30 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveProjects = new Map<string, ProjectSummary[]>();
   const liveTasks = new Map<string, TaskDetail[]>();
   const liveQuotas = new Map<string, QuotaSnapshotDto[]>();
+  const liveTeamTemplates = new Map<string, TeamTemplateDto[]>();
+
+  function readStoredTeamTemplates(hostId: string): TeamTemplateDto[] {
+    if (typeof localStorage === 'undefined') return [createBuiltinFlagshipTemplate()];
+    try {
+      const raw = localStorage.getItem(`${LIVE_TEAM_TEMPLATES_STORAGE_PREFIX}${hostId}`);
+      if (!raw) return [createBuiltinFlagshipTemplate()];
+      const parsed = JSON.parse(raw) as unknown;
+      return Array.isArray(parsed) && parsed.length > 0
+        ? (parsed as TeamTemplateDto[])
+        : [createBuiltinFlagshipTemplate()];
+    } catch {
+      return [createBuiltinFlagshipTemplate()];
+    }
+  }
+
+  function writeStoredTeamTemplates(hostId: string, items: TeamTemplateDto[]): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(`${LIVE_TEAM_TEMPLATES_STORAGE_PREFIX}${hostId}`, JSON.stringify(items));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
 
   function readStoredQuotas(hostId: string): QuotaSnapshotDto[] {
     if (typeof localStorage === 'undefined') return [];
@@ -921,6 +948,67 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     };
                   }),
                 );
+              } else if (ev.event.kind === 'team_templates_updated') {
+                liveTeamTemplates.set(hostId, ev.event.templates);
+                writeStoredTeamTemplates(hostId, ev.event.templates);
+              } else if (ev.event.kind === 'team_topology_updated' && ev.taskId) {
+                const nextTopology = ev.event.topology;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? { ...t, teamTopology: nextTopology, updatedAtMs: ev.tsMs }
+                      : t,
+                  ),
+                );
+              } else if (ev.event.kind === 'agents_md_sync_proposed' && ev.taskId) {
+                const proposed = ev.event.proposal;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId || !t.teamTopology) return t;
+                    const rest = t.teamTopology.agentsMdProposals.filter(
+                      (p) => p.proposalId !== proposed.proposalId,
+                    );
+                    return {
+                      ...t,
+                      teamTopology: {
+                        ...t.teamTopology,
+                        agentsMdProposals: [...rest, proposed],
+                      },
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
+              } else if (ev.event.kind === 'agents_md_sync_decided' && ev.taskId) {
+                const decidedEv = ev.event;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId || !t.teamTopology) return t;
+                    return {
+                      ...t,
+                      teamTopology: {
+                        ...t.teamTopology,
+                        agentsMdProposals: t.teamTopology.agentsMdProposals.map((p) =>
+                          p.proposalId === decidedEv.proposal_id
+                            ? {
+                                ...p,
+                                status: decidedEv.approved
+                                  ? ('approved' as const)
+                                  : ('revision_requested' as const),
+                                decidedBy: decidedEv.decided_by ?? p.decidedBy,
+                              }
+                            : p,
+                        ),
+                      },
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1065,6 +1153,31 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         liveQuotas.set(hostId, cached);
       }
       return cached.map((q) => ({ ...q }));
+    },
+    async listTeamTemplates(hostId: string): Promise<TeamTemplateDto[]> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        try {
+          const list = await invoke<TeamTemplateDto[]>('cc_list_team_templates', { hostId });
+          liveTeamTemplates.set(hostId, list);
+          writeStoredTeamTemplates(hostId, list);
+          return list;
+        } catch {
+          // Fall back cleanly to local cached projection (`< 2 ms`)
+        }
+      }
+      const cached = liveTeamTemplates.get(hostId) ?? readStoredTeamTemplates(hostId);
+      if (!liveTeamTemplates.has(hostId)) {
+        liveTeamTemplates.set(hostId, cached);
+      }
+      return cached.map((tpl) => ({
+        ...tpl,
+        bindings: tpl.bindings.map((b) => ({
+          ...b,
+          primaryTriple: { ...b.primaryTriple },
+          fallbackTriples: (b.fallbackTriples ?? []).map((fb) => ({ ...fb })),
+        })),
+      }));
     },
     async preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight> {
       const invoke = getTauriInvoke();
@@ -1376,6 +1489,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'sync_external_session_delta' ||
         command.type === 'control_goal' ||
         command.type === 'decide_plan' ||
+        command.type === 'upsert_team_template' ||
+        command.type === 'delete_team_template' ||
+        command.type === 'decide_agents_md_sync' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1462,6 +1578,14 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                         ? command.approved
                                           ? '批准 DAG 执行计划'
                                           : '附意见退回 DAG 计划重排'
+                                        : command.type === 'upsert_team_template'
+                                          ? `保存 5 角色团队模板：${command.template.name}`
+                                          : command.type === 'delete_team_template'
+                                            ? `删除自定义团队模板（${command.template_id}）`
+                                            : command.type === 'decide_agents_md_sync'
+                                              ? command.approved
+                                                ? '批准写入仓库根 AGENTS.md'
+                                                : '拒绝仓库根 AGENTS.md 更改'
                                       : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
@@ -1497,6 +1621,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'release_external_session' ||
                 command.type === 'sync_external_session_delta' ||
                 command.type === 'control_goal' ||
+                command.type === 'decide_agents_md_sync' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||

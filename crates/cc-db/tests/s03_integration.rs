@@ -227,6 +227,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple.clone(),
                 channel_id: None,
+                team_template_json: None,
                 created_at_ms: 10,
                 event: DomainEvent::MessageDelta {
                     text: "started".into(),
@@ -251,6 +252,7 @@ async fn test_03_idempotent_concurrency_zero_busy_and_exact_once_dedup() {
                 permission_level: PermissionLevel::Supervised,
                 default_triple: triple,
                 channel_id: None,
+                team_template_json: None,
                 created_at_ms: 11,
                 event: DomainEvent::MessageDelta {
                     text: "blocked".into(),

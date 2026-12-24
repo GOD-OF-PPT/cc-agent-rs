@@ -79,12 +79,9 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertZeroFutureStubs(page: Page) {
-  // CS-02 Zero-Stub redline for S-24:
-  // S-25 Team Templates & Supervision tab, S-26 Supervisor alert bar,
+  // CS-02 Zero-Stub redline:
   // S-27 Design Artifacts tab, S-28 Cron panel, and M4 Multi-Host Kanban MUST be 0% rendered!
   const forbiddenTexts = [
-    '团队与监督',
-    '团队模板',
     '设计稿',
     '定时自动化',
     '全局看板',

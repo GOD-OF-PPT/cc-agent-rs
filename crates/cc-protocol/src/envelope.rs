@@ -223,6 +223,17 @@ pub enum ClientCommand {
         #[serde(default)]
         feedback: Option<String>,
     },
+    UpsertTeamTemplate {
+        template: crate::domain::TeamTemplateDto,
+    },
+    DeleteTeamTemplate {
+        template_id: String,
+    },
+    DecideAgentsMdSync {
+        task_id: String,
+        proposal_id: String,
+        approved: bool,
+    },
     AdoptAsset {
         task_id: String,
         blake3_hex: String,
@@ -392,6 +403,21 @@ pub enum DomainEvent {
         #[serde(default)]
         decided_by: Option<String>,
     },
+    TeamTemplatesUpdated {
+        templates: Vec<crate::domain::TeamTemplateDto>,
+    },
+    TeamTopologyUpdated {
+        topology: Box<crate::domain::TaskTeamTopologySnapshot>,
+    },
+    AgentsMdSyncProposed {
+        proposal: Box<crate::domain::AgentsMdSyncProposalDto>,
+    },
+    AgentsMdSyncDecided {
+        proposal_id: String,
+        approved: bool,
+        #[serde(default)]
+        decided_by: Option<String>,
+    },
     QuotaUpdated {
         harness: HarnessKind,
         channel_id: String,
@@ -542,6 +568,10 @@ impl DomainEvent {
             Self::SessionTrustUpdated { .. } => "session_trust_updated",
             Self::PlanSubmitted { .. } => "plan_submitted",
             Self::PlanDecided { .. } => "plan_decided",
+            Self::TeamTemplatesUpdated { .. } => "team_templates_updated",
+            Self::TeamTopologyUpdated { .. } => "team_topology_updated",
+            Self::AgentsMdSyncProposed { .. } => "agents_md_sync_proposed",
+            Self::AgentsMdSyncDecided { .. } => "agents_md_sync_decided",
             Self::QuotaUpdated { .. } => "quota_updated",
             Self::HandoffPrepared { .. } => "handoff_prepared",
             Self::ExecutorSwitched { .. } => "executor_switched",
@@ -670,6 +700,39 @@ impl DomainEvent {
                     Some(parts.join(" "))
                 }
             }
+            Self::TeamTemplatesUpdated { templates } if !templates.is_empty() => Some(
+                templates
+                    .iter()
+                    .map(|t| t.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            Self::TeamTopologyUpdated { topology } => {
+                let mut parts: Vec<&str> = Vec::new();
+                if !topology.template_name.trim().is_empty() {
+                    parts.push(topology.template_name.as_str());
+                }
+                for sub in &topology.subtasks {
+                    if let Some(s) = sub.summary.as_deref()
+                        && !s.trim().is_empty()
+                    {
+                        parts.push(s);
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            }
+            Self::AgentsMdSyncProposed { proposal } => Some(format!(
+                "AGENTS.md {} {}",
+                proposal.rationale, proposal.unified_diff
+            )),
+            Self::AgentsMdSyncDecided { decided_by, .. } => decided_by
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|by| format!("AGENTS.md {by}")),
             Self::GoalIterated {
                 verify_output_excerpt,
                 goal_state,

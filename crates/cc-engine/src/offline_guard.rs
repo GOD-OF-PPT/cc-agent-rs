@@ -20,12 +20,16 @@ pub struct CausalityWorldSnapshot {
     pub plan_pending: HashMap<String, bool>,
     /// `plan_id -> owning task_id` (`S-24` §四 4.2).
     pub plan_task_ids: HashMap<String, String>,
+    /// `proposal_id -> is_pending` (`false` if already approved/rejected, `S-25` §四 4.2).
+    pub agents_md_pending: HashMap<String, bool>,
+    /// `proposal_id -> owning task_id` (`S-25` §四 4.2).
+    pub agents_md_task_ids: HashMap<String, String>,
     /// `task_id -> (status, last_turn_seq)`.
     pub tasks: HashMap<String, (TaskStatus, u32)>,
 }
 
 impl CausalityWorldSnapshot {
-    /// Hydrates live approval pending states, plan states, and task statuses from `HostStore` (`S-13` / `S-24` / `FD-6`).
+    /// Hydrates live approval pending states, plan states, AGENTS.md proposal states, and task statuses from `HostStore` (`S-13` / `S-24` / `S-25` / `FD-6`).
     pub async fn from_host_store<S: HostStore>(store: &S) -> Result<Self, cc_db::DbError> {
         let mut snap = Self::default();
         for appr in store.list_pending_approvals(None).await? {
@@ -34,6 +38,11 @@ impl CausalityWorldSnapshot {
         for (plan_id, task_id, is_pending) in store.list_plan_causality_states().await? {
             snap.plan_pending.insert(plan_id.clone(), is_pending);
             snap.plan_task_ids.insert(plan_id, task_id);
+        }
+        for (proposal_id, task_id, is_pending) in store.list_agents_md_causality_states().await? {
+            snap.agents_md_pending
+                .insert(proposal_id.clone(), is_pending);
+            snap.agents_md_task_ids.insert(proposal_id, task_id);
         }
         for task in store.list_tasks(None).await? {
             snap.tasks
@@ -100,6 +109,40 @@ pub fn evaluate_stale_causality(
                     reason: OfflineSkipReason::PlanAlreadyDecided,
                     restored_draft: feedback.clone(),
                     task_id,
+                }
+            } else {
+                CausalityVerdict::Fresh
+            }
+        }
+        ClientCommand::DecideAgentsMdSync {
+            task_id,
+            proposal_id,
+            ..
+        } => {
+            let resolved_task_id = world
+                .agents_md_task_ids
+                .get(proposal_id)
+                .cloned()
+                .unwrap_or_else(|| task_id.clone());
+            if let Some(&(status, _)) = world.tasks.get(&resolved_task_id)
+                && matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+            {
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::TaskTerminal,
+                    restored_draft: None,
+                    task_id: Some(resolved_task_id),
+                };
+            }
+            let pending = world
+                .agents_md_pending
+                .get(proposal_id)
+                .copied()
+                .unwrap_or(false);
+            if !pending {
+                CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::AgentsMdSyncAlreadyDecided,
+                    restored_draft: None,
+                    task_id: Some(resolved_task_id),
                 }
             } else {
                 CausalityVerdict::Fresh

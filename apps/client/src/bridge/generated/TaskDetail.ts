@@ -8,10 +8,11 @@ import type { PlanDagSnapshot } from "./PlanDagSnapshot";
 import type { SafeSwitchbackState } from "./SafeSwitchbackState";
 import type { SessionTrustRule } from "./SessionTrustRule";
 import type { TaskStatus } from "./TaskStatus";
+import type { TaskTeamTopologySnapshot } from "./TaskTeamTopologySnapshot";
 import type { TurnCheckpointSummary } from "./TurnCheckpointSummary";
 import type { WorkMode } from "./WorkMode";
 
 /**
  * Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五, `S-13` §五, `S-23` §五).
  */
-export type TaskDetail = { hostId: string, taskId: string, projectId: string, title: string, workMode: WorkMode, status: TaskStatus, lastTurnSeq: number, permissionLevel: PermissionLevel, defaultTriple: ExecutorTriple, channelId: string | null, disposalPolicy: DisposalPolicy, branchName: string | null, baseBranch: string | null, worktreePath: string | null, pendingApprovalCount: number, sessionTrustRules: Array<SessionTrustRule>, checkpoints?: Array<TurnCheckpointSummary>, safeSwitchback?: SafeSwitchbackState, externalTakeover?: ExternalTakeoverInfo, goalState?: GoalStateSnapshot, activePlan?: PlanDagSnapshot, createdAtMs: number, updatedAtMs: number, };
+export type TaskDetail = { hostId: string, taskId: string, projectId: string, title: string, workMode: WorkMode, status: TaskStatus, lastTurnSeq: number, permissionLevel: PermissionLevel, defaultTriple: ExecutorTriple, channelId: string | null, disposalPolicy: DisposalPolicy, branchName: string | null, baseBranch: string | null, worktreePath: string | null, pendingApprovalCount: number, sessionTrustRules: Array<SessionTrustRule>, checkpoints?: Array<TurnCheckpointSummary>, safeSwitchback?: SafeSwitchbackState, externalTakeover?: ExternalTakeoverInfo, goalState?: GoalStateSnapshot, activePlan?: PlanDagSnapshot, teamTopology?: TaskTeamTopologySnapshot, createdAtMs: number, updatedAtMs: number, };

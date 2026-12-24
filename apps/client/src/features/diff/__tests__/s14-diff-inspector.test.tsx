@@ -204,6 +204,7 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
       }),
     ),
     listQuotas: vi.fn(async () => []),
+    listTeamTemplates: vi.fn(async () => []),
     getTaskDetail: vi.fn(async () => makeTask()),
     listTasks: vi.fn(async () => [makeTask()]),
     listProjects: vi.fn(async () => []),

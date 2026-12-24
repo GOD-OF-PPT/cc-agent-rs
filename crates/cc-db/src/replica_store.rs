@@ -10,7 +10,7 @@ use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
     EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind, HostSummary,
     PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, ProjectSummary, QuotaHealth, RiskLevel,
-    SearchHit, TaskDetail,
+    SearchHit, TaskDetail, TeamTemplateDto, builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -103,6 +103,11 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         &self,
         host_id: &str,
     ) -> impl Future<Output = Result<Vec<StoredQuotaSnapshotRecord>, DbError>> + Send;
+
+    fn list_team_templates(
+        &self,
+        host_id: &str,
+    ) -> impl Future<Output = Result<Vec<TeamTemplateDto>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -920,6 +925,37 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         .map_err(|e| DbError::WriteFailed(format!("replica list_quotas join: {e}")))?
     }
 
+    async fn list_team_templates(&self, host_id: &str) -> Result<Vec<TeamTemplateDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let hid = host_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT payload_rmp
+                     FROM replica_events
+                     WHERE host_id = ?1 AND kind = 'team_templates_updated'
+                     ORDER BY event_seq DESC
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![hid], |r| r.get::<_, Vec<u8>>(0)) {
+                Ok(blob) => match rmp_serde::from_slice::<DomainEvent>(&blob) {
+                    Ok(DomainEvent::TeamTemplatesUpdated { templates })
+                        if !templates.is_empty() =>
+                    {
+                        Ok(templates)
+                    }
+                    _ => Ok(builtin_team_templates()),
+                },
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(builtin_team_templates()),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_team_templates join: {e}")))?
+    }
+
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(ReplicaCmd::RemoveHost {
@@ -967,6 +1003,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         external_takeover: None,
         goal_state: None,
         active_plan: None,
+        team_topology: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1056,6 +1093,31 @@ fn enrich_replica_tasks_from_events(
              LIMIT 8",
         )
         .map_err(map_rusqlite_error)?;
+    let mut team_topo_stmt = conn
+        .prepare_cached(
+            "SELECT event_seq, payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'team_topology_updated'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
+    let mut agents_prop_stmt = conn
+        .prepare_cached(
+            "SELECT event_seq, payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'agents_md_sync_proposed'
+             ORDER BY event_seq ASC",
+        )
+        .map_err(map_rusqlite_error)?;
+    let mut agents_dec_stmt = conn
+        .prepare_cached(
+            "SELECT event_seq, payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'agents_md_sync_decided'
+             ORDER BY event_seq ASC",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1076,6 +1138,7 @@ fn enrich_replica_tasks_from_events(
                     task.external_takeover = created.external_takeover;
                     task.goal_state = created.goal_state;
                     task.active_plan = created.active_plan;
+                    task.team_topology = created.team_topology;
                     task.created_at_ms = created.created_at_ms;
                 }
             }
@@ -1244,6 +1307,78 @@ fn enrich_replica_tasks_from_events(
                     active.decided_by = decided_by;
                     active.decided_at_ms = Some(ts_ms);
                     break;
+                }
+            }
+        }
+
+        let mut topo_seq: i64 = -1;
+        match team_topo_stmt.query_row(params![host_id, task.task_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        }) {
+            Ok((seq, blob)) => {
+                if let Ok(DomainEvent::TeamTopologyUpdated { topology }) =
+                    rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    topo_seq = seq;
+                    task.team_topology = Some(topology);
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        if let Some(topo) = task.team_topology.as_deref_mut() {
+            let prop_rows = agents_prop_stmt
+                .query_map(params![host_id, task.task_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(map_rusqlite_error)?;
+            for prop_row in prop_rows {
+                let (seq, blob) = prop_row.map_err(map_rusqlite_error)?;
+                if seq <= topo_seq {
+                    continue;
+                }
+                if let Ok(DomainEvent::AgentsMdSyncProposed { proposal }) =
+                    rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    if let Some(existing) = topo
+                        .agents_md_proposals
+                        .iter_mut()
+                        .find(|p| p.proposal_id == proposal.proposal_id)
+                    {
+                        *existing = *proposal;
+                    } else {
+                        topo.agents_md_proposals.push(*proposal);
+                    }
+                }
+            }
+
+            let dec_rows = agents_dec_stmt
+                .query_map(params![host_id, task.task_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(map_rusqlite_error)?;
+            for dec_row in dec_rows {
+                let (seq, blob) = dec_row.map_err(map_rusqlite_error)?;
+                if seq <= topo_seq {
+                    continue;
+                }
+                if let Ok(DomainEvent::AgentsMdSyncDecided {
+                    proposal_id,
+                    approved,
+                    decided_by,
+                }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                    && let Some(existing) = topo
+                        .agents_md_proposals
+                        .iter_mut()
+                        .find(|p| p.proposal_id == proposal_id)
+                {
+                    existing.status = if approved {
+                        PlanDecisionStatus::Approved
+                    } else {
+                        PlanDecisionStatus::RevisionRequested
+                    };
+                    existing.decided_by = decided_by;
                 }
             }
         }

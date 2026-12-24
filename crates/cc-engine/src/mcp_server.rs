@@ -11,6 +11,9 @@ use crate::plan_manager::{
     format_role_slot_str, parse_role_slot_str, read_scoped_task_artifact,
     validate_and_sanitize_plan_dag, write_scoped_task_artifact, write_workspace_plan_json,
 };
+use crate::team_orchestrator::{
+    McpAgentsMdProposalRequest, McpDispatchRequest, McpRequestChangesRequest, TeamMcpRuntimeBridge,
+};
 use cc_crypto::SecretRedactor;
 use cc_db::{HostStore, PlanSubmitCommit};
 use cc_protocol::{EventEnvelope, PlanStepNode, PlanStepStatus, RoleSlot};
@@ -49,6 +52,7 @@ pub struct TaskRoleScopedMcpHandler<S: HostStore> {
     store: Arc<S>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
     redactor: Arc<SecretRedactor>,
+    team_bridge: Option<Arc<dyn TeamMcpRuntimeBridge>>,
     metrics: ScopedMcpMetrics,
 }
 
@@ -63,6 +67,7 @@ impl<S: HostStore> Clone for TaskRoleScopedMcpHandler<S> {
             store: Arc::clone(&self.store),
             broadcast_tx: self.broadcast_tx.clone(),
             redactor: Arc::clone(&self.redactor),
+            team_bridge: self.team_bridge.clone(),
             metrics: self.metrics.clone(),
         }
     }
@@ -108,6 +113,34 @@ struct WriteArtifactArgs {
     content: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct DispatchSubtaskArgs {
+    task_id: String,
+    role: String,
+    instruction: String,
+    #[serde(default)]
+    step_no: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RequestChangesArgs {
+    task_id: String,
+    summary: String,
+    #[serde(default)]
+    issues: Vec<String>,
+    #[serde(default)]
+    target_subtask_id: Option<String>,
+    #[serde(default)]
+    step_no: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposeAgentsMdSyncArgs {
+    task_id: String,
+    rationale: String,
+    proposed_content: String,
+}
+
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -138,6 +171,7 @@ pub struct ScopedMcpServerConfig<'a, S: HostStore> {
     pub store: Arc<S>,
     pub broadcast_tx: broadcast::Sender<EventEnvelope>,
     pub redactor: Arc<SecretRedactor>,
+    pub team_bridge: Option<Arc<dyn TeamMcpRuntimeBridge>>,
     pub socket_dir: Option<&'a Path>,
 }
 
@@ -152,6 +186,7 @@ impl<S: HostStore> TaskRoleScopedMcpHandler<S> {
             store: cfg.store,
             broadcast_tx: cfg.broadcast_tx,
             redactor: cfg.redactor,
+            team_bridge: cfg.team_bridge,
             metrics,
         }
     }
@@ -206,6 +241,36 @@ impl<S: HostStore> TaskRoleScopedMcpHandler<S> {
             &["task_id", "rel_path", "content"],
         );
 
+        let dispatch_schema = build_tool_schema(
+            vec![
+                ("task_id", json!({"type": "string"})),
+                ("role", json!({"type": "string"})),
+                ("instruction", json!({"type": "string"})),
+                ("step_no", json!({"type": "integer", "minimum": 1})),
+            ],
+            &["task_id", "role", "instruction"],
+        );
+
+        let request_changes_schema = build_tool_schema(
+            vec![
+                ("task_id", json!({"type": "string"})),
+                ("summary", json!({"type": "string"})),
+                ("issues", json!({"type": "array", "items": {"type": "string"}})),
+                ("target_subtask_id", json!({"type": "string"})),
+                ("step_no", json!({"type": "integer", "minimum": 1})),
+            ],
+            &["task_id", "summary"],
+        );
+
+        let propose_agents_md_schema = build_tool_schema(
+            vec![
+                ("task_id", json!({"type": "string"})),
+                ("rationale", json!({"type": "string"})),
+                ("proposed_content", json!({"type": "string"})),
+            ],
+            &["task_id", "rationale", "proposed_content"],
+        );
+
         vec![
             Tool::new(
                 "submit_plan",
@@ -214,7 +279,7 @@ impl<S: HostStore> TaskRoleScopedMcpHandler<S> {
             ),
             Tool::new(
                 "get_task_status",
-                "Query compact scoped task status, plan decision state, and Goal 2.0 ratchet progress",
+                "Query compact scoped task status, plan decision state, subtask topology, and Goal 2.0 ratchet progress",
                 status_schema,
             ),
             Tool::new(
@@ -226,6 +291,21 @@ impl<S: HostStore> TaskRoleScopedMcpHandler<S> {
                 "write_artifact",
                 "Write a role-authorized artifact strictly inside .agents/task/<rel_path>",
                 write_artifact_schema,
+            ),
+            Tool::new(
+                "dispatch",
+                "Non-blocking dispatch of an abstract RoleSlot subtask with single-worktree 1W+NR lease scheduling (Orchestrator only)",
+                dispatch_schema,
+            ),
+            Tool::new(
+                "request_changes",
+                "Submit read-only review findings and automatically route rework to Implementer (Reviewer / Supervisor only)",
+                request_changes_schema,
+            ),
+            Tool::new(
+                "propose_agents_md_sync",
+                "Propose a Unified Diff update to repository root AGENTS.md awaiting human approval (Orchestrator / Implementer only)",
+                propose_agents_md_schema,
             ),
         ]
     }
@@ -339,6 +419,10 @@ impl<S: HostStore> ServerHandler for TaskRoleScopedMcpHandler<S> {
                     "active_plan_id": task.active_plan.as_ref().map(|p| p.plan_id.as_str()),
                     "active_plan_status": task.active_plan.as_ref().map(|p| p.status),
                     "active_plan_steps": task.active_plan.as_ref().map(|p| p.steps.len()).unwrap_or(0),
+                    "subtasks_total": task.subtasks_total,
+                    "subtasks_running": task.subtasks_running,
+                    "subtasks_waiting_write_lease": task.subtasks_waiting_write_lease,
+                    "subtasks_completed": task.subtasks_completed,
                     "goal_locked_ac": goal_locked,
                     "goal_total_ac": goal_total,
                 });
@@ -536,6 +620,153 @@ impl<S: HostStore> ServerHandler for TaskRoleScopedMcpHandler<S> {
                         }
                         Ok(Self::err_result(msg))
                     }
+                }
+            }
+            "dispatch" => {
+                let parsed: DispatchSubtaskArgs = match serde_json::from_value(raw_args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.metrics.rejected_scope.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Self::err_result(format!(
+                            "INVALID_DISPATCH: malformed dispatch arguments: {e}"
+                        )));
+                    }
+                };
+                if let Err(err) = self.check_scope(&parsed.task_id) {
+                    return Ok(*err);
+                }
+                if self.bound_role != RoleSlot::Orchestrator {
+                    self.metrics.rejected_role.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Self::err_result(format!(
+                        "ROLE_DENIED: `dispatch` requires role `orchestrator`, connection is bound to `{}`",
+                        format_role_slot_str(&self.bound_role)
+                    )));
+                }
+                let target_role = match parse_role_slot_str(&parsed.role) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.metrics.rejected_role.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Self::err_result(format!("INVALID_DISPATCH: {e}")));
+                    }
+                };
+                if target_role == RoleSlot::Orchestrator {
+                    self.metrics.rejected_role.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Self::err_result(
+                        "INVALID_DISPATCH: orchestrator cannot recursively dispatch itself",
+                    ));
+                }
+                let Some(ref bridge) = self.team_bridge else {
+                    return Ok(Self::err_result(
+                        "DISPATCH_UNAVAILABLE: team runtime bridge is not attached to this MCP server",
+                    ));
+                };
+                match bridge
+                    .dispatch_subtask(McpDispatchRequest {
+                        task_id: self.bound_task_id.clone(),
+                        caller_session_id: self.session_id.clone(),
+                        role: target_role,
+                        instruction: parsed.instruction,
+                        step_no: parsed.step_no,
+                    })
+                    .await
+                {
+                    Ok(reply) => {
+                        self.metrics.valid_calls.fetch_add(1, Ordering::Relaxed);
+                        let raw = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_owned());
+                        let redacted = self.redactor.redact_cow(&raw).into_owned();
+                        Ok(Self::ok_result(redacted))
+                    }
+                    Err(msg) => Ok(Self::err_result(msg)),
+                }
+            }
+            "request_changes" => {
+                let parsed: RequestChangesArgs = match serde_json::from_value(raw_args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.metrics.rejected_scope.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Self::err_result(format!(
+                            "INVALID_REQUEST_CHANGES: malformed arguments: {e}"
+                        )));
+                    }
+                };
+                if let Err(err) = self.check_scope(&parsed.task_id) {
+                    return Ok(*err);
+                }
+                if !matches!(self.bound_role, RoleSlot::Reviewer | RoleSlot::Supervisor) {
+                    self.metrics.rejected_role.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Self::err_result(format!(
+                        "ROLE_DENIED: `request_changes` requires role `reviewer` or `supervisor`, connection is bound to `{}`",
+                        format_role_slot_str(&self.bound_role)
+                    )));
+                }
+                let Some(ref bridge) = self.team_bridge else {
+                    return Ok(Self::err_result(
+                        "REQUEST_CHANGES_UNAVAILABLE: team runtime bridge is not attached",
+                    ));
+                };
+                match bridge
+                    .request_subtask_changes(McpRequestChangesRequest {
+                        task_id: self.bound_task_id.clone(),
+                        caller_role: self.bound_role.clone(),
+                        caller_session_id: self.session_id.clone(),
+                        summary: parsed.summary,
+                        issues: parsed.issues,
+                        target_subtask_id: parsed.target_subtask_id,
+                        step_no: parsed.step_no,
+                    })
+                    .await
+                {
+                    Ok(reply) => {
+                        self.metrics.valid_calls.fetch_add(1, Ordering::Relaxed);
+                        let raw = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_owned());
+                        let redacted = self.redactor.redact_cow(&raw).into_owned();
+                        Ok(Self::ok_result(redacted))
+                    }
+                    Err(msg) => Ok(Self::err_result(msg)),
+                }
+            }
+            "propose_agents_md_sync" => {
+                let parsed: ProposeAgentsMdSyncArgs = match serde_json::from_value(raw_args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.metrics.rejected_scope.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Self::err_result(format!(
+                            "INVALID_PROPOSAL: malformed propose_agents_md_sync arguments: {e}"
+                        )));
+                    }
+                };
+                if let Err(err) = self.check_scope(&parsed.task_id) {
+                    return Ok(*err);
+                }
+                if !matches!(self.bound_role, RoleSlot::Orchestrator | RoleSlot::Implementer) {
+                    self.metrics.rejected_role.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Self::err_result(format!(
+                        "ROLE_DENIED: `propose_agents_md_sync` requires role `orchestrator` or `implementer`, connection is bound to `{}`",
+                        format_role_slot_str(&self.bound_role)
+                    )));
+                }
+                let Some(ref bridge) = self.team_bridge else {
+                    return Ok(Self::err_result(
+                        "AGENTS_MD_SYNC_UNAVAILABLE: team runtime bridge is not attached",
+                    ));
+                };
+                match bridge
+                    .propose_agents_md_sync(McpAgentsMdProposalRequest {
+                        task_id: self.bound_task_id.clone(),
+                        caller_role: self.bound_role.clone(),
+                        caller_session_id: self.session_id.clone(),
+                        rationale: parsed.rationale,
+                        proposed_content: parsed.proposed_content,
+                    })
+                    .await
+                {
+                    Ok(reply) => {
+                        self.metrics.valid_calls.fetch_add(1, Ordering::Relaxed);
+                        let raw = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_owned());
+                        let redacted = self.redactor.redact_cow(&raw).into_owned();
+                        Ok(Self::ok_result(redacted))
+                    }
+                    Err(msg) => Ok(Self::err_result(msg)),
                 }
             }
             other => {

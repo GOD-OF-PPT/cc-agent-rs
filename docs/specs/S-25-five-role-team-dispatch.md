@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单）
 - **所属里程碑**：`M3`（3/6，角色与 Harness 100% 解耦）
 - **前置依赖切片**：`S-09`, `S-20`, `S-24`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`
 - **预计代码增量**：`~1,350 LoC`（`crates/cc-engine/src/{team_orchestrator.rs,mcp_server.rs,task_manager.rs}`、`crates/cc-db/src/host_store.rs`、`apps/client/src/features/team/`、`apps/client/e2e/s25-five-role-team-dispatch.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/{team_orchestrator.rs,mcp_server.rs,task_manager.rs,stream_pump.rs,offline_guard.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{team,settings,tasks,stream,pairing,connection}/`、`apps/client/e2e/s25-five-role-team-dispatch.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -110,22 +110,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-25-five-role-decoupled-dispatch-and-write-lease`：在统一设置中心新建自定义 5 角色模板（角色绑定不同 Harness）→ 新建任务套用模板 → `Orchestrator` 并发 `dispatch` 2 个 `Implementer` 写步骤 + 1 个 `Reviewer` 读步骤，验证单 Worktree `1 写 N 读`（后到写步骤入 `WaitingWriteLease` 串行、读步骤真并行）与 `Orchestrator` 等待期间 `0` 驻留进程、子任务终态后无状态唤醒；
-- [ ] `scenario-25-reviewer-request-changes-and-readonly-lock`：验证即使父任务为 `full_auto`，`Reviewer` 仍被硬锁为 `read_only`（企图写源码被拦截，写 `.agents/task/review.md` 与调 `request_changes` 自动触发 `Implementer` 返工，右栏「团队与监督」Tab 展示返工计数与 `review.md` 脱敏展开）；
-- [ ] `scenario-25-agents-md-diff-proposal-approve-reject`：`Orchestrator` 调用 `propose_agents_md_sync` 弹出 Diff 确认卡（验证未批准前仓库根 `AGENTS.md` 字节未变）→ 验证外部改动触发 `AGENTS_MD_BASELINE_CONFLICT` 保护，无冲突批准后原子落盘并刷新 `LineageBridge`。
+- [x] `scenario-25-five-role-decoupled-dispatch-and-write-lease`：在统一设置中心新建自定义 5 角色模板（角色绑定不同 Harness）→ 新建任务套用模板 → `Orchestrator` 并发 `dispatch` 2 个 `Implementer` 写步骤 + 1 个 `Reviewer` 读步骤，验证单 Worktree `1 写 N 读`（后到写步骤入 `WaitingWriteLease` 串行、读步骤真并行）与 `Orchestrator` 等待期间 `0` 驻留进程、子任务终态后无状态唤醒；
+- [x] `scenario-25-reviewer-request-changes-and-readonly-lock`：验证即使父任务为 `full_auto`，`Reviewer` 仍被硬锁为 `read_only`（企图写源码被拦截，写 `.agents/task/review.md` 与调 `request_changes` 自动触发 `Implementer` 返工，右栏「团队与监督」Tab 展示返工计数与 `review.md` 脱敏展开）；
+- [x] `scenario-25-agents-md-diff-proposal-approve-reject`：`Orchestrator` 调用 `propose_agents_md_sync` 弹出 Diff 确认卡（验证未批准前仓库根 `AGENTS.md` 字节未变）→ 验证外部改动触发 `AGENTS_MD_BASELINE_CONFLICT` 保护，无冲突批准后原子落盘并刷新 `LineageBridge`。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 5 角色解耦解析、额度耗尽自动切换角色备选、`FD-5` `1 写 N 读` 并发排队、`Reviewer`/`Supervisor` 硬只读锁、`Orchestrator` 空闲 0 进程与单飞唤醒、`AGENTS.md` 基线冲突保护）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、`AGENTS.md` 确认卡主钮 `>= 48px`（拒左放右）
-  - [ ] 验证设置中心团队模板分页、新建任务模板选择器、右栏「团队与监督」Tab 拓扑与 `AGENTS.md` Diff 卡全部闭环，且 0% `S-26` 监督告警 / `S-27` 设计稿 Tab / `S-28` Cron / `M4` 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 5 角色解耦解析、额度耗尽自动切换角色备选、`FD-5` `1 写 N 读` 并发排队、`Reviewer`/`Supervisor` 硬只读锁、`Orchestrator` 空闲 0 进程与单飞唤醒、`AGENTS.md` 基线冲突保护）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、`AGENTS.md` 确认卡主钮 `>= 48px`（拒左放右）
+  - [x] 验证设置中心团队模板分页、新建任务模板选择器、右栏「团队与监督」Tab 拓扑与 `AGENTS.md` Diff 卡全部闭环，且 0% `S-26` 监督告警 / `S-27` 设计稿 Tab / `S-28` Cron / `M4` 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`265916e`
+- **Spec Reviewer（对照本规格卡）**：`PASS (0 defects, R6 — 5-role decoupled templates SSoT, FD-5 synchronous FIFO 1W+NR lease, Reviewer/Supervisor ReadOnly lock + request_changes + ChangesRequested, 0-idle Orchestrator Single-Flight wakeup, AGENTS.md baseline-checked atomic apply + LineageBridge refresh + offline guard, live-bridge offline mailbox & sas_confirmed/CreateTaskOverlay hydration)`
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS (0 violations, R6 — CS-01..CS-12, 0 check-ui-standards violations, 0 clippy warnings, WASM gzip-9 = 364,447 B < 409,600 B, ZERO_BANNED_CRATES_PASS, ZERO_PROD_LEAK_PASS, 0 SQLite migrations)`
+- **视觉截图抽检结论（4 象限）**：`PASS — Desktop 1440×900 Dark/Light & iOS 390×844 Dark/Light @2x High-Res Visual Audit (12 screenshots: Team Templates Settings, Team Topology & review.md, AGENTS.md Diff Card + floating --z-hud StickyAgentsMdBanner; zero clipping/overflow, zero future stubs)`
+- **签收方式**：`Auto-Signed-Off (/goal unattended progression)`

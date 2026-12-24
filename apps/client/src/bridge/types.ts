@@ -1,4 +1,5 @@
 import type {
+  AgentsMdSyncProposalDto,
   AppError,
   AuthorizedClientSummary,
   ChangedFileSummary,
@@ -35,16 +36,23 @@ import type {
   ProjectPathPreflight,
   ProjectSummary,
   QuotaSnapshotDto,
+  RoleSessionRuntimeSummary,
+  RoleSlot,
+  RoleSlotBinding,
   RouteTier,
   SafeSwitchbackState,
   SearchHit,
   SlashCommandItem,
+  SubtaskDispatchSummary,
   TaskDetail,
+  TaskTeamTopologySnapshot,
+  TeamTemplateDto,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
 
 export type {
+  AgentsMdSyncProposalDto,
   ConnectionHostEvent,
   EquivalenceGroup,
   ExternalPreviewEntry,
@@ -68,8 +76,14 @@ export type {
   ProjectPathPreflight,
   ProjectSummary,
   QuotaSnapshotDto,
+  RoleSessionRuntimeSummary,
+  RoleSlot,
+  RoleSlotBinding,
   RouteTier,
   SafeSwitchbackState,
+  SubtaskDispatchSummary,
+  TaskTeamTopologySnapshot,
+  TeamTemplateDto,
 };
 
 /**
@@ -142,6 +156,8 @@ export interface ClientBridge {
   listProjects(hostId: string): Promise<ProjectSummary[]>;
   /** Subscription quota snapshots synced from `quota_snapshots` / `replica_quotas` (`S-20`). */
   listQuotas(hostId: string): Promise<QuotaSnapshotDto[]>;
+  /** Reusable 5-role Team Templates synced from Host SSoT / desktop replica (`S-25` §五). */
+  listTeamTemplates(hostId: string): Promise<TeamTemplateDto[]>;
   preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight>;
   pickHostLocalDirectory?(hostId: string): Promise<string | null>;
 

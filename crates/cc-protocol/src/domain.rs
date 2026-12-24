@@ -225,6 +225,7 @@ pub enum AssetState {
 pub enum OfflineSkipReason {
     ApprovalAlreadyResolved,
     PlanAlreadyDecided,
+    AgentsMdSyncAlreadyDecided,
     TaskTerminal,
     TurnSeqStale,
 }
@@ -394,6 +395,189 @@ pub struct PlanDagSnapshot {
     pub created_at_ms: i64,
     #[serde(default)]
     pub decided_at_ms: Option<i64>,
+}
+
+/// Built-in factory flagship 5-role team template identifier (`S-25` §一 & §五).
+pub const BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID: &str = "builtin-flagship-5-role";
+
+/// Role-to-executor binding decoupled from concrete CLI harnesses (`S-25` §五 / `domain-spec.md` §5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSlotBinding {
+    pub role: RoleSlot,
+    pub primary_triple: ExecutorTriple,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub fallback_triples: Vec<ExecutorTriple>,
+    pub permission_level: PermissionLevel,
+}
+
+/// Reusable 5-role decoupled team template stored in `team_templates` (`S-25` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamTemplateDto {
+    pub template_id: String,
+    pub name: String,
+    pub bindings: Vec<RoleSlotBinding>,
+    #[serde(default)]
+    pub is_builtin: bool,
+    pub updated_at_ms: i64,
+}
+
+/// Factory default flagship 5-role decoupled team template (`S-25` §一 #1).
+/// `Reviewer` and `Supervisor` are constitutionally locked to `PermissionLevel::ReadOnly`.
+pub fn builtin_team_templates() -> Vec<TeamTemplateDto> {
+    vec![TeamTemplateDto {
+        template_id: BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned(),
+        name: "旗舰 5 角色全栈团队（默认）".to_owned(),
+        bindings: vec![
+            RoleSlotBinding {
+                role: RoleSlot::Orchestrator,
+                primary_triple: ExecutorTriple {
+                    harness: HarnessKind::Claude,
+                    model_id: "claude-opus-5-5".to_owned(),
+                    effort: EffortLevel::High,
+                },
+                channel_id: Some("default".to_owned()),
+                fallback_triples: vec![ExecutorTriple {
+                    harness: HarnessKind::Agy,
+                    model_id: "claude-opus-5-5-high".to_owned(),
+                    effort: EffortLevel::High,
+                }],
+                permission_level: PermissionLevel::Supervised,
+            },
+            RoleSlotBinding {
+                role: RoleSlot::Designer,
+                primary_triple: ExecutorTriple {
+                    harness: HarnessKind::Codex,
+                    model_id: "gpt-6.2-sol".to_owned(),
+                    effort: EffortLevel::High,
+                },
+                channel_id: Some("default".to_owned()),
+                fallback_triples: vec![],
+                permission_level: PermissionLevel::Supervised,
+            },
+            RoleSlotBinding {
+                role: RoleSlot::Implementer,
+                primary_triple: ExecutorTriple {
+                    harness: HarnessKind::Agy,
+                    model_id: "claude-opus-5-5-high".to_owned(),
+                    effort: EffortLevel::High,
+                },
+                channel_id: Some("default".to_owned()),
+                fallback_triples: vec![
+                    ExecutorTriple {
+                        harness: HarnessKind::Claude,
+                        model_id: "claude-opus-5-5".to_owned(),
+                        effort: EffortLevel::High,
+                    },
+                    ExecutorTriple {
+                        harness: HarnessKind::Codex,
+                        model_id: "gpt-6.2-sol".to_owned(),
+                        effort: EffortLevel::Xhigh,
+                    },
+                ],
+                permission_level: PermissionLevel::Supervised,
+            },
+            RoleSlotBinding {
+                role: RoleSlot::Reviewer,
+                primary_triple: ExecutorTriple {
+                    harness: HarnessKind::Droid,
+                    model_id: "claude-opus-5-5".to_owned(),
+                    effort: EffortLevel::High,
+                },
+                channel_id: Some("default".to_owned()),
+                fallback_triples: vec![ExecutorTriple {
+                    harness: HarnessKind::Claude,
+                    model_id: "claude-sonnet-4-6".to_owned(),
+                    effort: EffortLevel::High,
+                }],
+                permission_level: PermissionLevel::ReadOnly,
+            },
+            RoleSlotBinding {
+                role: RoleSlot::Supervisor,
+                primary_triple: ExecutorTriple {
+                    harness: HarnessKind::Claude,
+                    model_id: "claude-sonnet-4-6".to_owned(),
+                    effort: EffortLevel::Medium,
+                },
+                channel_id: Some("default".to_owned()),
+                fallback_triples: vec![],
+                permission_level: PermissionLevel::ReadOnly,
+            },
+        ],
+        is_builtin: true,
+        updated_at_ms: 0,
+    }]
+}
+
+/// Live runtime state summary for a single `RoleSlot` inside a multi-role team task (`S-25` §五).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSessionRuntimeSummary {
+    pub role: RoleSlot,
+    pub resolved_triple: ExecutorTriple,
+    pub permission_level: PermissionLevel,
+    pub active_process: bool,
+    pub waiting_write_lease: bool,
+    #[serde(default)]
+    pub context_usage_pct: f32,
+    pub updated_at_ms: i64,
+}
+
+/// Dispatched subtask projection tracking single-Worktree `1W+NR` lease & rework counts (`S-25` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtaskDispatchSummary {
+    pub subtask_id: String,
+    #[serde(default)]
+    pub step_no: Option<u32>,
+    pub role: RoleSlot,
+    pub resolved_triple: ExecutorTriple,
+    pub lease_kind: String,
+    pub status: PlanStepStatus,
+    #[serde(default)]
+    pub rework_count: u32,
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Human-gated repository-root `AGENTS.md` Unified Diff sync proposal (`S-25` §五 / `B-04`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsMdSyncProposalDto {
+    pub proposal_id: String,
+    pub task_id: String,
+    pub proposed_by: RoleSlot,
+    pub rationale: String,
+    pub baseline_blake3: String,
+    pub unified_diff: String,
+    pub proposed_content: String,
+    pub status: PlanDecisionStatus,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Full multi-role team topology snapshot projected onto `TaskDetail.team_topology` (`S-25` §五).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTeamTopologySnapshot {
+    pub template_id: String,
+    pub template_name: String,
+    pub roles: Vec<RoleSessionRuntimeSummary>,
+    #[serde(default)]
+    pub subtasks: Vec<SubtaskDispatchSummary>,
+    #[serde(default)]
+    pub agents_md_proposals: Vec<AgentsMdSyncProposalDto>,
 }
 
 /// Client device form factor registered in `authorized_clients`.
@@ -852,6 +1036,9 @@ pub struct TaskDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub active_plan: Option<Box<PlanDagSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub team_topology: Option<Box<TaskTeamTopologySnapshot>>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]

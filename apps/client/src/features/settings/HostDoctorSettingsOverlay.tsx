@@ -31,6 +31,12 @@ import {
   type ExternalIdeKind,
   type ThemePreference,
 } from '../../design-system';
+import type { TeamTemplateDto } from '../../bridge/generated';
+import {
+  TeamTemplatesSettingsPane,
+  readTeamTemplateDraftStorage,
+  writeTeamTemplateDraftStorage,
+} from '../team';
 import {
   buildHostSettingsPatch,
   effectiveSettingsToForm,
@@ -42,7 +48,7 @@ import {
 } from './settingsValidation';
 import './HostDoctorSettings.css';
 
-export type SettingsTabKey = 'doctor' | 'settings';
+export type SettingsTabKey = 'doctor' | 'settings' | 'team_templates';
 
 export interface HostDoctorSettingsOverlayProps {
   open: boolean;
@@ -64,6 +70,19 @@ export interface HostDoctorSettingsOverlayProps {
     options?: { preferOfflineMailbox?: boolean },
   ) => Promise<{ queuedOffline: boolean; effectiveSettings?: EffectiveSettings }>;
   onOpenOfflineQueue: () => void;
+  /** Optional S-25 Team Templates management props (optional for backward compatibility with older unit tests). */
+  teamTemplates?: readonly TeamTemplateDto[];
+  teamTemplatesLoading?: boolean;
+  teamTemplatesError?: AppError | null;
+  onRetryLoadTeamTemplates?: () => void;
+  onUpsertTeamTemplate?: (
+    template: TeamTemplateDto,
+    options?: { preferOfflineMailbox?: boolean },
+  ) => Promise<{ queuedOffline: boolean; templates?: TeamTemplateDto[] }>;
+  onDeleteTeamTemplate?: (
+    templateId: string,
+    options?: { preferOfflineMailbox?: boolean },
+  ) => Promise<{ queuedOffline: boolean; templates?: TeamTemplateDto[] }>;
 }
 
 const MOBILE_MEDIA_QUERY = '(max-width: 767px), (pointer: coarse)';
@@ -242,6 +261,12 @@ export function HostDoctorSettingsOverlay({
   onRetryLoadSettings,
   onSaveHostSettings,
   onOpenOfflineQueue,
+  teamTemplates = [],
+  teamTemplatesLoading = false,
+  teamTemplatesError = null,
+  onRetryLoadTeamTemplates,
+  onUpsertTeamTemplate,
+  onDeleteTeamTemplate,
 }: HostDoctorSettingsOverlayProps) {
   const {
     themePreference,
@@ -255,6 +280,9 @@ export function HostDoctorSettingsOverlay({
   } = useTheme();
 
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab);
+  const [teamTemplatesDirty, setTeamTemplatesDirty] = useState<boolean>(() =>
+    Boolean(host?.hostId && readTeamTemplateDraftStorage(host.hostId)),
+  );
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
   const settingsRootRef = useRef<HTMLDivElement | null>(null);
 
@@ -332,12 +360,13 @@ export function HostDoctorSettingsOverlay({
   useEffect(() => {
     if (open) {
       setActiveTab(initialTab);
+      setTeamTemplatesDirty(Boolean(host?.hostId && readTeamTemplateDraftStorage(host.hostId)));
       setSaveError(null);
       setDoctorLocalError(null);
       setSaveSuccessNotice(null);
       setManualCopyFallback(null);
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, host?.hostId]);
 
   useEffect(() => {
     return () => {
@@ -402,6 +431,7 @@ export function HostDoctorSettingsOverlay({
       setNewMemberHarnessByGroup({});
       setNewMemberModelByGroup({});
       setNewMemberEffortByGroup({});
+      setTeamTemplatesDirty(Boolean(hostId && readTeamTemplateDraftStorage(hostId)));
       return;
     }
 
@@ -519,6 +549,26 @@ export function HostDoctorSettingsOverlay({
   }, []);
 
   const handleKeepEditingDirty = useCallback(() => {
+    const hasSettingsDirty =
+      isDirty || Object.values(newMemberModelByGroup).some((v) => v.trim().length > 0);
+    if (teamTemplatesDirty && (activeTab === 'team_templates' || !hasSettingsDirty)) {
+      const focusTemplateInput = () => {
+        if (isMobile) return;
+        const input = settingsRootRef.current?.querySelector<HTMLElement>(
+          '[data-testid="team-template-name-input"]',
+        );
+        input?.focus();
+        input?.scrollIntoView?.({ block: 'nearest' });
+      };
+      if (activeTab !== 'team_templates') {
+        setActiveTab('team_templates');
+        window.requestAnimationFrame(focusTemplateInput);
+      } else {
+        focusTemplateInput();
+      }
+      return;
+    }
+
     const firstDirty = getFirstDirtySettingKey(baselineForm, form);
     const focusTarget = () => {
       if (!firstDirty) {
@@ -560,7 +610,16 @@ export function HostDoctorSettingsOverlay({
     } else {
       focusTarget();
     }
-  }, [activeTab, baselineForm, form, focusField]);
+  }, [
+    activeTab,
+    baselineForm,
+    form,
+    focusField,
+    isDirty,
+    isMobile,
+    newMemberModelByGroup,
+    teamTemplatesDirty,
+  ]);
 
   const handleRunDoctor = useCallback(async () => {
     if (isOffline || doctorPhase !== 'idle') return;
@@ -742,7 +801,11 @@ export function HostDoctorSettingsOverlay({
     setSavePhase('idle');
     if (host) {
       delete draftsByHostRef.current[host.hostId];
+      if (teamTemplatesDirty) {
+        writeTeamTemplateDraftStorage(host.hostId, null);
+      }
     }
+    setTeamTemplatesDirty(false);
     setForm(baselineForm);
     setDebouncedForm(baselineForm);
     setRemotePendingSettings(null);
@@ -753,7 +816,7 @@ export function HostDoctorSettingsOverlay({
     setNewMemberModelByGroup({});
     setNewMemberEffortByGroup({});
     onClose();
-  }, [host, baselineForm, onClose]);
+  }, [host, baselineForm, onClose, teamTemplatesDirty]);
 
   const handleConfirmDeleteGroup = useCallback(
     (groupIndex: number) => {
@@ -881,9 +944,14 @@ export function HostDoctorSettingsOverlay({
       altitude="overlay"
       desktopVariant="modal"
       desktopSize="wide"
-      isDirty={overlayIsDirty}
+      isDirty={overlayIsDirty || teamTemplatesDirty}
       dirtyConfirm={{
-        message: '当前有未保存的宿主机设置修改，确定放弃吗？',
+        message:
+          teamTemplatesDirty && !overlayIsDirty
+            ? '当前有未保存的团队模板修改，确定放弃吗？'
+            : teamTemplatesDirty && overlayIsDirty
+              ? '当前有未保存的宿主机设置与团队模板修改，确定放弃吗？'
+              : '当前有未保存的宿主机设置修改，确定放弃吗？',
         keepLabel: '继续编辑',
         discardLabel: '放弃修改',
       }}
@@ -891,7 +959,33 @@ export function HostDoctorSettingsOverlay({
       data-testid="doctor-settings-overlay"
     >
       <div className="cc-settings-root" ref={settingsRootRef}>
-        <div className="cc-settings-tabs" role="tablist" aria-label="设置分区">
+        <div
+          className="cc-settings-tabs"
+          role="tablist"
+          aria-label="设置分区"
+          onKeyDown={(e) => {
+            const order: SettingsTabKey[] = ['doctor', 'settings', 'team_templates'];
+            const idx = order.indexOf(activeTab);
+            let nextIdx: number | null = null;
+            if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
+            else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length;
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = order.length - 1;
+            if (nextIdx === null) return;
+            e.preventDefault();
+            const nextKey = order[nextIdx]!;
+            setActiveTab(nextKey);
+            const testIds: Record<SettingsTabKey, string> = {
+              doctor: 'settings-tab-doctor',
+              settings: 'settings-tab-general',
+              team_templates: 'settings-tab-team-templates',
+            };
+            const btn = e.currentTarget.querySelector<HTMLElement>(
+              `[data-testid="${testIds[nextKey]}"]`,
+            );
+            btn?.focus();
+          }}
+        >
           <Button
             variant="secondary"
             size="sm"
@@ -914,9 +1008,42 @@ export function HostDoctorSettingsOverlay({
           >
             通用与宿主机设置
           </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            role="tab"
+            aria-selected={activeTab === 'team_templates'}
+            className={activeTab === 'team_templates' ? 'cc-settings-tab-btn--active' : undefined}
+            onClick={() => setActiveTab('team_templates')}
+            data-testid="settings-tab-team-templates"
+          >
+            团队模板
+          </Button>
         </div>
 
-        {activeTab === 'doctor' ? (
+        {activeTab === 'team_templates' ? (
+          <div className="cc-settings-stack" role="tabpanel" data-testid="team-templates-tabpanel">
+            <TeamTemplatesSettingsPane
+              hostId={host?.hostId ?? 'default'}
+              hostAlias={host?.alias ?? '宿主机'}
+              isOffline={isOffline}
+              templates={teamTemplates}
+              loading={teamTemplatesLoading}
+              loadError={teamTemplatesError}
+              onRetryLoad={onRetryLoadTeamTemplates}
+              onUpsertTemplate={
+                onUpsertTeamTemplate ??
+                (async () => ({ queuedOffline: false }))
+              }
+              onDeleteTemplate={
+                onDeleteTeamTemplate ??
+                (async () => ({ queuedOffline: false }))
+              }
+              onOpenOfflineQueue={onOpenOfflineQueue}
+              onDirtyChange={setTeamTemplatesDirty}
+            />
+          </div>
+        ) : activeTab === 'doctor' ? (
           <div className="cc-doctor-stack" role="tabpanel" data-testid="doctor-tabpanel">
             {effectiveDoctorError ? (
               <ErrorBanner

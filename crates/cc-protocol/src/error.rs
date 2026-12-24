@@ -55,6 +55,9 @@ pub enum ErrorCode {
     GoalRatchetViolation,
     InvalidPlanDag,
     PlanAlreadyDecided,
+    InvalidTeamTemplate,
+    BuiltinTemplateImmutable,
+    AgentsMdBaselineConflict,
     InternalError,
 }
 
@@ -332,6 +335,21 @@ impl AppError {
             ),
             ErrorCode::PlanAlreadyDecided => (
                 "该计划已由其他设备完成裁决，已同步最新状态",
+                "sync_latest_state",
+                "同步最新状态",
+            ),
+            ErrorCode::InvalidTeamTemplate => (
+                "团队模板配置无效：审查者与监督者槽位必须保持只读",
+                "focus_invalid_field",
+                "定位错误字段",
+            ),
+            ErrorCode::BuiltinTemplateImmutable => (
+                "内置旗舰 5 角色模板不可删除，可基于其新建自定义模板",
+                "duplicate_as_new_template",
+                "复制为新模板",
+            ),
+            ErrorCode::AgentsMdBaselineConflict => (
+                "仓库根 AGENTS.md 在审批期间已被修改，已中止覆写以防丢失改动",
                 "sync_latest_state",
                 "同步最新状态",
             ),

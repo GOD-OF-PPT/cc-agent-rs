@@ -21,6 +21,7 @@ pub mod settings_service;
 pub mod slash_catalog;
 pub mod stream_pump;
 pub mod task_manager;
+pub mod team_orchestrator;
 pub mod workspace_inspector;
 pub mod worktree;
 
@@ -118,6 +119,18 @@ pub use settings_service::{
 pub use stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome};
 pub use task_manager::{
     TaskCommandOutcome, TaskManager, TaskManagerConfig, can_transition_task_status,
+};
+pub use team_orchestrator::{
+    AGENTS_MD_ABSENT_BASELINE, AGENTS_MD_MAX_BYTES, AGENTS_MD_MAX_RATIONALE_CHARS,
+    CORE_FIVE_ROLES, McpAgentsMdProposalReply, McpAgentsMdProposalRequest, McpDispatchReply,
+    McpDispatchRequest, McpRequestChangesReply, McpRequestChangesRequest,
+    ReadOnlyEnforcingApprovalHandler, ResolvedRoleExecutionTarget, TEAM_TEMPLATE_MAX_FALLBACKS,
+    TEAM_TEMPLATE_MAX_NAME_CHARS, TEAM_TEMPLATE_MIN_NAME_CHARS, TeamMcpRuntimeBridge,
+    apply_approved_agents_md_proposal, compute_agents_md_baseline, is_forced_readonly_role,
+    is_readonly_role_tool_allowed, lease_kind_for_role, prepare_agents_md_proposal,
+    redact_agents_md_proposal, redact_team_template, redact_team_topology,
+    resolve_role_execution_target, role_requires_exclusive_writer_lease,
+    validate_and_sanitize_team_template,
 };
 pub use workspace_inspector::{
     ActiveWorktreeWatch, DEFAULT_DIFF_VIEWPORT_LINES, ExternalIdeKind, ExternalIdeLauncher,

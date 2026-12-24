@@ -10,8 +10,15 @@ import type {
   PermissionLevel,
   ProjectSummary,
   TaskDetail,
+  TeamTemplateDto,
   WorkMode,
 } from '../../bridge/generated';
+import {
+  formatTeamRoleShort,
+  formatTripleSummary,
+  getTeamRoleBadgeTone,
+  roleSlotKey,
+} from '../team';
 import {
   Badge,
   Button,
@@ -55,6 +62,7 @@ export interface CreateTaskSubmitPayload {
   triple: ExecutorTriple;
   channelId?: string | null;
   permissionLevel: PermissionLevel | null;
+  teamTemplateId?: string | null;
 }
 
 export interface CreateTaskOverlayProps {
@@ -66,6 +74,8 @@ export interface CreateTaskOverlayProps {
   effectiveSettings: EffectiveSettings | null;
   doctorReport?: HostDoctorReport | null;
   existingTasks: readonly TaskDetail[];
+  /** Optional S-25 reusable 5-role Team Templates list. */
+  teamTemplates?: readonly TeamTemplateDto[];
   /** Optional draft text carried over from a cancelled task (`[复制草稿新建任务]`, `S-09` §4.2). */
   carriedDraftText?: string | null;
   onCreateTask: (
@@ -86,6 +96,8 @@ interface CreateTaskFormDraft {
   channelId: string;
   /** `null` inherits Host default (`FD-7` §7.1); non-null overrides for this task only. */
   permissionOverride: PermissionLevel | null;
+  /** `null` creates standard 1v1 task; non-null binds 5-role Team Template (`S-25`). */
+  teamTemplateId: string | null;
 }
 
 const MOBILE_MEDIA_QUERY = '(max-width: 767px), (pointer: coarse)';
@@ -140,6 +152,7 @@ function makeDefaultDraft(
     effort: resolvedEffort,
     channelId: defaultChannelId,
     permissionOverride: null,
+    teamTemplateId: null,
   };
 }
 
@@ -152,6 +165,7 @@ export function CreateTaskOverlay({
   effectiveSettings,
   doctorReport = null,
   existingTasks,
+  teamTemplates = [],
   carriedDraftText,
   onCreateTask,
   onOpenOfflineQueue,
@@ -234,7 +248,8 @@ export function CreateTaskOverlay({
       candidate.modelId !== defaultDraft.modelId ||
       candidate.effort !== defaultDraft.effort ||
       candidate.channelId !== defaultDraft.channelId ||
-      candidate.permissionOverride !== null,
+      candidate.permissionOverride !== null ||
+      candidate.teamTemplateId !== null,
     [defaultDraft],
   );
 
@@ -534,6 +549,7 @@ export function CreateTaskOverlay({
             },
             channelId: resolvedChannelId,
             permissionLevel: draft.permissionOverride,
+            teamTemplateId: draft.teamTemplateId,
           },
           { preferOfflineMailbox },
         );
@@ -1049,6 +1065,62 @@ export function CreateTaskOverlay({
               );
             })}
           </div>
+        </div>
+
+        <div className="cc-task-section">
+          <div className="cc-task-section-head">
+            <label className="cc-task-section-label" htmlFor="cc-create-task-team-template">
+              团队模板（可选）
+            </label>
+            <span className="cc-task-inherit-hint">
+              {draft.teamTemplateId
+                ? '将以 5 角色多智能体团队模式（Planning 态）启动'
+                : '不选即以常规 1v1 单执行器模式运行'}
+            </span>
+          </div>
+          <select
+            id="cc-create-task-team-template"
+            className="cc-team-select"
+            value={draft.teamTemplateId ?? ''}
+            onChange={(e) => {
+              const val = e.target.value.trim();
+              updateDraft({ teamTemplateId: val ? val : null });
+            }}
+            data-testid="create-task-team-template-select"
+          >
+            <option value="">不启用团队模板（1v1 单执行器模式）</option>
+            {teamTemplates.map((tpl) => (
+              <option key={tpl.templateId} value={tpl.templateId}>
+                {tpl.name}
+              </option>
+            ))}
+          </select>
+          {draft.teamTemplateId ? (() => {
+            const selectedTpl = teamTemplates.find((t) => t.templateId === draft.teamTemplateId);
+            if (!selectedTpl) return null;
+            return (
+              <div
+                className="cc-task-team-preview"
+                data-testid="create-task-team-template-preview"
+              >
+                <span className="cc-task-team-preview-title">
+                  5 角色解耦绑定预览（Reviewer / Supervisor 强制只读）
+                </span>
+                <div className="cc-team-role-chips">
+                  {selectedTpl.bindings.map((b) => (
+                    <span key={roleSlotKey(b.role)} className="cc-team-role-chip">
+                      <Badge tone={getTeamRoleBadgeTone(b.role)}>
+                        {formatTeamRoleShort(b.role)}
+                      </Badge>
+                      <span className="cc-team-role-chip-triple" translate="no">
+                        <MiddleTruncate text={formatTripleSummary(b.primaryTriple)} />
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            );
+          })() : null}
         </div>
 
         {submitPhase === 'stalled' ? (

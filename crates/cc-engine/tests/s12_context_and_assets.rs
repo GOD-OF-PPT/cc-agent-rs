@@ -459,6 +459,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                 permission_level: PermissionLevel::FullAuto,
                 default_triple: default_claude_triple(),
                 channel_id: None,
+                team_template_json: None,
                 created_at_ms: 1_760_000_000_001,
                 event: DomainEvent::TaskCreated {
                     task: TaskDetail {
@@ -483,6 +484,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         external_takeover: None,
                         goal_state: None,
                         active_plan: None,
+                        team_topology: None,
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },

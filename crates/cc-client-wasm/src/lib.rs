@@ -165,6 +165,65 @@ fn redact_plan_dag_in_place(plan: &mut cc_protocol::PlanDagSnapshot, redactor: &
     }
 }
 
+fn redact_role_slot_in_place(role: &mut cc_protocol::RoleSlot, redactor: &SecretRedactor) {
+    if let cc_protocol::RoleSlot::Custom(custom_role) = role {
+        redact_in_place(custom_role, redactor);
+    }
+}
+
+fn redact_team_template_in_place(
+    template: &mut cc_protocol::TeamTemplateDto,
+    redactor: &SecretRedactor,
+) {
+    redact_in_place(&mut template.template_id, redactor);
+    redact_in_place(&mut template.name, redactor);
+    for b in &mut template.bindings {
+        redact_role_slot_in_place(&mut b.role, redactor);
+        redact_in_place(&mut b.primary_triple.model_id, redactor);
+        if let Some(ch) = &mut b.channel_id {
+            redact_in_place(ch, redactor);
+        }
+        for fb in &mut b.fallback_triples {
+            redact_in_place(&mut fb.model_id, redactor);
+        }
+    }
+}
+
+fn redact_agents_md_proposal_in_place(
+    proposal: &mut cc_protocol::AgentsMdSyncProposalDto,
+    redactor: &SecretRedactor,
+) {
+    redact_role_slot_in_place(&mut proposal.proposed_by, redactor);
+    redact_in_place(&mut proposal.rationale, redactor);
+    redact_in_place(&mut proposal.unified_diff, redactor);
+    redact_in_place(&mut proposal.proposed_content, redactor);
+    if let Some(by) = &mut proposal.decided_by {
+        redact_in_place(by, redactor);
+    }
+}
+
+fn redact_team_topology_in_place(
+    topology: &mut cc_protocol::TaskTeamTopologySnapshot,
+    redactor: &SecretRedactor,
+) {
+    redact_in_place(&mut topology.template_id, redactor);
+    redact_in_place(&mut topology.template_name, redactor);
+    for r in &mut topology.roles {
+        redact_role_slot_in_place(&mut r.role, redactor);
+        redact_in_place(&mut r.resolved_triple.model_id, redactor);
+    }
+    for sub in &mut topology.subtasks {
+        redact_role_slot_in_place(&mut sub.role, redactor);
+        redact_in_place(&mut sub.resolved_triple.model_id, redactor);
+        if let Some(s) = &mut sub.summary {
+            redact_in_place(s, redactor);
+        }
+    }
+    for prop in &mut topology.agents_md_proposals {
+        redact_agents_md_proposal_in_place(prop, redactor);
+    }
+}
+
 fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     redact_in_place(&mut err.summary, redactor);
     if let Some(host) = &mut err.host_id {
@@ -368,6 +427,22 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(by, redactor);
             }
         }
+        DomainEvent::TeamTemplatesUpdated { templates } => {
+            for tpl in templates {
+                redact_team_template_in_place(tpl, redactor);
+            }
+        }
+        DomainEvent::TeamTopologyUpdated { topology } => {
+            redact_team_topology_in_place(topology, redactor);
+        }
+        DomainEvent::AgentsMdSyncProposed { proposal } => {
+            redact_agents_md_proposal_in_place(proposal, redactor);
+        }
+        DomainEvent::AgentsMdSyncDecided { decided_by, .. } => {
+            if let Some(by) = decided_by {
+                redact_in_place(by, redactor);
+            }
+        }
         DomainEvent::HandoffPrepared {
             from,
             artifact_path,
@@ -452,6 +527,9 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(plan) = &mut task.active_plan {
                 redact_plan_dag_in_place(plan, redactor);
+            }
+            if let Some(topo) = &mut task.team_topology {
+                redact_team_topology_in_place(topo, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {
@@ -541,8 +619,47 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubscribeClientAckJson {
+    kind: &'static str,
+    host_online: bool,
+    replayed_frames: u32,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MailboxRevokeAckJson<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
+    cmd_id: String,
+    removed: bool,
+    already_consumed: bool,
+    remaining_bytes: u64,
+    error: &'a Option<AppError>,
+}
+
+#[inline(never)]
+fn parse_command_envelope_json(raw: &str) -> Result<ClientCommandEnvelope, JsValue> {
+    serde_json::from_str(raw).map_err(|_| {
+        app_error_js(AppError::from_code(
+            ErrorCode::FrameIntegrityFailed,
+            None,
+            None,
+        ))
+    })
+}
+
+#[inline(never)]
+fn encode_command_envelope_payload(
+    env: &ClientCommandEnvelope,
+) -> Result<(Vec<u8>, bool), JsValue> {
+    FrameCodec::encode_named(env).map_err(protocol_err_js)
+}
+
 impl WasmSessionCipher {
     /// Pure-Rust core for `open_event_frame` (testable on native targets without JsValue).
+    #[inline(never)]
     pub fn open_event_frame_json(&mut self, wire_bytes: &[u8]) -> Result<String, AppError> {
         let frame = WireFrame::decode_wire(wire_bytes).map_err(|e| e.to_app_error(None))?;
         let plaintext = self
@@ -564,34 +681,25 @@ impl WasmSessionCipher {
     ) -> Result<String, AppError> {
         let pkt: RelayPacket = rmp_serde::from_slice(packet_bytes)
             .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
-        let val = match pkt {
+        match pkt {
             RelayPacket::SubscribeClientAck {
                 host_online,
                 replayed_frames,
                 ..
-            } => serde_json::json!({
-                "kind": "subscribe_client_ack",
-                "hostOnline": host_online,
-                "replayedFrames": replayed_frames,
-            }),
+            } => serde_json::to_string(&SubscribeClientAckJson {
+                kind: "subscribe_client_ack",
+                host_online,
+                replayed_frames,
+            })
+            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None)),
             RelayPacket::BlindWireFrame { raw_wire_frame } => {
                 let frame =
                     WireFrame::decode_wire(&raw_wire_frame).map_err(|e| e.to_app_error(None))?;
                 if frame.header.is_sealed_offline() {
-                    serde_json::json!({ "kind": "ignored" })
+                    Ok("{\"kind\":\"ignored\"}".to_owned())
                 } else if frame.header.stream_kind == StreamKind::Event {
-                    let plaintext = self
-                        .inner
-                        .open_frame(&frame)
-                        .map_err(|e| e.to_app_error(None))?;
-                    let mut env: EventEnvelope =
-                        FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
-                            .map_err(|e| e.to_app_error(None))?;
-                    redact_domain_event(&mut env.event, shared_redactor());
-                    serde_json::json!({
-                        "kind": "event",
-                        "event": env,
-                    })
+                    let ev_json = self.open_event_frame_json(&raw_wire_frame)?;
+                    Ok(format!("{{\"kind\":\"event\",\"event\":{ev_json}}}"))
                 } else if frame.header.stream_kind == StreamKind::Pty {
                     let plaintext = self
                         .inner
@@ -603,12 +711,11 @@ impl WasmSessionCipher {
                     if let PtyControlFrame::SpawnFailed { ref mut error, .. } = pty {
                         redact_in_place(&mut error.summary, shared_redactor());
                     }
-                    serde_json::json!({
-                        "kind": "pty",
-                        "pty": pty,
-                    })
+                    let pty_json = serde_json::to_string(&pty)
+                        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
+                    Ok(format!("{{\"kind\":\"pty\",\"pty\":{pty_json}}}"))
                 } else {
-                    serde_json::json!({ "kind": "ignored" })
+                    Ok("{\"kind\":\"ignored\"}".to_owned())
                 }
             }
             RelayPacket::MailboxRevokeAck {
@@ -617,18 +724,17 @@ impl WasmSessionCipher {
                 already_consumed,
                 remaining_bytes,
                 error,
-            } => serde_json::json!({
-                "kind": "mailbox_revoke_ack",
-                "cmdId": cmd_id.to_string(),
-                "removed": removed,
-                "alreadyConsumed": already_consumed,
-                "remainingBytes": remaining_bytes,
-                "error": error,
-            }),
-            _ => serde_json::json!({ "kind": "ignored" }),
-        };
-        serde_json::to_string(&val)
-            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+            } => serde_json::to_string(&MailboxRevokeAckJson {
+                kind: Some("mailbox_revoke_ack"),
+                cmd_id: cmd_id.to_string(),
+                removed,
+                already_consumed,
+                remaining_bytes,
+                error: &error,
+            })
+            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None)),
+            _ => Ok("{\"kind\":\"ignored\"}".to_owned()),
+        }
     }
 
     /// Pure-Rust core sealing a `PtyControlFrame` onto `StreamKind::Pty = 3` wrapped in
@@ -676,9 +782,8 @@ impl WasmSessionCipher {
         command_envelope_json: &str,
     ) -> Result<Vec<u8>, JsValue> {
         let target_ed: [u8; 32] = decode_hex_array(target_ed25519_hex).map_err(crypto_err_js)?;
-        let env: ClientCommandEnvelope = serde_json::from_str(command_envelope_json)
-            .map_err(|_| app_error_js(AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None)))?;
-        let (payload, compressed) = FrameCodec::encode_named(&env).map_err(protocol_err_js)?;
+        let env = parse_command_envelope_json(command_envelope_json)?;
+        let (payload, compressed) = encode_command_envelope_payload(&env)?;
         let mut prefix = [0u8; 16];
         prefix.copy_from_slice(&target_ed[..16]);
         let frame = self
@@ -735,12 +840,11 @@ pub fn seal_offline_command_frame(
     let ed_seed: [u8; 32] = decode_hex_array(client_ed25519_seed_hex).map_err(crypto_err_js)?;
     let x_seed: [u8; 32] = decode_hex_array(client_x25519_seed_hex).map_err(crypto_err_js)?;
 
-    let mut env: ClientCommandEnvelope = serde_json::from_str(envelope_json)
-        .map_err(|_| app_error_js(AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None)))?;
+    let mut env = parse_command_envelope_json(envelope_json)?;
     let identity = DeviceIdentity::from_seeds(ed_seed, x_seed);
     identity.sign_command_envelope(&mut env).map_err(crypto_err_js)?;
 
-    let (payload, compressed) = FrameCodec::encode_named(&env).map_err(protocol_err_js)?;
+    let (payload, compressed) = encode_command_envelope_payload(&env)?;
     let mut prefix = [0u8; 16];
     prefix.copy_from_slice(&target_ed[..16]);
 
@@ -835,16 +939,15 @@ pub fn decode_relay_revoke_ack_json(packet_bytes: &[u8]) -> Result<String, JsVal
             already_consumed,
             remaining_bytes,
             error,
-        } => {
-            let val = serde_json::json!({
-                "cmdId": cmd_id.to_string(),
-                "removed": removed,
-                "alreadyConsumed": already_consumed,
-                "remainingBytes": remaining_bytes,
-                "error": error,
-            });
-            serde_json::to_string(&val).map_err(|_| internal_err_js())
-        }
+        } => serde_json::to_string(&MailboxRevokeAckJson {
+            kind: None,
+            cmd_id: cmd_id.to_string(),
+            removed,
+            already_consumed,
+            remaining_bytes,
+            error: &error,
+        })
+        .map_err(|_| internal_err_js()),
         _ => Err(app_error_js(AppError::from_code(
             ErrorCode::FrameIntegrityFailed,
             None,

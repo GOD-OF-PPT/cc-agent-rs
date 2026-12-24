@@ -72,8 +72,9 @@ export interface TaskWorkspaceHeaderProps {
   onHandoffOpenChange?: (open: boolean) => void;
   onOpenOfflineQueue?: () => void;
   isMobile?: boolean;
-  mobileActivePane?: 'stream' | 'diff' | 'pty';
-  onSelectMobilePane?: (pane: 'stream' | 'diff' | 'pty') => void;
+  mobileActivePane?: 'stream' | 'diff' | 'pty' | 'team';
+  onSelectMobilePane?: (pane: 'stream' | 'diff' | 'pty' | 'team') => void;
+  teamSubtaskCount?: number;
   diffInspectorOpen?: boolean;
   onToggleDiffInspector?: () => void;
   diffChangedFileCount?: number;
@@ -115,6 +116,7 @@ export function TaskWorkspaceHeader({
   isMobile = false,
   mobileActivePane = 'stream',
   onSelectMobilePane,
+  teamSubtaskCount = 0,
   diffInspectorOpen = false,
   onToggleDiffInspector,
   diffChangedFileCount = 0,
@@ -776,6 +778,28 @@ export function TaskWorkspaceHeader({
           role="tablist"
           aria-label="任务视图切换"
           data-testid="mobile-pane-switcher"
+          onKeyDown={(e) => {
+            const order: Array<'stream' | 'diff' | 'pty' | 'team'> = [
+              'stream',
+              'diff',
+              'pty',
+              'team',
+            ];
+            const idx = order.indexOf(mobileActivePane);
+            let nextIdx: number | null = null;
+            if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
+            else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length;
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = order.length - 1;
+            if (nextIdx === null) return;
+            e.preventDefault();
+            const nextKey = order[nextIdx]!;
+            onSelectMobilePane(nextKey);
+            const btn = e.currentTarget.querySelector<HTMLElement>(
+              `[data-testid="mobile-pane-tab-${nextKey}"]`,
+            );
+            btn?.focus();
+          }}
         >
           <Button
             variant={mobileActivePane === 'stream' ? 'secondary' : 'ghost'}
@@ -830,6 +854,24 @@ export function TaskWorkspaceHeader({
                   aria-label="终端运行中"
                   data-testid="pty-tab-live-dot"
                 />
+              ) : null}
+            </span>
+          </Button>
+          <Button
+            variant={mobileActivePane === 'team' ? 'secondary' : 'ghost'}
+            size="sm"
+            className="cc-mobile-pane-tab"
+            aria-selected={mobileActivePane === 'team'}
+            role="tab"
+            onClick={() => onSelectMobilePane('team')}
+            data-testid="mobile-pane-tab-team"
+          >
+            <span className="cc-mobile-pane-tab-inner">
+              <span>团队</span>
+              {teamSubtaskCount > 0 ? (
+                <Badge tone="accent" numeric>
+                  {teamSubtaskCount}
+                </Badge>
               ) : null}
             </span>
           </Button>

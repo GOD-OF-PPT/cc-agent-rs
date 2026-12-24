@@ -107,6 +107,12 @@ pub enum MockScenarioId {
     Scenario24SubmitPlan4StepDag,
     /// `S-24` #2: Dual-device `DecidePlan` race & offline `PlanAlreadyDecided` skip.
     Scenario24DualDevicePlanRace,
+    /// `S-25` #1: 5-role decoupled dispatch, single-worktree `1 ExclusiveWriter + N SharedReader` & 0-process Orchestrator wakeup.
+    Scenario25FiveRoleDecoupledDispatchAndWriteLease,
+    /// `S-25` #2: Hard `ReadOnly` Reviewer lock even in `FullAuto`, `.agents/task/review.md` & `request_changes` auto-rework.
+    Scenario25ReviewerRequestChangesAndReadonlyLock,
+    /// `S-25` #3: `propose_agents_md_sync` Unified Diff confirmation card, baseline conflict & atomic apply.
+    Scenario25AgentsMdDiffProposalApproveReject,
 }
 
 impl MockScenarioId {
@@ -185,6 +191,15 @@ impl MockScenarioId {
             }
             Self::Scenario24DualDevicePlanRace => {
                 "scenario-24-dual-device-plan-race-and-offline-skip"
+            }
+            Self::Scenario25FiveRoleDecoupledDispatchAndWriteLease => {
+                "scenario-25-five-role-decoupled-dispatch-and-write-lease"
+            }
+            Self::Scenario25ReviewerRequestChangesAndReadonlyLock => {
+                "scenario-25-reviewer-request-changes-and-readonly-lock"
+            }
+            Self::Scenario25AgentsMdDiffProposalApproveReject => {
+                "scenario-25-agents-md-diff-proposal-approve-reject"
             }
         }
     }
@@ -541,6 +556,36 @@ impl ScriptedMockHarness {
                         }
                     }
                 }
+                if let Some(topo) = &mut task.team_topology {
+                    topo.template_id = self.redact(&topo.template_id);
+                    topo.template_name = self.redact(&topo.template_name);
+                    for r in &mut topo.roles {
+                        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut r.role {
+                            *custom_role = self.redact(custom_role);
+                        }
+                        r.resolved_triple.model_id = self.redact(&r.resolved_triple.model_id);
+                    }
+                    for sub in &mut topo.subtasks {
+                        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut sub.role {
+                            *custom_role = self.redact(custom_role);
+                        }
+                        sub.resolved_triple.model_id = self.redact(&sub.resolved_triple.model_id);
+                        if let Some(s) = &mut sub.summary {
+                            *s = self.redact(s);
+                        }
+                    }
+                    for prop in &mut topo.agents_md_proposals {
+                        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut prop.proposed_by {
+                            *custom_role = self.redact(custom_role);
+                        }
+                        prop.rationale = self.redact(&prop.rationale);
+                        prop.unified_diff = self.redact(&prop.unified_diff);
+                        prop.proposed_content = self.redact(&prop.proposed_content);
+                        if let Some(by) = &mut prop.decided_by {
+                            *by = self.redact(by);
+                        }
+                    }
+                }
             }
             DomainEvent::TaskStatusChanged { reason, .. } => {
                 if let Some(r) = reason {
@@ -722,6 +767,70 @@ impl ScriptedMockHarness {
             }
             DomainEvent::QuotaUpdated { channel_id, .. } => {
                 *channel_id = self.redact(channel_id);
+            }
+            DomainEvent::TeamTemplatesUpdated { templates } => {
+                for tpl in templates {
+                    tpl.template_id = self.redact(&tpl.template_id);
+                    tpl.name = self.redact(&tpl.name);
+                    for b in &mut tpl.bindings {
+                        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut b.role {
+                            *custom_role = self.redact(custom_role);
+                        }
+                        b.primary_triple.model_id = self.redact(&b.primary_triple.model_id);
+                        if let Some(ch) = &mut b.channel_id {
+                            *ch = self.redact(ch);
+                        }
+                        for fb in &mut b.fallback_triples {
+                            fb.model_id = self.redact(&fb.model_id);
+                        }
+                    }
+                }
+            }
+            DomainEvent::TeamTopologyUpdated { topology } => {
+                topology.template_id = self.redact(&topology.template_id);
+                topology.template_name = self.redact(&topology.template_name);
+                for r in &mut topology.roles {
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut r.role {
+                        *custom_role = self.redact(custom_role);
+                    }
+                    r.resolved_triple.model_id = self.redact(&r.resolved_triple.model_id);
+                }
+                for sub in &mut topology.subtasks {
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut sub.role {
+                        *custom_role = self.redact(custom_role);
+                    }
+                    sub.resolved_triple.model_id = self.redact(&sub.resolved_triple.model_id);
+                    if let Some(s) = &mut sub.summary {
+                        *s = self.redact(s);
+                    }
+                }
+                for prop in &mut topology.agents_md_proposals {
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut prop.proposed_by {
+                        *custom_role = self.redact(custom_role);
+                    }
+                    prop.rationale = self.redact(&prop.rationale);
+                    prop.unified_diff = self.redact(&prop.unified_diff);
+                    prop.proposed_content = self.redact(&prop.proposed_content);
+                    if let Some(by) = &mut prop.decided_by {
+                        *by = self.redact(by);
+                    }
+                }
+            }
+            DomainEvent::AgentsMdSyncProposed { proposal } => {
+                if let cc_protocol::RoleSlot::Custom(custom_role) = &mut proposal.proposed_by {
+                    *custom_role = self.redact(custom_role);
+                }
+                proposal.rationale = self.redact(&proposal.rationale);
+                proposal.unified_diff = self.redact(&proposal.unified_diff);
+                proposal.proposed_content = self.redact(&proposal.proposed_content);
+                if let Some(by) = &mut proposal.decided_by {
+                    *by = self.redact(by);
+                }
+            }
+            DomainEvent::AgentsMdSyncDecided { decided_by, .. } => {
+                if let Some(by) = decided_by {
+                    *by = self.redact(by);
+                }
             }
         }
         sink.send(event).await.is_ok()
@@ -2471,6 +2580,211 @@ impl HarnessAdapter for ScriptedMockHarness {
                 context_usage_pct: 16.0,
                 duration_ms: 80,
                 external_thread_id: Some("s24-plan-submitted-thread".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario25FiveRoleDecoupledDispatchAndWriteLease {
+            if spec.role == cc_protocol::RoleSlot::Implementer {
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                let reply = format!(
+                    "[Implementer · {:?}/{}] 已持有单 Worktree 独占写租约完成步骤：{}",
+                    spec.triple.harness, spec.triple.model_id, spec.prompt
+                );
+                let _ = self
+                    .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::MessageCompleted {
+                            full_text: reply,
+                            tps: 96.5,
+                        },
+                    )
+                    .await;
+                return Ok(TurnOutcome::Completed {
+                    token_in: 240,
+                    token_out: 96,
+                    context_usage_pct: 22.0,
+                    duration_ms: 65,
+                    external_thread_id: Some(format!("s25-impl-thread-{}", spec.turn_seq)),
+                });
+            }
+            if spec.role == cc_protocol::RoleSlot::Reviewer {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let reply = format!(
+                    "[Reviewer · {:?}/{}] 已通过共享只读租约并行完成静态审查。",
+                    spec.triple.harness, spec.triple.model_id
+                );
+                let _ = self
+                    .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::MessageCompleted {
+                            full_text: reply,
+                            tps: 102.0,
+                        },
+                    )
+                    .await;
+                return Ok(TurnOutcome::Completed {
+                    token_in: 180,
+                    token_out: 72,
+                    context_usage_pct: 14.5,
+                    duration_ms: 20,
+                    external_thread_id: Some(format!("s25-reviewer-thread-{}", spec.turn_seq)),
+                });
+            }
+            let resumed = spec.external_thread_id.is_some();
+            let reply = if resumed {
+                format!(
+                    "[Orchestrator · 无状态 --resume 唤醒] 已汇总子任务回执并准备下一阶段推进：{}",
+                    spec.prompt
+                )
+            } else {
+                format!(
+                    "[Orchestrator · {:?}/{}] 已完成多角色规划与派发，编排者退出至 0 驻留进程空闲态。",
+                    spec.triple.harness, spec.triple.model_id
+                )
+            };
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 98.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 200,
+                token_out: 80,
+                context_usage_pct: if resumed { 18.0 } else { 11.0 },
+                duration_ms: 25,
+                external_thread_id: Some("s25-orchestrator-thread".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario25ReviewerRequestChangesAndReadonlyLock {
+            if spec.role == cc_protocol::RoleSlot::Reviewer {
+                let mut blocked_reason: Option<String> = None;
+                if let Some(ref handler) = spec.approval_handler {
+                    let outcome = handler
+                        .request_approval(PendingToolApprovalRequest {
+                            task_id: spec.task_id.clone(),
+                            session_id: spec.session_id.clone(),
+                            risk: cc_protocol::RiskLevel::High,
+                            tool_name: "write_file".to_owned(),
+                            input_json: r#"{"path":"src/main.rs","content":"unauthorized"}"#
+                                .to_owned(),
+                            supports_updated_input: false,
+                            session_trust_prefix: None,
+                            external_thread_id: spec.external_thread_id.clone(),
+                        })
+                        .await;
+                    if let ApprovalWaitOutcome::Rejected { reason } = outcome {
+                        blocked_reason = Some(reason);
+                    }
+                }
+                let call_id = format!("tc-s25-readonly-{}", spec.turn_seq);
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallStarted {
+                            call_id: call_id.clone(),
+                            category: ToolCategory::FileEdit,
+                            title: "write_file src/main.rs".to_owned(),
+                            summary: blocked_reason
+                                .clone()
+                                .unwrap_or_else(|| "blocked".to_owned()),
+                        },
+                    )
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::ToolCallCompleted {
+                            call_id,
+                            ok: false,
+                            exit_code: Some(1),
+                            duration_ms: 5,
+                            output_truncated: false,
+                        },
+                    )
+                    .await;
+                let reply = format!(
+                    "[Reviewer · 强制只读] 源码写企图已被拦截（{}），已记录审查发现。",
+                    blocked_reason.unwrap_or_else(|| "ROLE_READONLY_LOCKED".to_owned())
+                );
+                let _ = self
+                    .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::MessageCompleted {
+                            full_text: reply,
+                            tps: 88.0,
+                        },
+                    )
+                    .await;
+                return Ok(TurnOutcome::Completed {
+                    token_in: 170,
+                    token_out: 74,
+                    context_usage_pct: 15.0,
+                    duration_ms: 30,
+                    external_thread_id: Some("s25-reviewer-readonly-thread".to_owned()),
+                });
+            }
+            let reply = format!(
+                "[{:?}] 已按审查意见完成返工修复并验证通过。",
+                spec.role
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 94.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 210,
+                token_out: 85,
+                context_usage_pct: 21.0,
+                duration_ms: 30,
+                external_thread_id: Some(format!("s25-rework-thread-{}", spec.turn_seq)),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario25AgentsMdDiffProposalApproveReject {
+            let reply = "已提交仓库根 AGENTS.md 规则同步 Diff 提案，等待人工确认。".to_owned();
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 90.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 160,
+                token_out: 64,
+                context_usage_pct: 12.0,
+                duration_ms: 25,
+                external_thread_id: Some("s25-agents-md-thread".to_owned()),
             });
         }
 

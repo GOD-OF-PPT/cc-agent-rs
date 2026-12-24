@@ -68,6 +68,12 @@ import {
   type PlanDecisionSubmitRequest,
   type StickyPlanSubmitPhase,
 } from '../plans';
+import {
+  AgentsMdSyncCard,
+  StickyAgentsMdBanner,
+  type AgentsMdDecisionSubmitRequest,
+  type StickyAgentsMdSubmitPhase,
+} from '../team';
 import '../external-sessions/ExternalSessions.css';
 import {
   QuotaDetailOverlay,
@@ -90,13 +96,16 @@ import {
   applySavedBlockToggles,
   createEmptyStreamState,
   markApprovalOfflineQueued,
+  markAgentsMdOfflineQueued,
   markPlanOfflineQueued,
   prependBackfillEvents,
   prunePreFailureShellToggles,
+  reconcileOfflineQueuedAgentsMd,
   reconcileOfflineQueuedApprovals,
   reconcileOfflineQueuedPlans,
   reconcileOfflineQueuedPrompts,
   removeOfflineQueuedPrompt,
+  toggleAgentsMdCardBlock,
   toggleHandoffDividerBlock,
   togglePlanCardBlock,
   toggleRolledBackBlock,
@@ -132,6 +141,8 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'approval_hibernated',
   'plan_submitted',
   'plan_decided',
+  'agents_md_sync_proposed',
+  'agents_md_sync_decided',
   'message_delta',
   'message_completed',
   'task_status_changed',
@@ -425,18 +436,27 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   });
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
   const [highlightedPlanId, setHighlightedPlanId] = useState<string | null>(null);
+  const [highlightedAgentsMdId, setHighlightedAgentsMdId] = useState<string | null>(null);
   const [stickyPlanSubmitState, setStickyPlanSubmitState] = useState<{
     planId: string | null;
     phase: StickyPlanSubmitPhase;
   }>({ planId: null, phase: 'idle' });
+  const [stickyAgentsMdSubmitState, setStickyAgentsMdSubmitState] = useState<{
+    proposalId: string | null;
+    phase: StickyAgentsMdSubmitPhase;
+  }>({ proposalId: null, phase: 'idle' });
   const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
   const scrollToBottomRef = useRef<(() => void) | null>(null);
   const userScrollBottomRafRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const planHighlightTimerRef = useRef<number | null>(null);
+  const agentsMdHighlightTimerRef = useRef<number | null>(null);
   const stickyPlanPhaseTimerRef = useRef<number | null>(null);
   const stickyPlanSlowTimerRef = useRef<number | null>(null);
   const stickyPlanGenRef = useRef(0);
+  const stickyAgentsMdPhaseTimerRef = useRef<number | null>(null);
+  const stickyAgentsMdSlowTimerRef = useRef<number | null>(null);
+  const stickyAgentsMdGenRef = useRef(0);
 
   const imeComposingRef = useRef(false);
   const draftRef = useRef(draft);
@@ -739,6 +759,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setQuotaSwitchNoticeByBlock({});
     setQuotaDetailOpen(false);
     setHighlightedPlanId(null);
+    setHighlightedAgentsMdId(null);
     stickyPlanGenRef.current += 1;
     if (stickyPlanPhaseTimerRef.current !== null) {
       window.clearTimeout(stickyPlanPhaseTimerRef.current);
@@ -749,6 +770,16 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       stickyPlanSlowTimerRef.current = null;
     }
     setStickyPlanSubmitState({ planId: null, phase: 'idle' });
+    stickyAgentsMdGenRef.current += 1;
+    if (stickyAgentsMdPhaseTimerRef.current !== null) {
+      window.clearTimeout(stickyAgentsMdPhaseTimerRef.current);
+      stickyAgentsMdPhaseTimerRef.current = null;
+    }
+    if (stickyAgentsMdSlowTimerRef.current !== null) {
+      window.clearTimeout(stickyAgentsMdSlowTimerRef.current);
+      stickyAgentsMdSlowTimerRef.current = null;
+    }
+    setStickyAgentsMdSubmitState({ proposalId: null, phase: 'idle' });
 
     const cached = streamCacheRef.current.get(scopeKey);
     if (cached) {
@@ -827,7 +858,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     for (const [cachedScope, cachedTimeline] of streamCacheRef.current.entries()) {
       const nextPrompts = reconcileOfflineQueuedPrompts(cachedTimeline, activeIds);
       const nextApprovals = reconcileOfflineQueuedApprovals(nextPrompts, activeIds);
-      const next = reconcileOfflineQueuedPlans(nextApprovals, activeIds);
+      const nextPlans = reconcileOfflineQueuedPlans(nextApprovals, activeIds);
+      const next = reconcileOfflineQueuedAgentsMd(nextPlans, activeIds);
       if (next !== cachedTimeline) {
         streamCacheRef.current.set(cachedScope, next);
         if (cachedScope === scopeKeyRef.current) {
@@ -2699,7 +2731,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           toggled.kind === 'shell_exec_row' ||
           toggled.kind === 'handoff_divider' ||
           toggled.kind === 'rolled_back_group' ||
-          (toggled.kind === 'plan_card' && toggled.plan.status !== 'pending_approval'))
+          (toggled.kind === 'plan_card' && toggled.plan.status !== 'pending_approval') ||
+          (toggled.kind === 'agents_md_sync' && toggled.proposal.status !== 'pending_approval'))
       ) {
         let scopeMap = toggledBlocksRef.current.get(targetScope);
         if (!scopeMap) {
@@ -2749,6 +2782,59 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       recordToggleAndCommit(blockId, (prev) => togglePlanCardBlock(prev, blockId));
     },
     [recordToggleAndCommit],
+  );
+
+  const handleToggleAgentsMdCard = useCallback(
+    (blockId: string) => {
+      recordToggleAndCommit(blockId, (prev) => toggleAgentsMdCardBlock(prev, blockId));
+    },
+    [recordToggleAndCommit],
+  );
+
+  const handleSubmitAgentsMdDecision = useCallback(
+    async (req: AgentsMdDecisionSubmitRequest) => {
+      const targetScope = scopeKeyRef.current;
+      const ack = await bridge.sendCommand(
+        host.hostId,
+        {
+          type: 'decide_agents_md_sync',
+          task_id: taskId,
+          proposal_id: req.proposalId,
+          approved: req.approved,
+        },
+        req.forceOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
+      );
+      if (ack.queuedOffline) {
+        commitScopeStream(targetScope, (prev) =>
+          markAgentsMdOfflineQueued(prev, req.proposalId, ack.clientCmdId),
+        );
+      }
+      return { queuedOffline: ack.queuedOffline };
+    },
+    [bridge, commitScopeStream, host.hostId, taskId],
+  );
+
+  const handleRevokeOfflineAgentsMd = useCallback(
+    async (proposalId: string, clientCmdId: string) => {
+      const targetScope = scopeKeyRef.current;
+      if (onRevokeOfflineCmd) {
+        const outcome = await onRevokeOfflineCmd(clientCmdId);
+        if (outcome === 'removed' || outcome === 'already_consumed') {
+          commitScopeStream(targetScope, (prev) =>
+            markAgentsMdOfflineQueued(prev, proposalId, null),
+          );
+        }
+        return;
+      }
+      await bridge.sendCommand(host.hostId, {
+        type: 'revoke_offline_command',
+        target_cmd_id: clientCmdId,
+      });
+      commitScopeStream(targetScope, (prev) =>
+        markAgentsMdOfflineQueued(prev, proposalId, null),
+      );
+    },
+    [bridge, commitScopeStream, host.hostId, onRevokeOfflineCmd],
   );
 
   const handleSubmitPlanDecision = useCallback(
@@ -3036,6 +3122,145 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setStreamActionError((prev) => (prev?.code === 'PLAN_ALREADY_DECIDED' ? null : prev));
   }, [pendingPlanPositions, stickyPlanSubmitState.planId, clearStickyPlanTimers]);
 
+  const pendingAgentsMdPositions = useMemo(() => {
+    const indices: Array<{
+      index: number;
+      proposalId: string;
+      offlineQueued: boolean;
+    }> = [];
+    for (let i = 0; i < stream.blocks.length; i += 1) {
+      const b = stream.blocks[i];
+      if (b && b.kind === 'agents_md_sync' && b.proposal.status === 'pending_approval') {
+        indices.push({
+          index: i,
+          proposalId: b.proposalId,
+          offlineQueued: b.offlineQueuedCmdId !== null,
+        });
+      }
+    }
+    return indices;
+  }, [stream.blocks]);
+
+  const firstOutOfViewPendingAgentsMd = useMemo(() => {
+    if (pendingAgentsMdPositions.length === 0) return null;
+    const out = pendingAgentsMdPositions.find(
+      (entry) =>
+        entry.index < viewportRange.firstVisibleIndex ||
+        entry.index > viewportRange.lastVisibleIndex,
+    );
+    return out ?? null;
+  }, [pendingAgentsMdPositions, viewportRange]);
+
+  const handleJumpToPendingAgentsMd = useCallback(() => {
+    const target = firstOutOfViewPendingAgentsMd ?? pendingAgentsMdPositions[0];
+    if (!target) return;
+    scrollToIndexRef.current?.(target.index);
+    setHighlightedAgentsMdId(target.proposalId);
+    if (agentsMdHighlightTimerRef.current !== null) {
+      window.clearTimeout(agentsMdHighlightTimerRef.current);
+    }
+    agentsMdHighlightTimerRef.current = window.setTimeout(() => {
+      agentsMdHighlightTimerRef.current = null;
+      setHighlightedAgentsMdId(null);
+    }, 1800);
+  }, [firstOutOfViewPendingAgentsMd, pendingAgentsMdPositions]);
+
+  const clearStickyAgentsMdTimers = useCallback(() => {
+    if (stickyAgentsMdPhaseTimerRef.current !== null) {
+      window.clearTimeout(stickyAgentsMdPhaseTimerRef.current);
+      stickyAgentsMdPhaseTimerRef.current = null;
+    }
+    if (stickyAgentsMdSlowTimerRef.current !== null) {
+      window.clearTimeout(stickyAgentsMdSlowTimerRef.current);
+      stickyAgentsMdSlowTimerRef.current = null;
+    }
+  }, []);
+
+  const handleQuickApproveStickyAgentsMd = useCallback(
+    async (forceOfflineMailbox = false) => {
+      const target = firstOutOfViewPendingAgentsMd ?? pendingAgentsMdPositions[0];
+      if (!target || isTaskTerminal || target.offlineQueued) {
+        return;
+      }
+      if (
+        !forceOfflineMailbox &&
+        stickyAgentsMdSubmitState.proposalId === target.proposalId &&
+        stickyAgentsMdSubmitState.phase !== 'idle'
+      ) {
+        return;
+      }
+      const gen = ++stickyAgentsMdGenRef.current;
+      clearStickyAgentsMdTimers();
+      setStickyAgentsMdSubmitState({ proposalId: target.proposalId, phase: 'locking' });
+      setStreamActionError(null);
+
+      stickyAgentsMdPhaseTimerRef.current = window.setTimeout(() => {
+        if (stickyAgentsMdGenRef.current === gen) {
+          setStickyAgentsMdSubmitState({ proposalId: target.proposalId, phase: 'sending' });
+        }
+      }, 150);
+
+      stickyAgentsMdSlowTimerRef.current = window.setTimeout(() => {
+        if (stickyAgentsMdGenRef.current === gen) {
+          setStickyAgentsMdSubmitState({ proposalId: target.proposalId, phase: 'slow' });
+        }
+      }, 5_000);
+
+      try {
+        await handleSubmitAgentsMdDecision({
+          proposalId: target.proposalId,
+          approved: true,
+          forceOfflineMailbox,
+        });
+        if (stickyAgentsMdGenRef.current !== gen) return;
+        clearStickyAgentsMdTimers();
+        setStickyAgentsMdSubmitState({ proposalId: null, phase: 'idle' });
+      } catch (err) {
+        if (stickyAgentsMdGenRef.current !== gen) return;
+        clearStickyAgentsMdTimers();
+        setStickyAgentsMdSubmitState({ proposalId: null, phase: 'idle' });
+        setStreamActionError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'AGENTS_MD_BASELINE_CONFLICT',
+                hostId: host.alias,
+                harness: null,
+                summary: '批准写入 AGENTS.md 失败，请定位至提案卡片同步最新状态后重试',
+                recovery: { kind: 'sync_latest_state', label: '同步最新状态' },
+              },
+        );
+      }
+    },
+    [
+      clearStickyAgentsMdTimers,
+      firstOutOfViewPendingAgentsMd,
+      handleSubmitAgentsMdDecision,
+      host.alias,
+      isTaskTerminal,
+      pendingAgentsMdPositions,
+      stickyAgentsMdSubmitState.phase,
+      stickyAgentsMdSubmitState.proposalId,
+    ],
+  );
+
+  const handleCancelSlowStickyAgentsMd = useCallback(() => {
+    stickyAgentsMdGenRef.current += 1;
+    clearStickyAgentsMdTimers();
+    setStickyAgentsMdSubmitState({ proposalId: null, phase: 'idle' });
+  }, [clearStickyAgentsMdTimers]);
+
+  useEffect(() => {
+    if (
+      stickyAgentsMdSubmitState.proposalId !== null &&
+      !pendingAgentsMdPositions.some((p) => p.proposalId === stickyAgentsMdSubmitState.proposalId)
+    ) {
+      stickyAgentsMdGenRef.current += 1;
+      clearStickyAgentsMdTimers();
+      setStickyAgentsMdSubmitState({ proposalId: null, phase: 'idle' });
+    }
+  }, [pendingAgentsMdPositions, stickyAgentsMdSubmitState.proposalId, clearStickyAgentsMdTimers]);
+
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current !== null) {
@@ -3044,9 +3269,13 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       if (planHighlightTimerRef.current !== null) {
         window.clearTimeout(planHighlightTimerRef.current);
       }
+      if (agentsMdHighlightTimerRef.current !== null) {
+        window.clearTimeout(agentsMdHighlightTimerRef.current);
+      }
       clearStickyPlanTimers();
+      clearStickyAgentsMdTimers();
     };
-  }, [clearStickyPlanTimers]);
+  }, [clearStickyPlanTimers, clearStickyAgentsMdTimers]);
 
   const renderBlock = useCallback(
     (block: StreamBlock) => {
@@ -3265,6 +3494,28 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
               onSubmitDecision={handleSubmitPlanDecision}
               onRevokeOfflineDecision={(clientCmdId) =>
                 handleRevokeOfflinePlan(block.planId, clientCmdId)
+              }
+              onSyncLatestState={handleSyncLatestApprovalState}
+            />
+          </div>
+        );
+      }
+
+      if (block.kind === 'agents_md_sync') {
+        return (
+          <div className="cc-stream-row-pad">
+            <AgentsMdSyncCard
+              key={`${host.hostId}:${taskId}:${block.id}`}
+              hostAlias={host.alias}
+              block={block}
+              isTaskTerminal={isTaskTerminal}
+              isOffline={isOffline}
+              isMobile={isMobileViewport}
+              highlighted={highlightedAgentsMdId === block.proposalId}
+              onToggleExpand={handleToggleAgentsMdCard}
+              onSubmitDecision={handleSubmitAgentsMdDecision}
+              onRevokeOfflineDecision={(clientCmdId) =>
+                handleRevokeOfflineAgentsMd(block.proposalId, clientCmdId)
               }
               onSyncLatestState={handleSyncLatestApprovalState}
             />
@@ -3664,6 +3915,19 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                           {`原 DAG 计划 · ${child.plan.steps.length} 步`}
                         </Badge>
                         <span>{child.plan.summary ?? `计划 ${child.planId}`}</span>
+                      </div>
+                    );
+                  }
+                  if (child.kind === 'agents_md_sync') {
+                    return (
+                      <div
+                        key={child.id}
+                        className="cc-user-anchor-missing-note"
+                        role="status"
+                        data-testid={`rolled-back-agents-md-${child.proposalId}`}
+                      >
+                        <Badge tone="neutral">原 AGENTS.md 提案</Badge>
+                        <span>{child.proposal.rationale}</span>
                       </div>
                     );
                   }
@@ -4405,6 +4669,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       rollbackWindowSet,
       highlightedApprovalId,
       highlightedPlanId,
+      highlightedAgentsMdId,
       task?.defaultTriple,
       task?.channelId,
       quotas,
@@ -4424,10 +4689,13 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       handleToggleRolledBackBlock,
       handleToggleHandoffDivider,
       handleTogglePlanCard,
+      handleToggleAgentsMdCard,
       bridge,
       handleSubmitApprovalDecision,
       handleRevokeOfflineApproval,
       handleSubmitPlanDecision,
+      handleSubmitAgentsMdDecision,
+      handleRevokeOfflineAgentsMd,
       handleRevokeOfflinePlan,
       handleSyncLatestApprovalState,
       onOpenHostDoctor,
@@ -4545,7 +4813,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         />
       ) : null}
       <div
-        className={`cc-stream-viewport-shell${firstOutOfViewPendingPlan !== null ? ' cc-stream-viewport-shell--has-sticky-plan' : ''}`}
+        className={`cc-stream-viewport-shell${firstOutOfViewPendingPlan !== null || firstOutOfViewPendingAgentsMd !== null ? ' cc-stream-viewport-shell--has-sticky-plan' : ''}`}
         ref={viewportHostRef}
       >
         {coldLoading && stream.blocks.length === 0 ? (
@@ -4619,27 +4887,52 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             data-testid="stream-vlist"
           />
         )}
-        {firstOutOfViewPendingPlan !== null ? (
-          <StickyPlanBanner
-            planId={firstOutOfViewPendingPlan.planId}
-            stepCount={firstOutOfViewPendingPlan.stepCount}
-            pendingCount={pendingPlanPositions.length}
-            isTaskTerminal={isTaskTerminal}
-            isOfflineQueued={firstOutOfViewPendingPlan.offlineQueued}
-            submitPhase={
-              stickyPlanSubmitState.planId === firstOutOfViewPendingPlan.planId
-                ? stickyPlanSubmitState.phase
-                : 'idle'
-            }
-            onJumpToPlan={handleJumpToPendingPlan}
-            onApprovePlan={() => {
-              void handleQuickApproveStickyPlan(false);
-            }}
-            onQueueOffline={() => {
-              void handleQuickApproveStickyPlan(true);
-            }}
-            onCancelSlow={handleCancelSlowStickyPlan}
-          />
+        {firstOutOfViewPendingPlan !== null || firstOutOfViewPendingAgentsMd !== null ? (
+          <div className="cc-stream-bottom-hud-stack">
+            {firstOutOfViewPendingPlan !== null ? (
+              <StickyPlanBanner
+                planId={firstOutOfViewPendingPlan.planId}
+                stepCount={firstOutOfViewPendingPlan.stepCount}
+                pendingCount={pendingPlanPositions.length}
+                isTaskTerminal={isTaskTerminal}
+                isOfflineQueued={firstOutOfViewPendingPlan.offlineQueued}
+                submitPhase={
+                  stickyPlanSubmitState.planId === firstOutOfViewPendingPlan.planId
+                    ? stickyPlanSubmitState.phase
+                    : 'idle'
+                }
+                onJumpToPlan={handleJumpToPendingPlan}
+                onApprovePlan={() => {
+                  void handleQuickApproveStickyPlan(false);
+                }}
+                onQueueOffline={() => {
+                  void handleQuickApproveStickyPlan(true);
+                }}
+                onCancelSlow={handleCancelSlowStickyPlan}
+              />
+            ) : null}
+            {firstOutOfViewPendingAgentsMd !== null ? (
+              <StickyAgentsMdBanner
+                proposalId={firstOutOfViewPendingAgentsMd.proposalId}
+                pendingCount={pendingAgentsMdPositions.length}
+                isTaskTerminal={isTaskTerminal}
+                isOfflineQueued={firstOutOfViewPendingAgentsMd.offlineQueued}
+                submitPhase={
+                  stickyAgentsMdSubmitState.proposalId === firstOutOfViewPendingAgentsMd.proposalId
+                    ? stickyAgentsMdSubmitState.phase
+                    : 'idle'
+                }
+                onJumpToProposal={handleJumpToPendingAgentsMd}
+                onApproveProposal={() => {
+                  void handleQuickApproveStickyAgentsMd(false);
+                }}
+                onQueueOffline={() => {
+                  void handleQuickApproveStickyAgentsMd(true);
+                }}
+                onCancelSlow={handleCancelSlowStickyAgentsMd}
+              />
+            ) : null}
+          </div>
         ) : null}
       </div>
 

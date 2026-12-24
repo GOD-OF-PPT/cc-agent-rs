@@ -72,6 +72,8 @@ export function formatOfflineSkipReason(reason: OfflineSkipReason): string {
       return '离线期间该审批已在其他终端完成裁决，已安全跳过并销毁中继密文。';
     case 'plan_already_decided':
       return '离线期间该执行计划已完成确认或修改，已安全跳过陈旧指令。';
+    case 'agents_md_sync_already_decided':
+      return '离线期间该 AGENTS.md 规则同步提案已在其他终端完成裁决，已安全跳过并销毁中继密文。';
     case 'task_terminal':
       return '离线期间目标任务已完结或取消，为防误操作已自动跳过该指令。';
     case 'turn_seq_stale':

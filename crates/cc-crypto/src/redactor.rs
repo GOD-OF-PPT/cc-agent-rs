@@ -1,4 +1,5 @@
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
+#[cfg(not(target_arch = "wasm32"))]
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, AhoCorasickKind, MatchKind};
 use std::borrow::Cow;
 
 const REDACTED: &str = "[REDACTED]";
@@ -197,12 +198,67 @@ const TRIGGERS: &[TriggerDef] = &[
     },
 ];
 
+/// Zero-allocation `[u64; 256]` first-byte bitmask matcher over `TRIGGERS` used on `wasm32`
+/// (and as a zero-panic fallback on native targets), mathematically identical to `AhoCorasick`
+/// `ascii_case_insensitive(true)` + `MatchKind::LeftmostFirst`.
+pub(crate) struct CompactAsciiTriggerMatcher {
+    first_byte_mask: [u64; 256],
+}
+
+impl CompactAsciiTriggerMatcher {
+    pub(crate) fn new() -> Self {
+        const { assert!(TRIGGERS.len() <= 64) };
+        let mut first_byte_mask = [0u64; 256];
+        for (idx, trigger) in TRIGGERS.iter().enumerate() {
+            let bytes = trigger.literal.as_bytes();
+            if let Some(&first) = bytes.first() {
+                let bit = 1u64 << idx;
+                first_byte_mask[first.to_ascii_lowercase() as usize] |= bit;
+                first_byte_mask[first.to_ascii_uppercase() as usize] |= bit;
+            }
+        }
+        Self { first_byte_mask }
+    }
+
+    pub(crate) fn find(&self, hay: &str) -> Option<(usize, usize, usize)> {
+        let bytes = hay.as_bytes();
+        let len = bytes.len();
+        for i in 0..len {
+            let mut mask = self.first_byte_mask[bytes[i] as usize];
+            while mask != 0 {
+                let pat = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let lit = TRIGGERS[pat].literal.as_bytes();
+                let end = i + lit.len();
+                if end <= len && bytes[i..end].eq_ignore_ascii_case(lit) {
+                    return Some((i, end, pat));
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn is_match(&self, hay: &str) -> bool {
+        self.find(hay).is_some()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum NativeTriggerMatcher {
+    Dfa(AhoCorasick),
+    Compact(Box<CompactAsciiTriggerMatcher>),
+}
+
 /// High-throughput, zero-backtracking secret redactor (`> 200 MiB/s`, zero-copy on clean inputs).
 ///
-/// Built solely on `aho-corasick` + linear byte scanners so `cc-client-wasm` avoids heavy Unicode
-/// regex tables and stays well under the `< 400 KiB gzip` budget (`SR-11`).
+/// Uses `aho-corasick` DFA on native targets (with zero-panic `CompactAsciiTriggerMatcher` fallback)
+/// and `CompactAsciiTriggerMatcher` directly on `wasm32` so `cc-client-wasm` stays well below the
+/// `< 400 KiB gzip` budget (`SR-11`).
 pub struct SecretRedactor {
-    ac: AhoCorasick,
+    #[cfg(not(target_arch = "wasm32"))]
+    matcher: NativeTriggerMatcher,
+    #[cfg(target_arch = "wasm32")]
+    matcher: CompactAsciiTriggerMatcher,
 }
 
 impl Default for SecretRedactor {
@@ -213,18 +269,63 @@ impl Default for SecretRedactor {
 
 impl SecretRedactor {
     pub fn new() -> Self {
-        let patterns: Vec<&str> = TRIGGERS.iter().map(|t| t.literal).collect();
-        let ac = AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
-            .match_kind(MatchKind::LeftmostFirst)
-            .build(patterns)
-            .expect("static redactor patterns must compile");
-        Self { ac }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let patterns: Vec<&str> = TRIGGERS.iter().map(|t| t.literal).collect();
+            let matcher = match AhoCorasickBuilder::new()
+                .kind(Some(AhoCorasickKind::DFA))
+                .ascii_case_insensitive(true)
+                .match_kind(MatchKind::LeftmostFirst)
+                .build(patterns)
+            {
+                Ok(ac) => NativeTriggerMatcher::Dfa(ac),
+                Err(_) => NativeTriggerMatcher::Compact(Box::new(CompactAsciiTriggerMatcher::new())),
+            };
+            Self { matcher }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                matcher: CompactAsciiTriggerMatcher::new(),
+            }
+        }
+    }
+
+    #[inline]
+    fn has_any_trigger(&self, input: &str) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match &self.matcher {
+                NativeTriggerMatcher::Dfa(ac) => ac.is_match(input),
+                NativeTriggerMatcher::Compact(compact) => compact.is_match(input),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.matcher.is_match(input)
+        }
+    }
+
+    #[inline]
+    fn find_next_trigger(&self, hay: &str) -> Option<(usize, usize, usize)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            match &self.matcher {
+                NativeTriggerMatcher::Dfa(ac) => ac
+                    .find(hay)
+                    .map(|m| (m.start(), m.end(), m.pattern().as_usize())),
+                NativeTriggerMatcher::Compact(compact) => compact.find(hay),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.matcher.find(hay)
+        }
     }
 
     /// Masks sensitive credentials and returns `Cow::Borrowed` with zero allocation when clean.
     pub fn redact_cow<'a>(&self, input: &'a str) -> Cow<'a, str> {
-        if !self.ac.is_match(input) {
+        if !self.has_any_trigger(input) {
             return Cow::Borrowed(input);
         }
 
@@ -234,12 +335,13 @@ impl SecretRedactor {
         let mut cursor = 0usize;
 
         while cursor < bytes.len() {
-            let Some(m) = self.ac.find(&input[cursor..]) else {
+            let Some((rel_start, rel_end, pat_idx)) = self.find_next_trigger(&input[cursor..])
+            else {
                 break;
             };
-            let start = cursor + m.start();
-            let after_lit = cursor + m.end();
-            let rule = TRIGGERS[m.pattern().as_usize()].kind;
+            let start = cursor + rel_start;
+            let after_lit = cursor + rel_end;
+            let rule = TRIGGERS[pat_idx].kind;
 
             let replacement = match rule {
                 RuleKind::CaseSensitiveToken {
@@ -470,5 +572,45 @@ fn match_quoted_secret_value(
         Some((val_start, val_end, REDACTED))
     } else {
         None
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod matcher_equivalence_tests {
+    use super::*;
+
+    #[test]
+    fn wasm_bitmask_matcher_matches_aho_corasick_exactly_on_all_triggers_and_overlaps() {
+        let redactor = SecretRedactor::new();
+        let compact = CompactAsciiTriggerMatcher::new();
+
+        let mut samples: Vec<String> = TRIGGERS
+            .iter()
+            .map(|t| format!("prefix {} suffix", t.literal))
+            .collect();
+        samples.extend(TRIGGERS.iter().map(|t| format!("MIXED {}", t.literal.to_ascii_uppercase())));
+        samples.extend([
+            "clean ordinary prose with zero trigger prefixes".to_owned(),
+            format!("{}1234567890abcdef", concat!("sk-", "proj-")),
+            format!("{}1234567890abcdef", concat!("sk-", "ant-")),
+            format!("{}1234567890abcdef1234", "sk-"),
+            "postgres://u:p@h postgresql://u:p@h mongodb://u:p@h mongodb+srv://u:p@h".to_owned(),
+            "HTTP://a:b@c HTTPS://d:e@f amqp://x:y@z amqps://x:y@z".to_owned(),
+            "Set-Cookie: a=1\nCookie: b=2\nBearer abcdef1234567890".to_owned(),
+        ]);
+
+        for sample in &samples {
+            assert_eq!(compact.is_match(sample), redactor.has_any_trigger(sample));
+            let mut pos = 0usize;
+            while pos < sample.len() {
+                let ac_hit = redactor.find_next_trigger(&sample[pos..]);
+                let compact_hit = compact.find(&sample[pos..]);
+                assert_eq!(compact_hit, ac_hit, "mismatch on `{sample}` at pos {pos}");
+                match ac_hit {
+                    Some((s, e, _)) => pos += e.max(s + 1),
+                    None => break,
+                }
+            }
+        }
     }
 }

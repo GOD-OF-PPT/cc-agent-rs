@@ -8,14 +8,14 @@ pub mod replica_store;
 
 pub use error::DbError;
 pub use host_store::{
-    CommitOutcome, CompactRecentEventSummary, CompactTaskMcpStatus, CrossHarnessHandoffCommit,
-    ExternalSessionSyncCommit,
-    ExternalTakeoverCommit, GoalControlCommit, HOST_SCHEMA_SQL, HostMutation, HostStore,
-    MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT, NewHostEvent, PlanDecisionCommit, PlanDecisionOutcome,
-    PlanSubmitCommit, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, SqliteHostStore,
-    StoredApprovalRecord, StoredExternalTakeoverMeta, StoredQuotaSnapshotRecord,
+    AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome, CompactRecentEventSummary,
+    CompactTaskMcpStatus, CrossHarnessHandoffCommit, DeleteTeamTemplateOutcome,
+    ExternalSessionSyncCommit, ExternalTakeoverCommit, GoalControlCommit, HOST_SCHEMA_SQL,
+    HostMutation, HostStore, MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT, NewHostEvent, PlanDecisionCommit,
+    PlanDecisionOutcome, PlanSubmitCommit, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION,
+    SqliteHostStore, StoredApprovalRecord, StoredExternalTakeoverMeta, StoredQuotaSnapshotRecord,
     StoredSessionRecord, StoredTaskAssetRecord, StoredTaskOrchestrationState,
-    StoredTurnCheckpointRecord, is_valid_task_status_transition,
+    StoredTurnCheckpointRecord, TeamTopologyCommit, is_valid_task_status_transition,
     parse_external_takeover_meta_from_lineage, parse_orchestration_state,
 };
 pub use replica_store::{

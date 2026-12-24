@@ -1412,6 +1412,36 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                     }
                 }
             }
+            if let Some(topo) = &mut task.team_topology {
+                redact_in_place(&mut topo.template_id, redactor);
+                redact_in_place(&mut topo.template_name, redactor);
+                for r in &mut topo.roles {
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut r.role {
+                        redact_in_place(custom_role, redactor);
+                    }
+                    redact_in_place(&mut r.resolved_triple.model_id, redactor);
+                }
+                for sub in &mut topo.subtasks {
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut sub.role {
+                        redact_in_place(custom_role, redactor);
+                    }
+                    redact_in_place(&mut sub.resolved_triple.model_id, redactor);
+                    if let Some(s) = &mut sub.summary {
+                        redact_in_place(s, redactor);
+                    }
+                }
+                for prop in &mut topo.agents_md_proposals {
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut prop.proposed_by {
+                        redact_in_place(custom_role, redactor);
+                    }
+                    redact_in_place(&mut prop.rationale, redactor);
+                    redact_in_place(&mut prop.unified_diff, redactor);
+                    redact_in_place(&mut prop.proposed_content, redactor);
+                    if let Some(by) = &mut prop.decided_by {
+                        redact_in_place(by, redactor);
+                    }
+                }
+            }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {
             if let Some(r) = reason {
@@ -1590,6 +1620,70 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
         }
         DomainEvent::QuotaUpdated { channel_id, .. } => {
             redact_in_place(channel_id, redactor);
+        }
+        DomainEvent::TeamTemplatesUpdated { templates } => {
+            for tpl in templates {
+                redact_in_place(&mut tpl.template_id, redactor);
+                redact_in_place(&mut tpl.name, redactor);
+                for b in &mut tpl.bindings {
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut b.role {
+                        redact_in_place(custom_role, redactor);
+                    }
+                    redact_in_place(&mut b.primary_triple.model_id, redactor);
+                    if let Some(ch) = &mut b.channel_id {
+                        redact_in_place(ch, redactor);
+                    }
+                    for fb in &mut b.fallback_triples {
+                        redact_in_place(&mut fb.model_id, redactor);
+                    }
+                }
+            }
+        }
+        DomainEvent::TeamTopologyUpdated { topology } => {
+            redact_in_place(&mut topology.template_id, redactor);
+            redact_in_place(&mut topology.template_name, redactor);
+            for r in &mut topology.roles {
+                if let cc_protocol::RoleSlot::Custom(custom_role) = &mut r.role {
+                    redact_in_place(custom_role, redactor);
+                }
+                redact_in_place(&mut r.resolved_triple.model_id, redactor);
+            }
+            for sub in &mut topology.subtasks {
+                if let cc_protocol::RoleSlot::Custom(custom_role) = &mut sub.role {
+                    redact_in_place(custom_role, redactor);
+                }
+                redact_in_place(&mut sub.resolved_triple.model_id, redactor);
+                if let Some(s) = &mut sub.summary {
+                    redact_in_place(s, redactor);
+                }
+            }
+            for prop in &mut topology.agents_md_proposals {
+                if let cc_protocol::RoleSlot::Custom(custom_role) = &mut prop.proposed_by {
+                    redact_in_place(custom_role, redactor);
+                }
+                redact_in_place(&mut prop.rationale, redactor);
+                redact_in_place(&mut prop.unified_diff, redactor);
+                redact_in_place(&mut prop.proposed_content, redactor);
+                if let Some(by) = &mut prop.decided_by {
+                    redact_in_place(by, redactor);
+                }
+            }
+        }
+        DomainEvent::AgentsMdSyncProposed { proposal } => {
+            if let cc_protocol::RoleSlot::Custom(custom_role) = &mut proposal.proposed_by {
+                redact_in_place(custom_role, redactor);
+            }
+            redact_in_place(&mut proposal.rationale, redactor);
+            redact_in_place(&mut proposal.unified_diff, redactor);
+            redact_in_place(&mut proposal.proposed_content, redactor);
+            if let Some(by) = &mut proposal.decided_by {
+                redact_in_place(by, redactor);
+            }
+        }
+        DomainEvent::AgentsMdSyncDecided { decided_by, .. } => {
+            if let Some(by) = decided_by {
+                redact_in_place(by, redactor);
+            }
         }
     }
 }

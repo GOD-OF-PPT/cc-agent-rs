@@ -17,6 +17,7 @@ import type {
   ProjectSummary,
   QuotaSnapshotDto,
   TaskDetail,
+  TeamTemplateDto,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
 import {
@@ -77,6 +78,7 @@ import {
 import { TerminalPane, type TerminalPrefillCommand } from '../terminal';
 import { ExternalSessionPreviewOverlay } from '../external-sessions';
 import { normalizeChannelId } from '../quota';
+import { TeamTopologyPanel } from '../team';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -149,6 +151,11 @@ export function PairingWorkspaceView() {
   const [doctorByHost, setDoctorByHost] = useState<Record<string, HostDoctorReport>>({});
   const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
   const [quotasByHost, setQuotasByHost] = useState<Record<string, QuotaSnapshotDto[]>>({});
+  const [teamTemplatesByHost, setTeamTemplatesByHost] = useState<
+    Record<string, TeamTemplateDto[]>
+  >({});
+  const [teamTemplatesLoading, setTeamTemplatesLoading] = useState(false);
+  const [teamTemplatesError, setTeamTemplatesError] = useState<AppError | null>(null);
   const [projectsByHost, setProjectsByHost] = useState<Record<string, ProjectSummary[]>>({});
   const [tasksByHost, setTasksByHost] = useState<Record<string, TaskDetail[]>>({});
   const [externalSessionsByHost, setExternalSessionsByHost] = useState<
@@ -179,12 +186,14 @@ export function PairingWorkspaceView() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(readStoredInspectorCollapsed);
   const [narrowInspectorDrawerOpen, setNarrowInspectorDrawerOpen] = useState<boolean>(false);
-  const [inspectorTab, setInspectorTab] = useState<'diff' | 'pty'>('diff');
+  const [inspectorTab, setInspectorTab] = useState<'diff' | 'pty' | 'team'>('diff');
   const [ptyActivatedByScope, setPtyActivatedByScope] = useState<Record<string, boolean>>({});
   const [ptyRunningByScope, setPtyRunningByScope] = useState<Record<string, boolean>>({});
   const [ptyPrefillCommand, setPtyPrefillCommand] = useState<TerminalPrefillCommand | null>(null);
   const ptyPrefillSeqRef = useRef(0);
-  const [mobileActivePane, setMobileActivePane] = useState<'stream' | 'diff' | 'pty'>('stream');
+  const [mobileActivePane, setMobileActivePane] = useState<'stream' | 'diff' | 'pty' | 'team'>(
+    'stream',
+  );
   const [focusedDiffTarget, setFocusedDiffTarget] = useState<{
     hostId: string;
     taskId: string;
@@ -259,6 +268,7 @@ export function PairingWorkspaceView() {
   const liveDoctorVerRef = useRef<Record<string, number>>({});
   const liveSettingsVerRef = useRef<Record<string, number>>({});
   const liveQuotasVerRef = useRef<Record<string, number>>({});
+  const liveTeamTemplatesVerRef = useRef<Record<string, number>>({});
   const liveProjectsVerRef = useRef<Record<string, number>>({});
   const liveTasksVerRef = useRef<Record<string, number>>({});
   const externalScanSeqRef = useRef(0);
@@ -268,6 +278,8 @@ export function PairingWorkspaceView() {
   doctorByHostRef.current = doctorByHost;
   const settingsByHostRef = useRef<Record<string, EffectiveSettings>>({});
   settingsByHostRef.current = settingsByHost;
+  const teamTemplatesByHostRef = useRef<Record<string, TeamTemplateDto[]>>({});
+  teamTemplatesByHostRef.current = teamTemplatesByHost;
   const projectsByHostRef = useRef<Record<string, ProjectSummary[]>>({});
   projectsByHostRef.current = projectsByHost;
   const tasksByHostRef = useRef<Record<string, TaskDetail[]>>({});
@@ -372,6 +384,9 @@ export function PairingWorkspaceView() {
   const activeQuotas: QuotaSnapshotDto[] = activeHost
     ? (quotasByHost[activeHost.hostId] ?? [])
     : [];
+  const activeTeamTemplates: TeamTemplateDto[] = activeHost
+    ? (teamTemplatesByHost[activeHost.hostId] ?? [])
+    : [];
   const activeProjects: ProjectSummary[] = activeHost
     ? (projectsByHost[activeHost.hostId] ?? [])
     : [];
@@ -418,14 +433,17 @@ export function PairingWorkspaceView() {
       const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
       const quotasVerBefore = liveQuotasVerRef.current[hostId] ?? 0;
+      const teamTemplatesVerBefore = liveTeamTemplatesVerRef.current[hostId] ?? 0;
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
       setSettingsLoading(true);
       setProjectsLoading(true);
+      setTeamTemplatesLoading(true);
       setDoctorError(null);
       setSettingsLoadError(null);
       setProjectsError(null);
+      setTeamTemplatesError(null);
       try {
         const [
           nextClients,
@@ -434,6 +452,7 @@ export function PairingWorkspaceView() {
           nextDoctor,
           nextSettings,
           nextQuotas,
+          nextTeamTemplates,
           nextProjects,
           nextTasks,
           nextExternalSessions,
@@ -444,12 +463,34 @@ export function PairingWorkspaceView() {
           bridge.getHostDoctor(hostId),
           bridge.getEffectiveSettings(hostId),
           bridge.listQuotas(hostId),
+          bridge.listTeamTemplates(hostId).catch((err: unknown) => {
+            if (hostLoadSeqRef.current === seq) {
+              setTeamTemplatesError(
+                isStructuredAppError(err)
+                  ? err
+                  : {
+                      code: 'INTERNAL_ERROR',
+                      hostId,
+                      harness: null,
+                      summary: '加载 5 角色团队模板失败，请重试同步。',
+                      recovery: { kind: 'retry_operation', label: '重试加载' },
+                    },
+              );
+            }
+            return null;
+          }),
           bridge.listProjects(hostId),
           bridge.listTasks(hostId),
           bridge.listExternalSessions(hostId).catch(() => null),
         ]);
         if (hostLoadSeqRef.current !== seq) return;
         setClients(nextClients);
+        if (
+          nextTeamTemplates !== null &&
+          (liveTeamTemplatesVerRef.current[hostId] ?? 0) === teamTemplatesVerBefore
+        ) {
+          setTeamTemplatesByHost((prev) => ({ ...prev, [hostId]: nextTeamTemplates }));
+        }
         if (nextExternalSessions !== null) {
           setExternalSessionsByHost((prev) => ({ ...prev, [hostId]: nextExternalSessions }));
         }
@@ -490,6 +531,7 @@ export function PairingWorkspaceView() {
           setDoctorLoading(false);
           setSettingsLoading(false);
           setProjectsLoading(false);
+          setTeamTemplatesLoading(false);
         }
       }
     },
@@ -561,6 +603,7 @@ export function PairingWorkspaceView() {
         const doctorVerBefore = liveDoctorVerRef.current[confirmedHost.hostId] ?? 0;
         const settingsVerBefore = liveSettingsVerRef.current[confirmedHost.hostId] ?? 0;
         const quotasVerBefore = liveQuotasVerRef.current[confirmedHost.hostId] ?? 0;
+        const teamTemplatesVerBefore = liveTeamTemplatesVerRef.current[confirmedHost.hostId] ?? 0;
         const projectsVerBefore = liveProjectsVerRef.current[confirmedHost.hostId] ?? 0;
         const tasksVerBefore = liveTasksVerRef.current[confirmedHost.hostId] ?? 0;
         void bridge
@@ -601,6 +644,20 @@ export function PairingWorkspaceView() {
           .then((quotas) => {
             if ((liveQuotasVerRef.current[confirmedHost.hostId] ?? 0) === quotasVerBefore) {
               setQuotasByHost((prev) => ({ ...prev, [confirmedHost.hostId]: quotas }));
+            }
+          })
+          .catch(() => {});
+        void bridge
+          .listTeamTemplates(confirmedHost.hostId)
+          .then((templates) => {
+            if (
+              (liveTeamTemplatesVerRef.current[confirmedHost.hostId] ?? 0) ===
+              teamTemplatesVerBefore
+            ) {
+              setTeamTemplatesByHost((prev) => ({ ...prev, [confirmedHost.hostId]: templates }));
+              if (selectedHostIdRef.current === confirmedHost.hostId) {
+                setTeamTemplatesError(null);
+              }
             }
           })
           .catch(() => {});
@@ -969,6 +1026,91 @@ export function PairingWorkspaceView() {
                   ...t,
                   status: nextStatus,
                   activePlan: nextPlan,
+                  updatedAtMs: env.tsMs,
+                };
+              }),
+            };
+          });
+        } else if (env.event.kind === 'team_templates_updated') {
+          const nextTemplates = env.event.templates;
+          liveTeamTemplatesVerRef.current[env.hostId] =
+            (liveTeamTemplatesVerRef.current[env.hostId] ?? 0) + 1;
+          setTeamTemplatesByHost((prev) => ({
+            ...prev,
+            [env.hostId]: nextTemplates,
+          }));
+          if (selectedHostIdRef.current === env.hostId) {
+            setTeamTemplatesError(null);
+          }
+        } else if (env.event.kind === 'team_topology_updated' && env.taskId) {
+          const nextTopology = env.event.topology;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      teamTopology: nextTopology,
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
+            };
+          });
+        } else if (env.event.kind === 'agents_md_sync_proposed' && env.taskId) {
+          const proposed = env.event.proposal;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) => {
+                if (t.taskId !== env.taskId || !t.teamTopology) return t;
+                const rest = t.teamTopology.agentsMdProposals.filter(
+                  (p) => p.proposalId !== proposed.proposalId,
+                );
+                return {
+                  ...t,
+                  teamTopology: {
+                    ...t.teamTopology,
+                    agentsMdProposals: [...rest, proposed],
+                  },
+                  updatedAtMs: env.tsMs,
+                };
+              }),
+            };
+          });
+        } else if (env.event.kind === 'agents_md_sync_decided' && env.taskId) {
+          const decidedEv = env.event;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) => {
+                if (t.taskId !== env.taskId || !t.teamTopology) return t;
+                return {
+                  ...t,
+                  teamTopology: {
+                    ...t.teamTopology,
+                    agentsMdProposals: t.teamTopology.agentsMdProposals.map((p) =>
+                      p.proposalId === decidedEv.proposal_id
+                        ? {
+                            ...p,
+                            status: decidedEv.approved
+                              ? ('approved' as const)
+                              : ('revision_requested' as const),
+                            decidedBy: decidedEv.decided_by ?? p.decidedBy,
+                          }
+                        : p,
+                    ),
+                  },
                   updatedAtMs: env.tsMs,
                 };
               }),
@@ -1390,6 +1532,43 @@ export function PairingWorkspaceView() {
     [activeTaskIdByHost],
   );
 
+  const refreshTeamTemplatesForHost = useCallback(
+    async (hostId: string) => {
+      const verBefore = liveTeamTemplatesVerRef.current[hostId] ?? 0;
+      if (selectedHostIdRef.current === hostId) {
+        setTeamTemplatesError(null);
+        if ((teamTemplatesByHostRef.current[hostId] ?? []).length === 0) {
+          setTeamTemplatesLoading(true);
+        }
+      }
+      try {
+        const list = await bridge.listTeamTemplates(hostId);
+        if ((liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBefore) {
+          setTeamTemplatesByHost((prev) => ({ ...prev, [hostId]: list }));
+        }
+      } catch (err: unknown) {
+        if (selectedHostIdRef.current === hostId) {
+          setTeamTemplatesError(
+            isStructuredAppError(err)
+              ? err
+              : {
+                  code: 'INTERNAL_ERROR',
+                  hostId,
+                  harness: null,
+                  summary: '加载 5 角色团队模板失败，请重试同步。',
+                  recovery: { kind: 'retry_operation', label: '重试加载' },
+                },
+          );
+        }
+      } finally {
+        if (selectedHostIdRef.current === hostId) {
+          setTeamTemplatesLoading(false);
+        }
+      }
+    },
+    [bridge],
+  );
+
   const handleOpenDoctorSettings = useCallback(
     (tab: SettingsTabKey = 'doctor') => {
       setSettingsInitialTab(tab);
@@ -1398,9 +1577,10 @@ export function PairingWorkspaceView() {
       if (hostId) {
         refreshDoctorForHost(hostId);
         refreshSettingsForHost(hostId);
+        void refreshTeamTemplatesForHost(hostId);
       }
     },
-    [refreshDoctorForHost, refreshSettingsForHost],
+    [refreshDoctorForHost, refreshSettingsForHost, refreshTeamTemplatesForHost],
   );
 
   const refreshEffectiveSettingsForProject = useCallback(
@@ -1458,6 +1638,7 @@ export function PairingWorkspaceView() {
           setCarriedDraftText(null);
           setCreateTaskProjectId(targetProjectId);
           refreshEffectiveSettingsForProject(targetHostId, targetProjectId);
+          void refreshTeamTemplatesForHost(targetHostId);
         }
       }
     };
@@ -1473,6 +1654,7 @@ export function PairingWorkspaceView() {
     handleOpenDoctorSettings,
     handleToggleDiffInspector,
     handleToggleSidebar,
+    refreshTeamTemplatesForHost,
     refreshEffectiveSettingsForProject,
   ]);
 
@@ -1999,9 +2181,10 @@ export function PairingWorkspaceView() {
       const hostId = selectedHostIdRef.current;
       if (hostId) {
         refreshEffectiveSettingsForProject(hostId, projectId);
+        void refreshTeamTemplatesForHost(hostId);
       }
     },
-    [refreshEffectiveSettingsForProject],
+    [refreshEffectiveSettingsForProject, refreshTeamTemplatesForHost],
   );
 
   const handleCreateTask = useCallback(
@@ -2029,7 +2212,7 @@ export function PairingWorkspaceView() {
             triple: payload.triple,
             channel_id: payload.channelId ?? null,
             permission_level: payload.permissionLevel,
-            team_template_id: null,
+            team_template_id: payload.teamTemplateId ?? null,
           },
           options,
         );
@@ -2477,9 +2660,9 @@ export function PairingWorkspaceView() {
     : false;
 
   // Prevent blank void when switching to a task whose PTY has not been lazily activated (`CS-03`/`CS-07`).
-  const effectiveInspectorTab: 'diff' | 'pty' =
-    inspectorTab === 'pty' && activePtyActivated ? 'pty' : 'diff';
-  const effectiveMobileActivePane: 'stream' | 'diff' | 'pty' =
+  const effectiveInspectorTab: 'diff' | 'pty' | 'team' =
+    inspectorTab === 'pty' && !activePtyActivated ? 'diff' : inspectorTab;
+  const effectiveMobileActivePane: 'stream' | 'diff' | 'pty' | 'team' =
     mobileActivePane === 'pty' && !activePtyActivated ? 'stream' : mobileActivePane;
 
   useEffect(() => {
@@ -2491,7 +2674,7 @@ export function PairingWorkspaceView() {
   }, [activeTaskScopeKey, ptyActivatedByScope]);
 
   const handleSelectInspectorTab = useCallback(
-    (nextTab: 'diff' | 'pty') => {
+    (nextTab: 'diff' | 'pty' | 'team') => {
       setInspectorTab(nextTab);
       if (nextTab === 'pty' && activeTaskScopeKey) {
         setPtyActivatedByScope((prev) =>
@@ -2503,7 +2686,7 @@ export function PairingWorkspaceView() {
   );
 
   const handleSelectMobilePane = useCallback(
-    (nextPane: 'stream' | 'diff' | 'pty') => {
+    (nextPane: 'stream' | 'diff' | 'pty' | 'team') => {
       setMobileActivePane(nextPane);
       if (nextPane === 'pty' && activeTaskScopeKey) {
         setPtyActivatedByScope((prev) =>
@@ -2512,6 +2695,74 @@ export function PairingWorkspaceView() {
       }
     },
     [activeTaskScopeKey],
+  );
+
+  const handleUpsertTeamTemplate = useCallback(
+    async (
+      template: TeamTemplateDto,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ queuedOffline: boolean; templates?: TeamTemplateDto[] }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return { queuedOffline: false };
+      const ack = await bridge.sendCommand(
+        hostId,
+        {
+          type: 'upsert_team_template',
+          template,
+        },
+        options,
+      );
+      if (!ack.queuedOffline) {
+        const verBeforeFetch = (liveTeamTemplatesVerRef.current[hostId] ?? 0) + 1;
+        liveTeamTemplatesVerRef.current[hostId] = verBeforeFetch;
+        const latest = await bridge.listTeamTemplates(hostId).catch(() => null);
+        if (latest) {
+          if ((liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+            setTeamTemplatesByHost((prev) => ({ ...prev, [hostId]: latest }));
+            if (selectedHostIdRef.current === hostId) {
+              setTeamTemplatesError(null);
+            }
+          }
+          return { queuedOffline: false, templates: latest };
+        }
+      }
+      return { queuedOffline: ack.queuedOffline };
+    },
+    [bridge],
+  );
+
+  const handleDeleteTeamTemplate = useCallback(
+    async (
+      templateId: string,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ queuedOffline: boolean; templates?: TeamTemplateDto[] }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return { queuedOffline: false };
+      const ack = await bridge.sendCommand(
+        hostId,
+        {
+          type: 'delete_team_template',
+          template_id: templateId,
+        },
+        options,
+      );
+      if (!ack.queuedOffline) {
+        const verBeforeFetch = (liveTeamTemplatesVerRef.current[hostId] ?? 0) + 1;
+        liveTeamTemplatesVerRef.current[hostId] = verBeforeFetch;
+        const latest = await bridge.listTeamTemplates(hostId).catch(() => null);
+        if (latest) {
+          if ((liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+            setTeamTemplatesByHost((prev) => ({ ...prev, [hostId]: latest }));
+            if (selectedHostIdRef.current === hostId) {
+              setTeamTemplatesError(null);
+            }
+          }
+          return { queuedOffline: false, templates: latest };
+        }
+      }
+      return { queuedOffline: ack.queuedOffline };
+    },
+    [bridge],
   );
 
   const handleActivePtyStateChange = useCallback(
@@ -2679,6 +2930,41 @@ export function PairingWorkspaceView() {
       />
     ) : null;
 
+  const teamTopologyNode =
+    activeHost && activeTask ? (
+      <TeamTopologyPanel
+        hostId={activeHost.hostId}
+        task={activeTask}
+        onManageTeamTemplates={() => handleOpenDoctorSettings('team_templates')}
+        onReadTaskArtifact={(relPath) =>
+          bridge.readTaskArtifact(activeHost.hostId, activeTask.taskId, relPath)
+        }
+      />
+    ) : null;
+
+  const activeTeamSubtaskCount = activeTask?.teamTopology?.subtasks.length ?? 0;
+
+  const handleInspectorTabKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      const order: Array<'diff' | 'pty' | 'team'> = ['diff', 'pty', 'team'];
+      const idx = order.indexOf(effectiveInspectorTab);
+      let nextIdx: number | null = null;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = order.length - 1;
+      if (nextIdx === null) return;
+      e.preventDefault();
+      const nextKey = order[nextIdx]!;
+      handleSelectInspectorTab(nextKey);
+      const btn = e.currentTarget.querySelector<HTMLElement>(
+        `[data-testid="inspector-tab-${nextKey}"]`,
+      );
+      btn?.focus();
+    },
+    [effectiveInspectorTab, handleSelectInspectorTab],
+  );
+
   const contextInspectorNode =
     activeHost && activeProject && activeTask && diffInspectorNode ? (
       <div className="cc-inspector-shell" data-testid="context-inspector-shell">
@@ -2686,6 +2972,7 @@ export function PairingWorkspaceView() {
           className="cc-inspector-tablist"
           role="tablist"
           aria-label="上下文检查器切换"
+          onKeyDown={handleInspectorTabKeyDown}
           data-testid="context-inspector-tablist"
         >
           <Button
@@ -2731,6 +3018,24 @@ export function PairingWorkspaceView() {
               ) : null}
             </span>
           </Button>
+          <Button
+            variant={effectiveInspectorTab === 'team' ? 'secondary' : 'ghost'}
+            size="sm"
+            role="tab"
+            aria-selected={effectiveInspectorTab === 'team'}
+            className="cc-inspector-tab"
+            onClick={() => handleSelectInspectorTab('team')}
+            data-testid="inspector-tab-team"
+          >
+            <span className="cc-inspector-tab-inner">
+              <span>团队与监督</span>
+              {activeTeamSubtaskCount > 0 ? (
+                <Badge tone="accent" numeric>
+                  {activeTeamSubtaskCount}
+                </Badge>
+              ) : null}
+            </span>
+          </Button>
         </div>
 
         <div className="cc-inspector-body">
@@ -2754,6 +3059,15 @@ export function PairingWorkspaceView() {
               {terminalPaneNode}
             </div>
           ) : null}
+          <div
+            className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'team' ? ' cc-inspector-tabpanel--inactive' : ''}`}
+            role="tabpanel"
+            aria-label="团队与监督拓扑面板"
+            aria-hidden={effectiveInspectorTab !== 'team' || undefined}
+            data-testid="inspector-panel-team"
+          >
+            {teamTopologyNode}
+          </div>
         </div>
       </div>
     ) : null;
@@ -2925,6 +3239,7 @@ export function PairingWorkspaceView() {
             isMobile={isMobile}
             mobileActivePane={effectiveMobileActivePane}
             onSelectMobilePane={handleSelectMobilePane}
+            teamSubtaskCount={activeTeamSubtaskCount}
             diffInspectorOpen={diffInspectorOpenForHeader}
             onToggleDiffInspector={handleToggleDiffInspector}
             diffChangedFileCount={activeDiffFileCount}
@@ -2963,6 +3278,10 @@ export function PairingWorkspaceView() {
           />
           {isMobile && effectiveMobileActivePane === 'diff' ? (
             <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
+          ) : isMobile && effectiveMobileActivePane === 'team' ? (
+            <div className="cc-mobile-diff-host" data-testid="mobile-team-host">
+              {teamTopologyNode}
+            </div>
           ) : !isMobile || effectiveMobileActivePane === 'stream' ? (
             <EngineeringStreamView
               key={activeHost.hostId}
@@ -3238,7 +3557,13 @@ export function PairingWorkspaceView() {
             setActiveDiffEditorDirty(false);
             setNarrowInspectorDrawerOpen(false);
           }}
-          title={effectiveInspectorTab === 'pty' ? '终端 PTY' : 'Diff 审阅'}
+          title={
+            effectiveInspectorTab === 'pty'
+              ? '终端 PTY'
+              : effectiveInspectorTab === 'team'
+                ? '团队与监督'
+                : 'Diff 审阅'
+          }
           altitude="overlay"
           desktopVariant="drawer"
           isDirty={effectiveInspectorTab === 'diff' && activeDiffEditorDirty}
@@ -3313,6 +3638,7 @@ export function PairingWorkspaceView() {
         effectiveSettings={activeSettings}
         doctorReport={activeDoctor}
         existingTasks={activeTasks}
+        teamTemplates={activeTeamTemplates}
         carriedDraftText={carriedDraftText}
         onCreateTask={handleCreateTask}
         onOpenOfflineQueue={() => {
@@ -3477,6 +3803,16 @@ export function PairingWorkspaceView() {
           if (activeHost) refreshSettingsForHost(activeHost.hostId);
         }}
         onSaveHostSettings={handleSaveHostSettings}
+        teamTemplates={activeTeamTemplates}
+        teamTemplatesLoading={teamTemplatesLoading}
+        teamTemplatesError={teamTemplatesError}
+        onRetryLoadTeamTemplates={() => {
+          if (activeHost) {
+            void refreshTeamTemplatesForHost(activeHost.hostId);
+          }
+        }}
+        onUpsertTeamTemplate={handleUpsertTeamTemplate}
+        onDeleteTeamTemplate={handleDeleteTeamTemplate}
         onOpenOfflineQueue={() => {
           setSettingsOpen(false);
           setMailboxOpen(true);

@@ -39,7 +39,15 @@ use crate::mcp_server::{
 };
 use crate::plan_manager::{
     PLAN_MAX_FEEDBACK_CHARS, PLAN_MIN_FEEDBACK_CHARS, format_role_slot_str, redact_plan_dag,
-    write_workspace_plan_json,
+    write_scoped_task_artifact, write_workspace_plan_json,
+};
+use crate::team_orchestrator::{
+    McpAgentsMdProposalReply, McpAgentsMdProposalRequest, McpDispatchReply, McpDispatchRequest,
+    McpRequestChangesReply, McpRequestChangesRequest, ReadOnlyEnforcingApprovalHandler,
+    TeamMcpRuntimeBridge, apply_approved_agents_md_proposal, is_forced_readonly_role,
+    lease_kind_for_role, prepare_agents_md_proposal, redact_agents_md_proposal,
+    redact_team_template, redact_team_topology, resolve_role_execution_target,
+    role_requires_exclusive_writer_lease, validate_and_sanitize_team_template,
 };
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
@@ -51,16 +59,19 @@ use cc_adapters::{
 };
 use cc_crypto::SecretRedactor;
 use cc_db::{
-    CommitOutcome, CrossHarnessHandoffCommit, GoalControlCommit, HostMutation, HostStore,
-    NewHostEvent, PlanDecisionCommit, PlanDecisionOutcome, StoredSessionRecord,
-    StoredTurnCheckpointRecord,
+    AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome, CrossHarnessHandoffCommit,
+    DeleteTeamTemplateOutcome, GoalControlCommit, HostMutation, HostStore, NewHostEvent,
+    PlanDecisionCommit, PlanDecisionOutcome, StoredSessionRecord, StoredTurnCheckpointRecord,
+    TeamTopologyCommit,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope,
     ExecutorTriple, ExternalSessionPreview, ExternalSessionSummary, GoalControlAction,
-    GoalRunStatus, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel, QuotaHealth,
-    RoleSlot, RollbackStrategy, SafeSwitchbackState, TaskStatus,
+    GoalRunStatus, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel,
+    PlanDecisionStatus, PlanStepStatus, QuotaHealth, QuotaSnapshotDto, RoleSessionRuntimeSummary,
+    RoleSlot, RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary, TaskStatus,
+    TeamTemplateDto, builtin_team_templates,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -178,6 +189,22 @@ pub enum StreamCommandOutcome {
         approved: bool,
         event_seq: u64,
     },
+    TeamTemplateUpserted {
+        template_id: String,
+        templates: Vec<TeamTemplateDto>,
+        event_seq: u64,
+    },
+    TeamTemplateDeleted {
+        template_id: String,
+        templates: Vec<TeamTemplateDto>,
+        event_seq: u64,
+    },
+    AgentsMdSyncDecided {
+        task_id: String,
+        proposal_id: String,
+        approved: bool,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +269,40 @@ struct TaskPumpState {
     deferred_goal_settlement_context_pct: Option<f32>,
 }
 
+#[derive(Default)]
+struct TeamTaskRuntimeState {
+    active_role_counts: HashMap<String, usize>,
+    waiting_write_role_counts: HashMap<String, usize>,
+    writer_fifo_tail: Option<tokio::sync::oneshot::Receiver<()>>,
+    orchestrator_running: bool,
+    pending_orchestrator_notifications: Vec<String>,
+    orchestrator_wakeup_count: u32,
+}
+
+/// RAII FIFO waiter notification guard so queued `ExclusiveWriter` tasks always wake the next
+/// waiter in deterministic dispatch order even on task cancellation/panic (`FD-5`).
+struct FifoTicketNotify(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl FifoTicketNotify {
+    fn notify(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for FifoTicketNotify {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
+#[allow(dead_code)]
+enum HeldWorktreeLease {
+    Exclusive(crate::lease::ExclusiveWriteLeaseGuard),
+    Shared(crate::lease::SharedReadLeaseGuard),
+}
+
 /// Minimal per-Host task event pump used in `S-06` (`M0`) and extended into `TaskSupervisorActor` in `M1`.
 pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     host_id: String,
@@ -262,6 +323,8 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     redactor: Arc<SecretRedactor>,
     daemon_bin: PathBuf,
     scoped_mcp_servers: Arc<Mutex<HashMap<(String, String), LocalScopedMcpServerHandle>>>,
+    team_runtime: Arc<Mutex<HashMap<String, TeamTaskRuntimeState>>>,
+    agents_md_decision_lock: Arc<Mutex<()>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
 }
@@ -287,6 +350,8 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             redactor: Arc::clone(&self.redactor),
             daemon_bin: self.daemon_bin.clone(),
             scoped_mcp_servers: Arc::clone(&self.scoped_mcp_servers),
+            team_runtime: Arc::clone(&self.team_runtime),
+            agents_md_decision_lock: Arc::clone(&self.agents_md_decision_lock),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
         }
@@ -330,9 +395,44 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             redactor: Arc::new(SecretRedactor::new()),
             daemon_bin: PathBuf::from("cc-daemon"),
             scoped_mcp_servers: Arc::new(Mutex::new(HashMap::new())),
+            team_runtime: Arc::new(Mutex::new(HashMap::new())),
+            agents_md_decision_lock: Arc::new(Mutex::new(())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
         }
+    }
+
+    /// Returns live resident process count for `(task_id, role)` (`S-25` 0-idle-process check).
+    pub async fn active_role_process_count(&self, task_id: &str, role: &RoleSlot) -> usize {
+        let key = format_role_slot_str(role);
+        let guard = self.team_runtime.lock().await;
+        guard
+            .get(task_id)
+            .and_then(|rt| rt.active_role_counts.get(&key))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns total coalesced Single-Flight stateless wakeups executed for `Orchestrator` on `task_id`.
+    pub async fn orchestrator_wakeup_count(&self, task_id: &str) -> u32 {
+        let guard = self.team_runtime.lock().await;
+        guard
+            .get(task_id)
+            .map(|rt| rt.orchestrator_wakeup_count)
+            .unwrap_or(0)
+    }
+
+    /// Lists all Host SSoT 5-role team templates (`S-25` §五).
+    pub async fn list_team_templates(&self) -> Result<Vec<TeamTemplateDto>, AppError> {
+        let mut templates = self
+            .store
+            .list_team_templates()
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        for tpl in &mut templates {
+            redact_team_template(tpl, &self.redactor);
+        }
+        Ok(templates)
     }
 
     pub fn with_daemon_bin(mut self, daemon_bin: impl Into<PathBuf>) -> Self {
@@ -756,6 +856,39 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 )
                 .await
             }
+            ClientCommand::UpsertTeamTemplate { template } => {
+                self.handle_upsert_team_template(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    template,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::DeleteTeamTemplate { template_id } => {
+                self.handle_delete_team_template(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    template_id,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::DecideAgentsMdSync {
+                task_id,
+                proposal_id,
+                approved,
+            } => {
+                self.handle_decide_agents_md_sync(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    proposal_id,
+                    approved,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -776,11 +909,24 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         expected_last_turn_seq: Option<u32>,
         now_ms: i64,
     ) -> Result<StreamCommandOutcome, AppError> {
+        let is_team_task = self
+            .store
+            .get_task_orchestration_state(&task_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|o| o.template)
+            .is_some();
+        let entry_role = if is_team_task {
+            RoleSlot::Orchestrator
+        } else {
+            RoleSlot::Implementer
+        };
         self.dispatch_send_turn(SendTurnRequest {
             cmd_id,
             client_pubkey,
             task_id,
-            role: RoleSlot::Implementer,
+            role: entry_role,
             prompt,
             mentions,
             asset_hashes,
@@ -847,9 +993,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
         // Serialize `SendTurn`, `RollbackTurn`, and `DisposeTask` via `WorktreeAccessLease`
         // BEFORE reading `last_turn_seq`, checking terminal status, or reading worktree files (`S-16` §4.2).
-        let write_lease = self.leases.acquire_exclusive_writer(&task_id).await;
+        // Non-writing roles (`Orchestrator` / `Reviewer` / `Supervisor` / `Designer`) acquire `SharedReader`
+        // so `Orchestrator` dispatching `Implementer` subtasks never deadlocks behind its own turn (`S-25`).
+        let write_lease = if role_requires_exclusive_writer_lease(&role) {
+            HeldWorktreeLease::Exclusive(self.leases.acquire_exclusive_writer(&task_id).await)
+        } else {
+            HeldWorktreeLease::Shared(self.leases.acquire_shared_reader(&task_id).await)
+        };
 
-        // Hydrate durable task & session metadata while holding the exclusive write lease.
+        // Hydrate durable task & session metadata while holding the worktree lease.
         let task_detail = self.store.get_task(&task_id).await.ok().flatten();
         if let Some(ref task) = task_detail
             && matches!(task.status, TaskStatus::Cancelled | TaskStatus::Completed)
@@ -863,7 +1015,13 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         }
         let stored_session = self
             .store
-            .get_active_session(&task_id, RoleSlot::Implementer)
+            .get_active_session(&task_id, role.clone())
+            .await
+            .ok()
+            .flatten();
+        let orch_state = self
+            .store
+            .get_task_orchestration_state(&task_id)
             .await
             .ok()
             .flatten();
@@ -873,7 +1031,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         let mut project_id: Option<String> = None;
         let mut project_safe_commands: Vec<String> = Vec::new();
         let mut session_trust_rules = Vec::new();
-        let active_channel_id = stored_session
+        let mut active_channel_id = stored_session
             .as_ref()
             .map(|s| s.channel_id.trim())
             .filter(|s| !s.is_empty())
@@ -905,6 +1063,44 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             {
                 resolved_worktree = expand_tilde_path(p.repo_path.trim());
             }
+            if let Some(tpl) = orch_state.as_ref().and_then(|o| o.template.as_ref()) {
+                let settings = self
+                    .store
+                    .get_effective_settings()
+                    .await
+                    .unwrap_or_else(|_| fallback_effective_settings(&self.host_id));
+                let quotas: Vec<QuotaSnapshotDto> = self
+                    .store
+                    .list_quota_snapshots()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|q| QuotaSnapshotDto {
+                        harness: q.harness,
+                        channel_id: q.channel_id,
+                        usage_pct: q.usage_pct,
+                        health: q.health,
+                        resets_at_ms: q.resets_at_ms,
+                        updated_at_ms: q.updated_at_ms,
+                    })
+                    .collect();
+                let doctor = self.store.get_host_doctor_report().await.ok().flatten();
+                let target = resolve_role_execution_target(
+                    &role,
+                    tpl,
+                    task.permission_level,
+                    &quotas,
+                    &settings,
+                    doctor.as_ref(),
+                    now_ms,
+                );
+                resolved_triple = target.triple;
+                active_channel_id = self.redactor.redact_cow(&target.channel_id).into_owned();
+                resolved_permission = target.permission_level;
+            }
+        }
+        if is_forced_readonly_role(&role) {
+            resolved_permission = PermissionLevel::ReadOnly;
         }
 
         if mentions.len() > MAX_MENTIONS_PER_TURN || asset_hashes.len() > MAX_ASSETS_PER_TURN {
@@ -1006,11 +1202,23 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 Err((false, current_seq))
             } else {
                 let next_turn_seq = current_seq + 1;
-                let session_id = entry
-                    .session_id
-                    .get_or_insert_with(|| format!("sess-{task_id}-implementer"))
-                    .clone();
-                let ext_thread = entry.external_thread_id.clone();
+                let (session_id, ext_thread) = if role == RoleSlot::Implementer {
+                    let sid = entry
+                        .session_id
+                        .get_or_insert_with(|| format!("sess-{task_id}-implementer"))
+                        .clone();
+                    (sid, entry.external_thread_id.clone())
+                } else {
+                    let role_slug = format_role_slot_str(&role);
+                    let sid = stored_session
+                        .as_ref()
+                        .map(|s| s.session_id.clone())
+                        .unwrap_or_else(|| format!("sess-{task_id}-{role_slug}"));
+                    let ext = stored_session
+                        .as_ref()
+                        .and_then(|s| s.external_thread_id.clone());
+                    (sid, ext)
+                };
                 entry.active = Some(ActiveTurnHandle {
                     turn_seq: next_turn_seq,
                     steer_slot: Arc::clone(&steer_slot),
@@ -1173,7 +1381,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             .upsert_session(StoredSessionRecord {
                 session_id: session_id.clone(),
                 task_id: task_id.clone(),
-                role_slot: RoleSlot::Implementer,
+                role_slot: role.clone(),
                 session_kind: "managed".to_owned(),
                 triple: triple.clone(),
                 channel_id: active_channel_id.clone(),
@@ -1191,6 +1399,29 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             })
             .await;
 
+        let is_team_managed = orch_state.as_ref().and_then(|o| o.template.as_ref()).is_some();
+        if is_team_managed {
+            let role_key = format_role_slot_str(&role);
+            {
+                let mut rt_map = self.team_runtime.lock().await;
+                let rt = rt_map.entry(task_id.clone()).or_default();
+                *rt.active_role_counts.entry(role_key).or_insert(0) += 1;
+                if role == RoleSlot::Orchestrator {
+                    rt.orchestrator_running = true;
+                }
+            }
+            self.publish_role_runtime_snapshot(
+                &task_id,
+                Some(session_id.clone()),
+                &role,
+                triple.clone(),
+                resolved_permission,
+                None,
+                now_ms,
+            )
+            .await;
+        }
+
         let _ = self.broadcast_tx.send(started_envelope);
 
         let mcp_stdio = self
@@ -1201,6 +1432,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 Some(session_id.clone()),
             )
             .await;
+
+        let approval_handler: Option<Arc<dyn TurnApprovalHandler>> = if is_forced_readonly_role(&role) {
+            Some(Arc::new(ReadOnlyEnforcingApprovalHandler::new(
+                role.clone(),
+                Some(Arc::clone(&self.approvals) as Arc<dyn TurnApprovalHandler>),
+            )))
+        } else {
+            Some(Arc::clone(&self.approvals) as Arc<dyn TurnApprovalHandler>)
+        };
 
         let spec = TurnSpec {
             host_id: self.host_id.clone(),
@@ -1220,7 +1460,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             external_thread_id,
             project_safe_commands,
             session_trust_rules,
-            approval_handler: Some(Arc::clone(&self.approvals) as Arc<dyn TurnApprovalHandler>),
+            approval_handler,
             mcp_stdio,
         };
 
@@ -1534,7 +1774,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             let persisted_ext_thread = {
                 let mut guard = tasks.lock().await;
                 if let Some(state) = guard.get_mut(&task_id) {
-                    if let Some(ext) = next_ext_thread.take() {
+                    if spec.role == RoleSlot::Implementer
+                        && let Some(ext) = next_ext_thread.take()
+                    {
                         state.external_thread_id = Some(ext);
                     }
                     if should_suspend_turn {
@@ -1554,9 +1796,13 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     {
                         state.active = None;
                     }
-                    state.external_thread_id.clone()
+                    if spec.role == RoleSlot::Implementer {
+                        state.external_thread_id.clone()
+                    } else {
+                        next_ext_thread.or_else(|| spec.external_thread_id.clone())
+                    }
                 } else {
-                    next_ext_thread
+                    next_ext_thread.or_else(|| spec.external_thread_id.clone())
                 }
             };
 
@@ -1565,7 +1811,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 .upsert_session(StoredSessionRecord {
                     session_id: session_id.clone(),
                     task_id: task_id.clone(),
-                    role_slot: RoleSlot::Implementer,
+                    role_slot: spec.role.clone(),
                     session_kind: "managed".to_owned(),
                     triple: triple.clone(),
                     channel_id: active_channel_id.clone(),
@@ -1611,9 +1857,44 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 }
             }
 
-            // Release exclusive worktree write lease BEFORE attempting safe-point reverse switchback
-            // so `maybe_execute_pending_safe_switchback` can acquire the lease without deadlocking!
+            // Release worktree lease BEFORE updating idle role state or running safe-point switchback
+            // so follow-up writers never deadlock.
             drop(write_lease_guard);
+
+            if is_team_managed {
+                let role_key = format_role_slot_str(&spec.role);
+                let mut should_drain_orch_wakeup = false;
+                {
+                    let mut rt_map = pump_for_switchback.team_runtime.lock().await;
+                    if let Some(rt) = rt_map.get_mut(&task_id) {
+                        if let Some(cnt) = rt.active_role_counts.get_mut(&role_key) {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                        if spec.role == RoleSlot::Orchestrator {
+                            if rt.pending_orchestrator_notifications.is_empty() {
+                                rt.orchestrator_running = false;
+                            } else {
+                                should_drain_orch_wakeup = true;
+                            }
+                        }
+                    }
+                }
+                pump_for_switchback
+                    .publish_role_runtime_snapshot(
+                        &task_id,
+                        Some(session_id.clone()),
+                        &spec.role,
+                        triple.clone(),
+                        resolved_permission,
+                        Some(final_context_pct),
+                        ts_cursor + 1,
+                    )
+                    .await;
+                if should_drain_orch_wakeup {
+                    pump_for_switchback
+                        .spawn_orchestrator_wakeup_loop(task_id.clone(), ts_cursor + 2);
+                }
+            }
 
             if final_session_status != "hibernated" {
                 let _ = pump_for_switchback
@@ -4518,6 +4799,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     store: Arc::clone(&self.store),
                     broadcast_tx: self.broadcast_tx.clone(),
                     redactor: Arc::clone(&self.redactor),
+                    team_bridge: Some(Arc::new(self.clone())),
                     socket_dir: None,
                 })
                 .await
@@ -4602,6 +4884,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             store: Arc::clone(&self.store),
             broadcast_tx: self.broadcast_tx.clone(),
             redactor: Arc::clone(&self.redactor),
+            team_bridge: Some(Arc::new(self.clone())),
             socket_dir,
         })
         .await
@@ -4737,7 +5020,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                             clean_feedback.as_deref().unwrap_or("")
                         )
                     };
-                    let wakeup_role = if approved {
+                    let has_team_template = self
+                        .store
+                        .get_task_orchestration_state(&task_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|o| o.template)
+                        .is_some();
+                    let wakeup_role = if approved && !has_team_template {
                         RoleSlot::Implementer
                     } else {
                         RoleSlot::Orchestrator
@@ -5469,6 +5760,1735 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             }
         }
     }
+
+    async fn resolve_client_device_alias(&self, client_pubkey: &str) -> String {
+        self.store
+            .list_authorized_clients()
+            .await
+            .ok()
+            .and_then(|clients| {
+                clients
+                    .into_iter()
+                    .find(|c| c.client_pubkey_hex == client_pubkey)
+                    .map(|c| c.device_alias)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| self.redactor.redact_cow(&s).into_owned())
+            .unwrap_or_else(|| "本机客户端".to_owned())
+    }
+
+    async fn handle_upsert_team_template(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        template: TeamTemplateDto,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let validated =
+            validate_and_sanitize_team_template(template, &self.redactor, Some(&self.host_id))?;
+
+        if let Some(existing) = self
+            .store
+            .get_team_template(&validated.template_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+            && existing.is_builtin
+        {
+            return Err(AppError::from_code(
+                ErrorCode::BuiltinTemplateImmutable,
+                Some(self.host_id.clone()),
+                None,
+            ));
+        }
+
+        let template_id = validated.template_id.clone();
+        let (commit, mut templates) = self
+            .store
+            .upsert_team_template_idempotent(cmd_id, client_pubkey, validated, now_ms)
+            .await
+            .map_err(|e| match e {
+                cc_db::DbError::InvalidArgument(ref msg)
+                    if msg.contains("BUILTIN_TEMPLATE_IMMUTABLE") =>
+                {
+                    AppError::from_code(
+                        ErrorCode::BuiltinTemplateImmutable,
+                        Some(self.host_id.clone()),
+                        None,
+                    )
+                }
+                other => other.to_app_error(Some(self.host_id.clone())),
+            })?;
+        for tpl in &mut templates {
+            redact_team_template(tpl, &self.redactor);
+        }
+
+        match commit {
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            CommitOutcome::Applied { mut envelope } => {
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::TeamTemplateUpserted {
+                    template_id,
+                    templates,
+                    event_seq,
+                })
+            }
+        }
+    }
+
+    async fn handle_delete_team_template(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        template_id: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let clean_id = template_id.trim().to_owned();
+        if clean_id.is_empty() {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidTeamTemplate,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("缺少有效的团队模板 ID"));
+        }
+
+        match self
+            .store
+            .delete_team_template_idempotent(cmd_id, client_pubkey, clean_id.clone(), now_ms)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            DeleteTeamTemplateOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            DeleteTeamTemplateOutcome::BuiltinImmutable => Err(AppError::from_code(
+                ErrorCode::BuiltinTemplateImmutable,
+                Some(self.host_id.clone()),
+                None,
+            )),
+            DeleteTeamTemplateOutcome::NotFound => Err(AppError::from_code(
+                ErrorCode::InvalidTeamTemplate,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("未找到指定的团队模板，请刷新列表后重试")),
+            DeleteTeamTemplateOutcome::Applied {
+                mut envelope,
+                mut templates,
+            } => {
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                for tpl in &mut templates {
+                    redact_team_template(tpl, &self.redactor);
+                }
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::TeamTemplateDeleted {
+                    template_id: clean_id,
+                    templates,
+                    event_seq,
+                })
+            }
+        }
+    }
+
+    async fn handle_decide_agents_md_sync(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        proposal_id: String,
+        approved: bool,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let clean_task_id = task_id.trim().to_owned();
+        let clean_proposal_id = proposal_id.trim().to_owned();
+        if clean_task_id.is_empty() || clean_proposal_id.is_empty() {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("缺少有效的任务或 AGENTS.md 提案编号"));
+        }
+
+        // Serialize AGENTS.md decisions so concurrent Device A + Device B approval converges
+        // cleanly to `AlreadyDecided` instead of triggering a false `AgentsMdBaselineConflict` (`S-25` §4.2).
+        let _decision_guard = self.agents_md_decision_lock.lock().await;
+
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let Some(task) = self
+            .store
+            .get_task(&clean_task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，请同步最新状态"));
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("已完结任务不可操作历史 AGENTS.md 规则同步提案"));
+        }
+
+        let orch = self
+            .store
+            .get_task_orchestration_state(&clean_task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+            .unwrap_or_default();
+        let Some(proposal) = orch
+            .agents_md_proposals
+            .iter()
+            .find(|p| p.proposal_id == clean_proposal_id)
+            .cloned()
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("未找到对应的 AGENTS.md 规则同步提案，请同步最新状态"));
+        };
+
+        if proposal.status != PlanDecisionStatus::PendingApproval {
+            let seq = self
+                .store
+                .record_converged_dedup(cmd_id, client_pubkey, &clean_task_id, now_ms)
+                .await
+                .unwrap_or(0);
+            return Ok(StreamCommandOutcome::AgentsMdSyncDecided {
+                task_id: clean_task_id,
+                proposal_id: clean_proposal_id,
+                approved: proposal.status == PlanDecisionStatus::Approved,
+                event_seq: seq,
+            });
+        }
+
+        let worktree = self.resolve_task_worktree(&task).await;
+        if approved {
+            apply_approved_agents_md_proposal(
+                &worktree,
+                &proposal,
+                &self.redactor,
+                Some(&self.host_id),
+            )?;
+        }
+
+        let decided_by = self.resolve_client_device_alias(client_pubkey).await;
+        match self
+            .store
+            .commit_agents_md_decision_idempotent(
+                cmd_id,
+                client_pubkey,
+                AgentsMdDecisionCommit {
+                    task_id: clean_task_id.clone(),
+                    proposal_id: clean_proposal_id.clone(),
+                    approved,
+                    decided_by,
+                    decided_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            AgentsMdDecisionOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            AgentsMdDecisionOutcome::AlreadyDecided { proposal: decided } => {
+                let seq = self
+                    .store
+                    .record_converged_dedup(cmd_id, client_pubkey, &clean_task_id, now_ms)
+                    .await
+                    .unwrap_or(0);
+                Ok(StreamCommandOutcome::AgentsMdSyncDecided {
+                    task_id: clean_task_id,
+                    proposal_id: clean_proposal_id,
+                    approved: decided.status == PlanDecisionStatus::Approved,
+                    event_seq: seq,
+                })
+            }
+            AgentsMdDecisionOutcome::NotFound => Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("未找到对应的 AGENTS.md 规则同步提案")),
+            AgentsMdDecisionOutcome::TaskTerminal => Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("已完结任务不可操作 AGENTS.md 提案")),
+            AgentsMdDecisionOutcome::Applied { envelopes, .. } => {
+                let event_seq = envelopes.last().map(|e| e.event_seq).unwrap_or(0);
+                for mut env in envelopes {
+                    redact_stream_event(&mut env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(env);
+                }
+                if approved {
+                    // Refresh `LineageBridge` rule anchor `"AGENTS.md"` on all task sessions (`S-25` §一 #3).
+                    if let Ok(sessions) = self.store.list_task_sessions(&clean_task_id).await {
+                        for sess in sessions {
+                            let mut lineage =
+                                SessionLineageEnvelope::from_json_str(&sess.lineage_bridge_json);
+                            if !lineage.rule_anchors.iter().any(|a| a == "AGENTS.md") {
+                                lineage.rule_anchors.push("AGENTS.md".to_owned());
+                                lineage.rule_anchors.sort();
+                            }
+                            if let Ok(json_str) = lineage.to_json_string() {
+                                let _ = self
+                                    .store
+                                    .update_session_lineage_bridge(
+                                        &sess.session_id,
+                                        &json_str,
+                                        now_ms,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                Ok(StreamCommandOutcome::AgentsMdSyncDecided {
+                    task_id: clean_task_id,
+                    proposal_id: clean_proposal_id,
+                    approved,
+                    event_seq,
+                })
+            }
+        }
+    }
+
+    async fn build_updated_roles_snapshot(
+        &self,
+        task_id: &str,
+        role: &RoleSlot,
+        resolved_triple: ExecutorTriple,
+        permission_level: PermissionLevel,
+        context_usage_pct: Option<f32>,
+        now_ms: i64,
+    ) -> Vec<RoleSessionRuntimeSummary> {
+        let mut roles = self
+            .store
+            .get_task_orchestration_state(task_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|o| o.roles)
+            .unwrap_or_default();
+        let role_key = format_role_slot_str(role);
+        let (active_process, waiting_write_lease) = {
+            let guard = self.team_runtime.lock().await;
+            let rt = guard.get(task_id);
+            let active = rt
+                .and_then(|r| r.active_role_counts.get(&role_key))
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            let waiting = rt
+                .and_then(|r| r.waiting_write_role_counts.get(&role_key))
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            (active, waiting)
+        };
+        let eff_perm = if is_forced_readonly_role(role) {
+            PermissionLevel::ReadOnly
+        } else {
+            permission_level
+        };
+        if let Some(existing) = roles.iter_mut().find(|r| &r.role == role) {
+            existing.resolved_triple = resolved_triple;
+            existing.permission_level = eff_perm;
+            existing.active_process = active_process;
+            existing.waiting_write_lease = waiting_write_lease;
+            if let Some(pct) = context_usage_pct {
+                existing.context_usage_pct = pct;
+            }
+            existing.updated_at_ms = now_ms;
+        } else {
+            roles.push(RoleSessionRuntimeSummary {
+                role: role.clone(),
+                resolved_triple,
+                permission_level: eff_perm,
+                active_process,
+                waiting_write_lease,
+                context_usage_pct: context_usage_pct.unwrap_or(0.0),
+                updated_at_ms: now_ms,
+            });
+        }
+        roles
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_role_runtime_snapshot(
+        &self,
+        task_id: &str,
+        session_id: Option<String>,
+        role: &RoleSlot,
+        resolved_triple: ExecutorTriple,
+        permission_level: PermissionLevel,
+        context_usage_pct: Option<f32>,
+        now_ms: i64,
+    ) {
+        let roles = self
+            .build_updated_roles_snapshot(
+                task_id,
+                role,
+                resolved_triple,
+                permission_level,
+                context_usage_pct,
+                now_ms,
+            )
+            .await;
+        if let Ok((_, envelopes)) = self
+            .store
+            .commit_team_topology_update(TeamTopologyCommit {
+                task_id: task_id.to_owned(),
+                session_id,
+                template_fallback: None,
+                roles: Some(roles),
+                upsert_subtasks: Vec::new(),
+                step_status_updates: Vec::new(),
+                next_task_status: None,
+                updated_at_ms: now_ms,
+            })
+            .await
+        {
+            for mut env in envelopes {
+                redact_stream_event(&mut env.event, &self.redactor);
+                let _ = self.broadcast_tx.send(env);
+            }
+        }
+    }
+
+    async fn enqueue_orchestrator_wakeup(&self, task_id: &str, notification: String, now_ms: i64) {
+        let clean_note = self.redactor.redact_cow(&notification).into_owned();
+        let should_spawn = {
+            let mut rt_map = self.team_runtime.lock().await;
+            let rt = rt_map.entry(task_id.to_owned()).or_default();
+            rt.pending_orchestrator_notifications.push(clean_note);
+            if rt.orchestrator_running {
+                false
+            } else {
+                rt.orchestrator_running = true;
+                true
+            }
+        };
+        if should_spawn {
+            self.spawn_orchestrator_wakeup_loop(task_id.to_owned(), now_ms);
+        }
+    }
+
+    fn spawn_orchestrator_wakeup_loop(&self, task_id: String, start_ms: i64) {
+        let pump = self.clone();
+        tokio::spawn(async move {
+            let mut ts = start_ms;
+            loop {
+                let batch = {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    let rt = rt_map.entry(task_id.clone()).or_default();
+                    if rt.pending_orchestrator_notifications.is_empty() {
+                        rt.orchestrator_running = false;
+                        return;
+                    }
+                    rt.orchestrator_wakeup_count = rt.orchestrator_wakeup_count.saturating_add(1);
+                    std::mem::take(&mut rt.pending_orchestrator_notifications)
+                };
+
+                let Some(task) = pump.store.get_task(&task_id).await.ok().flatten() else {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    if let Some(rt) = rt_map.get_mut(&task_id) {
+                        rt.orchestrator_running = false;
+                    }
+                    return;
+                };
+                if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    if let Some(rt) = rt_map.get_mut(&task_id) {
+                        rt.orchestrator_running = false;
+                    }
+                    return;
+                }
+
+                let orch_state = pump
+                    .store
+                    .get_task_orchestration_state(&task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let template = orch_state.template.clone().unwrap_or_else(|| {
+                    builtin_team_templates()
+                        .into_iter()
+                        .next()
+                        .unwrap_or(TeamTemplateDto {
+                            template_id: cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned(),
+                            name: "旗舰 5 角色团队".to_owned(),
+                            bindings: Vec::new(),
+                            is_builtin: true,
+                            updated_at_ms: 0,
+                        })
+                });
+                let settings = pump
+                    .store
+                    .get_effective_settings()
+                    .await
+                    .unwrap_or_else(|_| fallback_effective_settings(&pump.host_id));
+                let quotas: Vec<QuotaSnapshotDto> = pump
+                    .store
+                    .list_quota_snapshots()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|q| QuotaSnapshotDto {
+                        harness: q.harness,
+                        channel_id: q.channel_id,
+                        usage_pct: q.usage_pct,
+                        health: q.health,
+                        resets_at_ms: q.resets_at_ms,
+                        updated_at_ms: q.updated_at_ms,
+                    })
+                    .collect();
+                let doctor = pump.store.get_host_doctor_report().await.ok().flatten();
+                let resolved = resolve_role_execution_target(
+                    &RoleSlot::Orchestrator,
+                    &template,
+                    task.permission_level,
+                    &quotas,
+                    &settings,
+                    doctor.as_ref(),
+                    ts,
+                );
+
+                let worktree = pump.resolve_task_worktree(&task).await;
+                let existing_sess = pump
+                    .store
+                    .get_active_session(&task_id, RoleSlot::Orchestrator)
+                    .await
+                    .ok()
+                    .flatten();
+                let session_id = existing_sess
+                    .as_ref()
+                    .map(|s| s.session_id.clone())
+                    .unwrap_or_else(|| format!("sess-{task_id}-orchestrator"));
+                let prev_ext_thread = existing_sess
+                    .as_ref()
+                    .and_then(|s| s.external_thread_id.clone());
+                let prev_lineage = existing_sess
+                    .as_ref()
+                    .map(|s| s.lineage_bridge_json.clone())
+                    .unwrap_or_else(|| "{}".to_owned());
+
+                let read_lease = pump.leases.acquire_shared_reader(&task_id).await;
+                let next_turn_seq = {
+                    let mut guard = pump.tasks.lock().await;
+                    let entry = guard.entry(task_id.clone()).or_default();
+                    entry.last_turn_seq = entry.last_turn_seq.max(task.last_turn_seq) + 1;
+                    entry.last_turn_seq
+                };
+
+                {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    let rt = rt_map.entry(task_id.clone()).or_default();
+                    *rt.active_role_counts
+                        .entry("orchestrator".to_owned())
+                        .or_insert(0) += 1;
+                }
+                pump.publish_role_runtime_snapshot(
+                    &task_id,
+                    Some(session_id.clone()),
+                    &RoleSlot::Orchestrator,
+                    resolved.triple.clone(),
+                    resolved.permission_level,
+                    None,
+                    ts,
+                )
+                .await;
+
+                let wakeup_prompt = pump
+                    .redactor
+                    .redact_cow(&format!(
+                        "[Orchestrator Stateless Wakeup]\n{}",
+                        batch
+                            .iter()
+                            .map(|line| format!("- {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ))
+                    .into_owned();
+                let _ = pump
+                    .store
+                    .upsert_session(StoredSessionRecord {
+                        session_id: session_id.clone(),
+                        task_id: task_id.clone(),
+                        role_slot: RoleSlot::Orchestrator,
+                        session_kind: "managed".to_owned(),
+                        triple: resolved.triple.clone(),
+                        channel_id: resolved.channel_id.clone(),
+                        permission_level: resolved.permission_level,
+                        external_thread_id: prev_ext_thread.clone(),
+                        context_usage_pct: existing_sess
+                            .as_ref()
+                            .map(|s| s.context_usage_pct)
+                            .unwrap_or(0.0),
+                        lineage_bridge_json: prev_lineage.clone(),
+                        switched_from_id: None,
+                        switched_to_id: None,
+                        status: "active".to_owned(),
+                        updated_at_ms: ts,
+                    })
+                    .await;
+
+                if let Ok(committed) = pump
+                    .store
+                    .append_system_events(vec![NewHostEvent {
+                        project_id: Some(task.project_id.clone()),
+                        task_id: Some(task_id.clone()),
+                        session_id: Some(session_id.clone()),
+                        ts_ms: ts,
+                        causality_cmd_id: None,
+                        event: DomainEvent::TurnStarted {
+                            turn_seq: next_turn_seq,
+                            role: RoleSlot::Orchestrator,
+                            triple: resolved.triple.clone(),
+                            prompt: wakeup_prompt.clone(),
+                            mentions: Vec::new(),
+                            asset_hashes: Vec::new(),
+                            missing_mentions: Vec::new(),
+                        },
+                    }])
+                    .await
+                {
+                    for env in committed {
+                        let _ = pump.broadcast_tx.send(env);
+                    }
+                }
+
+                let mcp_stdio = pump
+                    .ensure_task_mcp_stdio_config(
+                        &task_id,
+                        RoleSlot::Orchestrator,
+                        worktree.clone(),
+                        Some(session_id.clone()),
+                    )
+                    .await;
+                let spec = TurnSpec {
+                    host_id: pump.host_id.clone(),
+                    task_id: task_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_seq: next_turn_seq,
+                    role: RoleSlot::Orchestrator,
+                    triple: resolved.triple.clone(),
+                    channel_id: resolved.channel_id.clone(),
+                    permission_level: resolved.permission_level,
+                    worktree_path: worktree,
+                    prompt: wakeup_prompt,
+                    mentions: Vec::new(),
+                    asset_hashes: Vec::new(),
+                    expanded_context: None,
+                    image_attachments: Vec::new(),
+                    external_thread_id: prev_ext_thread.clone(),
+                    project_safe_commands: Vec::new(),
+                    session_trust_rules: task.session_trust_rules.clone(),
+                    approval_handler: Some(
+                        Arc::clone(&pump.approvals) as Arc<dyn TurnApprovalHandler>,
+                    ),
+                    mcp_stdio,
+                };
+
+                let (event_tx, mut event_rx) = mpsc::channel::<DomainEvent>(64);
+                let (_steer_tx, steer_rx) = mpsc::channel::<MidTurnSteerSignal>(8);
+                let cancel = AdapterCancelToken::new();
+                let store_fwd = Arc::clone(&pump.store);
+                let redactor_fwd = Arc::clone(&pump.redactor);
+                let bcast_fwd = pump.broadcast_tx.clone();
+                let pid_fwd = Some(task.project_id.clone());
+                let tid_fwd = task_id.clone();
+                let sid_fwd = session_id.clone();
+                let fwd_handle = tokio::spawn(async move {
+                    let mut fwd_ts = ts + 1;
+                    while let Some(mut ev) = event_rx.recv().await {
+                        redact_stream_event(&mut ev, &redactor_fwd);
+                        if let Ok(committed) = store_fwd
+                            .append_system_events(vec![NewHostEvent {
+                                project_id: pid_fwd.clone(),
+                                task_id: Some(tid_fwd.clone()),
+                                session_id: Some(sid_fwd.clone()),
+                                ts_ms: fwd_ts,
+                                causality_cmd_id: None,
+                                event: ev,
+                            }])
+                            .await
+                        {
+                            for env in committed {
+                                let _ = bcast_fwd.send(env);
+                            }
+                        }
+                        fwd_ts += 1;
+                    }
+                    fwd_ts
+                });
+
+                let outcome = pump.adapter.run_turn(spec, event_tx, steer_rx, cancel).await;
+                let after_ts = fwd_handle.await.unwrap_or(ts + 2);
+                ts = after_ts + 1;
+
+                let (next_ext, ctx_pct, terminal_ev) = match outcome {
+                    Ok(TurnOutcome::Completed {
+                        token_in,
+                        token_out,
+                        context_usage_pct,
+                        duration_ms,
+                        external_thread_id,
+                    }) => (
+                        external_thread_id.or(prev_ext_thread),
+                        context_usage_pct,
+                        DomainEvent::TurnCompleted {
+                            turn_seq: next_turn_seq,
+                            token_in,
+                            token_out,
+                            context_usage_pct,
+                            duration_ms,
+                        },
+                    ),
+                    Ok(TurnOutcome::Failed {
+                        category,
+                        error,
+                        retryable,
+                        external_thread_id,
+                    }) => (
+                        external_thread_id.or(prev_ext_thread),
+                        0.0,
+                        DomainEvent::TurnFailed {
+                            turn_seq: next_turn_seq,
+                            category,
+                            error,
+                            retryable,
+                        },
+                    ),
+                    Ok(TurnOutcome::Interrupted { duration_ms }) => (
+                        prev_ext_thread,
+                        0.0,
+                        DomainEvent::TurnCompleted {
+                            turn_seq: next_turn_seq,
+                            token_in: 0,
+                            token_out: 0,
+                            context_usage_pct: 0.0,
+                            duration_ms,
+                        },
+                    ),
+                    Ok(TurnOutcome::Hibernated {
+                        external_thread_id, ..
+                    }) => (
+                        external_thread_id.or(prev_ext_thread),
+                        0.0,
+                        DomainEvent::TurnCompleted {
+                            turn_seq: next_turn_seq,
+                            token_in: 0,
+                            token_out: 0,
+                            context_usage_pct: 0.0,
+                            duration_ms: 0,
+                        },
+                    ),
+                    Err(_) => (
+                        prev_ext_thread,
+                        0.0,
+                        DomainEvent::TurnFailed {
+                            turn_seq: next_turn_seq,
+                            category: cc_protocol::TurnErrorCategory::ProcessCrashed,
+                            error: AppError::from_code(
+                                ErrorCode::TurnExecutionFailed,
+                                Some(pump.host_id.clone()),
+                                Some(resolved.triple.harness),
+                            ),
+                            retryable: true,
+                        },
+                    ),
+                };
+
+                let _ = pump
+                    .store
+                    .upsert_session(StoredSessionRecord {
+                        session_id: session_id.clone(),
+                        task_id: task_id.clone(),
+                        role_slot: RoleSlot::Orchestrator,
+                        session_kind: "managed".to_owned(),
+                        triple: resolved.triple.clone(),
+                        channel_id: resolved.channel_id.clone(),
+                        permission_level: resolved.permission_level,
+                        external_thread_id: next_ext,
+                        context_usage_pct: ctx_pct,
+                        lineage_bridge_json: prev_lineage,
+                        switched_from_id: None,
+                        switched_to_id: None,
+                        status: "idle".to_owned(),
+                        updated_at_ms: ts,
+                    })
+                    .await;
+
+                let mut clean_term = terminal_ev;
+                redact_stream_event(&mut clean_term, &pump.redactor);
+                if let Ok(committed) = pump
+                    .store
+                    .append_system_events(vec![NewHostEvent {
+                        project_id: Some(task.project_id.clone()),
+                        task_id: Some(task_id.clone()),
+                        session_id: Some(session_id.clone()),
+                        ts_ms: ts,
+                        causality_cmd_id: None,
+                        event: clean_term,
+                    }])
+                    .await
+                {
+                    for env in committed {
+                        let _ = pump.broadcast_tx.send(env);
+                    }
+                }
+
+                drop(read_lease);
+
+                {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    if let Some(rt) = rt_map.get_mut(&task_id)
+                        && let Some(cnt) = rt.active_role_counts.get_mut("orchestrator")
+                    {
+                        *cnt = cnt.saturating_sub(1);
+                    }
+                }
+                pump.publish_role_runtime_snapshot(
+                    &task_id,
+                    Some(session_id),
+                    &RoleSlot::Orchestrator,
+                    resolved.triple,
+                    resolved.permission_level,
+                    Some(ctx_pct),
+                    ts + 1,
+                )
+                .await;
+                ts += 2;
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn schedule_dispatched_subtask(
+        &self,
+        task_id: String,
+        mut role: RoleSlot,
+        instruction: String,
+        step_no: Option<u32>,
+        rework_count: u32,
+        existing_subtask_id: Option<String>,
+        caller_session_id: Option<String>,
+    ) -> Result<McpDispatchReply, String> {
+        if let RoleSlot::Custom(ref mut custom_name) = role {
+            *custom_name = self.redactor.redact_cow(custom_name).into_owned();
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| format!("DB_ERROR: {e}"))?
+        else {
+            return Err(format!("TASK_NOT_FOUND: `{task_id}`"));
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(format!("TASK_TERMINAL: cannot dispatch on `{task_id}`"));
+        }
+
+        let orch = self
+            .store
+            .get_task_orchestration_state(&task_id)
+            .await
+            .map_err(|e| format!("DB_ERROR: {e}"))?
+            .unwrap_or_default();
+        let template = orch.template.clone().unwrap_or_else(|| {
+            builtin_team_templates()
+                .into_iter()
+                .next()
+                .unwrap_or(TeamTemplateDto {
+                    template_id: cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned(),
+                    name: "旗舰 5 角色团队".to_owned(),
+                    bindings: Vec::new(),
+                    is_builtin: true,
+                    updated_at_ms: 0,
+                })
+        });
+        let settings = self
+            .store
+            .get_effective_settings()
+            .await
+            .unwrap_or_else(|_| fallback_effective_settings(&self.host_id));
+        let quotas: Vec<QuotaSnapshotDto> = self
+            .store
+            .list_quota_snapshots()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|q| QuotaSnapshotDto {
+                harness: q.harness,
+                channel_id: q.channel_id,
+                usage_pct: q.usage_pct,
+                health: q.health,
+                resets_at_ms: q.resets_at_ms,
+                updated_at_ms: q.updated_at_ms,
+            })
+            .collect();
+        let doctor = self.store.get_host_doctor_report().await.ok().flatten();
+        let resolved = resolve_role_execution_target(
+            &role,
+            &template,
+            task.permission_level,
+            &quotas,
+            &settings,
+            doctor.as_ref(),
+            now_ms,
+        );
+
+        let clean_instruction = self.redactor.redact_cow(instruction.trim()).into_owned();
+        if clean_instruction.is_empty() {
+            return Err("INVALID_DISPATCH: instruction must not be empty".to_owned());
+        }
+        let summary_excerpt: String = clean_instruction.chars().take(180).collect();
+
+        let subtask_id = existing_subtask_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("sub-{}", Uuid::now_v7().simple()));
+        let requires_writer = role_requires_exclusive_writer_lease(&role);
+        let lease_kind = lease_kind_for_role(&role).to_owned();
+        let role_key = format_role_slot_str(&role);
+
+        // Non-blocking lease acquisition with synchronous FIFO ticket reservation (`FD-5` / `S-25` §一 #2):
+        // - ExclusiveWriter checks existing FIFO backlog under `team_runtime` lock BEFORE `tokio::spawn`
+        //   so 3+ concurrent dispatched writers acquire `writer_mutex` in strict dispatch order.
+        // - SharedReader acquires immediately and runs truly in parallel.
+        let (pre_lease, waiting_write_lease, initial_step_status, fifo_ticket) = {
+            let mut rt_map = self.team_runtime.lock().await;
+            let rt = rt_map.entry(task_id.clone()).or_default();
+            if requires_writer {
+                let has_queued_writers =
+                    rt.waiting_write_role_counts.values().copied().sum::<usize>() > 0;
+                let immediate = if !has_queued_writers {
+                    self.leases.try_acquire_exclusive_writer(&task_id).await
+                } else {
+                    None
+                };
+                match immediate {
+                    Some(guard) => {
+                        *rt.active_role_counts.entry(role_key.clone()).or_insert(0) += 1;
+                        (
+                            Some(HeldWorktreeLease::Exclusive(guard)),
+                            false,
+                            PlanStepStatus::Running,
+                            None,
+                        )
+                    }
+                    None => {
+                        let (next_tx, next_rx) = tokio::sync::oneshot::channel();
+                        let prev_rx = rt.writer_fifo_tail.replace(next_rx);
+                        *rt.waiting_write_role_counts
+                            .entry(role_key.clone())
+                            .or_insert(0) += 1;
+                        (
+                            None,
+                            true,
+                            PlanStepStatus::Dispatched,
+                            Some((prev_rx, FifoTicketNotify(Some(next_tx)))),
+                        )
+                    }
+                }
+            } else {
+                let guard = self.leases.acquire_shared_reader(&task_id).await;
+                *rt.active_role_counts.entry(role_key.clone()).or_insert(0) += 1;
+                (
+                    Some(HeldWorktreeLease::Shared(guard)),
+                    false,
+                    PlanStepStatus::Running,
+                    None,
+                )
+            }
+        };
+
+        let roles = self
+            .build_updated_roles_snapshot(
+                &task_id,
+                &role,
+                resolved.triple.clone(),
+                resolved.permission_level,
+                None,
+                now_ms,
+            )
+            .await;
+        let subtask_summary = SubtaskDispatchSummary {
+            subtask_id: subtask_id.clone(),
+            step_no,
+            role: role.clone(),
+            resolved_triple: resolved.triple.clone(),
+            lease_kind: lease_kind.clone(),
+            status: initial_step_status,
+            rework_count,
+            summary: Some(summary_excerpt.clone()),
+            updated_at_ms: now_ms,
+        };
+        let step_updates = step_no.map(|no| vec![(no, initial_step_status)]).unwrap_or_default();
+        let next_task_status = if task.status == TaskStatus::Planning || task.status == TaskStatus::Queued {
+            Some((
+                TaskStatus::Running,
+                format!("已派发 {} 子任务进入多角色协同执行", role_key),
+            ))
+        } else {
+            None
+        };
+        let (_, envelopes) = self
+            .store
+            .commit_team_topology_update(TeamTopologyCommit {
+                task_id: task_id.clone(),
+                session_id: caller_session_id,
+                template_fallback: Some(template),
+                roles: Some(roles),
+                upsert_subtasks: vec![subtask_summary],
+                step_status_updates: step_updates,
+                next_task_status,
+                updated_at_ms: now_ms,
+            })
+            .await
+            .map_err(|e| format!("DB_ERROR: {e}"))?;
+        for mut env in envelopes {
+            redact_stream_event(&mut env.event, &self.redactor);
+            let _ = self.broadcast_tx.send(env);
+        }
+
+        let worktree = self.resolve_task_worktree(&task).await;
+        let reply = McpDispatchReply {
+            subtask_id: subtask_id.clone(),
+            task_id: task_id.clone(),
+            role: role_key.clone(),
+            resolved_triple: resolved.triple.clone(),
+            channel_id: resolved.channel_id.clone(),
+            lease_kind: lease_kind.clone(),
+            status: if waiting_write_lease {
+                "waiting_write_lease".to_owned()
+            } else {
+                "running".to_owned()
+            },
+            waiting_write_lease,
+        };
+
+        let pump = self.clone();
+        tokio::spawn(async move {
+            let mut ts = now_ms + 1;
+            let lease_guard = match pre_lease {
+                Some(guard) => guard,
+                None => {
+                    // Wait strictly in synchronous FIFO ticket order before entering `acquire_exclusive_writer` (`FD-5`)
+                    let mut next_notify = if let Some((prev_rx, notify)) = fifo_ticket {
+                        if let Some(rx) = prev_rx {
+                            let _ = rx.await;
+                        }
+                        Some(notify)
+                    } else {
+                        None
+                    };
+                    let guard = pump.leases.acquire_exclusive_writer(&task_id).await;
+                    if let Some(ref mut notify) = next_notify {
+                        notify.notify();
+                    }
+                    drop(next_notify);
+                    {
+                        let mut rt_map = pump.team_runtime.lock().await;
+                        let rt = rt_map.entry(task_id.clone()).or_default();
+                        if let Some(w) = rt.waiting_write_role_counts.get_mut(&role_key) {
+                            *w = w.saturating_sub(1);
+                        }
+                        *rt.active_role_counts.entry(role_key.clone()).or_insert(0) += 1;
+                    }
+                    let roles_now = pump
+                        .build_updated_roles_snapshot(
+                            &task_id,
+                            &role,
+                            resolved.triple.clone(),
+                            resolved.permission_level,
+                            None,
+                            ts,
+                        )
+                        .await;
+                    let running_sub = SubtaskDispatchSummary {
+                        subtask_id: subtask_id.clone(),
+                        step_no,
+                        role: role.clone(),
+                        resolved_triple: resolved.triple.clone(),
+                        lease_kind: lease_kind.clone(),
+                        status: PlanStepStatus::Running,
+                        rework_count,
+                        summary: Some(summary_excerpt.clone()),
+                        updated_at_ms: ts,
+                    };
+                    if let Ok((_, envs)) = pump
+                        .store
+                        .commit_team_topology_update(TeamTopologyCommit {
+                            task_id: task_id.clone(),
+                            session_id: None,
+                            template_fallback: None,
+                            roles: Some(roles_now),
+                            upsert_subtasks: vec![running_sub],
+                            step_status_updates: step_no
+                                .map(|no| vec![(no, PlanStepStatus::Running)])
+                                .unwrap_or_default(),
+                            next_task_status: None,
+                            updated_at_ms: ts,
+                        })
+                        .await
+                    {
+                        for mut env in envs {
+                            redact_stream_event(&mut env.event, &pump.redactor);
+                            let _ = pump.broadcast_tx.send(env);
+                        }
+                    }
+                    ts += 1;
+                    HeldWorktreeLease::Exclusive(guard)
+                }
+            };
+
+            let next_turn_seq = {
+                let mut guard = pump.tasks.lock().await;
+                let entry = guard.entry(task_id.clone()).or_default();
+                entry.last_turn_seq = entry.last_turn_seq.max(task.last_turn_seq) + 1;
+                entry.last_turn_seq
+            };
+            let existing_sess = pump
+                .store
+                .get_active_session(&task_id, role.clone())
+                .await
+                .ok()
+                .flatten();
+            let session_id = existing_sess
+                .as_ref()
+                .map(|s| s.session_id.clone())
+                .unwrap_or_else(|| format!("sess-{task_id}-{role_key}"));
+            let prev_ext_thread = existing_sess
+                .as_ref()
+                .and_then(|s| s.external_thread_id.clone());
+            let prev_lineage = existing_sess
+                .as_ref()
+                .map(|s| s.lineage_bridge_json.clone())
+                .unwrap_or_else(|| "{}".to_owned());
+
+            let _ = pump
+                .store
+                .upsert_session(StoredSessionRecord {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    role_slot: role.clone(),
+                    session_kind: "managed".to_owned(),
+                    triple: resolved.triple.clone(),
+                    channel_id: resolved.channel_id.clone(),
+                    permission_level: resolved.permission_level,
+                    external_thread_id: prev_ext_thread.clone(),
+                    context_usage_pct: existing_sess
+                        .as_ref()
+                        .map(|s| s.context_usage_pct)
+                        .unwrap_or(0.0),
+                    lineage_bridge_json: prev_lineage.clone(),
+                    switched_from_id: None,
+                    switched_to_id: None,
+                    status: "active".to_owned(),
+                    updated_at_ms: ts,
+                })
+                .await;
+
+            if let Ok(committed) = pump
+                .store
+                .append_system_events(vec![NewHostEvent {
+                    project_id: Some(task.project_id.clone()),
+                    task_id: Some(task_id.clone()),
+                    session_id: Some(session_id.clone()),
+                    ts_ms: ts,
+                    causality_cmd_id: None,
+                    event: DomainEvent::TurnStarted {
+                        turn_seq: next_turn_seq,
+                        role: role.clone(),
+                        triple: resolved.triple.clone(),
+                        prompt: clean_instruction.clone(),
+                        mentions: Vec::new(),
+                        asset_hashes: Vec::new(),
+                        missing_mentions: Vec::new(),
+                    },
+                }])
+                .await
+            {
+                for env in committed {
+                    let _ = pump.broadcast_tx.send(env);
+                }
+            }
+
+            let mcp_stdio = pump
+                .ensure_task_mcp_stdio_config(
+                    &task_id,
+                    role.clone(),
+                    worktree.clone(),
+                    Some(session_id.clone()),
+                )
+                .await;
+            let approval_handler: Option<Arc<dyn TurnApprovalHandler>> =
+                if is_forced_readonly_role(&role) {
+                    Some(Arc::new(ReadOnlyEnforcingApprovalHandler::new(
+                        role.clone(),
+                        Some(Arc::clone(&pump.approvals) as Arc<dyn TurnApprovalHandler>),
+                    )))
+                } else {
+                    Some(Arc::clone(&pump.approvals) as Arc<dyn TurnApprovalHandler>)
+                };
+
+            let spec = TurnSpec {
+                host_id: pump.host_id.clone(),
+                task_id: task_id.clone(),
+                session_id: session_id.clone(),
+                turn_seq: next_turn_seq,
+                role: role.clone(),
+                triple: resolved.triple.clone(),
+                channel_id: resolved.channel_id.clone(),
+                permission_level: resolved.permission_level,
+                worktree_path: worktree,
+                prompt: clean_instruction.clone(),
+                mentions: Vec::new(),
+                asset_hashes: Vec::new(),
+                expanded_context: None,
+                image_attachments: Vec::new(),
+                external_thread_id: prev_ext_thread.clone(),
+                project_safe_commands: Vec::new(),
+                session_trust_rules: task.session_trust_rules.clone(),
+                approval_handler,
+                mcp_stdio,
+            };
+
+            let (event_tx, mut event_rx) = mpsc::channel::<DomainEvent>(64);
+            let (_steer_tx, steer_rx) = mpsc::channel::<MidTurnSteerSignal>(8);
+            let cancel = AdapterCancelToken::new();
+            let store_fwd = Arc::clone(&pump.store);
+            let redactor_fwd = Arc::clone(&pump.redactor);
+            let bcast_fwd = pump.broadcast_tx.clone();
+            let pid_fwd = Some(task.project_id.clone());
+            let tid_fwd = task_id.clone();
+            let sid_fwd = session_id.clone();
+            let fwd_handle = tokio::spawn(async move {
+                let mut fwd_ts = ts + 1;
+                let mut final_msg = None::<String>;
+                while let Some(mut ev) = event_rx.recv().await {
+                    redact_stream_event(&mut ev, &redactor_fwd);
+                    if let DomainEvent::MessageCompleted { ref full_text, .. } = ev {
+                        final_msg = Some(full_text.chars().take(180).collect());
+                    }
+                    if let Ok(committed) = store_fwd
+                        .append_system_events(vec![NewHostEvent {
+                            project_id: pid_fwd.clone(),
+                            task_id: Some(tid_fwd.clone()),
+                            session_id: Some(sid_fwd.clone()),
+                            ts_ms: fwd_ts,
+                            causality_cmd_id: None,
+                            event: ev,
+                        }])
+                        .await
+                    {
+                        for env in committed {
+                            let _ = bcast_fwd.send(env);
+                        }
+                    }
+                    fwd_ts += 1;
+                }
+                (fwd_ts, final_msg)
+            });
+
+            let outcome = pump.adapter.run_turn(spec, event_tx, steer_rx, cancel).await;
+            let (after_ts, final_msg) = fwd_handle.await.unwrap_or((ts + 2, None));
+            ts = after_ts + 1;
+
+            let (final_step_status, next_ext, ctx_pct, terminal_ev) = match outcome {
+                Ok(TurnOutcome::Completed {
+                    token_in,
+                    token_out,
+                    context_usage_pct,
+                    duration_ms,
+                    external_thread_id,
+                }) => (
+                    PlanStepStatus::Completed,
+                    external_thread_id.or(prev_ext_thread),
+                    context_usage_pct,
+                    DomainEvent::TurnCompleted {
+                        turn_seq: next_turn_seq,
+                        token_in,
+                        token_out,
+                        context_usage_pct,
+                        duration_ms,
+                    },
+                ),
+                Ok(TurnOutcome::Failed {
+                    category,
+                    error,
+                    retryable,
+                    external_thread_id,
+                }) => (
+                    PlanStepStatus::Failed,
+                    external_thread_id.or(prev_ext_thread),
+                    0.0,
+                    DomainEvent::TurnFailed {
+                        turn_seq: next_turn_seq,
+                        category,
+                        error,
+                        retryable,
+                    },
+                ),
+                Ok(TurnOutcome::Interrupted { duration_ms }) => (
+                    PlanStepStatus::Failed,
+                    prev_ext_thread,
+                    0.0,
+                    DomainEvent::TurnCompleted {
+                        turn_seq: next_turn_seq,
+                        token_in: 0,
+                        token_out: 0,
+                        context_usage_pct: 0.0,
+                        duration_ms,
+                    },
+                ),
+                Ok(TurnOutcome::Hibernated {
+                    external_thread_id, ..
+                }) => (
+                    PlanStepStatus::Dispatched,
+                    external_thread_id.or(prev_ext_thread),
+                    0.0,
+                    DomainEvent::TurnCompleted {
+                        turn_seq: next_turn_seq,
+                        token_in: 0,
+                        token_out: 0,
+                        context_usage_pct: 0.0,
+                        duration_ms: 0,
+                    },
+                ),
+                Err(_) => (
+                    PlanStepStatus::Failed,
+                    prev_ext_thread,
+                    0.0,
+                    DomainEvent::TurnFailed {
+                        turn_seq: next_turn_seq,
+                        category: cc_protocol::TurnErrorCategory::ProcessCrashed,
+                        error: AppError::from_code(
+                            ErrorCode::TurnExecutionFailed,
+                            Some(pump.host_id.clone()),
+                            Some(resolved.triple.harness),
+                        ),
+                        retryable: true,
+                    },
+                ),
+            };
+
+            let _ = pump
+                .store
+                .upsert_session(StoredSessionRecord {
+                    session_id: session_id.clone(),
+                    task_id: task_id.clone(),
+                    role_slot: role.clone(),
+                    session_kind: "managed".to_owned(),
+                    triple: resolved.triple.clone(),
+                    channel_id: resolved.channel_id.clone(),
+                    permission_level: resolved.permission_level,
+                    external_thread_id: next_ext,
+                    context_usage_pct: ctx_pct,
+                    lineage_bridge_json: prev_lineage,
+                    switched_from_id: None,
+                    switched_to_id: None,
+                    status: "idle".to_owned(),
+                    updated_at_ms: ts,
+                })
+                .await;
+
+            let mut clean_term = terminal_ev;
+            redact_stream_event(&mut clean_term, &pump.redactor);
+            if let Ok(committed) = pump
+                .store
+                .append_system_events(vec![NewHostEvent {
+                    project_id: Some(task.project_id.clone()),
+                    task_id: Some(task_id.clone()),
+                    session_id: Some(session_id.clone()),
+                    ts_ms: ts,
+                    causality_cmd_id: None,
+                    event: clean_term,
+                }])
+                .await
+            {
+                for env in committed {
+                    let _ = pump.broadcast_tx.send(env);
+                }
+            }
+
+            // Release worktree lease BEFORE updating idle counts & waking Orchestrator so
+            // queued FIFO writers start immediately with zero stall.
+            drop(lease_guard);
+
+            {
+                let mut rt_map = pump.team_runtime.lock().await;
+                if let Some(rt) = rt_map.get_mut(&task_id)
+                    && let Some(cnt) = rt.active_role_counts.get_mut(&role_key)
+                {
+                    *cnt = cnt.saturating_sub(1);
+                }
+            }
+
+            let latest_rework = pump
+                .store
+                .get_task_orchestration_state(&task_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|o| {
+                    o.subtasks
+                        .into_iter()
+                        .find(|s| s.subtask_id == subtask_id)
+                        .map(|s| s.rework_count)
+                })
+                .unwrap_or(rework_count)
+                .max(rework_count);
+            let done_roles = pump
+                .build_updated_roles_snapshot(
+                    &task_id,
+                    &role,
+                    resolved.triple.clone(),
+                    resolved.permission_level,
+                    Some(ctx_pct),
+                    ts + 1,
+                )
+                .await;
+            let done_subtask = SubtaskDispatchSummary {
+                subtask_id: subtask_id.clone(),
+                step_no,
+                role: role.clone(),
+                resolved_triple: resolved.triple.clone(),
+                lease_kind: lease_kind.clone(),
+                status: final_step_status,
+                rework_count: latest_rework,
+                summary: final_msg.clone().or(Some(summary_excerpt.clone())),
+                updated_at_ms: ts + 1,
+            };
+            if let Ok((_, envs)) = pump
+                .store
+                .commit_team_topology_update(TeamTopologyCommit {
+                    task_id: task_id.clone(),
+                    session_id: Some(session_id),
+                    template_fallback: None,
+                    roles: Some(done_roles),
+                    upsert_subtasks: vec![done_subtask],
+                    step_status_updates: step_no
+                        .map(|no| vec![(no, final_step_status)])
+                        .unwrap_or_default(),
+                    next_task_status: None,
+                    updated_at_ms: ts + 1,
+                })
+                .await
+            {
+                for mut env in envs {
+                    redact_stream_event(&mut env.event, &pump.redactor);
+                    let _ = pump.broadcast_tx.send(env);
+                }
+            }
+
+            let note = format!(
+                "子任务 {}（角色 {}，状态 {:?}）：{}",
+                subtask_id,
+                role_key,
+                final_step_status,
+                final_msg.as_deref().unwrap_or(&summary_excerpt)
+            );
+            pump.enqueue_orchestrator_wakeup(&task_id, note, ts + 2)
+                .await;
+        });
+
+        Ok(reply)
+    }
+}
+
+impl<S: HostStore, A: HarnessAdapter> TeamMcpRuntimeBridge for MinimalTaskStreamPump<S, A> {
+    fn dispatch_subtask<'a>(
+        &'a self,
+        req: McpDispatchRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<McpDispatchReply, String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.schedule_dispatched_subtask(
+                req.task_id,
+                req.role,
+                req.instruction,
+                req.step_no,
+                0,
+                None,
+                req.caller_session_id,
+            )
+            .await
+        })
+    }
+
+    fn request_subtask_changes<'a>(
+        &'a self,
+        req: McpRequestChangesRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<McpRequestChangesReply, String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !matches!(req.caller_role, RoleSlot::Reviewer | RoleSlot::Supervisor) {
+                return Err(format!(
+                    "ROLE_DENIED: `{}` may not call request_changes (only reviewer/supervisor allowed)",
+                    format_role_slot_str(&req.caller_role)
+                ));
+            }
+            let Some(task) = self
+                .store
+                .get_task(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+            else {
+                return Err(format!("TASK_NOT_FOUND: `{}`", req.task_id));
+            };
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                return Err(format!("TASK_TERMINAL: `{}`", req.task_id));
+            }
+            let clean_summary = self.redactor.redact_cow(req.summary.trim()).into_owned();
+            if clean_summary.is_empty() {
+                return Err("INVALID_REQUEST_CHANGES: summary must not be empty".to_owned());
+            }
+            let clean_issues: Vec<String> = req
+                .issues
+                .iter()
+                .map(|item| self.redactor.redact_cow(item.trim()).into_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            let worktree = self.resolve_task_worktree(&task).await;
+            let mut review_md = format!(
+                "# Review Findings ({})\n\n## Summary\n\n{}\n",
+                format_role_slot_str(&req.caller_role),
+                clean_summary
+            );
+            if !clean_issues.is_empty() {
+                review_md.push_str("\n## Required Changes\n\n");
+                for (idx, issue) in clean_issues.iter().enumerate() {
+                    review_md.push_str(&format!("{}. {}\n", idx + 1, issue));
+                }
+            }
+            // Both Reviewer and Supervisor are validated above to publish the redacted `.agents/task/review.md`
+            // conclusion via `request_changes`, while raw `write_artifact` remains strictly role-isolated.
+            write_scoped_task_artifact(
+                &worktree,
+                &RoleSlot::Reviewer,
+                "review.md",
+                &review_md,
+                &self.redactor,
+            )?;
+
+            let orch = self
+                .store
+                .get_task_orchestration_state(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+                .unwrap_or_default();
+            let prev_target = req
+                .target_subtask_id
+                .as_deref()
+                .and_then(|id| orch.subtasks.iter().find(|s| s.subtask_id == id))
+                .or_else(|| {
+                    req.step_no
+                        .and_then(|no| orch.subtasks.iter().find(|s| s.step_no == Some(no) && s.role == RoleSlot::Implementer))
+                })
+                .or_else(|| {
+                    orch.subtasks
+                        .iter()
+                        .rev()
+                        .find(|s| s.role == RoleSlot::Implementer)
+                });
+            let next_rework_count = prev_target.map(|s| s.rework_count + 1).unwrap_or(1);
+            let target_step_no = req.step_no.or_else(|| prev_target.and_then(|s| s.step_no));
+            let target_subtask_id = prev_target
+                .map(|s| s.subtask_id.clone())
+                .unwrap_or_else(|| format!("sub-{}", Uuid::now_v7().simple()));
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+
+            // Emit and persist explicit `PlanStepStatus::ChangesRequested` transition before scheduling rework.
+            let changes_subtask = SubtaskDispatchSummary {
+                subtask_id: target_subtask_id.clone(),
+                step_no: target_step_no,
+                role: RoleSlot::Implementer,
+                resolved_triple: prev_target
+                    .map(|s| s.resolved_triple.clone())
+                    .unwrap_or_else(|| task.default_triple.clone()),
+                lease_kind: lease_kind_for_role(&RoleSlot::Implementer).to_owned(),
+                status: PlanStepStatus::ChangesRequested,
+                rework_count: next_rework_count,
+                summary: Some(clean_summary.chars().take(180).collect()),
+                updated_at_ms: now_ms,
+            };
+            let (_, cr_envelopes) = self
+                .store
+                .commit_team_topology_update(TeamTopologyCommit {
+                    task_id: req.task_id.clone(),
+                    session_id: req.caller_session_id.clone(),
+                    template_fallback: None,
+                    roles: None,
+                    upsert_subtasks: vec![changes_subtask],
+                    step_status_updates: target_step_no
+                        .map(|no| vec![(no, PlanStepStatus::ChangesRequested)])
+                        .unwrap_or_default(),
+                    next_task_status: None,
+                    updated_at_ms: now_ms,
+                })
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?;
+            for mut env in cr_envelopes {
+                redact_stream_event(&mut env.event, &self.redactor);
+                let _ = self.broadcast_tx.send(env);
+            }
+
+            let rework_prompt = if clean_issues.is_empty() {
+                format!("[Reviewer Request Changes · 第 {next_rework_count} 次返工] {clean_summary}")
+            } else {
+                format!(
+                    "[Reviewer Request Changes · 第 {next_rework_count} 次返工] {clean_summary}\n待修复项：\n{}",
+                    clean_issues
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| format!("{}. {s}", i + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
+            };
+
+            let dispatched = self
+                .schedule_dispatched_subtask(
+                    req.task_id,
+                    RoleSlot::Implementer,
+                    rework_prompt,
+                    target_step_no,
+                    next_rework_count,
+                    Some(target_subtask_id),
+                    req.caller_session_id,
+                )
+                .await?;
+
+            Ok(McpRequestChangesReply {
+                rework_subtask_id: dispatched.subtask_id,
+                target_role: "implementer".to_owned(),
+                rework_count: next_rework_count,
+                review_artifact_path: ".agents/task/review.md".to_owned(),
+            })
+        })
+    }
+
+    fn propose_agents_md_sync<'a>(
+        &'a self,
+        req: McpAgentsMdProposalRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<McpAgentsMdProposalReply, String>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let Some(task) = self
+                .store
+                .get_task(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+            else {
+                return Err(format!("TASK_NOT_FOUND: `{}`", req.task_id));
+            };
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                return Err(format!("TASK_TERMINAL: `{}`", req.task_id));
+            }
+            let worktree = self.resolve_task_worktree(&task).await;
+            let proposal = prepare_agents_md_proposal(
+                &req.task_id,
+                &worktree,
+                req.caller_role,
+                &req.rationale,
+                &req.proposed_content,
+                now_ms,
+                &self.redactor,
+                Some(&self.host_id),
+            )
+            .map_err(|e| format!("INVALID_PROPOSAL: {}", e.summary))?;
+
+            let reply = McpAgentsMdProposalReply {
+                proposal_id: proposal.proposal_id.clone(),
+                baseline_blake3: proposal.baseline_blake3.clone(),
+                status: "pending_approval".to_owned(),
+            };
+            let envelopes = self
+                .store
+                .commit_agents_md_proposal(req.task_id, req.caller_session_id, proposal, now_ms)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?;
+            for mut env in envelopes {
+                redact_stream_event(&mut env.event, &self.redactor);
+                let _ = self.broadcast_tx.send(env);
+            }
+            Ok(reply)
+        })
+    }
+}
+
+fn fallback_effective_settings(host_id: &str) -> cc_protocol::EffectiveSettings {
+    cc_protocol::EffectiveSettings {
+        host_id: host_id.to_owned(),
+        default_triple: ExecutorTriple {
+            harness: HarnessKind::Claude,
+            model_id: "claude-sonnet-4-6".to_owned(),
+            effort: EffortLevel::High,
+        },
+        permission_level: PermissionLevel::Supervised,
+        disposal_policy: DisposalPolicy::CreatePr,
+        relay_url: None,
+        managed_clone_root: "~/.cc-agent-rs/repos".to_owned(),
+        dnd_start_hhmm: None,
+        dnd_end_hhmm: None,
+        dnd_timezone: None,
+        equivalence_groups: cc_protocol::builtin_equivalence_groups(),
+        quota_warning_pct: 80,
+    }
 }
 
 fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
@@ -5764,6 +7784,25 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(plan) = &mut task.active_plan {
                 redact_plan_dag(plan, redactor);
+            }
+            if let Some(topology) = &mut task.team_topology {
+                redact_team_topology(topology, redactor);
+            }
+        }
+        DomainEvent::TeamTemplatesUpdated { templates } => {
+            for tpl in templates {
+                redact_team_template(tpl, redactor);
+            }
+        }
+        DomainEvent::TeamTopologyUpdated { topology } => {
+            redact_team_topology(topology, redactor);
+        }
+        DomainEvent::AgentsMdSyncProposed { proposal } => {
+            redact_agents_md_proposal(proposal, redactor);
+        }
+        DomainEvent::AgentsMdSyncDecided { decided_by, .. } => {
+            if let Some(by) = decided_by {
+                redact_in_place(by, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

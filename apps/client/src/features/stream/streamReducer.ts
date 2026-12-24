@@ -1,4 +1,5 @@
 import type {
+  AgentsMdSyncProposalDto,
   AppError,
   ApprovalResolution,
   ContextMention,
@@ -258,6 +259,19 @@ export interface RolledBackAttemptBlock {
   tsMs: number;
 }
 
+export interface AgentsMdSyncBlock {
+  kind: 'agents_md_sync';
+  id: string;
+  proposalId: string;
+  eventSeq: number;
+  turnSeq: null;
+  proposal: AgentsMdSyncProposalDto;
+  offlineQueuedCmdId: string | null;
+  expanded: boolean;
+  userToggled: boolean;
+  tsMs: number;
+}
+
 export type StreamBlock =
   | UserPromptBlock
   | ThinkingBlockItem
@@ -266,6 +280,7 @@ export type StreamBlock =
   | ShellExecRowBlock
   | ApprovalCardBlock
   | PlanApprovalBlock
+  | AgentsMdSyncBlock
   | SteerAnchorItem
   | AssistantMessageBlock
   | TurnErrorBlock
@@ -1038,6 +1053,59 @@ function applySingleEnvelope(
     return;
   }
 
+  if (domain.kind === 'agents_md_sync_proposed') {
+    const proposal = { ...domain.proposal };
+    const existingIdx = blocks.findIndex(
+      (b) => b.kind === 'agents_md_sync' && b.proposalId === proposal.proposalId,
+    );
+    if (existingIdx >= 0) {
+      const prev = blocks[existingIdx] as AgentsMdSyncBlock;
+      const isPending = proposal.status === 'pending_approval';
+      blocks[existingIdx] = {
+        ...prev,
+        proposal,
+        expanded: isPending ? true : prev.userToggled ? prev.expanded : false,
+      };
+      return;
+    }
+    blocks.push({
+      kind: 'agents_md_sync',
+      id: `amd-${proposal.proposalId}`,
+      proposalId: proposal.proposalId,
+      eventSeq: ev.eventSeq,
+      turnSeq: null,
+      proposal,
+      offlineQueuedCmdId: null,
+      expanded: proposal.status === 'pending_approval',
+      userToggled: false,
+      tsMs: ev.tsMs,
+    });
+    return;
+  }
+
+  if (domain.kind === 'agents_md_sync_decided') {
+    const nextDecisionStatus = domain.approved
+      ? ('approved' as const)
+      : ('revision_requested' as const);
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'agents_md_sync' && item.proposalId === domain.proposal_id) {
+        blocks[i] = {
+          ...item,
+          proposal: {
+            ...item.proposal,
+            status: nextDecisionStatus,
+            decidedBy: domain.decided_by ?? item.proposal.decidedBy,
+          },
+          offlineQueuedCmdId: null,
+          expanded: item.userToggled ? item.expanded : false,
+        };
+        return;
+      }
+    }
+    return;
+  }
+
   if (domain.kind === 'turn_steered') {
     const waitingToolCallId = domain.waiting_tool_call_id ?? null;
     const optIdx = blocks.findIndex(
@@ -1569,6 +1637,46 @@ export function reconcileOfflineQueuedPlans(
   return changed ? { ...state, blocks: nextBlocks } : state;
 }
 
+export function markAgentsMdOfflineQueued(
+  state: StreamTimelineState,
+  proposalId: string,
+  clientCmdId: string | null,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (block.kind !== 'agents_md_sync' || block.proposalId !== proposalId) return block;
+    if (block.offlineQueuedCmdId === clientCmdId) return block;
+    changed = true;
+    return {
+      ...block,
+      offlineQueuedCmdId: clientCmdId,
+    };
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
+export function reconcileOfflineQueuedAgentsMd(
+  state: StreamTimelineState,
+  activeQueueCmdIds: ReadonlySet<string>,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (
+      block.kind === 'agents_md_sync' &&
+      block.offlineQueuedCmdId !== null &&
+      !activeQueueCmdIds.has(block.offlineQueuedCmdId)
+    ) {
+      changed = true;
+      return {
+        ...block,
+        offlineQueuedCmdId: null,
+      };
+    }
+    return block;
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
 export function reconcileOfflineQueuedPrompts(
   state: StreamTimelineState,
   activeQueueCmdIds: ReadonlySet<string>,
@@ -1753,6 +1861,39 @@ export function togglePlanCardBlock(
   };
 }
 
+function mapAgentsMdCardToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (block.kind === 'agents_md_sync' && block.id === blockId) {
+      // CS-05: pending AGENTS.md confirmation cards NEVER collapse
+      if (block.proposal.status === 'pending_approval') {
+        return block;
+      }
+      return {
+        ...block,
+        expanded: !block.expanded,
+        userToggled: true,
+      };
+    }
+    if (block.kind === 'rolled_back_group') {
+      const nextChildren = mapAgentsMdCardToggle(block.originalBlocks, blockId);
+      if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+        return { ...block, originalBlocks: nextChildren };
+      }
+    }
+    return block;
+  });
+}
+
+export function toggleAgentsMdCardBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: mapAgentsMdCardToggle(state.blocks, blockId),
+  };
+}
+
 export function isFailedShellExecBlock(block: StreamBlock | undefined): boolean {
   return (
     block?.kind === 'shell_exec_row' &&
@@ -1805,7 +1946,8 @@ function applySavedTogglesToList(
       updated.kind === 'thinking' ||
       updated.kind === 'handoff_divider' ||
       updated.kind === 'rolled_back_group' ||
-      (updated.kind === 'plan_card' && updated.plan.status !== 'pending_approval')
+      (updated.kind === 'plan_card' && updated.plan.status !== 'pending_approval') ||
+      (updated.kind === 'agents_md_sync' && updated.proposal.status !== 'pending_approval')
     ) {
       if (updated.expanded === saved && updated.userToggled) return updated;
       changed = true;

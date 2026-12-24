@@ -2,15 +2,17 @@
 
 use crate::lease::WorktreeLeaseManager;
 use crate::project_manager::normalize_repo_path;
+use crate::team_orchestrator::{redact_team_template, resolve_role_execution_target};
 use crate::worktree::{
     create_isolated_worktree, derive_task_branch_name, ensure_agents_task_layout,
     remove_isolated_worktree,
 };
 use cc_crypto::SecretRedactor;
-use cc_db::{CommitOutcome, HostMutation, HostStore};
+use cc_db::{CommitOutcome, HostMutation, HostStore, StoredTaskOrchestrationState};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope,
-    ExecutorTriple, PermissionLevel, RecoveryAction, TaskDetail, TaskStatus, WorkMode,
+    ExecutorTriple, PermissionLevel, QuotaSnapshotDto, RecoveryAction, RoleSessionRuntimeSummary,
+    TaskDetail, TaskStatus, WorkMode,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -176,7 +178,7 @@ impl<S: HostStore> TaskManager<S> {
                 triple,
                 channel_id,
                 permission_level,
-                team_template_id: _,
+                team_template_id,
             } => {
                 self.handle_create_task(
                     envelope.client_cmd_id,
@@ -188,6 +190,7 @@ impl<S: HostStore> TaskManager<S> {
                     triple,
                     channel_id,
                     permission_level,
+                    team_template_id,
                     now_ms,
                 )
                 .await
@@ -279,6 +282,7 @@ impl<S: HostStore> TaskManager<S> {
         mut triple: ExecutorTriple,
         channel_id: Option<String>,
         permission_level: Option<PermissionLevel>,
+        team_template_id: Option<String>,
         now_ms: i64,
     ) -> Result<TaskCommandOutcome, AppError> {
         if let Some(result_seq) = self
@@ -363,6 +367,91 @@ impl<S: HostStore> TaskManager<S> {
         let resolved_permission = permission_level.unwrap_or(host_settings.permission_level);
         let disposal_policy = host_settings.disposal_policy;
 
+        // S-25 §一 #1: optional 5-role Team Template snapshot (copied into tasks.team_template_json
+        // so deleting/editing the template later never affects existing tasks).
+        let clean_template_id = team_template_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let (initial_status, team_template_json, team_topology) =
+            if let Some(ref tpl_id) = clean_template_id {
+                let Some(mut tpl) = self
+                    .store
+                    .get_team_template(tpl_id)
+                    .await
+                    .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+                else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidTeamTemplate,
+                        Some(self.host_id.clone()),
+                        None,
+                    )
+                    .with_summary("所选 5 角色团队模板不存在，请刷新模板列表后重试"));
+                };
+                redact_team_template(&mut tpl, &self.redactor);
+                let quota_snapshots: Vec<QuotaSnapshotDto> = self
+                    .store
+                    .list_quota_snapshots()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|q| QuotaSnapshotDto {
+                        harness: q.harness,
+                        channel_id: q.channel_id,
+                        usage_pct: q.usage_pct,
+                        health: q.health,
+                        resets_at_ms: q.resets_at_ms,
+                        updated_at_ms: q.updated_at_ms,
+                    })
+                    .collect();
+                let doctor = self.store.get_host_doctor_report().await.ok().flatten();
+                let roles: Vec<RoleSessionRuntimeSummary> = tpl
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        let resolved = resolve_role_execution_target(
+                            &binding.role,
+                            &tpl,
+                            resolved_permission,
+                            &quota_snapshots,
+                            &host_settings,
+                            doctor.as_ref(),
+                            now_ms,
+                        );
+                        RoleSessionRuntimeSummary {
+                            role: binding.role.clone(),
+                            resolved_triple: resolved.triple,
+                            permission_level: resolved.permission_level,
+                            active_process: false,
+                            waiting_write_lease: false,
+                            context_usage_pct: 0.0,
+                            updated_at_ms: now_ms,
+                        }
+                    })
+                    .collect();
+                let orch = StoredTaskOrchestrationState {
+                    template_id: Some(tpl.template_id.clone()),
+                    template: Some(tpl),
+                    active_plan: None,
+                    plan_history: Vec::new(),
+                    roles,
+                    subtasks: Vec::new(),
+                    agents_md_proposals: Vec::new(),
+                };
+                let serialized = serde_json::to_string(&orch).map_err(|_| {
+                    AppError::from_code(
+                        ErrorCode::InvalidTeamTemplate,
+                        Some(self.host_id.clone()),
+                        None,
+                    )
+                })?;
+                let snapshot = orch.to_topology_snapshot().map(Box::new);
+                (TaskStatus::Planning, Some(serialized), snapshot)
+            } else {
+                (TaskStatus::Queued, None, None)
+            };
+
         if work_mode == WorkMode::MainDir
             && resolved_permission != PermissionLevel::ReadOnly
             && self
@@ -438,7 +527,7 @@ impl<S: HostStore> TaskManager<S> {
             project_id: project_id.clone(),
             title: safe_title,
             work_mode,
-            status: TaskStatus::Queued,
+            status: initial_status,
             last_turn_seq: 0,
             permission_level: resolved_permission,
             default_triple: triple.clone(),
@@ -454,6 +543,7 @@ impl<S: HostStore> TaskManager<S> {
             external_takeover: None,
             goal_state: None,
             active_plan: None,
+            team_topology,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
@@ -475,6 +565,7 @@ impl<S: HostStore> TaskManager<S> {
                     permission_level: detail.permission_level,
                     default_triple: detail.default_triple.clone(),
                     channel_id: Some(resolved_channel),
+                    team_template_json,
                     created_at_ms: detail.created_at_ms,
                     event: DomainEvent::TaskCreated {
                         task: detail.clone(),

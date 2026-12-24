@@ -78,8 +78,10 @@
 .cc-task-header-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-2);
   flex-shrink: 0;
+  max-width: 100%;
 }
 
 /* Create Task Overlay */
@@ -583,8 +585,8 @@
   }
 
   .cc-task-header-actions {
-    width: auto;
-    justify-content: flex-end;
+    width: 100%;
+    justify-content: flex-start;
   }
 
   .cc-task-mode-grid,

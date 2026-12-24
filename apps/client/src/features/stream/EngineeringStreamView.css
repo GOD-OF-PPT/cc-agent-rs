@@ -33,6 +33,29 @@
   bottom: calc(var(--space-3) + var(--space-8) * 2);
 }
 
+.cc-stream-bottom-hud-stack {
+  position: absolute;
+  left: var(--space-2);
+  right: var(--space-2);
+  bottom: var(--space-2);
+  z-index: var(--z-hud);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  pointer-events: none;
+}
+
+.cc-stream-bottom-hud-stack > * {
+  pointer-events: auto;
+}
+
+.cc-stream-bottom-hud-stack > .cc-sticky-plan-banner {
+  position: relative;
+  left: auto;
+  right: auto;
+  bottom: auto;
+}
+
 .cc-stream-empty-wrap {
   flex: 1 1 auto;
   display: flex;

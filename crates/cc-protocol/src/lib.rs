@@ -9,23 +9,26 @@ pub mod frame;
 pub mod relay;
 
 pub use domain::{
-    ApprovalResolution, AssetState, AuthorizedClientSummary, ChangedFileSummary, ClientForm,
-    ConnectionHostEvent, ConnectionPhase, ContextMention, DEFAULT_QUOTA_WARNING_PCT,
-    DiffCommentItem, DiffSide, DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail,
-    EffectiveSettings, EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry,
-    ExternalSessionPreview, ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
+    AgentsMdSyncProposalDto, ApprovalResolution, AssetState, AuthorizedClientSummary,
+    BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID, ChangedFileSummary, ClientForm, ConnectionHostEvent,
+    ConnectionPhase, ContextMention, DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide,
+    DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail, EffectiveSettings,
+    EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry, ExternalSessionPreview,
+    ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
     GoalAcceptanceCriterion, GoalContractDto, GoalControlAction, GoalRunStatus, GoalStateSnapshot,
-    HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor,
-    HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
-    HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
-    OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
-    PairingHostEvent, PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft,
-    PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight, ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot,
-    RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SafeSwitchbackState, SearchHit,
-    SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger, SyntaxTokenKind, TaskDetail,
-    TaskStatus, ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode,
-    WorkspaceFileMatch, WorktreeGcCandidate, builtin_equivalence_groups,
-    builtin_project_fallback_chain, default_goal_completion_promise, default_quota_warning_pct,
+    HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HostCapabilities,
+    HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary, HostToolAuthState,
+    HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
+    OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
+    PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft, PlanDagSnapshot,
+    PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight, ProjectSummary,
+    QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel, RoleSessionRuntimeSummary,
+    RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier, SafeSwitchbackState, SearchHit,
+    SessionTrustRule, SlashCommandItem, SteerMode, SubtaskDispatchSummary, SupervisorTrigger,
+    SyntaxTokenKind, TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
+    ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
+    WorktreeGcCandidate, builtin_equivalence_groups, builtin_project_fallback_chain,
+    builtin_team_templates, default_goal_completion_promise, default_quota_warning_pct,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -204,6 +207,7 @@ mod tests {
         std::fs::create_dir_all(&export_dir).expect("create ts export dir");
 
         // Trigger export of all root bindings so running this single test keeps dir complete.
+        AgentsMdSyncProposalDto::export_all(&cfg).expect("export AgentsMdSyncProposalDto");
         AppError::export_all(&cfg).expect("export AppError");
         AssetChunkFrame::export_all(&cfg).expect("export AssetChunkFrame");
         AuthorizedClientSummary::export_all(&cfg).expect("export AuthorizedClientSummary");
@@ -255,14 +259,19 @@ mod tests {
         PtyControlFrame::export_all(&cfg).expect("export PtyControlFrame");
         QuotaSnapshotDto::export_all(&cfg).expect("export QuotaSnapshotDto");
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
+        RoleSessionRuntimeSummary::export_all(&cfg).expect("export RoleSessionRuntimeSummary");
+        RoleSlotBinding::export_all(&cfg).expect("export RoleSlotBinding");
         RouteTier::export_all(&cfg).expect("export RouteTier");
         SafeSwitchbackState::export_all(&cfg).expect("export SafeSwitchbackState");
         SearchHit::export_all(&cfg).expect("export SearchHit");
         SessionTrustRule::export_all(&cfg).expect("export SessionTrustRule");
         SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
         StreamKind::export_all(&cfg).expect("export StreamKind");
+        SubtaskDispatchSummary::export_all(&cfg).expect("export SubtaskDispatchSummary");
         SyntaxTokenKind::export_all(&cfg).expect("export SyntaxTokenKind");
         TaskDetail::export_all(&cfg).expect("export TaskDetail");
+        TaskTeamTopologySnapshot::export_all(&cfg).expect("export TaskTeamTopologySnapshot");
+        TeamTemplateDto::export_all(&cfg).expect("export TeamTemplateDto");
         TurnCheckpointSummary::export_all(&cfg).expect("export TurnCheckpointSummary");
         WorkspaceFileMatch::export_all(&cfg).expect("export WorkspaceFileMatch");
         WorktreeGcCandidate::export_all(&cfg).expect("export WorktreeGcCandidate");
@@ -462,6 +471,7 @@ mod tests {
             external_takeover: None,
             goal_state: None,
             active_plan: None,
+            team_topology: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -1212,5 +1222,132 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn s25_team_dispatch_protocol_roundtrip_and_compat() {
+        let invalid_tpl = AppError::from_code(
+            ErrorCode::InvalidTeamTemplate,
+            Some("host-mac".into()),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&invalid_tpl.code).expect("ser invalid template"),
+            "\"INVALID_TEAM_TEMPLATE\""
+        );
+        assert_eq!(invalid_tpl.recovery.label, "定位错误字段");
+
+        let builtin_err = AppError::from_code(
+            ErrorCode::BuiltinTemplateImmutable,
+            Some("host-mac".into()),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&builtin_err.code).expect("ser builtin err"),
+            "\"BUILTIN_TEMPLATE_IMMUTABLE\""
+        );
+        assert_eq!(builtin_err.recovery.label, "复制为新模板");
+
+        let baseline_err = AppError::from_code(
+            ErrorCode::AgentsMdBaselineConflict,
+            Some("host-mac".into()),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&baseline_err.code).expect("ser conflict err"),
+            "\"AGENTS_MD_BASELINE_CONFLICT\""
+        );
+        assert_eq!(baseline_err.recovery.label, "同步最新状态");
+
+        let templates = builtin_team_templates();
+        assert_eq!(templates.len(), 1);
+        assert!(templates[0].is_builtin);
+        assert_eq!(templates[0].bindings.len(), 5);
+        for binding in &templates[0].bindings {
+            if matches!(binding.role, RoleSlot::Reviewer | RoleSlot::Supervisor) {
+                assert_eq!(binding.permission_level, PermissionLevel::ReadOnly);
+            }
+        }
+
+        let proposal = AgentsMdSyncProposalDto {
+            proposal_id: "prop-agents-01".into(),
+            task_id: "task-s25".into(),
+            proposed_by: RoleSlot::Orchestrator,
+            rationale: "沉淀 Reviewer 强制只读与单 Worktree 1写N读约定".into(),
+            baseline_blake3: "absent".into(),
+            unified_diff: "--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -0,0 +1,2 @@\n+# Rules\n+- ReadOnly Reviewer\n".into(),
+            proposed_content: "# Rules\n- ReadOnly Reviewer\n".into(),
+            status: PlanDecisionStatus::PendingApproval,
+            decided_by: None,
+            created_at_ms: 1_760_000_000_000,
+        };
+        let topology = TaskTeamTopologySnapshot {
+            template_id: templates[0].template_id.clone(),
+            template_name: templates[0].name.clone(),
+            roles: vec![RoleSessionRuntimeSummary {
+                role: RoleSlot::Orchestrator,
+                resolved_triple: templates[0].bindings[0].primary_triple.clone(),
+                permission_level: PermissionLevel::Supervised,
+                active_process: false,
+                waiting_write_lease: false,
+                context_usage_pct: 12.5,
+                updated_at_ms: 1_760_000_000_000,
+            }],
+            subtasks: vec![SubtaskDispatchSummary {
+                subtask_id: "sub-01".into(),
+                step_no: Some(2),
+                role: RoleSlot::Implementer,
+                resolved_triple: templates[0].bindings[2].primary_triple.clone(),
+                lease_kind: "exclusive_writer".into(),
+                status: PlanStepStatus::Running,
+                rework_count: 1,
+                summary: Some("已实现租约串行排队".into()),
+                updated_at_ms: 1_760_000_000_000,
+            }],
+            agents_md_proposals: vec![proposal.clone()],
+        };
+
+        for ev in [
+            DomainEvent::TeamTemplatesUpdated {
+                templates: templates.clone(),
+            },
+            DomainEvent::TeamTopologyUpdated {
+                topology: Box::new(topology),
+            },
+            DomainEvent::AgentsMdSyncProposed {
+                proposal: Box::new(proposal),
+            },
+            DomainEvent::AgentsMdSyncDecided {
+                proposal_id: "prop-agents-01".into(),
+                approved: true,
+                decided_by: Some("MacBook-Pro-M4".into()),
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&ev).expect("encode s25 ev");
+            let dec: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("decode s25 ev");
+            assert_eq!(dec, ev);
+        }
+
+        for cmd in [
+            ClientCommand::UpsertTeamTemplate {
+                template: templates[0].clone(),
+            },
+            ClientCommand::DeleteTeamTemplate {
+                template_id: "tpl-custom-1".into(),
+            },
+            ClientCommand::DecideAgentsMdSync {
+                task_id: "task-s25".into(),
+                proposal_id: "prop-agents-01".into(),
+                approved: true,
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&cmd).expect("encode s25 cmd");
+            let dec: ClientCommand = FrameCodec::decode_named(&bytes, comp).expect("decode s25 cmd");
+            assert_eq!(dec, cmd);
+        }
+
+        let skip_reason: OfflineSkipReason =
+            serde_json::from_str("\"agents_md_sync_already_decided\"").expect("decode skip reason");
+        assert_eq!(skip_reason, OfflineSkipReason::AgentsMdSyncAlreadyDecided);
     }
 }

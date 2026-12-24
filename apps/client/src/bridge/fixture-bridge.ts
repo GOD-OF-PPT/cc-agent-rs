@@ -34,8 +34,17 @@ import {
   GOAL_DEFAULT_COMPLETION_PROMISE,
   isDangerousVerifyCommand,
 } from '../features/goal/goalValidation';
+import {
+  BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID,
+  cloneTeamTemplate,
+  createBuiltinFlagshipTemplate,
+  isForcedReadOnlyRole,
+  sanitizeTemplateForSubmit,
+  validateTeamTemplateDraft,
+} from '../features/team/teamValidation';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
+  AgentsMdSyncProposalDto,
   AppError,
   AuthorizedClientSummary,
   ChangedFileSummary,
@@ -71,11 +80,15 @@ import type {
   ProjectPathPreflight,
   ProjectSummary,
   QuotaSnapshotDto,
+  RoleSessionRuntimeSummary,
   RouteTier,
   SafeSwitchbackState,
   SearchHit,
   SlashCommandItem,
+  SubtaskDispatchSummary,
   TaskDetail,
+  TaskTeamTopologySnapshot,
+  TeamTemplateDto,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
@@ -209,6 +222,26 @@ export interface PairingFixtureController {
   ): void;
   runScenarioS24RemoteIphoneApprovePlan(planId?: string, taskId?: string, hostId?: string): void;
   runScenarioS24OfflinePlanAlreadyDecided(restoredDraft?: string, hostId?: string): void;
+  // S-25 5-role decoupled team templates, dispatch topology & AGENTS.md confirmation card controls
+  setTeamTemplateLatencyMs(ms: number): void;
+  setAgentsMdDecisionLatencyMs(ms: number): void;
+  setFailNextAgentsMdDecision(code: AppError['code'] | null): void;
+  seedManyTeamTemplates(count: number, hostId?: string): void;
+  runScenarioS25FiveRoleDispatchAndLease(
+    taskId?: string,
+    hostId?: string,
+    opts?: { subtaskCount?: number },
+  ): void;
+  runScenarioS25ProposeAgentsMdSync(
+    taskId?: string,
+    hostId?: string,
+    opts?: { seedScrollablePrecedingTurns?: boolean; proposalId?: string },
+  ): void;
+  runScenarioS25RemoteIphoneApproveAgentsMd(
+    proposalId?: string,
+    taskId?: string,
+    hostId?: string,
+  ): void;
 }
 
 interface PendingPairingState {
@@ -624,6 +657,19 @@ export function createFixtureBridge(): ClientBridge {
   const projectsByHost = new Map<string, ProjectSummary[]>();
   const tasksByHost = new Map<string, TaskDetail[]>();
   const quotasByHost = new Map<string, QuotaSnapshotDto[]>();
+  const teamTemplatesByHost = new Map<string, TeamTemplateDto[]>();
+  let teamTemplateLatencyMs = 40;
+  let agentsMdDecisionLatencyMs = 40;
+  let failNextAgentsMdDecision: AppError['code'] | null = null;
+
+  function ensureTeamTemplates(hostId: string): TeamTemplateDto[] {
+    let list = teamTemplatesByHost.get(hostId);
+    if (!list || list.length === 0) {
+      list = [createBuiltinFlagshipTemplate()];
+      teamTemplatesByHost.set(hostId, list);
+    }
+    return list;
+  }
   const virtualFsByHost = new Map<
     string,
     Map<string, { exists: boolean; isGitRepo: boolean; branch: string }>
@@ -1767,6 +1813,10 @@ export function createFixtureBridge(): ClientBridge {
 
     async listQuotas(hostId: string): Promise<QuotaSnapshotDto[]> {
       return (quotasByHost.get(hostId) ?? []).map((q) => ({ ...q }));
+    },
+
+    async listTeamTemplates(hostId: string): Promise<TeamTemplateDto[]> {
+      return ensureTeamTemplates(hostId).map((t) => cloneTeamTemplate(t));
     },
 
     async preflightProjectPath(hostId: string, rawPath: string): Promise<ProjectPathPreflight> {
@@ -3000,13 +3050,57 @@ export function createFixtureBridge(): ClientBridge {
             ? `~/.cc-agent-rs/worktrees/${project.projectId}/${taskId}`
             : project.repoPath;
 
+        const selectedTemplate = command.team_template_id?.trim()
+          ? ensureTeamTemplates(hostId).find(
+              (tpl) => tpl.templateId === command.team_template_id?.trim(),
+            ) ?? null
+          : null;
+        if (command.team_template_id?.trim() && !selectedTemplate) {
+          throw makeError(
+            'INVALID_TEAM_TEMPLATE',
+            '所选 5 角色团队模板不存在，请刷新模板列表后重试',
+            'retry_operation',
+            '刷新模板列表',
+            hostAlias,
+          );
+        }
+        const initialTopology: TaskTeamTopologySnapshot | undefined = selectedTemplate
+          ? {
+              templateId: selectedTemplate.templateId,
+              templateName: selectedTemplate.name,
+              roles: selectedTemplate.bindings.map((b): RoleSessionRuntimeSummary => ({
+                role: b.role,
+                resolvedTriple: {
+                  ...b.primaryTriple,
+                  effort: clampEffortForHarness(
+                    b.primaryTriple.harness,
+                    b.primaryTriple.modelId,
+                    b.primaryTriple.effort,
+                    null,
+                  ),
+                },
+                permissionLevel: isForcedReadOnlyRole(b.role)
+                  ? 'read_only'
+                  : b.permissionLevel === 'read_only' || effectivePerm === 'read_only'
+                    ? 'read_only'
+                    : effectivePerm,
+                activeProcess: false,
+                waitingWriteLease: false,
+                contextUsagePct: 0,
+                updatedAtMs: now,
+              })),
+              subtasks: [],
+              agentsMdProposals: [],
+            }
+          : undefined;
+
         const detail: TaskDetail = {
           hostId,
           taskId,
           projectId: project.projectId,
           title: command.title.trim(),
           workMode: command.work_mode,
-          status: 'queued',
+          status: selectedTemplate ? 'planning' : 'queued',
           lastTurnSeq: 0,
           permissionLevel: effectivePerm,
           defaultTriple: { ...command.triple },
@@ -3017,6 +3111,7 @@ export function createFixtureBridge(): ClientBridge {
           worktreePath,
           pendingApprovalCount: 0,
           sessionTrustRules: [],
+          teamTopology: initialTopology,
           createdAtMs: now,
           updatedAtMs: now,
         };
@@ -4360,6 +4455,275 @@ export function createFixtureBridge(): ClientBridge {
           planReviseTimers.push(timer);
         }
 
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'upsert_team_template') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const validation = validateTeamTemplateDraft(command.template);
+        if (!validation.valid) {
+          throw makeError(
+            'INVALID_TEAM_TEMPLATE',
+            validation.firstError ?? '团队模板配置无效：审查者与监督者槽位必须保持只读',
+            'focus_invalid_field',
+            '定位错误字段',
+            hostAlias,
+          );
+        }
+        const existingList = ensureTeamTemplates(hostId);
+        const existing = existingList.find((t) => t.templateId === command.template.templateId);
+        if (existing?.isBuiltin) {
+          throw makeError(
+            'BUILTIN_TEMPLATE_IMMUTABLE',
+            '内置旗舰 5 角色模板不可修改或删除，可基于其新建自定义模板',
+            'duplicate_template',
+            '复制为新模板',
+            hostAlias,
+          );
+        }
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: `保存团队模板：${command.template.name.trim()}`,
+            byteLen: 1024,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 1024,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+        await delay(teamTemplateLatencyMs);
+        const sanitized = sanitizeTemplateForSubmit(command.template);
+        const nextList = existing
+          ? existingList.map((t) => (t.templateId === sanitized.templateId ? sanitized : t))
+          : [...existingList, sanitized];
+        teamTemplatesByHost.set(hostId, nextList);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: Date.now(),
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'team_templates_updated',
+              templates: nextList.map((t) => cloneTeamTemplate(t)),
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'delete_team_template') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const existingList = ensureTeamTemplates(hostId);
+        const target = existingList.find((t) => t.templateId === command.template_id);
+        if (target?.isBuiltin || command.template_id === BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID) {
+          throw makeError(
+            'BUILTIN_TEMPLATE_IMMUTABLE',
+            '内置旗舰 5 角色模板不可删除，可基于其新建自定义模板',
+            'duplicate_template',
+            '复制为新模板',
+            hostAlias,
+          );
+        }
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: `删除自定义团队模板：${target?.name ?? command.template_id}`,
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 512,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+        await delay(teamTemplateLatencyMs);
+        const nextList = existingList.filter((t) => t.templateId !== command.template_id);
+        teamTemplatesByHost.set(hostId, nextList);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: Date.now(),
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'team_templates_updated',
+              templates: nextList.map((t) => cloneTeamTemplate(t)),
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'decide_agents_md_sync') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: command.approved
+              ? '批准写入仓库根 AGENTS.md'
+              : '拒绝仓库根 AGENTS.md 更改',
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 512,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(agentsMdDecisionLatencyMs);
+        if (failNextAgentsMdDecision) {
+          const code = failNextAgentsMdDecision;
+          failNextAgentsMdDecision = null;
+          throw makeError(
+            code,
+            code === 'AGENTS_MD_BASELINE_CONFLICT'
+              ? '仓库根 AGENTS.md 在审批期间已被修改，已中止覆写以防丢失改动'
+              : '裁决 AGENTS.md 提案失败，请同步最新状态后重试',
+            'sync_latest_state',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+
+        const now = Date.now();
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        const clientCmdId = nextCmdId();
+        if (targetTask?.teamTopology) {
+          const existingProp = targetTask.teamTopology.agentsMdProposals.find(
+            (p) => p.proposalId === command.proposal_id,
+          );
+          if (existingProp && existingProp.status !== 'pending_approval') {
+            return { clientCmdId, queuedOffline: false };
+          }
+          tasksByHost.set(
+            hostId,
+            existingTasks.map((t) => {
+              if (t.taskId !== command.task_id || !t.teamTopology) return t;
+              return {
+                ...t,
+                teamTopology: {
+                  ...t.teamTopology,
+                  agentsMdProposals: t.teamTopology.agentsMdProposals.map((p) =>
+                    p.proposalId === command.proposal_id
+                      ? {
+                          ...p,
+                          status: command.approved ? 'approved' : 'revision_requested',
+                          decidedBy: '桌面端',
+                        }
+                      : p,
+                  ),
+                },
+                updatedAtMs: now,
+              };
+            }),
+          );
+        }
+
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask?.projectId ?? null,
+            taskId: command.task_id,
+            sessionId: `sess-${command.task_id}-orchestrator`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'agents_md_sync_decided',
+              proposal_id: command.proposal_id,
+              approved: command.approved,
+              decided_by: '桌面端',
+            },
+          },
+        ]);
         return { clientCmdId, queuedOffline: false };
       }
 
@@ -6376,6 +6740,349 @@ export function createFixtureBridge(): ClientBridge {
           tsMs: Date.now(),
         },
       });
+    },
+
+    setTeamTemplateLatencyMs(ms: number) {
+      teamTemplateLatencyMs = Math.max(0, ms);
+    },
+
+    setAgentsMdDecisionLatencyMs(ms: number) {
+      agentsMdDecisionLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextAgentsMdDecision(code: AppError['code'] | null) {
+      failNextAgentsMdDecision = code;
+    },
+
+    seedManyTeamTemplates(count: number, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const base = createBuiltinFlagshipTemplate();
+      const list: TeamTemplateDto[] = [base];
+      for (let i = 1; i < count; i += 1) {
+        list.push(
+          cloneTeamTemplate(base, {
+            templateId: `tpl-bulk-${String(i).padStart(3, '0')}`,
+            name: `大规模压测自定义团队模板 #${i}（异构多角色协同验证）`,
+            isBuiltin: false,
+          }),
+        );
+      }
+      teamTemplatesByHost.set(targetHostId, list);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: Date.now(),
+          causalityCmdId: null,
+          event: {
+            kind: 'team_templates_updated',
+            templates: list.map((t) => cloneTeamTemplate(t)),
+          },
+        },
+      ]);
+    },
+
+    runScenarioS25FiveRoleDispatchAndLease(
+      taskId?: string,
+      hostId?: string,
+      opts?: { subtaskCount?: number },
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+
+      const now = Date.now();
+      const count = opts?.subtaskCount ?? 3;
+      const roles: RoleSessionRuntimeSummary[] = [
+        {
+          role: 'orchestrator',
+          resolvedTriple: { harness: 'claude', modelId: 'claude-opus-4-6', effort: 'high' },
+          permissionLevel: 'supervised',
+          activeProcess: false,
+          waitingWriteLease: false,
+          contextUsagePct: 18,
+          updatedAtMs: now,
+        },
+        {
+          role: 'designer',
+          resolvedTriple: { harness: 'agy', modelId: 'gemini-3.1-pro-preview', effort: 'high' },
+          permissionLevel: 'supervised',
+          activeProcess: false,
+          waitingWriteLease: false,
+          contextUsagePct: 12,
+          updatedAtMs: now,
+        },
+        {
+          role: 'implementer',
+          resolvedTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'xhigh' },
+          permissionLevel: 'supervised',
+          activeProcess: true,
+          waitingWriteLease: true,
+          contextUsagePct: 41,
+          updatedAtMs: now,
+        },
+        {
+          role: 'reviewer',
+          resolvedTriple: { harness: 'droid', modelId: 'droid-opus-4-6', effort: 'high' },
+          permissionLevel: 'read_only',
+          activeProcess: true,
+          waitingWriteLease: false,
+          contextUsagePct: 24,
+          updatedAtMs: now,
+        },
+        {
+          role: 'supervisor',
+          resolvedTriple: { harness: 'droid', modelId: 'droid-haiku-4-5', effort: 'low' },
+          permissionLevel: 'read_only',
+          activeProcess: false,
+          waitingWriteLease: false,
+          contextUsagePct: 6,
+          updatedAtMs: now,
+        },
+      ];
+
+      const subtasks: SubtaskDispatchSummary[] = [
+        {
+          subtaskId: 'sub-s25-step-2',
+          stepNo: 2,
+          role: 'implementer',
+          resolvedTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'xhigh' },
+          leaseKind: 'exclusive_writer',
+          status: 'running',
+          reworkCount: 1,
+          summary: '正在持有单 Worktree 独占写租约实现核心模块（已按 Reviewer 意见返工修复）',
+          updatedAtMs: now,
+        },
+        {
+          subtaskId: 'sub-s25-step-3',
+          stepNo: 3,
+          role: 'implementer',
+          resolvedTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'xhigh' },
+          leaseKind: 'exclusive_writer',
+          status: 'dispatched',
+          reworkCount: 0,
+          summary: '等待单 Worktree 独占写租约释放后自动串行接力…',
+          updatedAtMs: now,
+        },
+        {
+          subtaskId: 'sub-s25-step-4',
+          stepNo: 4,
+          role: 'reviewer',
+          resolvedTriple: { harness: 'droid', modelId: 'droid-opus-4-6', effort: 'high' },
+          leaseKind: 'shared_reader',
+          status: 'running',
+          reworkCount: 0,
+          summary: '强制只读并行审查中（Claude 主通道额度耗尽已自动切至 Droid 备选）',
+          updatedAtMs: now,
+        },
+      ];
+      for (let i = 4; i <= count; i += 1) {
+        subtasks.push({
+          subtaskId: `sub-s25-bulk-${i}`,
+          stepNo: i,
+          role: i % 2 === 0 ? 'reviewer' : 'implementer',
+          resolvedTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
+          leaseKind: i % 2 === 0 ? 'shared_reader' : 'exclusive_writer',
+          status: 'completed',
+          reworkCount: 0,
+          summary: `批量子任务 #${i} 已完成`,
+          updatedAtMs: now,
+        });
+      }
+
+      const topology: TaskTeamTopologySnapshot = {
+        templateId: targetTask.teamTopology?.templateId ?? BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID,
+        templateName: targetTask.teamTopology?.templateName ?? '旗舰 5 角色团队（内置默认）',
+        roles,
+        subtasks,
+        agentsMdProposals: targetTask.teamTopology?.agentsMdProposals ?? [],
+      };
+
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? { ...t, status: 'running', teamTopology: topology, updatedAtMs: now }
+            : t,
+        ),
+      );
+      ensureArtifactMap(`${targetHostId}:${targetTask.taskId}`).set(
+        '.agents/task/review.md',
+        [
+          '# Review Findings (reviewer · 强制只读)',
+          '',
+          '## Summary',
+          '',
+          'Reviewer 提出 2 项审查修改意见，已自动发回 Implementer 返工（所有敏感凭据已脱敏 [REDACTED]）。',
+          '',
+          '## Required Changes',
+          '',
+          '1. 补齐单 Worktree 写租约 FIFO 排队边界测试。',
+          '2. 确认 AGENTS.md 同步提案在审批前零落盘写入。',
+        ].join('\n'),
+      );
+
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-orchestrator`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'team_topology_updated',
+            topology,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS25ProposeAgentsMdSync(
+      taskId?: string,
+      hostId?: string,
+      opts?: { seedScrollablePrecedingTurns?: boolean; proposalId?: string },
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+
+      const now = Date.now();
+      const proposalId = opts?.proposalId ?? 'amd-s25-v1';
+      const batch: EventEnvelope[] = [];
+      if (opts?.seedScrollablePrecedingTurns) {
+        for (let i = 1; i <= 14; i += 1) {
+          batch.push({
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-orchestrator`,
+            tsMs: now - (20 - i) * 1000,
+            causalityCmdId: null,
+            event: {
+              kind: 'message_completed',
+              full_text: `多角色编排日志 #${i}：Implementer 与 Reviewer 按单 Worktree 1 写 N 读租约推进，等待汇总规则沉淀。`,
+              tps: 92,
+            },
+          });
+        }
+      }
+
+      const proposal: AgentsMdSyncProposalDto = {
+        proposalId,
+        taskId: targetTask.taskId,
+        proposedBy: 'orchestrator',
+        rationale:
+          '将本次 5 角色团队协作验证通过的单 Worktree 写租约与 Reviewer 强制只读边界沉淀到仓库根 AGENTS.md，供后续会话自动继承。',
+        baselineBlake3: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+        unifiedDiff: [
+          '--- a/AGENTS.md',
+          '+++ b/AGENTS.md',
+          '@@ -1,3 +1,6 @@',
+          ' # Repository Rules',
+          ' - Keep cargo test and clippy clean with zero warnings.',
+          '+- Enforce single-worktree 1 ExclusiveWriter + N SharedReader lease discipline.',
+          '+- Keep Reviewer and Supervisor strictly ReadOnly even on FullAuto tasks.',
+          '+- Require human Diff confirmation before mutating repository root AGENTS.md.',
+        ].join('\n'),
+        proposedContent:
+          '# Repository Rules\n- Keep cargo test and clippy clean with zero warnings.\n- Enforce single-worktree 1 ExclusiveWriter + N SharedReader lease discipline.\n- Keep Reviewer and Supervisor strictly ReadOnly even on FullAuto tasks.\n- Require human Diff confirmation before mutating repository root AGENTS.md.\n',
+        status: 'pending_approval',
+        decidedBy: null,
+        createdAtMs: now,
+      };
+
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) => {
+          if (t.taskId !== targetTask.taskId || !t.teamTopology) return t;
+          const rest = t.teamTopology.agentsMdProposals.filter(
+            (p) => p.proposalId !== proposal.proposalId,
+          );
+          return {
+            ...t,
+            teamTopology: {
+              ...t.teamTopology,
+              agentsMdProposals: [...rest, proposal],
+            },
+            updatedAtMs: now,
+          };
+        }),
+      );
+
+      batch.push({
+        hostId: targetHostId,
+        eventSeq: ++doctorEventSeq,
+        projectId: targetTask.projectId,
+        taskId: targetTask.taskId,
+        sessionId: `sess-${targetTask.taskId}-orchestrator`,
+        tsMs: now,
+        causalityCmdId: null,
+        event: {
+          kind: 'agents_md_sync_proposed',
+          proposal,
+        },
+      });
+      emitEventBatch(targetHostId, batch);
+    },
+
+    runScenarioS25RemoteIphoneApproveAgentsMd(
+      proposalId?: string,
+      taskId?: string,
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+      const resolvedId =
+        proposalId ?? targetTask.teamTopology?.agentsMdProposals[0]?.proposalId ?? 'amd-s25-v1';
+      const now = Date.now();
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) => {
+          if (t.taskId !== targetTask.taskId || !t.teamTopology) return t;
+          return {
+            ...t,
+            teamTopology: {
+              ...t.teamTopology,
+              agentsMdProposals: t.teamTopology.agentsMdProposals.map((p) =>
+                p.proposalId === resolvedId
+                  ? { ...p, status: 'approved', decidedBy: 'iPhone 16 Pro' }
+                  : p,
+              ),
+            },
+            updatedAtMs: now,
+          };
+        }),
+      );
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-orchestrator`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'agents_md_sync_decided',
+            proposal_id: resolvedId,
+            approved: true,
+            decided_by: 'iPhone 16 Pro',
+          },
+        },
+      ]);
     },
   };
 

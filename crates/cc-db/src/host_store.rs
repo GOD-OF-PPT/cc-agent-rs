@@ -1,13 +1,15 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
-    AppError, ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention,
-    DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent,
-    EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, ExternalPreviewEntry,
-    ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind, HostDoctorReport, PermissionLevel,
-    PlanDagSnapshot, PlanDecisionStatus, ProjectSummary, QuotaHealth, QuotaSnapshotDto, RiskLevel,
-    RoleSlot, RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, TaskDetail,
-    TaskStatus, TurnCheckpointSummary, WorkMode, builtin_equivalence_groups,
+    AgentsMdSyncProposalDto, AppError, ApprovalResolution, AssetState, AuthorizedClientSummary,
+    ClientForm, ContextMention, DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide,
+    DisposalPolicy, DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple,
+    ExternalPreviewEntry, ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind, HostDoctorReport,
+    PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus, ProjectSummary,
+    QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding,
+    RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, SubtaskDispatchSummary,
+    TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto, TurnCheckpointSummary,
+    WorkMode, builtin_equivalence_groups, builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -83,6 +85,7 @@ pub enum HostMutation {
         permission_level: PermissionLevel,
         default_triple: ExecutorTriple,
         channel_id: Option<String>,
+        team_template_json: Option<String>,
         created_at_ms: i64,
         event: DomainEvent,
     },
@@ -418,15 +421,37 @@ pub struct GoalControlCommit {
 
 /// Unified extensible orchestration state persisted in `tasks.team_template_json` (`S-24` §五 / `S-25` / `S-26`).
 /// Zero SQLite migrations; strictly typed without `serde_json::Value` (`CS-10`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredTaskOrchestrationState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<TeamTemplateDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_plan: Option<PlanDagSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plan_history: Vec<PlanDagSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<RoleSessionRuntimeSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtasks: Vec<SubtaskDispatchSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents_md_proposals: Vec<AgentsMdSyncProposalDto>,
+}
+
+impl StoredTaskOrchestrationState {
+    /// Builds the public `TaskTeamTopologySnapshot` projected onto `TaskDetail.team_topology` (`S-25` §五).
+    pub fn to_topology_snapshot(&self) -> Option<TaskTeamTopologySnapshot> {
+        let tpl = self.template.as_ref()?;
+        Some(TaskTeamTopologySnapshot {
+            template_id: tpl.template_id.clone(),
+            template_name: tpl.name.clone(),
+            roles: self.roles.clone(),
+            subtasks: self.subtasks.clone(),
+            agents_md_proposals: self.agents_md_proposals.clone(),
+        })
+    }
 }
 
 /// Parses `tasks.team_template_json`, tolerating legacy plain template IDs written by `CreateTask`.
@@ -465,6 +490,65 @@ pub struct CompactTaskMcpStatus {
     pub recent_events: Vec<CompactRecentEventSummary>,
     pub goal_state: Option<GoalStateSnapshot>,
     pub active_plan: Option<PlanDagSnapshot>,
+    pub subtasks_total: u32,
+    pub subtasks_running: u32,
+    pub subtasks_waiting_write_lease: u32,
+    pub subtasks_completed: u32,
+}
+
+/// Outcome of deleting a custom team template (`S-25` §五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteTeamTemplateOutcome {
+    Applied {
+        envelope: Box<EventEnvelope>,
+        templates: Vec<TeamTemplateDto>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    BuiltinImmutable,
+    NotFound,
+}
+
+/// Atomic task team topology & subtask status update payload (`S-25` §五).
+#[derive(Debug, Clone)]
+pub struct TeamTopologyCommit {
+    pub task_id: String,
+    pub session_id: Option<String>,
+    pub template_fallback: Option<TeamTemplateDto>,
+    pub roles: Option<Vec<RoleSessionRuntimeSummary>>,
+    pub upsert_subtasks: Vec<SubtaskDispatchSummary>,
+    pub step_status_updates: Vec<(u32, PlanStepStatus)>,
+    pub next_task_status: Option<(TaskStatus, String)>,
+    pub updated_at_ms: i64,
+}
+
+/// Atomic `DecideAgentsMdSync` commit payload (`S-25` §五).
+#[derive(Debug, Clone)]
+pub struct AgentsMdDecisionCommit {
+    pub task_id: String,
+    pub proposal_id: String,
+    pub approved: bool,
+    pub decided_by: String,
+    pub decided_at_ms: i64,
+}
+
+/// Structured outcome for `HostStore::commit_agents_md_decision_idempotent` (`S-25` §五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentsMdDecisionOutcome {
+    Applied {
+        proposal: Box<AgentsMdSyncProposalDto>,
+        topology: Option<Box<TaskTeamTopologySnapshot>>,
+        envelopes: Vec<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    AlreadyDecided {
+        proposal: Box<AgentsMdSyncProposalDto>,
+    },
+    NotFound,
+    TaskTerminal,
 }
 
 /// Atomic `submit_plan` commit payload (`S-24` §五).
@@ -803,7 +887,71 @@ pub trait HostStore: Send + Sync + 'static {
         &self,
         task_id: &str,
     ) -> impl Future<Output = Result<Option<CompactTaskMcpStatus>, DbError>> + Send;
+
+    /// Lists all reusable 5-role team templates with built-in flagship template first (`S-25` §五).
+    fn list_team_templates(&self) -> impl Future<Output = Result<Vec<TeamTemplateDto>, DbError>> + Send;
+
+    /// Looks up a single team template by `template_id` (`S-25` §五).
+    fn get_team_template(
+        &self,
+        template_id: &str,
+    ) -> impl Future<Output = Result<Option<TeamTemplateDto>, DbError>> + Send;
+
+    /// Reads the raw `StoredTaskOrchestrationState` persisted in `tasks.team_template_json` (`S-25`).
+    fn get_task_orchestration_state(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Option<StoredTaskOrchestrationState>, DbError>> + Send;
+
+    /// Idempotently creates or updates a custom team template and broadcasts `TeamTemplatesUpdated` (`S-25`).
+    fn upsert_team_template_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        template: TeamTemplateDto,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>> + Send;
+
+    /// Idempotently deletes a non-builtin team template and broadcasts `TeamTemplatesUpdated` (`S-25`).
+    fn delete_team_template_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        template_id: String,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<DeleteTeamTemplateOutcome, DbError>> + Send;
+
+    /// Atomically updates `roles`, `subtasks`, and optional plan step statuses in `tasks.team_template_json` (`S-25`).
+    fn commit_team_topology_update(
+        &self,
+        req: TeamTopologyCommit,
+    ) -> impl Future<Output = Result<(TaskTeamTopologySnapshot, Vec<EventEnvelope>), DbError>> + Send;
+
+    /// Atomically records an `AGENTS.md` Unified Diff sync proposal and emits `AgentsMdSyncProposed` (`S-25`).
+    fn commit_agents_md_proposal(
+        &self,
+        task_id: String,
+        session_id: Option<String>,
+        proposal: AgentsMdSyncProposalDto,
+        now_ms: i64,
+    ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
+
+    /// Idempotently applies a `DecideAgentsMdSync` approval/rejection and emits `AgentsMdSyncDecided` (`S-25`).
+    fn commit_agents_md_decision_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: AgentsMdDecisionCommit,
+    ) -> impl Future<Output = Result<AgentsMdDecisionOutcome, DbError>> + Send;
+
+    /// Lists `(proposal_id, task_id, is_pending)` across all tasks for `FD-6` offline causality guard (`S-25`).
+    fn list_agents_md_causality_states(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String, bool)>, DbError>> + Send;
 }
+
+type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
+type TeamTopologyCommitResult = Result<(TaskTeamTopologySnapshot, Vec<EventEnvelope>), DbError>;
 
 type ExternalTakeoverCommitResult = Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError>;
 type GoalControlCommitResult = Result<(CommitOutcome, Vec<EventEnvelope>), DbError>;
@@ -927,6 +1075,37 @@ enum WriterCommand {
         req: Box<PlanDecisionCommit>,
         reply: oneshot::Sender<Result<PlanDecisionOutcome, DbError>>,
     },
+    UpsertTeamTemplateIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        template: Box<TeamTemplateDto>,
+        now_ms: i64,
+        reply: oneshot::Sender<TeamTemplateUpsertResult>,
+    },
+    DeleteTeamTemplateIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        template_id: String,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<DeleteTeamTemplateOutcome, DbError>>,
+    },
+    CommitTeamTopologyUpdate {
+        req: Box<TeamTopologyCommit>,
+        reply: oneshot::Sender<TeamTopologyCommitResult>,
+    },
+    CommitAgentsMdProposal {
+        task_id: String,
+        session_id: Option<String>,
+        proposal: Box<AgentsMdSyncProposalDto>,
+        now_ms: i64,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+    },
+    CommitAgentsMdDecisionIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        req: Box<AgentsMdDecisionCommit>,
+        reply: oneshot::Sender<Result<AgentsMdDecisionOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1021,6 +1200,26 @@ enum PendingReply {
         reply: oneshot::Sender<Result<PlanDecisionOutcome, DbError>>,
         result: Result<PlanDecisionOutcome, DbError>,
     },
+    UpsertTeamTemplateIdempotent {
+        reply: oneshot::Sender<TeamTemplateUpsertResult>,
+        result: TeamTemplateUpsertResult,
+    },
+    DeleteTeamTemplateIdempotent {
+        reply: oneshot::Sender<Result<DeleteTeamTemplateOutcome, DbError>>,
+        result: Result<DeleteTeamTemplateOutcome, DbError>,
+    },
+    CommitTeamTopologyUpdate {
+        reply: oneshot::Sender<TeamTopologyCommitResult>,
+        result: TeamTopologyCommitResult,
+    },
+    CommitAgentsMdProposal {
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+        result: Result<Vec<EventEnvelope>, DbError>,
+    },
+    CommitAgentsMdDecisionIdempotent {
+        reply: oneshot::Sender<Result<AgentsMdDecisionOutcome, DbError>>,
+        result: Result<AgentsMdDecisionOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1087,6 +1286,21 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::CommitPlanDecisionIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertTeamTemplateIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::DeleteTeamTemplateIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitTeamTopologyUpdate { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitAgentsMdProposal { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitAgentsMdDecisionIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -1241,6 +1455,41 @@ impl PendingReply {
                 };
                 let _ = reply.send(Err(err));
             }
+            Self::UpsertTeamTemplateIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::DeleteTeamTemplateIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitTeamTopologyUpdate { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitAgentsMdProposal { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitAgentsMdDecisionIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
         }
     }
 }
@@ -1255,11 +1504,29 @@ struct HostStoreInner {
     tx: Mutex<Option<mpsc::Sender<WriterCommand>>>,
     readers: Vec<Mutex<Connection>>,
     reader_rr: AtomicUsize,
+    /// Shared-cache in-memory SQLite (`mode=memory&cache=shared`) cannot use WAL and ignores
+    /// `PRAGMA busy_timeout` on table-level `SQLITE_LOCKED`. Coordinate readers vs. writer via
+    /// this lock ONLY for `DbLocation::SharedMemoryUri`; file-backed WAL databases keep `None`
+    /// for 100% lock-free concurrent readers.
+    shared_mem_lock: Option<Arc<std::sync::RwLock<()>>>,
     busy_count: Arc<AtomicUsize>,
     fts_notify: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     writer_handle: Mutex<Option<JoinHandle<()>>>,
     fts_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct HostReaderGuard<'a> {
+    conn: std::sync::MutexGuard<'a, Connection>,
+    _shared_read: Option<std::sync::RwLockReadGuard<'a, ()>>,
+}
+
+impl std::ops::Deref for HostReaderGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
 }
 
 impl Drop for HostStoreInner {
@@ -1322,12 +1589,17 @@ impl SqliteHostStore {
         }
 
         let (tx, rx) = mpsc::channel::<WriterCommand>(WRITER_CHANNEL_CAPACITY);
+        let shared_mem_lock = match location {
+            DbLocation::SharedMemoryUri(_) => Some(Arc::new(std::sync::RwLock::new(()))),
+            DbLocation::File(_) => None,
+        };
         let busy_count = Arc::new(AtomicUsize::new(0));
         let fts_notify = Arc::new((Mutex::new(true), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         let writer_busy = Arc::clone(&busy_count);
         let writer_notify = Arc::clone(&fts_notify);
+        let writer_shared_lock = shared_mem_lock.clone();
         let writer_host_id = host_id.clone();
         let writer_handle = thread::Builder::new()
             .name("cc-db-host-writer".into())
@@ -1338,6 +1610,7 @@ impl SqliteHostStore {
                     rx,
                     writer_busy,
                     writer_notify,
+                    writer_shared_lock,
                 );
             })
             .map_err(|e| DbError::WriteFailed(format!("spawn writer thread: {e}")))?;
@@ -1364,6 +1637,7 @@ impl SqliteHostStore {
                 tx: Mutex::new(Some(tx)),
                 readers,
                 reader_rr: AtomicUsize::new(0),
+                shared_mem_lock,
                 busy_count,
                 fts_notify,
                 shutdown,
@@ -1401,21 +1675,34 @@ impl SqliteHostStore {
 }
 
 impl HostStoreInner {
-    fn acquire_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+    fn acquire_reader(&self) -> Result<HostReaderGuard<'_>, DbError> {
+        let shared_read = self
+            .shared_mem_lock
+            .as_ref()
+            .map(|rw| rw.read().unwrap_or_else(|e| e.into_inner()));
         let len = self.readers.len();
         let start = self.reader_rr.fetch_add(1, Ordering::Relaxed) % len;
         for offset in 0..len {
             match self.readers[(start + offset) % len].try_lock() {
-                Ok(guard) => return Ok(guard),
+                Ok(conn) => {
+                    return Ok(HostReaderGuard {
+                        conn,
+                        _shared_read: shared_read,
+                    });
+                }
                 Err(std::sync::TryLockError::WouldBlock) => continue,
                 Err(std::sync::TryLockError::Poisoned(_)) => {
                     return Err(DbError::WriteFailed("reader lock poisoned".into()));
                 }
             }
         }
-        self.readers[start]
+        let conn = self.readers[start]
             .lock()
-            .map_err(|_| DbError::WriteFailed("reader lock poisoned".into()))
+            .map_err(|_| DbError::WriteFailed("reader lock poisoned".into()))?;
+        Ok(HostReaderGuard {
+            conn,
+            _shared_read: shared_read,
+        })
     }
 }
 
@@ -2683,7 +2970,32 @@ impl HostStore for SqliteHostStore {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|raw| serde_json::from_str::<GoalStateSnapshot>(raw).ok());
-                let active_plan = parse_orchestration_state(orch_raw.as_deref()).active_plan;
+                let orch = parse_orchestration_state(orch_raw.as_deref());
+                let subtasks_total = u32::try_from(orch.subtasks.len()).unwrap_or(u32::MAX);
+                let subtasks_running = u32::try_from(
+                    orch.subtasks
+                        .iter()
+                        .filter(|s| s.status == PlanStepStatus::Running)
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
+                let subtasks_waiting_write_lease = u32::try_from(
+                    orch.subtasks
+                        .iter()
+                        .filter(|s| {
+                            s.lease_kind == "exclusive_writer"
+                                && s.status == PlanStepStatus::Dispatched
+                        })
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
+                let subtasks_completed = u32::try_from(
+                    orch.subtasks
+                        .iter()
+                        .filter(|s| s.status == PlanStepStatus::Completed)
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
                 Ok(CompactTaskMcpStatus {
                     task_id: task_id.clone(),
                     status: parse_task_status(&status_s),
@@ -2692,7 +3004,11 @@ impl HostStore for SqliteHostStore {
                     changed_files_count: 0,
                     recent_events: Vec::new(),
                     goal_state,
-                    active_plan,
+                    active_plan: orch.active_plan,
+                    subtasks_total,
+                    subtasks_running,
+                    subtasks_waiting_write_lease,
+                    subtasks_completed,
                 })
             }) {
                 Ok(compact) => compact,
@@ -2779,6 +3095,197 @@ impl HostStore for SqliteHostStore {
         })
         .await
         .map_err(|e| DbError::WriteFailed(format!("get_task_mcp_status join: {e}")))?
+    }
+
+    async fn list_team_templates(&self) -> Result<Vec<TeamTemplateDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            load_all_team_templates_conn(&conn)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_team_templates join: {e}")))?
+    }
+
+    async fn get_team_template(
+        &self,
+        template_id: &str,
+    ) -> Result<Option<TeamTemplateDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let template_id = template_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT template_id, name, bindings_json, is_builtin, updated_at_ms
+                     FROM team_templates
+                     WHERE template_id = ?1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![template_id], parse_team_template_row) {
+                Ok(tpl) => Ok(Some(tpl)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_team_template join: {e}")))?
+    }
+
+    async fn get_task_orchestration_state(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<StoredTaskOrchestrationState>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT team_template_json FROM tasks WHERE task_id = ?1")
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![task_id], |r| r.get::<_, Option<String>>(0)) {
+                Ok(raw) => Ok(Some(parse_orchestration_state(raw.as_deref()))),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_task_orchestration_state join: {e}")))?
+    }
+
+    async fn upsert_team_template_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        template: TeamTemplateDto,
+        now_ms: i64,
+    ) -> Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertTeamTemplateIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            template: Box::new(template),
+            now_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn delete_team_template_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        template_id: String,
+        now_ms: i64,
+    ) -> Result<DeleteTeamTemplateOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::DeleteTeamTemplateIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            template_id,
+            now_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_team_topology_update(
+        &self,
+        req: TeamTopologyCommit,
+    ) -> Result<(TaskTeamTopologySnapshot, Vec<EventEnvelope>), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitTeamTopologyUpdate {
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_agents_md_proposal(
+        &self,
+        task_id: String,
+        session_id: Option<String>,
+        proposal: AgentsMdSyncProposalDto,
+        now_ms: i64,
+    ) -> Result<Vec<EventEnvelope>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitAgentsMdProposal {
+            task_id,
+            session_id,
+            proposal: Box::new(proposal),
+            now_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_agents_md_decision_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: AgentsMdDecisionCommit,
+    ) -> Result<AgentsMdDecisionOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitAgentsMdDecisionIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_agents_md_causality_states(
+        &self,
+    ) -> Result<Vec<(String, String, bool)>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, team_template_json
+                     FROM tasks
+                     WHERE team_template_json IS NOT NULL",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut states = Vec::new();
+            for row in rows {
+                let (task_id, raw) = row.map_err(map_rusqlite_error)?;
+                let orch = parse_orchestration_state(raw.as_deref());
+                for proposal in orch.agents_md_proposals {
+                    let is_pending = proposal.status == PlanDecisionStatus::PendingApproval;
+                    states.push((proposal.proposal_id, task_id.clone(), is_pending));
+                }
+            }
+            Ok(states)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_agents_md_causality_states join: {e}")))?
     }
 }
 
@@ -3086,9 +3593,9 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         .and_then(|raw| serde_json::from_str::<GoalStateSnapshot>(raw).ok())
         .map(Box::new);
     let team_template_json: Option<String> = row.get(19)?;
-    let active_plan = parse_orchestration_state(team_template_json.as_deref())
-        .active_plan
-        .map(Box::new);
+    let orch = parse_orchestration_state(team_template_json.as_deref());
+    let active_plan = orch.active_plan.clone().map(Box::new);
+    let team_topology = orch.to_topology_snapshot().map(Box::new);
     Ok(TaskDetail {
         host_id: host_id.to_owned(),
         task_id: row.get(0)?,
@@ -3111,6 +3618,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         external_takeover,
         goal_state,
         active_plan,
+        team_topology,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -3224,6 +3732,22 @@ fn run_host_migration(conn: &mut Connection, host_id: &str) -> Result<(), DbErro
         params![host_id, host_id, std::env::consts::OS, "~/.cc-agent-rs/repos"],
     )
     .map_err(map_rusqlite_error)?;
+    for builtin in builtin_team_templates() {
+        let bindings_json = serde_json::to_string(&builtin.bindings)
+            .map_err(|e| DbError::WriteFailed(format!("serialize builtin team template: {e}")))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO team_templates(template_id, name, bindings_json, is_builtin, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                builtin.template_id,
+                builtin.name,
+                bindings_json,
+                if builtin.is_builtin { 1i64 } else { 0i64 },
+                builtin.updated_at_ms
+            ],
+        )
+        .map_err(map_rusqlite_error)?;
+    }
     if version < SUPPORTED_USER_VERSION {
         conn.pragma_update(None, "user_version", SUPPORTED_USER_VERSION)
             .map_err(map_rusqlite_error)?;
@@ -3237,6 +3761,7 @@ fn run_writer_actor(
     mut rx: mpsc::Receiver<WriterCommand>,
     busy_count: Arc<AtomicUsize>,
     fts_notify: Arc<(Mutex<bool>, Condvar)>,
+    shared_mem_lock: Option<Arc<std::sync::RwLock<()>>>,
 ) {
     let mut batch: Vec<WriterCommand> = Vec::with_capacity(WRITER_MAX_BATCH);
 
@@ -3263,8 +3788,12 @@ fn run_writer_actor(
         }
 
         if !live_writes.is_empty() {
-            let had_events =
-                execute_live_write_batch(&mut conn, &host_id, live_writes, &busy_count);
+            let had_events = {
+                let _shared_write = shared_mem_lock
+                    .as_ref()
+                    .map(|rw| rw.write().unwrap_or_else(|e| e.into_inner()));
+                execute_live_write_batch(&mut conn, &host_id, live_writes, &busy_count)
+            };
             if had_events {
                 let (lock, cvar) = &*fts_notify;
                 let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3276,7 +3805,12 @@ fn run_writer_actor(
         for fts_cmd in fts_ops {
             match fts_cmd {
                 WriterCommand::IndexFtsBatch { max_rows, reply } => {
-                    let res = index_fts_batch(&mut conn, max_rows, &busy_count);
+                    let res = {
+                        let _shared_write = shared_mem_lock
+                            .as_ref()
+                            .map(|rw| rw.write().unwrap_or_else(|e| e.into_inner()));
+                        index_fts_batch(&mut conn, max_rows, &busy_count)
+                    };
                     if let Some(ch) = reply {
                         let _ = ch.send(res);
                     }
@@ -3285,7 +3819,13 @@ fn run_writer_actor(
                     let mut total = 0u64;
                     let mut err = None;
                     loop {
-                        match index_fts_batch(&mut conn, FTS_FLUSH_BATCH_SIZE, &busy_count) {
+                        let chunk = {
+                            let _shared_write = shared_mem_lock
+                                .as_ref()
+                                .map(|rw| rw.write().unwrap_or_else(|e| e.into_inner()));
+                            index_fts_batch(&mut conn, FTS_FLUSH_BATCH_SIZE, &busy_count)
+                        };
+                        match chunk {
                             Ok(0) => break,
                             Ok(n) => total += n,
                             Err(e) => {
@@ -3606,6 +4146,92 @@ fn execute_live_write_batch(
                     appended_any = true;
                 }
                 pending_replies.push(PendingReply::CommitPlanDecisionIdempotent { reply, result });
+            }
+            WriterCommand::UpsertTeamTemplateIdempotent {
+                cmd_id,
+                client_pubkey,
+                template,
+                now_ms,
+                reply,
+            } => {
+                let result = execute_upsert_team_template_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *template,
+                    now_ms,
+                );
+                if matches!(result, Ok((CommitOutcome::Applied { .. }, _))) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::UpsertTeamTemplateIdempotent { reply, result });
+            }
+            WriterCommand::DeleteTeamTemplateIdempotent {
+                cmd_id,
+                client_pubkey,
+                template_id,
+                now_ms,
+                reply,
+            } => {
+                let result = execute_delete_team_template_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    template_id,
+                    now_ms,
+                );
+                if matches!(result, Ok(DeleteTeamTemplateOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::DeleteTeamTemplateIdempotent { reply, result });
+            }
+            WriterCommand::CommitTeamTopologyUpdate { req, reply } => {
+                let result = execute_team_topology_update_tx(&mut tx, host_id, *req);
+                if matches!(result, Ok((_, ref envs)) if !envs.is_empty()) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitTeamTopologyUpdate { reply, result });
+            }
+            WriterCommand::CommitAgentsMdProposal {
+                task_id,
+                session_id,
+                proposal,
+                now_ms,
+                reply,
+            } => {
+                let result = execute_agents_md_proposal_tx(
+                    &mut tx,
+                    host_id,
+                    task_id,
+                    session_id,
+                    *proposal,
+                    now_ms,
+                );
+                if matches!(result, Ok(ref envs) if !envs.is_empty()) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitAgentsMdProposal { reply, result });
+            }
+            WriterCommand::CommitAgentsMdDecisionIdempotent {
+                cmd_id,
+                client_pubkey,
+                req,
+                reply,
+            } => {
+                let result = execute_agents_md_decision_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *req,
+                );
+                if matches!(result, Ok(AgentsMdDecisionOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::CommitAgentsMdDecisionIdempotent { reply, result });
             }
             _ => {}
         }
@@ -3946,6 +4572,7 @@ fn apply_mutation_inner(
             permission_level,
             default_triple,
             channel_id,
+            team_template_json,
             created_at_ms,
             event,
         } => {
@@ -3978,8 +4605,8 @@ fn apply_mutation_inner(
             let triple_json = serde_json::to_string(&default_triple)
                 .map_err(|e| DbError::WriteFailed(e.to_string()))?;
             conn.execute(
-                "INSERT INTO tasks(task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, permission_level, default_triple_json, disposal_policy, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                "INSERT INTO tasks(task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, permission_level, team_template_json, default_triple_json, disposal_policy, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
                 params![
                     task_id,
                     project_id,
@@ -3990,6 +4617,7 @@ fn apply_mutation_inner(
                     worktree_path,
                     task_status_str(status),
                     permission_level_str(permission_level),
+                    team_template_json,
                     triple_json,
                     disposal_policy_str(disposal_policy),
                     created_at_ms
@@ -6326,6 +6954,503 @@ fn execute_plan_decision_idempotent_tx(
     })
 }
 
+fn parse_team_template_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamTemplateDto> {
+    let bindings_raw: String = row.get(2)?;
+    let bindings: Vec<RoleSlotBinding> = serde_json::from_str(&bindings_raw).unwrap_or_default();
+    let is_builtin_i64: i64 = row.get(3)?;
+    Ok(TeamTemplateDto {
+        template_id: row.get(0)?,
+        name: row.get(1)?,
+        bindings,
+        is_builtin: is_builtin_i64 != 0,
+        updated_at_ms: row.get(4)?,
+    })
+}
+
+fn load_all_team_templates_conn(conn: &Connection) -> Result<Vec<TeamTemplateDto>, DbError> {
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT template_id, name, bindings_json, is_builtin, updated_at_ms
+             FROM team_templates
+             ORDER BY is_builtin DESC, updated_at_ms DESC, template_id ASC",
+        )
+        .map_err(map_rusqlite_error)?;
+    let rows = stmt
+        .query_map([], parse_team_template_row)
+        .map_err(map_rusqlite_error)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(map_rusqlite_error)?);
+    }
+    Ok(out)
+}
+
+fn execute_upsert_team_template_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    mut template: TeamTemplateDto,
+    now_ms: i64,
+) -> Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                let templates = load_all_team_templates_conn(tx)?;
+                return Ok((
+                    CommitOutcome::Duplicate {
+                        result_seq: seq.max(0) as u64,
+                    },
+                    templates,
+                ));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let existing_builtin: Option<i64> = match sp.query_row(
+        "SELECT is_builtin FROM team_templates WHERE template_id = ?1",
+        params![template.template_id],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    if existing_builtin.is_some_and(|v| v != 0) {
+        return Err(DbError::InvalidArgument(
+            "BUILTIN_TEMPLATE_IMMUTABLE".to_owned(),
+        ));
+    }
+
+    template.is_builtin = false;
+    template.updated_at_ms = now_ms;
+    let bindings_json = serde_json::to_string(&template.bindings)
+        .map_err(|e| DbError::InvalidArgument(format!("serialize template bindings: {e}")))?;
+
+    sp.execute(
+        "INSERT INTO team_templates(template_id, name, bindings_json, is_builtin, updated_at_ms)
+         VALUES (?1, ?2, ?3, 0, ?4)
+         ON CONFLICT(template_id) DO UPDATE SET
+           name = excluded.name,
+           bindings_json = excluded.bindings_json,
+           updated_at_ms = excluded.updated_at_ms
+         WHERE team_templates.is_builtin = 0",
+        params![template.template_id, template.name, bindings_json, now_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let templates = load_all_team_templates_conn(&sp)?;
+    let envelope = insert_event_row(
+        &sp,
+        host_id,
+        None,
+        None,
+        None,
+        now_ms,
+        Some(cmd_id),
+        DomainEvent::TeamTemplatesUpdated {
+            templates: templates.clone(),
+        },
+    )?;
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, now_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok((
+        CommitOutcome::Applied {
+            envelope: Box::new(envelope),
+        },
+        templates,
+    ))
+}
+
+fn execute_delete_team_template_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    template_id: String,
+    now_ms: i64,
+) -> Result<DeleteTeamTemplateOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(DeleteTeamTemplateOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let existing_builtin: Option<i64> = match sp.query_row(
+        "SELECT is_builtin FROM team_templates WHERE template_id = ?1",
+        params![template_id],
+        |r| r.get(0),
+    ) {
+        Ok(v) => Some(v),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    let Some(is_builtin) = existing_builtin else {
+        return Ok(DeleteTeamTemplateOutcome::NotFound);
+    };
+    if is_builtin != 0 {
+        return Ok(DeleteTeamTemplateOutcome::BuiltinImmutable);
+    }
+
+    sp.execute(
+        "DELETE FROM team_templates WHERE template_id = ?1 AND is_builtin = 0",
+        params![template_id],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let templates = load_all_team_templates_conn(&sp)?;
+    let envelope = insert_event_row(
+        &sp,
+        host_id,
+        None,
+        None,
+        None,
+        now_ms,
+        Some(cmd_id),
+        DomainEvent::TeamTemplatesUpdated {
+            templates: templates.clone(),
+        },
+    )?;
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, now_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(DeleteTeamTemplateOutcome::Applied {
+        envelope: Box::new(envelope),
+        templates,
+    })
+}
+
+fn execute_team_topology_update_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    req: TeamTopologyCommit,
+) -> Result<(TaskTeamTopologySnapshot, Vec<EventEnvelope>), DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let task_meta: Option<(String, String, Option<String>)> = sp
+        .query_row(
+            "SELECT project_id, status, team_template_json FROM tasks WHERE task_id = ?1",
+            params![req.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((project_id, prev_status_s, raw_orch)) = task_meta else {
+        return Err(DbError::InvalidArgument(format!(
+            "team topology target task '{}' not found",
+            req.task_id
+        )));
+    };
+    let prev_status = parse_task_status(&prev_status_s);
+    let mut orch = parse_orchestration_state(raw_orch.as_deref());
+    if orch.template.is_none()
+        && let Some(tpl) = req.template_fallback
+    {
+        orch.template_id = Some(tpl.template_id.clone());
+        orch.template = Some(tpl);
+    }
+    if let Some(roles) = req.roles {
+        orch.roles = roles;
+    }
+    for sub in req.upsert_subtasks {
+        if let Some(slot) = orch
+            .subtasks
+            .iter_mut()
+            .find(|existing| existing.subtask_id == sub.subtask_id)
+        {
+            *slot = sub;
+        } else {
+            orch.subtasks.push(sub);
+        }
+    }
+    if !req.step_status_updates.is_empty()
+        && let Some(ref mut plan) = orch.active_plan
+    {
+        for (step_no, next_step_status) in req.step_status_updates {
+            if let Some(step) = plan.steps.iter_mut().find(|s| s.step_no == step_no) {
+                step.status = next_step_status;
+            }
+        }
+    }
+
+    let topology = orch.to_topology_snapshot().unwrap_or_else(|| {
+        TaskTeamTopologySnapshot {
+            template_id: orch
+                .template_id
+                .clone()
+                .unwrap_or_else(|| "custom".to_owned()),
+            template_name: "Team".to_owned(),
+            roles: orch.roles.clone(),
+            subtasks: orch.subtasks.clone(),
+            agents_md_proposals: orch.agents_md_proposals.clone(),
+        }
+    });
+    let serialized_orch = serde_json::to_string(&orch).map_err(|e| {
+        DbError::InvalidArgument(format!("serialize StoredTaskOrchestrationState: {e}"))
+    })?;
+
+    let mut envelopes = Vec::with_capacity(2);
+    if let Some((next_status, reason)) = req.next_task_status {
+        sp.execute(
+            "UPDATE tasks
+             SET team_template_json = ?2, status = ?3, updated_at_ms = ?4
+             WHERE task_id = ?1",
+            params![
+                req.task_id,
+                serialized_orch,
+                task_status_str(next_status),
+                req.updated_at_ms
+            ],
+        )
+        .map_err(map_rusqlite_error)?;
+        let topo_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(project_id.clone()),
+            Some(req.task_id.clone()),
+            req.session_id.clone(),
+            req.updated_at_ms,
+            None,
+            DomainEvent::TeamTopologyUpdated {
+                topology: Box::new(topology.clone()),
+            },
+        )?;
+        envelopes.push(topo_env);
+        if prev_status != next_status {
+            let st_env = insert_event_row(
+                &sp,
+                host_id,
+                Some(project_id),
+                Some(req.task_id),
+                req.session_id,
+                req.updated_at_ms,
+                None,
+                DomainEvent::TaskStatusChanged {
+                    status: next_status,
+                    reason: Some(reason),
+                },
+            )?;
+            envelopes.push(st_env);
+        }
+    } else {
+        sp.execute(
+            "UPDATE tasks
+             SET team_template_json = ?2, updated_at_ms = ?3
+             WHERE task_id = ?1",
+            params![req.task_id, serialized_orch, req.updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+        let topo_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(project_id),
+            Some(req.task_id),
+            req.session_id,
+            req.updated_at_ms,
+            None,
+            DomainEvent::TeamTopologyUpdated {
+                topology: Box::new(topology.clone()),
+            },
+        )?;
+        envelopes.push(topo_env);
+    }
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok((topology, envelopes))
+}
+
+fn execute_agents_md_proposal_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    task_id: String,
+    session_id: Option<String>,
+    proposal: AgentsMdSyncProposalDto,
+    now_ms: i64,
+) -> Result<Vec<EventEnvelope>, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let task_meta: Option<(String, String, Option<String>)> = sp
+        .query_row(
+            "SELECT project_id, status, team_template_json FROM tasks WHERE task_id = ?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((project_id, prev_status_s, raw_orch)) = task_meta else {
+        return Err(DbError::InvalidArgument(format!(
+            "propose_agents_md_sync target task '{task_id}' not found"
+        )));
+    };
+    let prev_status = parse_task_status(&prev_status_s);
+    if matches!(prev_status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Err(DbError::InvalidArgument(format!(
+            "cannot propose AGENTS.md sync on terminal task '{task_id}'"
+        )));
+    }
+    let mut orch = parse_orchestration_state(raw_orch.as_deref());
+    if let Some(existing) = orch
+        .agents_md_proposals
+        .iter_mut()
+        .find(|p| p.proposal_id == proposal.proposal_id)
+    {
+        *existing = proposal.clone();
+    } else {
+        orch.agents_md_proposals.push(proposal.clone());
+    }
+    let serialized_orch = serde_json::to_string(&orch).map_err(|e| {
+        DbError::InvalidArgument(format!("serialize StoredTaskOrchestrationState: {e}"))
+    })?;
+    sp.execute(
+        "UPDATE tasks SET team_template_json = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+        params![task_id, serialized_orch, now_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    let env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id),
+        Some(task_id),
+        session_id,
+        now_ms,
+        None,
+        DomainEvent::AgentsMdSyncProposed {
+            proposal: Box::new(proposal),
+        },
+    )?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(vec![env])
+}
+
+fn execute_agents_md_decision_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    req: AgentsMdDecisionCommit,
+) -> Result<AgentsMdDecisionOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(AgentsMdDecisionOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let task_meta: Option<(String, String, Option<String>)> = sp
+        .query_row(
+            "SELECT project_id, status, team_template_json FROM tasks WHERE task_id = ?1",
+            params![req.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((project_id, prev_status_s, raw_orch)) = task_meta else {
+        return Ok(AgentsMdDecisionOutcome::NotFound);
+    };
+    let prev_status = parse_task_status(&prev_status_s);
+    if matches!(prev_status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Ok(AgentsMdDecisionOutcome::TaskTerminal);
+    }
+
+    let mut orch = parse_orchestration_state(raw_orch.as_deref());
+    let Some(pos) = orch
+        .agents_md_proposals
+        .iter()
+        .position(|p| p.proposal_id == req.proposal_id)
+    else {
+        return Ok(AgentsMdDecisionOutcome::NotFound);
+    };
+    if orch.agents_md_proposals[pos].status != PlanDecisionStatus::PendingApproval {
+        return Ok(AgentsMdDecisionOutcome::AlreadyDecided {
+            proposal: Box::new(orch.agents_md_proposals[pos].clone()),
+        });
+    }
+
+    orch.agents_md_proposals[pos].status = if req.approved {
+        PlanDecisionStatus::Approved
+    } else {
+        PlanDecisionStatus::RevisionRequested
+    };
+    orch.agents_md_proposals[pos].decided_by = Some(req.decided_by.clone());
+    let updated_proposal = orch.agents_md_proposals[pos].clone();
+    let topology = orch.to_topology_snapshot().map(Box::new);
+
+    let serialized_orch = serde_json::to_string(&orch).map_err(|e| {
+        DbError::InvalidArgument(format!("serialize StoredTaskOrchestrationState: {e}"))
+    })?;
+    sp.execute(
+        "UPDATE tasks SET team_template_json = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+        params![req.task_id, serialized_orch, req.decided_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id),
+        Some(req.task_id),
+        None,
+        req.decided_at_ms,
+        Some(cmd_id),
+        DomainEvent::AgentsMdSyncDecided {
+            proposal_id: req.proposal_id,
+            approved: req.approved,
+            decided_by: Some(req.decided_by),
+        },
+    )?;
+    let seq_i64 = i64::try_from(env.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, req.decided_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(AgentsMdDecisionOutcome::Applied {
+        proposal: Box::new(updated_proposal),
+        topology,
+        envelopes: vec![env],
+    })
+}
+
 fn reset_active_session_tx(
     tx: &mut rusqlite::Transaction<'_>,
     task_id: &str,
@@ -7001,6 +8126,21 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::CommitPlanDecisionIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpsertTeamTemplateIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::DeleteTeamTemplateIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitTeamTopologyUpdate { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitAgentsMdProposal { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitAgentsMdDecisionIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {
