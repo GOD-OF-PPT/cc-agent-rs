@@ -64,6 +64,7 @@ fn base_spec(worktree: &Path, model_id: &str, effort: EffortLevel) -> TurnSpec {
         project_safe_commands: vec!["cargo test".to_owned()],
         session_trust_rules: Vec::new(),
         approval_handler: None,
+        mcp_stdio: None,
     }
 }
 

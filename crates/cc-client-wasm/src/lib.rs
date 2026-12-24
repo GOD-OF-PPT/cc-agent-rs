@@ -143,6 +143,28 @@ fn redact_goal_state_in_place(
     }
 }
 
+fn redact_plan_dag_in_place(plan: &mut cc_protocol::PlanDagSnapshot, redactor: &SecretRedactor) {
+    if let Some(summary) = &mut plan.summary {
+        redact_in_place(summary, redactor);
+    }
+    if let Some(fb) = &mut plan.feedback {
+        redact_in_place(fb, redactor);
+    }
+    if let Some(by) = &mut plan.decided_by {
+        redact_in_place(by, redactor);
+    }
+    for step in &mut plan.steps {
+        redact_in_place(&mut step.title, redactor);
+        redact_in_place(&mut step.goal, redactor);
+        if let Some(art) = &mut step.design_artifact_id {
+            redact_in_place(art, redactor);
+        }
+        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut step.role {
+            redact_in_place(custom_role, redactor);
+        }
+    }
+}
+
 fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     redact_in_place(&mut err.summary, redactor);
     if let Some(host) = &mut err.host_id {
@@ -320,12 +342,30 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(prefix, redactor);
             }
         }
-        DomainEvent::PlanSubmitted { steps_json, .. } => {
+        DomainEvent::PlanSubmitted {
+            steps_json,
+            summary,
+            plan,
+            ..
+        } => {
             redact_in_place(steps_json, redactor);
+            if let Some(s) = summary {
+                redact_in_place(s, redactor);
+            }
+            if let Some(p) = plan {
+                redact_plan_dag_in_place(p, redactor);
+            }
         }
-        DomainEvent::PlanDecided { feedback, .. } => {
+        DomainEvent::PlanDecided {
+            feedback,
+            decided_by,
+            ..
+        } => {
             if let Some(fb) = feedback {
                 redact_in_place(fb, redactor);
+            }
+            if let Some(by) = decided_by {
+                redact_in_place(by, redactor);
             }
         }
         DomainEvent::HandoffPrepared {
@@ -409,6 +449,9 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(gs) = &mut task.goal_state {
                 redact_goal_state_in_place(gs, redactor);
+            }
+            if let Some(plan) = &mut task.active_plan {
+                redact_plan_dag_in_place(plan, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

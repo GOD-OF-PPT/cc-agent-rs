@@ -103,6 +103,10 @@ pub enum MockScenarioId {
     Scenario23RatchetTamperAndStallBreaker,
     /// `S-23` #3: Six Goal control primitives (`arm`/`update`/`pause`/`resume`/`verify_now`/`stop`) & offline queue.
     Scenario23SixControlsAndOfflineQueue,
+    /// `S-24` #1: Local `rmcp` `submit_plan` 4-step DAG approval, revision feedback & re-submission.
+    Scenario24SubmitPlan4StepDag,
+    /// `S-24` #2: Dual-device `DecidePlan` race & offline `PlanAlreadyDecided` skip.
+    Scenario24DualDevicePlanRace,
 }
 
 impl MockScenarioId {
@@ -175,6 +179,12 @@ impl MockScenarioId {
             }
             Self::Scenario23SixControlsAndOfflineQueue => {
                 "scenario-23-six-controls-and-offline-queue"
+            }
+            Self::Scenario24SubmitPlan4StepDag => {
+                "scenario-24-submit-plan-4step-dag-approve-and-revise"
+            }
+            Self::Scenario24DualDevicePlanRace => {
+                "scenario-24-dual-device-plan-race-and-offline-skip"
             }
         }
     }
@@ -383,12 +393,48 @@ impl ScriptedMockHarness {
                     *prefix = self.redact(prefix);
                 }
             }
-            DomainEvent::PlanSubmitted { steps_json, .. } => {
+            DomainEvent::PlanSubmitted {
+                steps_json,
+                summary,
+                plan,
+                ..
+            } => {
                 *steps_json = self.redact(steps_json);
+                if let Some(s) = summary {
+                    *s = self.redact(s);
+                }
+                if let Some(p) = plan {
+                    if let Some(ps) = &mut p.summary {
+                        *ps = self.redact(ps);
+                    }
+                    if let Some(fb) = &mut p.feedback {
+                        *fb = self.redact(fb);
+                    }
+                    if let Some(by) = &mut p.decided_by {
+                        *by = self.redact(by);
+                    }
+                    for step in &mut p.steps {
+                        step.title = self.redact(&step.title);
+                        step.goal = self.redact(&step.goal);
+                        if let Some(art) = &mut step.design_artifact_id {
+                            *art = self.redact(art);
+                        }
+                        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut step.role {
+                            *custom_role = self.redact(custom_role);
+                        }
+                    }
+                }
             }
-            DomainEvent::PlanDecided { feedback, .. } => {
+            DomainEvent::PlanDecided {
+                feedback,
+                decided_by,
+                ..
+            } => {
                 if let Some(fb) = feedback {
                     *fb = self.redact(fb);
+                }
+                if let Some(by) = decided_by {
+                    *by = self.redact(by);
                 }
             }
             DomainEvent::HandoffPrepared {
@@ -473,6 +519,27 @@ impl ScriptedMockHarness {
                 }
                 if let Some(gs) = &mut task.goal_state {
                     self.redact_goal_state(gs);
+                }
+                if let Some(p) = &mut task.active_plan {
+                    if let Some(ps) = &mut p.summary {
+                        *ps = self.redact(ps);
+                    }
+                    if let Some(fb) = &mut p.feedback {
+                        *fb = self.redact(fb);
+                    }
+                    if let Some(by) = &mut p.decided_by {
+                        *by = self.redact(by);
+                    }
+                    for step in &mut p.steps {
+                        step.title = self.redact(&step.title);
+                        step.goal = self.redact(&step.goal);
+                        if let Some(art) = &mut step.design_artifact_id {
+                            *art = self.redact(art);
+                        }
+                        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut step.role {
+                            *custom_role = self.redact(custom_role);
+                        }
+                    }
                 }
             }
             DomainEvent::TaskStatusChanged { reason, .. } => {
@@ -2286,6 +2353,127 @@ impl HarnessAdapter for ScriptedMockHarness {
             });
         }
 
+        if matches!(
+            scenario,
+            MockScenarioId::Scenario24SubmitPlan4StepDag | MockScenarioId::Scenario24DualDevicePlanRace
+        ) {
+            if spec.prompt.contains("[Plan Approved") {
+                let reply = "已按批准的 4 步 DAG 执行计划推进并完成本轮实现与验证。".to_owned();
+                let _ = self
+                    .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                    .await;
+                let _ = self
+                    .emit_redacted(
+                        &sink,
+                        DomainEvent::MessageCompleted {
+                            full_text: reply,
+                            tps: 92.4,
+                        },
+                    )
+                    .await;
+                return Ok(TurnOutcome::Completed {
+                    token_in: 210,
+                    token_out: 84,
+                    context_usage_pct: 19.5,
+                    duration_ms: 90,
+                    external_thread_id: Some("s24-plan-approved-thread".to_owned()),
+                });
+            }
+
+            let is_revision = spec.prompt.contains("[Plan Revision Requested");
+            let plan_id = if is_revision {
+                "plan-mock-s24-rev2".to_owned()
+            } else {
+                "plan-mock-s24-v1".to_owned()
+            };
+            let steps = vec![
+                cc_protocol::PlanStepNode {
+                    step_no: 1,
+                    title: "梳理本地 rmcp 作用域协议与零迁移持久化".to_owned(),
+                    role: cc_protocol::RoleSlot::Orchestrator,
+                    goal: "冻结 StoredTaskOrchestrationState 与 DAG 防环校验边界".to_owned(),
+                    depends_on: vec![],
+                    design_artifact_id: None,
+                    status: cc_protocol::PlanStepStatus::Pending,
+                },
+                cc_protocol::PlanStepNode {
+                    step_no: 2,
+                    title: "产出深浅双端计划确认卡视觉规范".to_owned(),
+                    role: cc_protocol::RoleSlot::Designer,
+                    goal: "设计 3 秒决策 DAG 计划卡与吸顶提醒条".to_owned(),
+                    depends_on: vec![1],
+                    design_artifact_id: Some("art-s24-hero-v2".to_owned()),
+                    status: cc_protocol::PlanStepStatus::Pending,
+                },
+                cc_protocol::PlanStepNode {
+                    step_no: 3,
+                    title: "实现本地 UDS rmcp 服务与 PlanApprovalCard".to_owned(),
+                    role: cc_protocol::RoleSlot::Implementer,
+                    goal: "落地 mcp-stdio 桥接、四端并发消解与 IME 批注守卫".to_owned(),
+                    depends_on: vec![2],
+                    design_artifact_id: None,
+                    status: cc_protocol::PlanStepStatus::Pending,
+                },
+                cc_protocol::PlanStepNode {
+                    step_no: 4,
+                    title: if is_revision {
+                        "安全审查（含修订要求的 UDS 0600 与重连追平回归）".to_owned()
+                    } else {
+                        "独立只读安全审查与 SR-09 压测门禁".to_owned()
+                    },
+                    role: cc_protocol::RoleSlot::Reviewer,
+                    goal: "验证 10×100 RPC P99 < 3 ms 与 100% 跨任务越权拒绝".to_owned(),
+                    depends_on: vec![3],
+                    design_artifact_id: None,
+                    status: cc_protocol::PlanStepStatus::Pending,
+                },
+            ];
+            let steps_json = serde_json::to_string(&steps).unwrap_or_else(|_| "[]".to_owned());
+            let summary = Some(if is_revision {
+                "已根据修订意见更新 4 步 DAG 执行计划，请再次确认".to_owned()
+            } else {
+                "已生成 4 步有向无环图（DAG）执行计划，等待人工确认后推进".to_owned()
+            });
+            let snap = cc_protocol::PlanDagSnapshot {
+                plan_id: plan_id.clone(),
+                task_id: spec.task_id.clone(),
+                summary: summary.clone(),
+                steps,
+                status: cc_protocol::PlanDecisionStatus::PendingApproval,
+                feedback: None,
+                decided_by: None,
+                created_at_ms: 1_760_000_000_000,
+                decided_at_ms: None,
+            };
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::PlanSubmitted {
+                        plan_id,
+                        steps_json,
+                        summary,
+                        plan: Some(Box::new(snap)),
+                    },
+                )
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: "已通过本地 rmcp 提交 4 步 DAG 执行计划，等待确认。".to_owned(),
+                        tps: 86.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 195,
+                token_out: 78,
+                context_usage_pct: 16.0,
+                duration_ms: 80,
+                external_thread_id: Some("s24-plan-submitted-thread".to_owned()),
+            });
+        }
+
         if scenario == MockScenarioId::Scenario20ThreeTierResolutionAndSettings {
             let eff_channel = if spec.channel_id.trim().is_empty() {
                 "default".to_owned()
@@ -2594,6 +2782,7 @@ mod tests {
             project_safe_commands: vec![],
             session_trust_rules: vec![],
             approval_handler: None,
+            mcp_stdio: None,
         }
     }
 

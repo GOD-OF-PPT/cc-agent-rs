@@ -334,6 +334,68 @@ pub struct GoalStateSnapshot {
     pub status_reason: Option<String>,
 }
 
+/// Execution status of a single DAG step inside a `PlanDagSnapshot` (`S-24` §五 / `S-25`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    #[default]
+    Pending,
+    Dispatched,
+    Running,
+    Completed,
+    ChangesRequested,
+    Failed,
+}
+
+/// Human approval decision status for an orchestration execution plan (`S-24` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanDecisionStatus {
+    #[default]
+    PendingApproval,
+    Approved,
+    RevisionRequested,
+}
+
+/// Single step node in a validated topological DAG execution plan (`S-24` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanStepNode {
+    pub step_no: u32,
+    pub title: String,
+    pub role: RoleSlot,
+    pub goal: String,
+    #[serde(default)]
+    pub depends_on: Vec<u32>,
+    #[serde(default)]
+    pub design_artifact_id: Option<String>,
+    #[serde(default)]
+    pub status: PlanStepStatus,
+}
+
+/// Authoritative DAG plan snapshot persisted in `tasks.team_template_json` (`S-24` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanDagSnapshot {
+    pub plan_id: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub steps: Vec<PlanStepNode>,
+    pub status: PlanDecisionStatus,
+    #[serde(default)]
+    pub feedback: Option<String>,
+    #[serde(default)]
+    pub decided_by: Option<String>,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub decided_at_ms: Option<i64>,
+}
+
 /// Client device form factor registered in `authorized_clients`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -787,6 +849,9 @@ pub struct TaskDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub goal_state: Option<Box<GoalStateSnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub active_plan: Option<Box<PlanDagSnapshot>>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]

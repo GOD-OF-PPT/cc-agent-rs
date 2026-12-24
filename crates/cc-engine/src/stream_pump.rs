@@ -34,6 +34,13 @@ use crate::handoff::{
     synthesize_fallback_handoff_markdown, write_handoff_artifacts,
 };
 use crate::lease::WorktreeLeaseManager;
+use crate::mcp_server::{
+    LocalScopedMcpServerHandle, ScopedMcpServerConfig, spawn_local_scoped_mcp_server,
+};
+use crate::plan_manager::{
+    PLAN_MAX_FEEDBACK_CHARS, PLAN_MIN_FEEDBACK_CHARS, format_role_slot_str, redact_plan_dag,
+    write_workspace_plan_json,
+};
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
 };
@@ -45,7 +52,8 @@ use cc_adapters::{
 use cc_crypto::SecretRedactor;
 use cc_db::{
     CommitOutcome, CrossHarnessHandoffCommit, GoalControlCommit, HostMutation, HostStore,
-    NewHostEvent, StoredSessionRecord, StoredTurnCheckpointRecord,
+    NewHostEvent, PlanDecisionCommit, PlanDecisionOutcome, StoredSessionRecord,
+    StoredTurnCheckpointRecord,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
@@ -164,6 +172,12 @@ pub enum StreamCommandOutcome {
         iteration: u32,
         event_seq: u64,
     },
+    PlanDecided {
+        task_id: String,
+        plan_id: String,
+        approved: bool,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +210,7 @@ struct SendTurnRequest<'a> {
     cmd_id: Uuid,
     client_pubkey: &'a str,
     task_id: String,
+    role: RoleSlot,
     prompt: String,
     mentions: Vec<cc_protocol::ContextMention>,
     asset_hashes: Vec<String>,
@@ -245,6 +260,8 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     max_transient_retries: u32,
     transient_retry_base_delay: Duration,
     redactor: Arc<SecretRedactor>,
+    daemon_bin: PathBuf,
+    scoped_mcp_servers: Arc<Mutex<HashMap<(String, String), LocalScopedMcpServerHandle>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
 }
@@ -268,6 +285,8 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             max_transient_retries: self.max_transient_retries,
             transient_retry_base_delay: self.transient_retry_base_delay,
             redactor: Arc::clone(&self.redactor),
+            daemon_bin: self.daemon_bin.clone(),
+            scoped_mcp_servers: Arc::clone(&self.scoped_mcp_servers),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
         }
@@ -309,9 +328,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             max_transient_retries: 2,
             transient_retry_base_delay: Duration::from_secs(1),
             redactor: Arc::new(SecretRedactor::new()),
+            daemon_bin: PathBuf::from("cc-daemon"),
+            scoped_mcp_servers: Arc::new(Mutex::new(HashMap::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
         }
+    }
+
+    pub fn with_daemon_bin(mut self, daemon_bin: impl Into<PathBuf>) -> Self {
+        self.daemon_bin = daemon_bin.into();
+        self
     }
 
     pub fn with_default_triple(mut self, triple: ExecutorTriple) -> Self {
@@ -715,6 +741,21 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 )
                 .await
             }
+            ClientCommand::DecidePlan {
+                plan_id,
+                approved,
+                feedback,
+            } => {
+                self.handle_decide_plan(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    plan_id,
+                    approved,
+                    feedback,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -739,6 +780,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             cmd_id,
             client_pubkey,
             task_id,
+            role: RoleSlot::Implementer,
             prompt,
             mentions,
             asset_hashes,
@@ -757,6 +799,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             cmd_id,
             client_pubkey,
             task_id,
+            role,
             prompt,
             mentions,
             asset_hashes,
@@ -1075,7 +1118,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     ts_ms: now_ms,
                     event: DomainEvent::TurnStarted {
                         turn_seq: next_turn_seq,
-                        role: RoleSlot::Implementer,
+                        role: role.clone(),
                         triple: triple.clone(),
                         prompt: redacted_prompt.clone(),
                         mentions: redacted_mentions,
@@ -1150,12 +1193,21 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
         let _ = self.broadcast_tx.send(started_envelope);
 
+        let mcp_stdio = self
+            .ensure_task_mcp_stdio_config(
+                &task_id,
+                role.clone(),
+                resolved_worktree.clone(),
+                Some(session_id.clone()),
+            )
+            .await;
+
         let spec = TurnSpec {
             host_id: self.host_id.clone(),
             task_id: task_id.clone(),
             session_id: session_id.clone(),
             turn_seq: next_turn_seq,
-            role: RoleSlot::Implementer,
+            role,
             triple: triple.clone(),
             channel_id: active_channel_id.clone(),
             permission_level: resolved_permission,
@@ -1169,6 +1221,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             project_safe_commands,
             session_trust_rules,
             approval_handler: Some(Arc::clone(&self.approvals) as Arc<dyn TurnApprovalHandler>),
+            mcp_stdio,
         };
 
         let store = Arc::clone(&self.store);
@@ -1981,6 +2034,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             }
         };
 
+        if result.mark_completed {
+            self.teardown_task_mcp_servers(&task_id).await;
+        }
+
         if let Some(err) = result.error {
             return Err(err);
         }
@@ -2747,6 +2804,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             cmd_id,
             client_pubkey,
             task_id: task_id.to_owned(),
+            role: RoleSlot::Implementer,
             prompt: suspended.prompt,
             mentions: suspended.mentions,
             asset_hashes: suspended.asset_hashes,
@@ -4411,6 +4469,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                             cmd_id: Uuid::now_v7(),
                             client_pubkey: "host-goal-engine",
                             task_id: task_id.clone(),
+                            role: RoleSlot::Implementer,
                             prompt,
                             mentions: Vec::new(),
                             asset_hashes: Vec::new(),
@@ -4426,6 +4485,282 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     task_id,
                     status: next_state.status,
                     iteration: next_state.current_iteration,
+                    event_seq,
+                })
+            }
+        }
+    }
+
+    /// Ensures a live Host-local `(task_id, role)`-scoped `rmcp` endpoint exists and builds
+    /// the `cc-daemon mcp-stdio` injection config for `TurnSpec.mcp_stdio` (`S-24` §一 #1).
+    async fn ensure_task_mcp_stdio_config(
+        &self,
+        task_id: &str,
+        role: RoleSlot,
+        worktree_path: PathBuf,
+        session_id: Option<String>,
+    ) -> Option<cc_adapters::McpStdioServerConfig> {
+        let role_str = format_role_slot_str(&role);
+        let cache_key = (task_id.to_owned(), role_str.clone());
+        let existing_path = {
+            let guard = self.scoped_mcp_servers.lock().await;
+            guard.get(&cache_key).map(|h| h.endpoint_path().to_path_buf())
+        };
+        let endpoint_path = match existing_path {
+            Some(path) if path.exists() => path,
+            _ => {
+                let handle = spawn_local_scoped_mcp_server(ScopedMcpServerConfig {
+                    host_id: self.host_id.clone(),
+                    task_id: task_id.to_owned(),
+                    role,
+                    session_id,
+                    worktree_path,
+                    store: Arc::clone(&self.store),
+                    broadcast_tx: self.broadcast_tx.clone(),
+                    redactor: Arc::clone(&self.redactor),
+                    socket_dir: None,
+                })
+                .await
+                .ok()?;
+                let path = handle.endpoint_path().to_path_buf();
+                let mut guard = self.scoped_mcp_servers.lock().await;
+                guard.insert(cache_key, handle);
+                path
+            }
+        };
+        let endpoint_str = endpoint_path.to_string_lossy().into_owned();
+        Some(cc_adapters::McpStdioServerConfig {
+            name: "cc-local-orchestrator".to_owned(),
+            command: self.daemon_bin.clone(),
+            args: vec![
+                "mcp-stdio".to_owned(),
+                "--task".to_owned(),
+                task_id.to_owned(),
+                "--role".to_owned(),
+                role_str.clone(),
+                "--socket".to_owned(),
+                endpoint_str.clone(),
+            ],
+            env: vec![
+                ("CC_MCP_SOCKET".to_owned(), endpoint_str),
+                ("CC_MCP_TASK_ID".to_owned(), task_id.to_owned()),
+                ("CC_MCP_ROLE".to_owned(), role_str),
+            ],
+        })
+    }
+
+    /// Shuts down and removes any cached scoped MCP endpoints for a disposed/cancelled task.
+    pub async fn teardown_task_mcp_servers(&self, task_id: &str) {
+        let removed: Vec<LocalScopedMcpServerHandle> = {
+            let mut guard = self.scoped_mcp_servers.lock().await;
+            let keys: Vec<(String, String)> = guard
+                .keys()
+                .filter(|(tid, _)| tid == task_id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
+        };
+        for handle in removed {
+            handle.shutdown().await;
+        }
+    }
+
+    /// Spawns a Host-local `rmcp 3.16.0` IPC server strictly bound to `(task_id, role)` (`S-24` / `SR-09`).
+    pub async fn spawn_scoped_mcp_server(
+        &self,
+        task_id: &str,
+        role: RoleSlot,
+        socket_dir: Option<&std::path::Path>,
+    ) -> Result<LocalScopedMcpServerHandle, AppError> {
+        let Some(task) = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidPlanDag,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，无法创建作用域隔离 MCP 服务"));
+        };
+        let worktree = self.resolve_task_worktree(&task).await;
+        let session_id = self
+            .store
+            .get_active_session(task_id, role.clone())
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.session_id);
+        spawn_local_scoped_mcp_server(ScopedMcpServerConfig {
+            host_id: self.host_id.clone(),
+            task_id: task_id.to_owned(),
+            role,
+            session_id,
+            worktree_path: worktree,
+            store: Arc::clone(&self.store),
+            broadcast_tx: self.broadcast_tx.clone(),
+            redactor: Arc::clone(&self.redactor),
+            socket_dir,
+        })
+        .await
+        .map_err(|detail| {
+            AppError::from_code(ErrorCode::InternalError, Some(self.host_id.clone()), None)
+                .with_summary(detail)
+        })
+    }
+
+    async fn handle_decide_plan(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        plan_id: String,
+        approved: bool,
+        feedback: Option<String>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let clean_plan_id = plan_id.trim().to_owned();
+        if clean_plan_id.is_empty() {
+            return Err(
+                AppError::from_code(ErrorCode::InvalidPlanDag, Some(self.host_id.clone()), None)
+                    .with_summary("缺少有效的 plan_id，无法执行计划裁决"),
+            );
+        }
+
+        let clean_feedback = if approved {
+            feedback
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| self.redactor.redact_cow(s).into_owned())
+        } else {
+            let trimmed = feedback.as_deref().map(str::trim).unwrap_or("");
+            let len = trimmed.chars().count();
+            if !(PLAN_MIN_FEEDBACK_CHARS..=PLAN_MAX_FEEDBACK_CHARS).contains(&len) {
+                return Err(AppError::from_code(
+                    ErrorCode::InvalidPlanDag,
+                    Some(self.host_id.clone()),
+                    None,
+                )
+                .with_summary("请填写至少一句具体修改意见后再退回重排"));
+            }
+            Some(self.redactor.redact_cow(trimmed).into_owned())
+        };
+
+        let decided_by = self
+            .store
+            .list_authorized_clients()
+            .await
+            .ok()
+            .and_then(|clients| {
+                clients
+                    .into_iter()
+                    .find(|c| c.client_pubkey_hex == client_pubkey)
+                    .map(|c| c.device_alias)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| self.redactor.redact_cow(&s).into_owned())
+            .unwrap_or_else(|| "本机客户端".to_owned());
+
+        let outcome = self
+            .store
+            .commit_plan_decision_idempotent(
+                cmd_id,
+                client_pubkey,
+                PlanDecisionCommit {
+                    plan_id: clean_plan_id.clone(),
+                    approved,
+                    feedback: clean_feedback.clone(),
+                    decided_by: decided_by.clone(),
+                    decided_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match outcome {
+            PlanDecisionOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            PlanDecisionOutcome::NotFound => Err(AppError::from_code(
+                ErrorCode::InvalidPlanDag,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("未找到对应的待确认执行计划，请同步最新状态")),
+            PlanDecisionOutcome::TaskTerminal { .. } => Err(AppError::from_code(
+                ErrorCode::InvalidPlanDag,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("已完结任务不可操作历史计划")),
+            PlanDecisionOutcome::AlreadyDecided { .. } => Err(AppError::from_code(
+                ErrorCode::PlanAlreadyDecided,
+                Some(self.host_id.clone()),
+                None,
+            )),
+            PlanDecisionOutcome::Applied {
+                task_id,
+                plan,
+                envelopes,
+            } => {
+                if let Ok(Some(task)) = self.store.get_task(&task_id).await {
+                    let worktree = self.resolve_task_worktree(&task).await;
+                    let _ = write_workspace_plan_json(
+                        &worktree,
+                        &plan,
+                        &self.redactor,
+                        Some(&self.host_id),
+                    );
+                }
+                let event_seq = envelopes.last().map(|e| e.event_seq).unwrap_or(0);
+                for mut env in envelopes {
+                    redact_stream_event(&mut env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(env);
+                }
+
+                // Wake the orchestrator/task turn cleanly when idle so execution or re-planning resumes.
+                if !self.is_task_running(&task_id).await {
+                    let resume_prompt = if approved {
+                        format!(
+                            "[Plan Approved · {}] 已由 {} 批准当前 {} 步 DAG 执行计划，请按拓扑依赖顺序开始推进实施。",
+                            clean_plan_id,
+                            decided_by,
+                            plan.steps.len()
+                        )
+                    } else {
+                        format!(
+                            "[Plan Revision Requested · {}] 已由 {} 退回重排，修订意见：{}。请据此重新整理并调用 submit_plan 提交修订版计划。",
+                            clean_plan_id,
+                            decided_by,
+                            clean_feedback.as_deref().unwrap_or("")
+                        )
+                    };
+                    let wakeup_role = if approved {
+                        RoleSlot::Implementer
+                    } else {
+                        RoleSlot::Orchestrator
+                    };
+                    let _ = Box::pin(self.dispatch_send_turn(SendTurnRequest {
+                        cmd_id: Uuid::now_v7(),
+                        client_pubkey: "host-plan-engine",
+                        task_id: task_id.clone(),
+                        role: wakeup_role,
+                        prompt: resume_prompt,
+                        mentions: Vec::new(),
+                        asset_hashes: Vec::new(),
+                        expected_last_turn_seq: None,
+                        now_ms: now_ms + 1,
+                        from_resume: false,
+                    }))
+                    .await;
+                }
+
+                Ok(StreamCommandOutcome::PlanDecided {
+                    task_id,
+                    plan_id: clean_plan_id,
+                    approved,
                     event_seq,
                 })
             }
@@ -5032,6 +5367,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     cmd_id: Uuid::now_v7(),
                     client_pubkey: "host-goal-engine",
                     task_id: task_id.to_owned(),
+                    role: RoleSlot::Implementer,
                     prompt,
                     mentions: Vec::new(),
                     asset_hashes: Vec::new(),
@@ -5318,12 +5654,30 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 redact_in_place(prefix, redactor);
             }
         }
-        DomainEvent::PlanSubmitted { steps_json, .. } => {
+        DomainEvent::PlanSubmitted {
+            steps_json,
+            summary,
+            plan,
+            ..
+        } => {
             redact_in_place(steps_json, redactor);
+            if let Some(s) = summary {
+                redact_in_place(s, redactor);
+            }
+            if let Some(p) = plan {
+                redact_plan_dag(p, redactor);
+            }
         }
-        DomainEvent::PlanDecided { feedback, .. } => {
+        DomainEvent::PlanDecided {
+            feedback,
+            decided_by,
+            ..
+        } => {
             if let Some(fb) = feedback {
                 redact_in_place(fb, redactor);
+            }
+            if let Some(by) = decided_by {
+                redact_in_place(by, redactor);
             }
         }
         DomainEvent::HandoffPrepared {
@@ -5407,6 +5761,9 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             }
             if let Some(gs) = &mut task.goal_state {
                 redact_goal_state(gs, redactor);
+            }
+            if let Some(plan) = &mut task.active_plan {
+                redact_plan_dag(plan, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

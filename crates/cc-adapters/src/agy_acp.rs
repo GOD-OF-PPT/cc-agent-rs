@@ -621,13 +621,42 @@ struct AcpClientInfo<'a> {
 struct AcpSessionNewParams {
     cwd: String,
     #[serde(rename = "mcpServers")]
-    mcp_servers: Vec<AcpMcpServerPlaceholder>,
+    mcp_servers: Vec<AcpMcpServerEntry>,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     meta: Option<Box<RawValue>>,
 }
 
 #[derive(Serialize)]
-struct AcpMcpServerPlaceholder {}
+struct AcpMcpEnvVar {
+    name: String,
+    value: String,
+}
+
+#[derive(Serialize)]
+struct AcpMcpServerEntry {
+    name: String,
+    command: String,
+    args: Vec<String>,
+    env: Vec<AcpMcpEnvVar>,
+}
+
+impl AcpMcpServerEntry {
+    fn from_spec(cfg: &crate::harness::McpStdioServerConfig) -> Self {
+        Self {
+            name: cfg.name.clone(),
+            command: cfg.command.to_string_lossy().into_owned(),
+            args: cfg.args.clone(),
+            env: cfg
+                .env
+                .iter()
+                .map(|(k, v)| AcpMcpEnvVar {
+                    name: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct AcpSessionLoadParams {
@@ -635,7 +664,7 @@ struct AcpSessionLoadParams {
     session_id: String,
     cwd: String,
     #[serde(rename = "mcpServers")]
-    mcp_servers: Vec<AcpMcpServerPlaceholder>,
+    mcp_servers: Vec<AcpMcpServerEntry>,
     #[serde(rename = "_meta", skip_serializing_if = "Option::is_none")]
     meta: Option<Box<RawValue>>,
 }
@@ -1553,7 +1582,11 @@ impl AgyAcpAdapter {
                     params: AcpSessionLoadParams {
                         session_id: existing_sid.to_owned(),
                         cwd: cwd_str.clone(),
-                        mcp_servers: Vec::new(),
+                        mcp_servers: spec
+                            .mcp_stdio
+                            .as_ref()
+                            .map(|cfg| vec![AcpMcpServerEntry::from_spec(cfg)])
+                            .unwrap_or_default(),
                         meta: preserved_meta.clone(),
                     },
                 };
@@ -1595,7 +1628,11 @@ impl AgyAcpAdapter {
                     method: "session/new",
                     params: AcpSessionNewParams {
                         cwd: cwd_str,
-                        mcp_servers: Vec::new(),
+                        mcp_servers: spec
+                            .mcp_stdio
+                            .as_ref()
+                            .map(|cfg| vec![AcpMcpServerEntry::from_spec(cfg)])
+                            .unwrap_or_default(),
                         meta: preserved_meta.clone(),
                     },
                 };
@@ -3470,5 +3507,28 @@ mod tests {
             normalize_agy_model_id("future-frontier-v9", &discovered),
             "future-frontier-v9"
         );
+    }
+
+    #[test]
+    fn acp_mcp_server_entry_serializes_command_args_and_env_for_agy_and_droid() {
+        let cfg = crate::harness::McpStdioServerConfig {
+            name: "cc-local-orchestrator".to_owned(),
+            command: PathBuf::from("cc-daemon"),
+            args: vec![
+                "mcp-stdio".to_owned(),
+                "--task".to_owned(),
+                "task-s24".to_owned(),
+                "--role".to_owned(),
+                "implementer".to_owned(),
+            ],
+            env: vec![("CC_MCP_SOCKET".to_owned(), "/tmp/cc.sock".to_owned())],
+        };
+        let entry = AcpMcpServerEntry::from_spec(&cfg);
+        let serialized = serde_json::to_value(&entry).expect("serialize acp mcp entry");
+        assert_eq!(serialized["name"], "cc-local-orchestrator");
+        assert_eq!(serialized["command"], "cc-daemon");
+        assert_eq!(serialized["args"][0], "mcp-stdio");
+        assert_eq!(serialized["env"][0]["name"], "CC_MCP_SOCKET");
+        assert_eq!(serialized["env"][0]["value"], "/tmp/cc.sock");
     }
 }

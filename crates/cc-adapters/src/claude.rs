@@ -1267,10 +1267,48 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 redact_in_place(prefix, redactor);
             }
         }
-        DomainEvent::PlanSubmitted { steps_json, .. } => redact_in_place(steps_json, redactor),
-        DomainEvent::PlanDecided { feedback, .. } => {
+        DomainEvent::PlanSubmitted {
+            steps_json,
+            summary,
+            plan,
+            ..
+        } => {
+            redact_in_place(steps_json, redactor);
+            if let Some(s) = summary {
+                redact_in_place(s, redactor);
+            }
+            if let Some(p) = plan {
+                if let Some(ps) = &mut p.summary {
+                    redact_in_place(ps, redactor);
+                }
+                if let Some(fb) = &mut p.feedback {
+                    redact_in_place(fb, redactor);
+                }
+                if let Some(by) = &mut p.decided_by {
+                    redact_in_place(by, redactor);
+                }
+                for step in &mut p.steps {
+                    redact_in_place(&mut step.title, redactor);
+                    redact_in_place(&mut step.goal, redactor);
+                    if let Some(art) = &mut step.design_artifact_id {
+                        redact_in_place(art, redactor);
+                    }
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut step.role {
+                        redact_in_place(custom_role, redactor);
+                    }
+                }
+            }
+        }
+        DomainEvent::PlanDecided {
+            feedback,
+            decided_by,
+            ..
+        } => {
             if let Some(fb) = feedback {
                 redact_in_place(fb, redactor);
+            }
+            if let Some(by) = decided_by {
+                redact_in_place(by, redactor);
             }
         }
         DomainEvent::HandoffPrepared {
@@ -1352,6 +1390,27 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
             }
             if let Some(gs) = &mut task.goal_state {
                 redact_goal_state_in_place(gs, redactor);
+            }
+            if let Some(p) = &mut task.active_plan {
+                if let Some(ps) = &mut p.summary {
+                    redact_in_place(ps, redactor);
+                }
+                if let Some(fb) = &mut p.feedback {
+                    redact_in_place(fb, redactor);
+                }
+                if let Some(by) = &mut p.decided_by {
+                    redact_in_place(by, redactor);
+                }
+                for step in &mut p.steps {
+                    redact_in_place(&mut step.title, redactor);
+                    redact_in_place(&mut step.goal, redactor);
+                    if let Some(art) = &mut step.design_artifact_id {
+                        redact_in_place(art, redactor);
+                    }
+                    if let cc_protocol::RoleSlot::Custom(custom_role) = &mut step.role {
+                        redact_in_place(custom_role, redactor);
+                    }
+                }
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {
@@ -2402,6 +2461,10 @@ impl HarnessAdapter for ClaudeAdapter {
         {
             cmd.args(["--resume", ext_id.trim()]);
         }
+        if let Some(ref mcp_cfg) = spec.mcp_stdio {
+            let mcp_json = build_claude_mcp_config_json(mcp_cfg);
+            cmd.args(["--mcp-config", &mcp_json]);
+        }
         match spec.permission_level {
             PermissionLevel::ReadOnly => {
                 cmd.args([
@@ -2918,6 +2981,24 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 }
 
+fn build_claude_mcp_config_json(mcp_cfg: &crate::harness::McpStdioServerConfig) -> String {
+    let env_map: std::collections::BTreeMap<&str, &str> = mcp_cfg
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    serde_json::json!({
+        "mcpServers": {
+            mcp_cfg.name.as_str(): {
+                "command": mcp_cfg.command.to_string_lossy(),
+                "args": mcp_cfg.args,
+                "env": env_map,
+            }
+        }
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2984,6 +3065,36 @@ mod tests {
         assert_eq!(
             line,
             BoundedLine::Complete(br#"{"method":"turn/completed","ok":true}"#.to_vec())
+        );
+    }
+
+    #[test]
+    fn claude_mcp_config_json_includes_command_args_and_env() {
+        let cfg = crate::harness::McpStdioServerConfig {
+            name: "cc-local-orchestrator".to_owned(),
+            command: PathBuf::from("cc-daemon"),
+            args: vec![
+                "mcp-stdio".to_owned(),
+                "--task".to_owned(),
+                "task-s24".to_owned(),
+                "--role".to_owned(),
+                "orchestrator".to_owned(),
+            ],
+            env: vec![("CC_MCP_SOCKET".to_owned(), "/tmp/cc.sock".to_owned())],
+        };
+        let json_str = build_claude_mcp_config_json(&cfg);
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid mcp json");
+        assert_eq!(
+            parsed["mcpServers"]["cc-local-orchestrator"]["command"],
+            "cc-daemon"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["cc-local-orchestrator"]["args"][0],
+            "mcp-stdio"
+        );
+        assert_eq!(
+            parsed["mcpServers"]["cc-local-orchestrator"]["env"]["CC_MCP_SOCKET"],
+            "/tmp/cc.sock"
         );
     }
 }

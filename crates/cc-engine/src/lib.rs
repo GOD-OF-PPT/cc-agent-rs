@@ -10,8 +10,10 @@ pub mod file_index;
 pub mod goal_engine;
 pub mod handoff;
 pub mod lease;
+pub mod mcp_server;
 pub mod offline_guard;
 pub mod pairing;
+pub mod plan_manager;
 pub mod project_manager;
 pub mod qr;
 pub mod quota_router;
@@ -74,9 +76,20 @@ pub use handoff::{
 };
 pub use slash_catalog::list_scoped_slash_commands;
 pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseManager};
+pub use mcp_server::{
+    LocalScopedMcpServerHandle, ScopedMcpMetrics, ScopedMcpServerConfig, TaskRoleScopedMcpHandler,
+    bridge_io_to_local_mcp_endpoint, run_mcp_stdio_bridge, spawn_local_scoped_mcp_server,
+};
 pub use offline_guard::{
     CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,
     evaluate_stale_causality, process_offline_mailbox_batch,
+};
+pub use plan_manager::{
+    PLAN_MAX_FEEDBACK_CHARS, PLAN_MAX_GOAL_CHARS, PLAN_MAX_STEPS, PLAN_MAX_SUMMARY_CHARS,
+    PLAN_MAX_TITLE_CHARS, PLAN_MIN_FEEDBACK_CHARS, SCOPED_ARTIFACT_MAX_BYTES,
+    enforce_artifact_write_role, format_role_slot_str, parse_role_slot_str,
+    read_scoped_task_artifact, redact_plan_dag, validate_and_sanitize_plan_dag,
+    validate_scoped_artifact_rel_path, write_scoped_task_artifact, write_workspace_plan_json,
 };
 pub use pairing::{
     CROCKFORD_ALPHABET, HostPairingCoordinator, MAX_WRONG_CODE_ATTEMPTS, PAIRING_TTL_MS,

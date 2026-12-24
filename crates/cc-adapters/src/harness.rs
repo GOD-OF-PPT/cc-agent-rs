@@ -176,6 +176,15 @@ pub fn resolve_channel_config_dir(
     None
 }
 
+/// Scoped local `cc-daemon mcp-stdio` server descriptor injected into Harness turns (`S-24` §一 #1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpStdioServerConfig {
+    pub name: String,
+    pub command: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
 /// Immutable specification for executing one normalized turn inside a Harness adapter.
 #[derive(Clone)]
 pub struct TurnSpec {
@@ -204,6 +213,8 @@ pub struct TurnSpec {
     pub session_trust_rules: Vec<SessionTrustRule>,
     /// Optional Host-Engine approval coordinator for `PermissionLevel::Supervised` (`S-13`).
     pub approval_handler: Option<Arc<dyn TurnApprovalHandler>>,
+    /// Optional Host-local scoped `rmcp` `mcp-stdio` bridge injected into the CLI (`S-24`).
+    pub mcp_stdio: Option<McpStdioServerConfig>,
 }
 
 impl std::fmt::Debug for TurnSpec {
@@ -220,6 +231,7 @@ impl std::fmt::Debug for TurnSpec {
             .field("worktree_path", &self.worktree_path)
             .field("external_thread_id", &self.external_thread_id)
             .field("has_approval_handler", &self.approval_handler.is_some())
+            .field("has_mcp_stdio", &self.mcp_stdio.is_some())
             .finish()
     }
 }

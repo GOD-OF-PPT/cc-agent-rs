@@ -5,9 +5,9 @@ mod service;
 
 use cc_engine::{
     HostDoctorProber, default_daemon_pids_dir, engine_descriptor, generate_cli_pairing_offer,
-    reap_orphan_process_groups,
+    parse_role_slot_str, reap_orphan_process_groups, run_mcp_stdio_bridge,
 };
-use cc_protocol::{HostToolAuthState, HostToolProbeItem, WIRE_PROTOCOL_MAJOR};
+use cc_protocol::{HostToolAuthState, HostToolProbeItem, RoleSlot, WIRE_PROTOCOL_MAJOR};
 use cc_transport::transport_signature;
 use keepawake::KeepAwakeCoordinator;
 use service::{ServiceManager, ServiceStatusReport};
@@ -29,7 +29,15 @@ enum DaemonCommand {
     Pair(PairCliArgs),
     Doctor { json: bool },
     Service(ServiceAction),
+    McpStdio(McpStdioCliArgs),
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpStdioCliArgs {
+    task_id: String,
+    role: RoleSlot,
+    socket: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,9 +230,46 @@ where
             }
             Ok(DaemonCommand::Run { pids_dir })
         }
+        "mcp-stdio" => {
+            let mut task_id: Option<String> = None;
+            let mut role: Option<RoleSlot> = None;
+            let mut socket: Option<PathBuf> = None;
+            let mut i = 2usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--task" => {
+                        i += 1;
+                        task_id = Some(require_non_empty_flag("--task", args.get(i))?);
+                    }
+                    "--role" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--role", args.get(i))?;
+                        role = Some(parse_role_slot_str(&val)?);
+                    }
+                    "--socket" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--socket", args.get(i))?;
+                        socket = Some(PathBuf::from(val));
+                    }
+                    "-h" | "--help" => return Ok(DaemonCommand::Help),
+                    unknown => {
+                        return Err(format!("unknown flag for `cc-daemon mcp-stdio`: {unknown}"));
+                    }
+                }
+                i += 1;
+            }
+            let resolved_task = task_id
+                .ok_or_else(|| "missing required `--task <ID>` for `cc-daemon mcp-stdio`".to_owned())?;
+            let resolved_role = role.unwrap_or(RoleSlot::Implementer);
+            Ok(DaemonCommand::McpStdio(McpStdioCliArgs {
+                task_id: resolved_task,
+                role: resolved_role,
+                socket,
+            }))
+        }
         "-h" | "--help" | "help" => Ok(DaemonCommand::Help),
         other => Err(format!(
-            "unknown subcommand `{other}` (expected `run`, `pair`, `doctor`, `service`, or `--help`)"
+            "unknown subcommand `{other}` (expected `run`, `pair`, `doctor`, `service`, `mcp-stdio`, or `--help`)"
         )),
     }
 }
@@ -263,6 +308,8 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
             "  cc-daemon doctor [--json]              Probe local CLI versions, login readiness & service state\n",
             "  cc-daemon service <install|uninstall|status [--json]>\n",
             "                                         Manage logged-in user-mode daemon service (never root/LocalSystem)\n",
+            "  cc-daemon mcp-stdio --task <ID> [--role <ROLE>] [--socket <PATH>]\n",
+            "                                         Bridge stdin/stdout MCP directly to scoped Host local IPC\n",
             "  cc-daemon pair [OPTIONS]               Generate one-time QR, 8-char code & 05:00 pairing offer\n\n",
             "Options for `pair`:\n",
             "  --alias <NAME>                Human-readable host alias\n",
@@ -374,6 +421,21 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
                 }
                 Ok(out)
             }
+        }
+        DaemonCommand::McpStdio(args) => {
+            let endpoint = args
+                .socket
+                .or_else(|| std::env::var_os("CC_MCP_SOCKET").map(PathBuf::from))
+                .ok_or_else(|| {
+                    "missing `--socket <PATH>` (or `CC_MCP_SOCKET` env) for `cc-daemon mcp-stdio`"
+                        .to_owned()
+                })?;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("init runtime for mcp-stdio: {e}"))?;
+            rt.block_on(run_mcp_stdio_bridge(&args.task_id, args.role, &endpoint))?;
+            Ok(String::new())
         }
     }
 }
@@ -549,5 +611,29 @@ mod tests {
         assert!(parse_args(["cc-daemon", "service"]).is_err());
         assert!(parse_args(["cc-daemon", "service", "bogus"]).is_err());
         assert!(parse_args(["cc-daemon", "service", "status", "--bad"]).is_err());
+    }
+
+    #[test]
+    fn mcp_stdio_cli_parses_task_role_and_socket_flags() {
+        assert_eq!(
+            parse_args([
+                "cc-daemon",
+                "mcp-stdio",
+                "--task",
+                "task-s24-01",
+                "--role",
+                "orchestrator",
+                "--socket",
+                "/tmp/cc-mcp/m-01.sock"
+            ])
+            .expect("parse mcp-stdio"),
+            DaemonCommand::McpStdio(McpStdioCliArgs {
+                task_id: "task-s24-01".to_owned(),
+                role: RoleSlot::Orchestrator,
+                socket: Some(PathBuf::from("/tmp/cc-mcp/m-01.sock")),
+            })
+        );
+        assert!(parse_args(["cc-daemon", "mcp-stdio"]).is_err());
+        assert!(parse_args(["cc-daemon", "mcp-stdio", "--task", "t1", "--role", "bogus"]).is_err());
     }
 }

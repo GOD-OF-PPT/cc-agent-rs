@@ -59,7 +59,9 @@ export type S06ScenarioId =
   | 'scenario-21-handoff-failure-rollback'
   | 'scenario-23-gas01-offline-goal-ratchet-and-rotation'
   | 'scenario-23-ratchet-tamper-and-stall-breaker'
-  | 'scenario-23-six-controls-and-offline-queue';
+  | 'scenario-23-six-controls-and-offline-queue'
+  | 'scenario-24-submit-plan-4step-dag-approve-and-revise'
+  | 'scenario-24-dual-device-plan-race-and-offline-skip';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;

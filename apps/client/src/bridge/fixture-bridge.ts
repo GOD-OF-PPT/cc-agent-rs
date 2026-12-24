@@ -66,6 +66,8 @@ import type {
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
+  PlanDagSnapshot,
+  PlanStepNode,
   ProjectPathPreflight,
   ProjectSummary,
   QuotaSnapshotDto,
@@ -197,6 +199,16 @@ export interface PairingFixtureController {
   ): void;
   runScenarioS23Gas01Cycle(taskId?: string, hostId?: string): void;
   runScenarioS23RatchetTamperAndStall(taskId?: string, hostId?: string): void;
+  // S-24 local rmcp 3.16 scoped server & 4-step DAG PlanApprovalCard controls
+  setPlanDecisionLatencyMs(ms: number): void;
+  setFailNextPlanDecision(code: AppError['code'] | null): void;
+  runScenarioS24SubmitPlan4StepDag(
+    taskId?: string,
+    hostId?: string,
+    opts?: { seedScrollablePrecedingTurns?: boolean; planId?: string },
+  ): void;
+  runScenarioS24RemoteIphoneApprovePlan(planId?: string, taskId?: string, hostId?: string): void;
+  runScenarioS24OfflinePlanAlreadyDecided(restoredDraft?: string, hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -681,6 +693,58 @@ export function createFixtureBridge(): ClientBridge {
   let forceRaceLockExternalId: string | null = null;
   let goalControlLatencyMs = 30;
   let failNextGoalControl: AppError['code'] | null = null;
+  let planDecisionLatencyMs = 30;
+  let failNextPlanDecision: AppError['code'] | null = null;
+  const planReviseTimers: number[] = [];
+
+  const clearPlanReviseTimers = () => {
+    for (const timer of planReviseTimers.splice(0)) {
+      window.clearTimeout(timer);
+    }
+  };
+
+  const makeDefaultS24FourStepNodes = (revisedHint?: string): PlanStepNode[] => [
+    {
+      stepNo: 1,
+      title: '梳理本地 rmcp 作用域协议与隔离边界',
+      role: 'orchestrator',
+      goal: '锁定 (task_id, role_slot) 单连接强绑定与 .agents/task/ 路径白名单',
+      dependsOn: [],
+      designArtifactId: null,
+      status: 'pending',
+    },
+    {
+      stepNo: 2,
+      title: '输出双端 DAG 确认卡与吸顶条交互规格',
+      role: 'designer',
+      goal: '确定拒绝居左放行居右、IME 双守卫与移动端 48px 热区排布',
+      dependsOn: [1],
+      designArtifactId: 'art-hero-blake3-9f2c8a1d4e7b',
+      status: 'pending',
+    },
+    {
+      stepNo: 3,
+      title: revisedHint
+        ? '按修订意见落地 rmcp Server、安全回归与双端确认卡'
+        : '实现宿主机 rmcp Server 与双端 PlanApprovalCard',
+      role: 'implementer',
+      goal: revisedHint
+        ? `依据人工批注修订：${revisedHint}`
+        : '落地 Kahn 拓扑防环、mcp-stdio 桥接与流内/吸顶计划确认卡',
+      dependsOn: [1, 2],
+      designArtifactId: null,
+      status: 'pending',
+    },
+    {
+      stepNo: 4,
+      title: '执行 SR-09 10×100 压测与双端四象限回归审查',
+      role: 'reviewer',
+      goal: '验证 P99 < 3ms、50 次跨任务越权 100% 拒绝与四象限零溢出',
+      dependsOn: [3],
+      designArtifactId: null,
+      status: 'pending',
+    },
+  ];
 
   const buildOfficialResumeCommand = (harness: HarnessKind, externalId: string): string => {
     switch (harness) {
@@ -4035,6 +4099,270 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'decide_plan') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const matchedTask =
+          existingTasks.find((t) => t.activePlan?.planId === command.plan_id) ??
+          existingTasks.find((t) => Boolean(t.activePlan)) ??
+          existingTasks[0];
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = Math.max(
+            512,
+            new TextEncoder().encode(JSON.stringify(command)).byteLength * 2 + 256,
+          );
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: command.approved ? '批准 DAG 执行计划' : '附意见退回 DAG 计划重排',
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: matchedTask?.taskId ?? null,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: nextQueue.reduce((sum, q) => sum + q.byteLen, 0),
+            });
+          }
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(planDecisionLatencyMs);
+        if (failNextPlanDecision) {
+          const code = failNextPlanDecision;
+          failNextPlanDecision = null;
+          if (code === 'PLAN_ALREADY_DECIDED') {
+            throw makeError(
+              'PLAN_ALREADY_DECIDED',
+              '该计划已由其他设备完成裁决，已同步最新状态',
+              'sync_latest_events',
+              '同步最新状态',
+              hostAlias,
+            );
+          }
+          throw makeError(
+            code,
+            '提交的执行计划存在循环依赖或步骤结构无效，已要求编排者重新整理',
+            'sync_latest_events',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+
+        if (!matchedTask || !matchedTask.activePlan || matchedTask.activePlan.planId !== command.plan_id) {
+          throw makeError(
+            'INVALID_PLAN_DAG',
+            '未找到目标执行计划或计划编号无效，请同步最新状态',
+            'sync_latest_events',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+
+        if (matchedTask.status === 'completed' || matchedTask.status === 'cancelled') {
+          throw makeError(
+            'INVALID_PLAN_DAG',
+            '已完结任务不可操作历史计划',
+            'sync_latest_events',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+
+        if (matchedTask.activePlan.status !== 'pending_approval') {
+          throw makeError(
+            'PLAN_ALREADY_DECIDED',
+            '该计划已由其他设备完成裁决，已同步最新状态',
+            'sync_latest_events',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+
+        const sanitizedFeedback = command.feedback ? sanitizePreviewText(command.feedback.trim()) : null;
+        if (!command.approved) {
+          if (!sanitizedFeedback || sanitizedFeedback.length < 2 || sanitizedFeedback.length > 4000) {
+            throw makeError(
+              'INVALID_PLAN_DAG',
+              '请填写至少一句具体修改意见后再退回重排',
+              'dismiss',
+              '继续修改',
+              hostAlias,
+            );
+          }
+        }
+
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+        const decidedPlan: PlanDagSnapshot = {
+          ...matchedTask.activePlan,
+          status: command.approved ? 'approved' : 'revision_requested',
+          feedback: command.approved ? null : sanitizedFeedback,
+          decidedBy: '桌面端',
+          decidedAtMs: now,
+        };
+        const nextTaskStatus = command.approved ? ('running' as const) : ('planning' as const);
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) =>
+            t.taskId === matchedTask.taskId
+              ? {
+                  ...t,
+                  status: nextTaskStatus,
+                  activePlan: decidedPlan,
+                  updatedAtMs: now,
+                }
+              : t,
+          ),
+        );
+        ensureArtifactMap(`${hostId}:${matchedTask.taskId}`).set(
+          '.agents/task/plan.json',
+          JSON.stringify(decidedPlan, null, 2),
+        );
+
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: matchedTask.projectId,
+            taskId: matchedTask.taskId,
+            sessionId: `sess-${matchedTask.taskId}-orchestrator`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'plan_decided',
+              plan_id: command.plan_id,
+              approved: command.approved,
+              feedback: command.approved ? null : sanitizedFeedback,
+              decided_by: '桌面端',
+            },
+          },
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: matchedTask.projectId,
+            taskId: matchedTask.taskId,
+            sessionId: `sess-${matchedTask.taskId}-orchestrator`,
+            tsMs: now + 1,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_status_changed',
+              status: nextTaskStatus,
+              reason: command.approved
+                ? '已批准 4 步 DAG 执行计划，唤醒编排者继续推进'
+                : '已附修改意见退回编排者重排计划',
+            },
+          },
+        ]);
+
+        // Deterministic S-24 roundtrip: revising `plan-s24-v1` prompts orchestrator to submit revised `plan-s24-rev2`
+        if (!command.approved && command.plan_id === 'plan-s24-v1') {
+          const targetTaskId = matchedTask.taskId;
+          const targetProjectId = matchedTask.projectId;
+          const hint = sanitizedFeedback ?? '补充安全回归步骤';
+          const timer = window.setTimeout(() => {
+            const currentTasks = tasksByHost.get(hostId) ?? [];
+            const liveTask = currentTasks.find((t) => t.taskId === targetTaskId);
+            if (!liveTask || liveTask.status === 'completed' || liveTask.status === 'cancelled') {
+              return;
+            }
+            const revNow = Date.now();
+            const revSteps = makeDefaultS24FourStepNodes(hint);
+            const revPlan: PlanDagSnapshot = {
+              planId: 'plan-s24-rev2',
+              taskId: targetTaskId,
+              summary: '根据修订意见重排后的 4 步 DAG 执行计划',
+              steps: revSteps,
+              status: 'pending_approval',
+              feedback: null,
+              decidedBy: null,
+              createdAtMs: revNow,
+              decidedAtMs: null,
+            };
+            tasksByHost.set(
+              hostId,
+              currentTasks.map((t) =>
+                t.taskId === targetTaskId
+                  ? {
+                      ...t,
+                      status: 'awaiting_approval',
+                      activePlan: revPlan,
+                      updatedAtMs: revNow,
+                    }
+                  : t,
+              ),
+            );
+            ensureArtifactMap(`${hostId}:${targetTaskId}`).set(
+              '.agents/task/plan.json',
+              JSON.stringify(revPlan, null, 2),
+            );
+            emitEventBatch(hostId, [
+              {
+                hostId,
+                eventSeq: ++doctorEventSeq,
+                projectId: targetProjectId,
+                taskId: targetTaskId,
+                sessionId: `sess-${targetTaskId}-orchestrator`,
+                tsMs: revNow,
+                causalityCmdId: null,
+                event: {
+                  kind: 'plan_submitted',
+                  plan_id: revPlan.planId,
+                  steps_json: JSON.stringify(revSteps),
+                  summary: revPlan.summary,
+                  plan: revPlan,
+                },
+              },
+              {
+                hostId,
+                eventSeq: ++doctorEventSeq,
+                projectId: targetProjectId,
+                taskId: targetTaskId,
+                sessionId: `sess-${targetTaskId}-orchestrator`,
+                tsMs: revNow + 1,
+                causalityCmdId: null,
+                event: {
+                  kind: 'task_status_changed',
+                  status: 'awaiting_approval',
+                  reason: '编排者已按修改意见提交新版 4 步 DAG 计划，等待确认',
+                },
+              },
+            ]);
+          }, 60);
+          planReviseTimers.push(timer);
+        }
+
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (command.type === 'cancel_task') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         await delay(taskCancelLatencyMs);
@@ -4713,6 +5041,9 @@ export function createFixtureBridge(): ClientBridge {
       tasksByHost.clear();
       virtualFsByHost.clear();
       clearCloneTimers();
+      clearPlanReviseTimers();
+      planDecisionLatencyMs = 30;
+      failNextPlanDecision = null;
       nextPickedDirectory = '/Users/gordon/workspace/cc-agent-rs';
       cloneScenarioMode = 'auto_complete';
       projectCounter = 1;
@@ -5850,6 +6181,201 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    setPlanDecisionLatencyMs(ms: number) {
+      planDecisionLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextPlanDecision(code: AppError['code'] | null) {
+      failNextPlanDecision = code;
+    },
+
+    runScenarioS24SubmitPlan4StepDag(
+      taskId?: string,
+      hostId?: string,
+      opts?: { seedScrollablePrecedingTurns?: boolean; planId?: string },
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+
+      const batch: EventEnvelope[] = [];
+      if (opts?.seedScrollablePrecedingTurns !== false) {
+        const seeded = streamEngine.seedTaskHistory(targetHostId, targetTask.taskId, 7);
+        for (const ev of seeded) {
+          doctorEventSeq = Math.max(doctorEventSeq, ev.eventSeq);
+          batch.push(ev);
+        }
+      }
+
+      const now = Date.now();
+      const planId = opts?.planId ?? 'plan-s24-v1';
+      const steps = makeDefaultS24FourStepNodes();
+      const planSnapshot: PlanDagSnapshot = {
+        planId,
+        taskId: targetTask.taskId,
+        summary: '4 步有向无环图（DAG）本地编排与双端确认实施计划',
+        steps,
+        status: 'pending_approval',
+        feedback: null,
+        decidedBy: null,
+        createdAtMs: now,
+        decidedAtMs: null,
+      };
+
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? {
+                ...t,
+                status: 'awaiting_approval',
+                activePlan: planSnapshot,
+                updatedAtMs: now,
+              }
+            : t,
+        ),
+      );
+      ensureArtifactMap(`${targetHostId}:${targetTask.taskId}`).set(
+        '.agents/task/plan.json',
+        JSON.stringify(planSnapshot, null, 2),
+      );
+
+      batch.push(
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-orchestrator`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'plan_submitted',
+            plan_id: planSnapshot.planId,
+            steps_json: JSON.stringify(steps),
+            summary: planSnapshot.summary,
+            plan: planSnapshot,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-orchestrator`,
+          tsMs: now + 1,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_status_changed',
+            status: 'awaiting_approval',
+            reason: '编排者已通过本地 rmcp 提交 4 步执行计划，等待人工确认',
+          },
+        },
+      );
+      emitEventBatch(targetHostId, batch);
+    },
+
+    runScenarioS24RemoteIphoneApprovePlan(planId?: string, taskId?: string, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ??
+        existingTasks.find((t) => (planId ? t.activePlan?.planId === planId : Boolean(t.activePlan))) ??
+        existingTasks[0];
+      if (!targetTask || !targetTask.activePlan) return;
+
+      const resolvedPlanId = planId ?? targetTask.activePlan.planId;
+      const now = Date.now();
+      const updatedPlan: PlanDagSnapshot = {
+        ...targetTask.activePlan,
+        planId: resolvedPlanId,
+        status: 'approved',
+        feedback: null,
+        decidedBy: 'iPhone 16 Pro',
+        decidedAtMs: now,
+      };
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? { ...t, status: 'running', activePlan: updatedPlan, updatedAtMs: now }
+            : t,
+        ),
+      );
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-orchestrator`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'plan_decided',
+            plan_id: resolvedPlanId,
+            approved: true,
+            feedback: null,
+            decided_by: 'iPhone 16 Pro',
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-orchestrator`,
+          tsMs: now + 1,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_status_changed',
+            status: 'running',
+            reason: '已由 iPhone 16 Pro 批准计划并继续执行',
+          },
+        },
+      ]);
+    },
+
+    runScenarioS24OfflinePlanAlreadyDecided(restoredDraft?: string, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const snap = snapshotsByHost.get(targetHostId);
+      const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+      const nextQueue = (queueByHost.get(targetHostId) ?? []).filter(
+        (item) => !item.summaryLabel.includes('DAG'),
+      );
+      queueByHost.set(targetHostId, nextQueue);
+      emitConnectionEvent({
+        type: 'queue_updated',
+        hostId: targetHostId,
+        items: nextQueue.map((i) => ({ ...i })),
+      });
+      if (snap) {
+        putSnapshot({
+          ...snap,
+          phase: 'ready',
+          routeTier: 'tier0_ipc',
+          rttUs: 100,
+          offlineQueuedCount: nextQueue.length,
+          offlineUsedBytes: nextQueue.reduce((sum, q) => sum + q.byteLen, 0),
+        });
+      }
+      const draft =
+        restoredDraft ?? '请将第 3 步拆分出单独的安全回归验证子步后再提交计划';
+      emitConnectionEvent({
+        type: 'offline_command_skipped',
+        notice: {
+          hostId: targetHostId,
+          hostAlias,
+          clientCmdId: nextCmdId(),
+          reason: 'plan_already_decided',
+          restoredDraft: draft,
+          tsMs: Date.now(),
+        },
+      });
     },
   };
 

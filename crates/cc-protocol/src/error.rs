@@ -53,6 +53,8 @@ pub enum ErrorCode {
     HandoffArtifactFailed,
     InvalidGoalContract,
     GoalRatchetViolation,
+    InvalidPlanDag,
+    PlanAlreadyDecided,
     InternalError,
 }
 
@@ -322,6 +324,16 @@ impl AppError {
                 "检测到已锁定验收项被尝试篡改，棘轮保护已拦截并维持原锁定标准",
                 "view_locked_ratchet",
                 "查看锁定清单",
+            ),
+            ErrorCode::InvalidPlanDag => (
+                "提交的执行计划存在循环依赖或步骤结构无效，已要求编排者重新整理",
+                "sync_latest_state",
+                "同步最新状态",
+            ),
+            ErrorCode::PlanAlreadyDecided => (
+                "该计划已由其他设备完成裁决，已同步最新状态",
+                "sync_latest_state",
+                "同步最新状态",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

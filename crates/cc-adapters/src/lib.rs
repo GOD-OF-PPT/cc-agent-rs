@@ -47,9 +47,9 @@ pub use external_scanner::{
 };
 pub use harness::{
     AdapterCancelToken, AdapterError, ApprovalWaitOutcome, ChannelProfileConfig, EventSink,
-    HarnessAdapter, HarnessCapabilities, MidTurnSteerSignal, PendingToolApprovalRequest,
-    QuotaSample, SteerReceiver, TurnApprovalHandler, TurnImageAttachment, TurnOutcome, TurnSpec,
-    env_var_for_harness, resolve_channel_config_dir,
+    HarnessAdapter, HarnessCapabilities, McpStdioServerConfig, MidTurnSteerSignal,
+    PendingToolApprovalRequest, QuotaSample, SteerReceiver, TurnApprovalHandler,
+    TurnImageAttachment, TurnOutcome, TurnSpec, env_var_for_harness, resolve_channel_config_dir,
 };
 pub use mock::{MockScenarioId, MockTurnGate, ScriptedMockHarness};
 #[cfg(unix)]

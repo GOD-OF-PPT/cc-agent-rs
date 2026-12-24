@@ -140,3 +140,24 @@ opt-level = 2
 
 [profile.dev.package.cc-adapters]
 opt-level = 2
+
+[profile.dev.package.rmcp]
+opt-level = 2
+
+[profile.dev.package.tokio]
+opt-level = 2
+
+[profile.dev.package.tokio-util]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.dev.package.cc-db]
+opt-level = 2
+
+[profile.dev.package.cc-engine]
+opt-level = 2

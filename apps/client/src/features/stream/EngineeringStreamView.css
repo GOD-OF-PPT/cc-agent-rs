@@ -20,12 +20,17 @@
 }
 
 .cc-stream-viewport-shell {
+  position: relative;
   flex: 1 1 0%;
   display: flex;
   flex-direction: column;
   min-height: 180px;
   min-width: 0;
   overflow: hidden;
+}
+
+.cc-stream-viewport-shell--has-sticky-plan .cc-vlist-jump {
+  bottom: calc(var(--space-3) + var(--space-8) * 2);
 }
 
 .cc-stream-empty-wrap {
@@ -914,5 +919,9 @@
   .cc-droid-cold-boot-interrupt-btn {
     min-height: 44px;
     min-width: 44px;
+  }
+
+  .cc-stream-viewport-shell--has-sticky-plan .cc-vlist-jump {
+    bottom: calc(var(--space-3) + var(--space-8) * 3 + var(--space-4));
   }
 }

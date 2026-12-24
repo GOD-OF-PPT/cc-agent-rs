@@ -5,9 +5,9 @@ use cc_protocol::{
     DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent,
     EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, ExternalPreviewEntry,
     ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind, HostDoctorReport, PermissionLevel,
-    ProjectSummary, QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSlot, RollbackStrategy,
-    SafeSwitchbackState, SearchHit, SessionTrustRule, TaskDetail, TaskStatus,
-    TurnCheckpointSummary, WorkMode, builtin_equivalence_groups,
+    PlanDagSnapshot, PlanDecisionStatus, ProjectSummary, QuotaHealth, QuotaSnapshotDto, RiskLevel,
+    RoleSlot, RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, TaskDetail,
+    TaskStatus, TurnCheckpointSummary, WorkMode, builtin_equivalence_groups,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -416,6 +416,98 @@ pub struct GoalControlCommit {
     pub updated_at_ms: i64,
 }
 
+/// Unified extensible orchestration state persisted in `tasks.team_template_json` (`S-24` §五 / `S-25` / `S-26`).
+/// Zero SQLite migrations; strictly typed without `serde_json::Value` (`CS-10`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredTaskOrchestrationState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_plan: Option<PlanDagSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plan_history: Vec<PlanDagSnapshot>,
+}
+
+/// Parses `tasks.team_template_json`, tolerating legacy plain template IDs written by `CreateTask`.
+pub fn parse_orchestration_state(raw: Option<&str>) -> StoredTaskOrchestrationState {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return StoredTaskOrchestrationState::default();
+    };
+    if let Ok(parsed) = serde_json::from_str::<StoredTaskOrchestrationState>(trimmed) {
+        return parsed;
+    }
+    StoredTaskOrchestrationState {
+        template_id: Some(trimmed.to_owned()),
+        ..Default::default()
+    }
+}
+
+/// Concise bounded recent-event summary returned by local MCP `get_task_status` (`S-24` §一 #2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactRecentEventSummary {
+    pub event_seq: u64,
+    pub kind: String,
+    pub summary: String,
+    pub ts_ms: i64,
+}
+
+/// Lightweight compact task projection queried by Host-local MCP `get_task_status` (`S-24` / `SR-09`),
+/// avoiding `sessions` subqueries and `turn_checkpoints` scans on hot local IPC polling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompactTaskMcpStatus {
+    pub task_id: String,
+    pub status: TaskStatus,
+    pub last_turn_seq: u32,
+    pub pending_approval_count: u32,
+    pub changed_files_count: u32,
+    pub recent_events: Vec<CompactRecentEventSummary>,
+    pub goal_state: Option<GoalStateSnapshot>,
+    pub active_plan: Option<PlanDagSnapshot>,
+}
+
+/// Atomic `submit_plan` commit payload (`S-24` §五).
+#[derive(Debug, Clone)]
+pub struct PlanSubmitCommit {
+    pub task_id: String,
+    pub session_id: Option<String>,
+    pub plan: PlanDagSnapshot,
+    pub steps_json: String,
+    pub updated_at_ms: i64,
+}
+
+/// Atomic `DecidePlan` commit payload (`S-24` §五).
+#[derive(Debug, Clone)]
+pub struct PlanDecisionCommit {
+    pub plan_id: String,
+    pub approved: bool,
+    pub feedback: Option<String>,
+    pub decided_by: String,
+    pub decided_at_ms: i64,
+}
+
+/// Structured outcome for `HostStore::commit_plan_decision_idempotent` (`S-24` §四/§五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanDecisionOutcome {
+    Applied {
+        task_id: String,
+        plan: Box<PlanDagSnapshot>,
+        envelopes: Vec<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    AlreadyDecided {
+        task_id: String,
+        plan: Box<PlanDagSnapshot>,
+    },
+    NotFound,
+    TaskTerminal {
+        task_id: String,
+    },
+}
+
 /// L2 Host SSoT Seam (`docs/roadmap-rs.md` §2.3 & `S-03` §3).
 pub trait HostStore: Send + Sync + 'static {
     fn commit_idempotent(
@@ -684,6 +776,33 @@ pub trait HostStore: Send + Sync + 'static {
         &self,
         req: GoalControlCommit,
     ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
+
+    /// Atomically persists a validated DAG `submit_plan` into `tasks.team_template_json`, sets
+    /// `tasks.status = 'awaiting_approval'`, and appends `PlanSubmitted` + `TaskStatusChanged` (`S-24`).
+    fn commit_plan_submitted(
+        &self,
+        req: PlanSubmitCommit,
+    ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
+
+    /// Atomically applies a client `DecidePlan` mutation idempotently via `cmd_dedup_log`,
+    /// distinguishing `AlreadyDecided`, `TaskTerminal`, and `NotFound` (`S-24`).
+    fn commit_plan_decision_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: PlanDecisionCommit,
+    ) -> impl Future<Output = Result<PlanDecisionOutcome, DbError>> + Send;
+
+    /// Lists `(plan_id, task_id, is_pending)` across all tasks for `FD-6` offline causality guard (`S-24`).
+    fn list_plan_causality_states(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String, bool)>, DbError>> + Send;
+
+    /// Lightweight single-row task status projection for Host-local `rmcp` `get_task_status` (`SR-09`).
+    fn get_task_mcp_status(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Option<CompactTaskMcpStatus>, DbError>> + Send;
 }
 
 type ExternalTakeoverCommitResult = Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError>;
@@ -798,6 +917,16 @@ enum WriterCommand {
         req: Box<GoalControlCommit>,
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
     },
+    CommitPlanSubmitted {
+        req: Box<PlanSubmitCommit>,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+    },
+    CommitPlanDecisionIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        req: Box<PlanDecisionCommit>,
+        reply: oneshot::Sender<Result<PlanDecisionOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -884,6 +1013,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
         result: Result<Vec<EventEnvelope>, DbError>,
     },
+    CommitPlanSubmitted {
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+        result: Result<Vec<EventEnvelope>, DbError>,
+    },
+    CommitPlanDecisionIdempotent {
+        reply: oneshot::Sender<Result<PlanDecisionOutcome, DbError>>,
+        result: Result<PlanDecisionOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -944,6 +1081,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::CommitGoalSettlement { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitPlanSubmitted { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitPlanDecisionIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -1078,6 +1221,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::CommitGoalSettlement { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitPlanSubmitted { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitPlanDecisionIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1245,8 +1402,18 @@ impl SqliteHostStore {
 
 impl HostStoreInner {
     fn acquire_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
-        let idx = self.reader_rr.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        self.readers[idx]
+        let len = self.readers.len();
+        let start = self.reader_rr.fetch_add(1, Ordering::Relaxed) % len;
+        for offset in 0..len {
+            match self.readers[(start + offset) % len].try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(DbError::WriteFailed("reader lock poisoned".into()));
+                }
+            }
+        }
+        self.readers[start]
             .lock()
             .map_err(|_| DbError::WriteFailed("reader lock poisoned".into()))
     }
@@ -1757,7 +1924,7 @@ impl HostStore for SqliteHostStore {
             if let Some(pid) = project_filter {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
                      FROM tasks
                      WHERE project_id = ?1
                      ORDER BY created_at_ms DESC, task_id DESC",
@@ -1772,7 +1939,7 @@ impl HostStore for SqliteHostStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
                      FROM tasks
                      ORDER BY created_at_ms DESC, task_id DESC",
                     )
@@ -1803,7 +1970,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
                  FROM tasks
                  WHERE task_id = ?1",
                 )
@@ -1834,7 +2001,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
                  FROM tasks
                  WHERE project_id = ?1
                    AND work_mode = 'main_dir'
@@ -2416,6 +2583,203 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn commit_plan_submitted(
+        &self,
+        req: PlanSubmitCommit,
+    ) -> Result<Vec<EventEnvelope>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitPlanSubmitted {
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_plan_decision_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: PlanDecisionCommit,
+    ) -> Result<PlanDecisionOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitPlanDecisionIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_plan_causality_states(&self) -> Result<Vec<(String, String, bool)>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, status, team_template_json
+                     FROM tasks
+                     WHERE team_template_json IS NOT NULL",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (task_id, status_s, raw) = row.map_err(map_rusqlite_error)?;
+                let task_status = parse_task_status(&status_s);
+                let is_terminal = matches!(task_status, TaskStatus::Completed | TaskStatus::Cancelled);
+                let orch = parse_orchestration_state(raw.as_deref());
+                if let Some(active) = orch.active_plan {
+                    let pending = !is_terminal
+                        && active.status == PlanDecisionStatus::PendingApproval;
+                    out.push((active.plan_id, task_id.clone(), pending));
+                }
+                for past in orch.plan_history {
+                    out.push((past.plan_id, task_id.clone(), false));
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_plan_causality_states join: {e}")))?
+    }
+
+    async fn get_task_mcp_status(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<CompactTaskMcpStatus>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT status, last_turn_seq,
+                            (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending'),
+                            goal_contract_json, team_template_json
+                     FROM tasks
+                     WHERE task_id = ?1",
+                )
+                .map_err(map_rusqlite_error)?;
+            let mut compact = match stmt.query_row(params![task_id], |row| {
+                let status_s: String = row.get(0)?;
+                let last_turn_i64: i64 = row.get(1)?;
+                let pending_i64: i64 = row.get(2)?;
+                let goal_raw: Option<String> = row.get(3)?;
+                let orch_raw: Option<String> = row.get(4)?;
+                let goal_state = goal_raw
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| serde_json::from_str::<GoalStateSnapshot>(raw).ok());
+                let active_plan = parse_orchestration_state(orch_raw.as_deref()).active_plan;
+                Ok(CompactTaskMcpStatus {
+                    task_id: task_id.clone(),
+                    status: parse_task_status(&status_s),
+                    last_turn_seq: u32::try_from(last_turn_i64).unwrap_or(0),
+                    pending_approval_count: u32::try_from(pending_i64).unwrap_or(0),
+                    changed_files_count: 0,
+                    recent_events: Vec::new(),
+                    goal_state,
+                    active_plan,
+                })
+            }) {
+                Ok(compact) => compact,
+                Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(None),
+                Err(e) => return Err(map_rusqlite_error(e)),
+            };
+
+            // Indexed compact scan of <= 5 recent events (`idx_event_log_task_seq`), capped at 160 chars each.
+            {
+                let mut ev_stmt = conn
+                    .prepare_cached(
+                        "SELECT event_seq, kind, searchable_text, ts_ms
+                         FROM event_log
+                         WHERE task_id = ?1
+                         ORDER BY event_seq DESC
+                         LIMIT 5",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let rows = ev_stmt
+                    .query_map(params![task_id], |row| {
+                        let seq_i64: i64 = row.get(0)?;
+                        let kind: String = row.get(1)?;
+                        let text: Option<String> = row.get(2)?;
+                        let ts_ms: i64 = row.get(3)?;
+                        let summary: String = text
+                            .unwrap_or_default()
+                            .chars()
+                            .take(160)
+                            .collect();
+                        Ok(CompactRecentEventSummary {
+                            event_seq: u64::try_from(seq_i64).unwrap_or(0),
+                            kind,
+                            summary,
+                            ts_ms,
+                        })
+                    })
+                    .map_err(map_rusqlite_error)?;
+                for row in rows {
+                    compact.recent_events.push(row.map_err(map_rusqlite_error)?);
+                }
+            }
+
+            // Compute changed file count from latest `workspace_diff_updated` snapshot, falling back to `file_edited` count.
+            {
+                let mut diff_stmt = conn
+                    .prepare_cached(
+                        "SELECT payload_rmp
+                         FROM event_log
+                         WHERE task_id = ?1 AND kind = 'workspace_diff_updated'
+                         ORDER BY event_seq DESC
+                         LIMIT 1",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let latest_diff_count: Option<u32> = match diff_stmt
+                    .query_row(params![task_id], |row| row.get::<_, Vec<u8>>(0))
+                {
+                    Ok(blob) => match rmp_serde::from_slice::<DomainEvent>(&blob) {
+                        Ok(DomainEvent::WorkspaceDiffUpdated { changed_files }) => {
+                            Some(u32::try_from(changed_files.len()).unwrap_or(u32::MAX))
+                        }
+                        _ => None,
+                    },
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(map_rusqlite_error(e)),
+                };
+                if let Some(cnt) = latest_diff_count {
+                    compact.changed_files_count = cnt;
+                } else {
+                    let mut edit_stmt = conn
+                        .prepare_cached(
+                            "SELECT COUNT(*)
+                             FROM event_log
+                             WHERE task_id = ?1 AND kind = 'file_edited'",
+                        )
+                        .map_err(map_rusqlite_error)?;
+                    let edit_cnt: i64 = edit_stmt
+                        .query_row(params![task_id], |row| row.get(0))
+                        .unwrap_or(0);
+                    compact.changed_files_count = u32::try_from(edit_cnt).unwrap_or(0);
+                }
+            }
+
+            Ok(Some(compact))
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_task_mcp_status join: {e}")))?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -2721,6 +3085,10 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         .filter(|s| !s.is_empty())
         .and_then(|raw| serde_json::from_str::<GoalStateSnapshot>(raw).ok())
         .map(Box::new);
+    let team_template_json: Option<String> = row.get(19)?;
+    let active_plan = parse_orchestration_state(team_template_json.as_deref())
+        .active_plan
+        .map(Box::new);
     Ok(TaskDetail {
         host_id: host_id.to_owned(),
         task_id: row.get(0)?,
@@ -2742,6 +3110,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         safe_switchback,
         external_takeover,
         goal_state,
+        active_plan,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -3212,6 +3581,31 @@ fn execute_live_write_batch(
                     appended_any = true;
                 }
                 pending_replies.push(PendingReply::CommitGoalSettlement { reply, result });
+            }
+            WriterCommand::CommitPlanSubmitted { req, reply } => {
+                let result = execute_plan_submitted_tx(&mut tx, host_id, *req);
+                if matches!(result, Ok(ref envs) if !envs.is_empty()) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitPlanSubmitted { reply, result });
+            }
+            WriterCommand::CommitPlanDecisionIdempotent {
+                cmd_id,
+                client_pubkey,
+                req,
+                reply,
+            } => {
+                let result = execute_plan_decision_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *req,
+                );
+                if matches!(result, Ok(PlanDecisionOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitPlanDecisionIdempotent { reply, result });
             }
             _ => {}
         }
@@ -4538,6 +4932,7 @@ pub fn is_valid_task_status_transition(from: TaskStatus, to: TaskStatus) -> bool
         TaskStatus::AwaitingApproval => matches!(
             to,
             TaskStatus::Running
+                | TaskStatus::Planning
                 | TaskStatus::PausedStandby
                 | TaskStatus::Failed
                 | TaskStatus::Cancelled
@@ -5652,6 +6047,285 @@ fn execute_goal_settlement_tx(
     Ok(envelopes)
 }
 
+fn execute_plan_submitted_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    req: PlanSubmitCommit,
+) -> Result<Vec<EventEnvelope>, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let task_meta: Option<(String, String, Option<String>)> = sp
+        .query_row(
+            "SELECT project_id, status, team_template_json FROM tasks WHERE task_id = ?1",
+            params![req.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((project_id, prev_status_s, raw_orch)) = task_meta else {
+        return Err(DbError::InvalidArgument(format!(
+            "submit_plan target task '{}' not found",
+            req.task_id
+        )));
+    };
+    let prev_status = parse_task_status(&prev_status_s);
+    if matches!(prev_status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Err(DbError::InvalidArgument(format!(
+            "cannot submit plan on terminal task '{}'",
+            req.task_id
+        )));
+    }
+
+    let mut orch = parse_orchestration_state(raw_orch.as_deref());
+    if let Some(prev_plan) = orch.active_plan.take()
+        && prev_plan.plan_id != req.plan.plan_id
+    {
+        orch.plan_history.push(prev_plan);
+        if orch.plan_history.len() > 32 {
+            let drain_count = orch.plan_history.len() - 32;
+            orch.plan_history.drain(0..drain_count);
+        }
+    }
+    orch.active_plan = Some(req.plan.clone());
+    let serialized_orch = serde_json::to_string(&orch)
+        .map_err(|e| DbError::InvalidArgument(format!("serialize StoredTaskOrchestrationState: {e}")))?;
+
+    sp.execute(
+        "UPDATE tasks
+         SET team_template_json = ?2, status = ?3, updated_at_ms = ?4
+         WHERE task_id = ?1",
+        params![
+            req.task_id,
+            serialized_orch,
+            task_status_str(TaskStatus::AwaitingApproval),
+            req.updated_at_ms
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let mut envelopes = Vec::with_capacity(2);
+    let plan_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id.clone()),
+        Some(req.task_id.clone()),
+        req.session_id.clone(),
+        req.updated_at_ms,
+        None,
+        DomainEvent::PlanSubmitted {
+            plan_id: req.plan.plan_id.clone(),
+            steps_json: req.steps_json,
+            summary: req.plan.summary.clone(),
+            plan: Some(Box::new(req.plan)),
+        },
+    )?;
+    envelopes.push(plan_env);
+
+    if prev_status != TaskStatus::AwaitingApproval {
+        let status_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(project_id),
+            Some(req.task_id),
+            req.session_id,
+            req.updated_at_ms,
+            None,
+            DomainEvent::TaskStatusChanged {
+                status: TaskStatus::AwaitingApproval,
+                reason: Some("编排者已提交 DAG 执行计划，等待人工确认".to_owned()),
+            },
+        )?;
+        envelopes.push(status_env);
+    }
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(envelopes)
+}
+
+fn execute_plan_decision_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    req: PlanDecisionCommit,
+) -> Result<PlanDecisionOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(PlanDecisionOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let found_row: Option<(String, String, String, StoredTaskOrchestrationState, bool)> = {
+        let mut stmt = sp
+            .prepare_cached(
+                "SELECT task_id, project_id, status, team_template_json
+                 FROM tasks
+                 WHERE team_template_json IS NOT NULL",
+            )
+            .map_err(map_rusqlite_error)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(map_rusqlite_error)?;
+        let mut matched = None;
+        for row in rows {
+            let (tid, pid, st, raw) = row.map_err(map_rusqlite_error)?;
+            let orch = parse_orchestration_state(raw.as_deref());
+            if orch
+                .active_plan
+                .as_ref()
+                .is_some_and(|p| p.plan_id == req.plan_id)
+            {
+                matched = Some((tid, pid, st, orch, true));
+                break;
+            }
+            if orch.plan_history.iter().any(|p| p.plan_id == req.plan_id) {
+                matched = Some((tid, pid, st, orch, false));
+                break;
+            }
+        }
+        matched
+    };
+
+    let Some((task_id, project_id, prev_status_s, mut orch, is_active_plan)) = found_row else {
+        return Ok(PlanDecisionOutcome::NotFound);
+    };
+    let prev_status = parse_task_status(&prev_status_s);
+    if matches!(prev_status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Ok(PlanDecisionOutcome::TaskTerminal { task_id });
+    }
+
+    if !is_active_plan {
+        if let Some(past) = orch
+            .plan_history
+            .into_iter()
+            .find(|p| p.plan_id == req.plan_id)
+        {
+            return Ok(PlanDecisionOutcome::AlreadyDecided {
+                task_id,
+                plan: Box::new(past),
+            });
+        }
+        return Ok(PlanDecisionOutcome::NotFound);
+    }
+
+    let Some(mut plan) = orch.active_plan.take() else {
+        return Ok(PlanDecisionOutcome::NotFound);
+    };
+    if plan.status != PlanDecisionStatus::PendingApproval {
+        return Ok(PlanDecisionOutcome::AlreadyDecided {
+            task_id,
+            plan: Box::new(plan),
+        });
+    }
+
+    plan.status = if req.approved {
+        PlanDecisionStatus::Approved
+    } else {
+        PlanDecisionStatus::RevisionRequested
+    };
+    plan.feedback = req.feedback.clone();
+    plan.decided_by = Some(req.decided_by.clone());
+    plan.decided_at_ms = Some(req.decided_at_ms);
+    orch.active_plan = Some(plan.clone());
+
+    let serialized_orch = serde_json::to_string(&orch)
+        .map_err(|e| DbError::InvalidArgument(format!("serialize StoredTaskOrchestrationState: {e}")))?;
+    let next_status = if req.approved {
+        TaskStatus::Running
+    } else {
+        TaskStatus::Planning
+    };
+    let status_reason = if req.approved {
+        format!("已由 {} 批准执行计划并恢复推进", req.decided_by)
+    } else {
+        format!("已由 {} 附修改意见退回编排者重排计划", req.decided_by)
+    };
+
+    sp.execute(
+        "UPDATE tasks
+         SET team_template_json = ?2, status = ?3, updated_at_ms = ?4
+         WHERE task_id = ?1",
+        params![
+            task_id,
+            serialized_orch,
+            task_status_str(next_status),
+            req.decided_at_ms
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let mut envelopes = Vec::with_capacity(2);
+    let decided_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id.clone()),
+        Some(task_id.clone()),
+        None,
+        req.decided_at_ms,
+        Some(cmd_id),
+        DomainEvent::PlanDecided {
+            plan_id: plan.plan_id.clone(),
+            approved: req.approved,
+            feedback: req.feedback,
+            decided_by: Some(req.decided_by),
+        },
+    )?;
+    envelopes.push(decided_env);
+
+    if prev_status != next_status {
+        let status_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(project_id),
+            Some(task_id.clone()),
+            None,
+            req.decided_at_ms,
+            Some(cmd_id),
+            DomainEvent::TaskStatusChanged {
+                status: next_status,
+                reason: Some(status_reason),
+            },
+        )?;
+        envelopes.push(status_env);
+    }
+
+    let Some(last_env) = envelopes.last() else {
+        return Err(DbError::WriteFailed(
+            "plan decision commit produced no events".to_owned(),
+        ));
+    };
+    let seq_i64 = i64::try_from(last_env.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, req.decided_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(PlanDecisionOutcome::Applied {
+        task_id,
+        plan: Box::new(plan),
+        envelopes,
+    })
+}
+
 fn reset_active_session_tx(
     tx: &mut rusqlite::Transaction<'_>,
     task_id: &str,
@@ -6321,6 +6995,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::CommitGoalSettlement { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitPlanSubmitted { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitPlanDecisionIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

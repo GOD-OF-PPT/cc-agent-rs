@@ -161,6 +161,7 @@ mod unix_s13_vertical_tests {
             safe_switchback: None,
             external_takeover: None,
             goal_state: None,
+            active_plan: None,
             created_at_ms: now_ms + 2,
             updated_at_ms: now_ms + 2,
         };

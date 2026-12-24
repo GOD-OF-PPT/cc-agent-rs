@@ -20,7 +20,7 @@ pub use domain::{
     HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
     OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
     PairingHostEvent, PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft,
-    ProjectPathPreflight, ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot,
+    PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight, ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot,
     RiskLevel, RoleSlot, RollbackStrategy, RouteTier, SafeSwitchbackState, SearchHit,
     SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger, SyntaxTokenKind, TaskDetail,
     TaskStatus, ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode,
@@ -246,6 +246,10 @@ mod tests {
         PairingOfferV2::export_all(&cfg).expect("export PairingOfferV2");
         PairingRevokedNotice::export_all(&cfg).expect("export PairingRevokedNotice");
         PinnedDraft::export_all(&cfg).expect("export PinnedDraft");
+        PlanDagSnapshot::export_all(&cfg).expect("export PlanDagSnapshot");
+        PlanDecisionStatus::export_all(&cfg).expect("export PlanDecisionStatus");
+        PlanStepNode::export_all(&cfg).expect("export PlanStepNode");
+        PlanStepStatus::export_all(&cfg).expect("export PlanStepStatus");
         ProjectPathPreflight::export_all(&cfg).expect("export ProjectPathPreflight");
         ProjectSummary::export_all(&cfg).expect("export ProjectSummary");
         PtyControlFrame::export_all(&cfg).expect("export PtyControlFrame");
@@ -457,6 +461,7 @@ mod tests {
             safe_switchback: None,
             external_takeover: None,
             goal_state: None,
+            active_plan: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -1099,6 +1104,111 @@ mod tests {
                 verify_output_excerpt: None,
                 goal_state: None,
                 circuit_broken: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn s24_plan_dag_protocol_roundtrip_and_compat() {
+        let invalid_dag = AppError::from_code(
+            ErrorCode::InvalidPlanDag,
+            Some("host-mac".into()),
+            Some(HarnessKind::Claude),
+        );
+        assert_eq!(
+            serde_json::to_string(&invalid_dag.code).expect("ser invalid dag"),
+            "\"INVALID_PLAN_DAG\""
+        );
+        assert_eq!(invalid_dag.recovery.label, "同步最新状态");
+
+        let already_decided = AppError::from_code(
+            ErrorCode::PlanAlreadyDecided,
+            Some("host-mac".into()),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&already_decided.code).expect("ser already decided"),
+            "\"PLAN_ALREADY_DECIDED\""
+        );
+        assert_eq!(already_decided.recovery.label, "同步最新状态");
+
+        let steps = vec![
+            PlanStepNode {
+                step_no: 1,
+                title: "梳理接口边界".into(),
+                role: RoleSlot::Orchestrator,
+                goal: "确认协议与存储数据结构".into(),
+                depends_on: vec![],
+                design_artifact_id: None,
+                status: PlanStepStatus::Pending,
+            },
+            PlanStepNode {
+                step_no: 2,
+                title: "产出视觉规范稿".into(),
+                role: RoleSlot::Designer,
+                goal: "生成明暗双端视觉参考".into(),
+                depends_on: vec![1],
+                design_artifact_id: Some("art-hero-blake3-01".into()),
+                status: PlanStepStatus::Pending,
+            },
+        ];
+        let steps_json = serde_json::to_string(&steps).expect("ser steps");
+        let snap = PlanDagSnapshot {
+            plan_id: "plan-s24-01".into(),
+            task_id: "task-01".into(),
+            summary: Some("4 步 DAG 执行计划".into()),
+            steps,
+            status: PlanDecisionStatus::PendingApproval,
+            feedback: None,
+            decided_by: None,
+            created_at_ms: 1_760_000_000_000,
+            decided_at_ms: None,
+        };
+        let submitted = DomainEvent::PlanSubmitted {
+            plan_id: snap.plan_id.clone(),
+            steps_json,
+            summary: snap.summary.clone(),
+            plan: Some(Box::new(snap)),
+        };
+        let (bytes, comp) = FrameCodec::encode_named(&submitted).expect("encode PlanSubmitted");
+        let decoded: DomainEvent =
+            FrameCodec::decode_named(&bytes, comp).expect("decode PlanSubmitted");
+        assert_eq!(decoded, submitted);
+
+        let decided = DomainEvent::PlanDecided {
+            plan_id: "plan-s24-01".into(),
+            approved: false,
+            feedback: Some("请补充回归测试步骤".into()),
+            decided_by: Some("iPhone 16 Pro".into()),
+        };
+        let (d_bytes, d_comp) = FrameCodec::encode_named(&decided).expect("encode PlanDecided");
+        let d_dec: DomainEvent =
+            FrameCodec::decode_named(&d_bytes, d_comp).expect("decode PlanDecided");
+        assert_eq!(d_dec, decided);
+
+        // Legacy PlanSubmitted & PlanDecided payloads without S-24 additive fields deserialize cleanly
+        let legacy_sub: DomainEvent = serde_json::from_str(
+            r#"{"kind":"plan_submitted","plan_id":"p-old","steps_json":"[]"}"#,
+        )
+        .expect("decode legacy plan_submitted");
+        assert!(matches!(
+            legacy_sub,
+            DomainEvent::PlanSubmitted {
+                summary: None,
+                plan: None,
+                ..
+            }
+        ));
+        let legacy_dec: DomainEvent = serde_json::from_str(
+            r#"{"kind":"plan_decided","plan_id":"p-old","approved":true}"#,
+        )
+        .expect("decode legacy plan_decided");
+        assert!(matches!(
+            legacy_dec,
+            DomainEvent::PlanDecided {
+                feedback: None,
+                decided_by: None,
                 ..
             }
         ));

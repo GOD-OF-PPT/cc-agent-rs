@@ -847,6 +847,80 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                       : t,
                   ),
                 );
+              } else if (ev.event.kind === 'plan_submitted' && ev.taskId) {
+                const planEv = ev.event;
+                let parsedPlan = planEv.plan;
+                if (!parsedPlan) {
+                  try {
+                    const steps = JSON.parse(planEv.steps_json);
+                    if (Array.isArray(steps)) {
+                      parsedPlan = {
+                        planId: planEv.plan_id,
+                        taskId: ev.taskId,
+                        summary: planEv.summary ?? null,
+                        steps,
+                        status: 'pending_approval',
+                        feedback: null,
+                        decidedBy: null,
+                        createdAtMs: ev.tsMs,
+                        decidedAtMs: null,
+                      };
+                    }
+                  } catch {
+                    parsedPlan = undefined;
+                  }
+                }
+                if (parsedPlan) {
+                  const nextPlan = parsedPlan;
+                  const prevList = liveTasks.get(hostId) ?? [];
+                  liveTasks.set(
+                    hostId,
+                    prevList.map((t) => {
+                      if (t.taskId !== ev.taskId) return t;
+                      const isTerminal = t.status === 'completed' || t.status === 'cancelled';
+                      return {
+                        ...t,
+                        status: isTerminal ? t.status : ('awaiting_approval' as const),
+                        activePlan: nextPlan,
+                        updatedAtMs: ev.tsMs,
+                      };
+                    }),
+                  );
+                }
+              } else if (ev.event.kind === 'plan_decided' && ev.taskId) {
+                const decidedEv = ev.event;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId) return t;
+                    const prevPlan = t.activePlan;
+                    const nextPlan =
+                      prevPlan && prevPlan.planId === decidedEv.plan_id
+                        ? {
+                            ...prevPlan,
+                            status: decidedEv.approved
+                              ? ('approved' as const)
+                              : ('revision_requested' as const),
+                            feedback: decidedEv.feedback ?? prevPlan.feedback,
+                            decidedBy: decidedEv.decided_by ?? prevPlan.decidedBy,
+                            decidedAtMs: ev.tsMs,
+                          }
+                        : prevPlan;
+                    const nextStatus =
+                      t.status === 'awaiting_approval' && (t.pendingApprovalCount ?? 0) === 0
+                        ? decidedEv.approved
+                          ? ('running' as const)
+                          : ('planning' as const)
+                        : t.status;
+                    return {
+                      ...t,
+                      status: nextStatus,
+                      activePlan: nextPlan,
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1301,6 +1375,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'release_external_session' ||
         command.type === 'sync_external_session_delta' ||
         command.type === 'control_goal' ||
+        command.type === 'decide_plan' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1383,6 +1458,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                               : command.action.action === 'verify_now'
                                                 ? '运行 Goal 2.0 独立 Verify Gate'
                                                 : '终止 Goal 2.0 自主模式'
+                                      : command.type === 'decide_plan'
+                                        ? command.approved
+                                          ? '批准 DAG 执行计划'
+                                          : '附意见退回 DAG 计划重排'
                                       : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
@@ -1424,7 +1503,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'delete_diff_comment' ||
                 command.type === 'submit_diff_comments_batch'
                   ? command.task_id
-                  : null,
+                  : command.type === 'decide_plan'
+                    ? ((liveTasks.get(hostId) ?? []).find(
+                        (t) => t.activePlan?.planId === command.plan_id,
+                      )?.taskId ?? null)
+                    : null,
             };
             const nextQueue = [...existing, item];
             writeStoredQueue(hostId, nextQueue);

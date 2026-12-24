@@ -474,6 +474,7 @@ while True:
             project_safe_commands: Vec::new(),
             session_trust_rules: Vec::new(),
             approval_handler: None,
+            mcp_stdio: None,
         }
     }
 

@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**闭环 `SR-09`**）
 - **所属里程碑**：`M3`（2/6，闭环 **`SR-09`**）
 - **前置依赖切片**：`S-13`, `S-23`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`（`M3 2/6` · Auto `/goal` · 闭环 **`SR-09`**）
 - **预计代码增量**：`~1,250 LoC`（`crates/cc-engine/src/{mcp_server.rs,plan_manager.rs}`、`bins/cc-daemon/src/main.rs`、`apps/client/src/features/plans/`、`apps/client/e2e/s24-local-rmcp-plan-dag.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-adapters/src/{harness.rs,claude.rs,codex.rs,agy_acp.rs,droid_acp.rs,mock.rs}`、`crates/cc-engine/Cargo.toml`、`crates/cc-engine/src/{mcp_server.rs,plan_manager.rs,stream_pump.rs,offline_guard.rs}`、`bins/cc-daemon/src/main.rs`、`apps/client/src/bridge/`、`apps/client/src/features/{plans,stream,approvals}/`、`apps/client/e2e/s24-local-rmcp-plan-dag.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -96,22 +96,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-24-submit-plan-4step-dag-approve-and-revise`：编排者经本地 `rmcp` 提交 4 步 DAG 计划卡 → 验证流内渲染、上滚吸顶横幅跳转、IME 组字写修订意见退回重排（`PlanDecided { approved: false }`）→ 编排者提交修订版 4 步计划 → 一键批准（`PlanDecided { approved: true }`）恢复 `Running`；
-- [ ] `scenario-24-dual-device-plan-race-and-offline-skip`：桌面正在编辑修订批注时模拟 iPhone 抢先批准（验证 `< 100 ms` 平滑转为只读裁决条 + 5 秒可复制草稿条零红框报错），以及宿主机离线排队 `DecidePlan` 重连命中 `PlanAlreadyDecided` 温和跳过并退回草稿；
-- [ ] `scenario-24-sr09-rmcp-10x100-latency-and-scope-isolation`（Rust 性能与安全门禁，闭环 **`SR-09`**）：启动 10 个任务级隔离本地 `rmcp 3.16` UDS Server，10 路并发客户端 × 100 次合法调用（1,000 次 RPC）断言 `P99 < 3 ms`（目标 `< 1 ms`）、公网流量 `0`，50 次跨任务越权 + 越权角色 + `..`/符号链接路径穿越 + 有环 DAG 攻击 `100%` 硬拒绝。
+- [x] `scenario-24-submit-plan-4step-dag-approve-and-revise`：编排者经本地 `rmcp` 提交 4 步 DAG 计划卡 → 验证流内渲染、上滚吸顶横幅跳转、IME 组字写修订意见退回重排（`PlanDecided { approved: false }`）→ 编排者提交修订版 4 步计划 → 一键批准（`PlanDecided { approved: true }`）恢复 `Running`；
+- [x] `scenario-24-dual-device-plan-race-and-offline-skip`：桌面正在编辑修订批注时模拟 iPhone 抢先批准（验证 `< 100 ms` 平滑转为只读裁决条 + 5 秒可复制草稿条零红框报错），以及宿主机离线排队 `DecidePlan` 重连命中 `PlanAlreadyDecided` 温和跳过并退回草稿；
+- [x] `scenario-24-sr09-rmcp-10x100-latency-and-scope-isolation`（Rust 性能与安全门禁，闭环 **`SR-09`**）：启动 10 个任务级隔离本地 `rmcp 3.16` UDS Server，10 路并发客户端 × 100 次合法调用（1,000 次 RPC）实测 **`P50 = 0.310 ms` / `P95 = 0.512 ms` / `P99 = 0.736 ms`（`< 1 ms`）**、公网流量 `0`，50 次跨任务越权 + 越权角色 + `..`/符号链接路径穿越 + 有环 DAG 攻击 `100%` 硬拒绝。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `SR-09` 10×100 `rmcp` 并发基准与隔离测试、`cc-daemon mcp-stdio` CLI 参数解析与桥接测试、DAG 拓扑防环、`.agents/task/` 防穿越与脱敏、离线 `PlanAlreadyDecided` 陈旧跳过测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 按钮 `>= 48px`（退回居左、批准居右）、批注框 `>= 16px`
-  - [ ] 验证 4 步 DAG 确认卡、吸顶联动、IME 防误发、双端抢批消解及 0% `S-25`–`S-28`/`M4` 未来 UI 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `SR-09` `10×100` `rmcp` 并发基准与隔离测试、live `MinimalTaskStreamPump` `TurnSpec.mcp_stdio` 注入与退回重排 `RoleSlot::Orchestrator` 唤醒、`cc-daemon mcp-stdio` CLI 与桥接、DAG 拓扑防环、`.agents/task/` 防穿越与脱敏、独立 `SqliteClientReplicaStore` 状态投影与离线 `PlanAlreadyDecided` 陈旧跳过）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 = 394,755 B < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，4/4 通过）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 卡片与吸顶横幅按钮 `>= 48px`（退回居左、批准居右）、批注框 `>= 16px`
+  - [x] 验证 4 步 DAG 确认卡、吸顶联动、IME 防误发、双端抢批（含并发退回与离线队列竞态）消解及 0% `S-25`–`S-28`/`M4` 未来 UI 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`655f22b`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS (0 defects)` — `S-24 Spec Reviewer R4`（`2426f8ae-b527-4963-8d6f-fd38c5b52cee`；前序 R1–R2 共 11 项全部修复并复测闭环，R3/R4 连续 0 缺陷）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS (0 violations)` — `S-24 Standards Reviewer R4`（`21aa381f-7249-4dd1-a2dc-72112af3f7f3`；前序 R1–R3 共 7 项全部修复并复测闭环）
+- **视觉截图抽检结论（4 象限）**：`PASS` — 高清逐图审阅全部 8 张 `@2x` 截图（`Desktop 1440×900` & `iOS 390×844` × `Dark`/`Light`）：4 步 DAG 卡片、非 Harness 语义角色微徽标、IME 批注区与聚焦环、悬浮 `--z-hud` 吸顶横幅（iOS `>= 48px` 完整无裁切、回底按钮 token 级避让零重叠）与零 `S-25`–`S-28` 残缺存根均通过验收。
+- **自动签收记录**：Unattended `/goal` Auto-Sign-Off；闭环 **`SR-09`**（`P50 = 0.310 ms`, `P95 = 0.512 ms`, `P99 = 0.736 ms < 1 ms`, `50/50` 越权/环路/穿越攻击 100% 拒绝）。

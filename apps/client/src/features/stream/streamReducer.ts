@@ -7,6 +7,8 @@ import type {
   ExternalPreviewEntry,
   GoalRunStatus,
   HarnessKind,
+  PlanDagSnapshot,
+  PlanStepNode,
   RiskLevel,
   SteerMode,
   ToolCategory,
@@ -174,6 +176,20 @@ export interface ApprovalCardBlock {
   tsMs: number;
 }
 
+export interface PlanApprovalBlock {
+  kind: 'plan_card';
+  id: string;
+  planId: string;
+  eventSeq: number;
+  turnSeq: null;
+  plan: PlanDagSnapshot;
+  offlineQueuedCmdId: string | null;
+  /** CS-05: Pending plan cards NEVER auto-collapse; resolved cards honor `userToggled`. */
+  expanded: boolean;
+  userToggled: boolean;
+  tsMs: number;
+}
+
 export interface HandoffDividerBlock {
   kind: 'handoff_divider';
   id: string;
@@ -249,6 +265,7 @@ export type StreamBlock =
   | FileEditRowBlock
   | ShellExecRowBlock
   | ApprovalCardBlock
+  | PlanApprovalBlock
   | SteerAnchorItem
   | AssistantMessageBlock
   | TurnErrorBlock
@@ -901,6 +918,126 @@ function applySingleEnvelope(
     return;
   }
 
+  if (domain.kind === 'plan_submitted') {
+    let parsedPlan: PlanDagSnapshot | null = null;
+    if (domain.plan) {
+      parsedPlan = {
+        ...domain.plan,
+        steps: domain.plan.steps.map((s) => ({ ...s, dependsOn: [...s.dependsOn] })),
+      };
+    } else {
+      try {
+        const rawSteps = JSON.parse(domain.steps_json) as unknown;
+        const steps: PlanStepNode[] = Array.isArray(rawSteps)
+          ? rawSteps.map((raw, idx) => {
+              const obj =
+                typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {};
+              return {
+                stepNo:
+                  typeof obj.stepNo === 'number'
+                    ? obj.stepNo
+                    : typeof obj.step_no === 'number'
+                      ? obj.step_no
+                      : idx + 1,
+                title: typeof obj.title === 'string' ? obj.title : `步骤 ${idx + 1}`,
+                role: (obj.role as PlanStepNode['role']) ?? 'implementer',
+                goal: typeof obj.goal === 'string' ? obj.goal : '',
+                dependsOn: Array.isArray(obj.dependsOn)
+                  ? obj.dependsOn.filter((n): n is number => typeof n === 'number')
+                  : Array.isArray(obj.depends_on)
+                    ? obj.depends_on.filter((n): n is number => typeof n === 'number')
+                    : [],
+                designArtifactId:
+                  typeof obj.designArtifactId === 'string'
+                    ? obj.designArtifactId
+                    : typeof obj.design_artifact_id === 'string'
+                      ? obj.design_artifact_id
+                      : null,
+                status: (obj.status as PlanStepNode['status']) ?? 'pending',
+              };
+            })
+          : [];
+        parsedPlan = {
+          planId: domain.plan_id,
+          taskId: ev.taskId ?? '',
+          summary: domain.summary ?? null,
+          steps,
+          status: 'pending_approval',
+          feedback: null,
+          decidedBy: null,
+          createdAtMs: ev.tsMs,
+          decidedAtMs: null,
+        };
+      } catch {
+        parsedPlan = {
+          planId: domain.plan_id,
+          taskId: ev.taskId ?? '',
+          summary: domain.summary ?? null,
+          steps: [],
+          status: 'pending_approval',
+          feedback: null,
+          decidedBy: null,
+          createdAtMs: ev.tsMs,
+          decidedAtMs: null,
+        };
+      }
+    }
+
+    const existingIdx = blocks.findIndex(
+      (b) => b.kind === 'plan_card' && b.planId === domain.plan_id,
+    );
+    if (existingIdx >= 0) {
+      const prev = blocks[existingIdx] as PlanApprovalBlock;
+      const isPending = parsedPlan.status === 'pending_approval';
+      blocks[existingIdx] = {
+        ...prev,
+        plan: parsedPlan,
+        expanded: isPending ? true : prev.userToggled ? prev.expanded : false,
+      };
+      return;
+    }
+
+    blocks.push({
+      kind: 'plan_card',
+      id: `plan-${domain.plan_id}`,
+      planId: domain.plan_id,
+      eventSeq: ev.eventSeq,
+      turnSeq: null,
+      plan: parsedPlan,
+      offlineQueuedCmdId: null,
+      expanded: parsedPlan.status === 'pending_approval',
+      userToggled: false,
+      tsMs: ev.tsMs,
+    });
+    return;
+  }
+
+  if (domain.kind === 'plan_decided') {
+    const nextDecisionStatus = domain.approved
+      ? ('approved' as const)
+      : ('revision_requested' as const);
+    for (let i = blocks.length - 1; i >= 0; i -= 1) {
+      const item = blocks[i];
+      if (item && item.kind === 'plan_card' && item.planId === domain.plan_id) {
+        blocks[i] = {
+          ...item,
+          plan: {
+            ...item.plan,
+            status: nextDecisionStatus,
+            feedback: domain.feedback ?? item.plan.feedback,
+            decidedBy: domain.decided_by ?? item.plan.decidedBy,
+            decidedAtMs: ev.tsMs,
+          },
+          offlineQueuedCmdId: null,
+          // CS-05: honor `userToggled` immunity; otherwise converge to calm low-noise resolved summary bar
+          expanded: item.userToggled ? item.expanded : false,
+        };
+        return;
+      }
+    }
+    return;
+  }
+
   if (domain.kind === 'turn_steered') {
     const waitingToolCallId = domain.waiting_tool_call_id ?? null;
     const optIdx = blocks.findIndex(
@@ -1392,6 +1529,46 @@ export function reconcileOfflineQueuedApprovals(
   return changed ? { ...state, blocks: nextBlocks } : state;
 }
 
+export function markPlanOfflineQueued(
+  state: StreamTimelineState,
+  planId: string,
+  clientCmdId: string | null,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (block.kind !== 'plan_card' || block.planId !== planId) return block;
+    if (block.offlineQueuedCmdId === clientCmdId) return block;
+    changed = true;
+    return {
+      ...block,
+      offlineQueuedCmdId: clientCmdId,
+    };
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
+export function reconcileOfflineQueuedPlans(
+  state: StreamTimelineState,
+  activeQueueCmdIds: ReadonlySet<string>,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (
+      block.kind === 'plan_card' &&
+      block.offlineQueuedCmdId !== null &&
+      !activeQueueCmdIds.has(block.offlineQueuedCmdId)
+    ) {
+      changed = true;
+      return {
+        ...block,
+        offlineQueuedCmdId: null,
+      };
+    }
+    return block;
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
 export function reconcileOfflineQueuedPrompts(
   state: StreamTimelineState,
   activeQueueCmdIds: ReadonlySet<string>,
@@ -1543,6 +1720,39 @@ export function toggleHandoffDividerBlock(
   };
 }
 
+function mapPlanCardToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (block.kind === 'plan_card' && block.id === blockId) {
+      // CS-05: pending plan cards NEVER collapse
+      if (block.plan.status === 'pending_approval') {
+        return block;
+      }
+      return {
+        ...block,
+        expanded: !block.expanded,
+        userToggled: true,
+      };
+    }
+    if (block.kind === 'rolled_back_group') {
+      const nextChildren = mapPlanCardToggle(block.originalBlocks, blockId);
+      if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+        return { ...block, originalBlocks: nextChildren };
+      }
+    }
+    return block;
+  });
+}
+
+export function togglePlanCardBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: mapPlanCardToggle(state.blocks, blockId),
+  };
+}
+
 export function isFailedShellExecBlock(block: StreamBlock | undefined): boolean {
   return (
     block?.kind === 'shell_exec_row' &&
@@ -1594,7 +1804,8 @@ function applySavedTogglesToList(
       updated.kind === 'shell_exec_row' ||
       updated.kind === 'thinking' ||
       updated.kind === 'handoff_divider' ||
-      updated.kind === 'rolled_back_group'
+      updated.kind === 'rolled_back_group' ||
+      (updated.kind === 'plan_card' && updated.plan.status !== 'pending_approval')
     ) {
       if (updated.expanded === saved && updated.userToggled) return updated;
       changed = true;

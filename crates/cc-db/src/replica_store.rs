@@ -9,7 +9,8 @@ use crate::host_store::{
 use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
     EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind, HostSummary,
-    ProjectSummary, QuotaHealth, RiskLevel, SearchHit, TaskDetail,
+    PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, ProjectSummary, QuotaHealth, RiskLevel,
+    SearchHit, TaskDetail,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -965,6 +966,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         safe_switchback: None,
         external_takeover: None,
         goal_state: None,
+        active_plan: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1036,6 +1038,24 @@ fn enrich_replica_tasks_from_events(
              LIMIT 1",
         )
         .map_err(map_rusqlite_error)?;
+    let mut plan_sub_stmt = conn
+        .prepare_cached(
+            "SELECT event_seq, ts_ms, payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'plan_submitted'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
+    let mut plan_dec_stmt = conn
+        .prepare_cached(
+            "SELECT event_seq, ts_ms, payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'plan_decided'
+             ORDER BY event_seq DESC
+             LIMIT 8",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1055,6 +1075,7 @@ fn enrich_replica_tasks_from_events(
                     task.safe_switchback = created.safe_switchback;
                     task.external_takeover = created.external_takeover;
                     task.goal_state = created.goal_state;
+                    task.active_plan = created.active_plan;
                     task.created_at_ms = created.created_at_ms;
                 }
             }
@@ -1156,6 +1177,75 @@ fn enrich_replica_tasks_from_events(
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        let mut submitted_seq: i64 = -1;
+        match plan_sub_stmt.query_row(params![host_id, task.task_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+        }) {
+            Ok((seq, ts_ms, blob)) => {
+                if let Ok(DomainEvent::PlanSubmitted {
+                    plan_id,
+                    steps_json,
+                    summary,
+                    plan,
+                }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    submitted_seq = seq;
+                    let hydrated = if let Some(p) = plan {
+                        p
+                    } else {
+                        let steps: Vec<PlanStepNode> =
+                            serde_json::from_str(&steps_json).unwrap_or_default();
+                        Box::new(PlanDagSnapshot {
+                            plan_id,
+                            task_id: task.task_id.clone(),
+                            summary,
+                            steps,
+                            status: PlanDecisionStatus::PendingApproval,
+                            feedback: None,
+                            decided_by: None,
+                            created_at_ms: ts_ms,
+                            decided_at_ms: None,
+                        })
+                    };
+                    task.active_plan = Some(hydrated);
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        if let Some(active) = task.active_plan.as_deref_mut() {
+            let dec_rows = plan_dec_stmt
+                .query_map(params![host_id, task.task_id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?))
+                })
+                .map_err(map_rusqlite_error)?;
+            for dec_row in dec_rows {
+                let (seq, ts_ms, blob) = dec_row.map_err(map_rusqlite_error)?;
+                if seq < submitted_seq {
+                    break;
+                }
+                if let Ok(DomainEvent::PlanDecided {
+                    plan_id,
+                    approved,
+                    feedback,
+                    decided_by,
+                }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                    && plan_id == active.plan_id
+                {
+                    active.status = if approved {
+                        PlanDecisionStatus::Approved
+                    } else {
+                        PlanDecisionStatus::RevisionRequested
+                    };
+                    active.feedback = feedback;
+                    active.decided_by = decided_by;
+                    active.decided_at_ms = Some(ts_ms);
+                    break;
+                }
+            }
         }
     }
     Ok(())
@@ -1694,6 +1784,38 @@ fn apply_replica_projection(
                          SET status = 'running', updated_at_ms = ?3
                          WHERE host_id = ?1 AND task_id = ?2 AND status = 'awaiting_approval'",
                         params![host_id, task_id, env.ts_ms],
+                    )
+                    .map_err(map_rusqlite_error)?;
+                }
+            }
+        }
+        DomainEvent::PlanSubmitted { .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET status = 'awaiting_approval', updated_at_ms = ?3
+                     WHERE host_id = ?1 AND task_id = ?2 AND status NOT IN ('completed', 'cancelled')",
+                    params![host_id, task_id, env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::PlanDecided { approved, .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                let remaining: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM replica_approvals WHERE host_id = ?1 AND task_id = ?2 AND status = 'pending'",
+                        params![host_id, task_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                if remaining == 0 {
+                    let next_status = if *approved { "running" } else { "planning" };
+                    tx.execute(
+                        "UPDATE replica_tasks
+                         SET status = ?3, updated_at_ms = ?4
+                         WHERE host_id = ?1 AND task_id = ?2 AND status = 'awaiting_approval'",
+                        params![host_id, task_id, next_status, env.ts_ms],
                     )
                     .map_err(map_rusqlite_error)?;
                 }

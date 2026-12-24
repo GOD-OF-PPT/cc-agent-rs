@@ -1023,6 +1023,46 @@ struct LiveCodexProcess {
     next_id: u64,
 }
 
+fn build_codex_mcp_override_args(cfg: &crate::harness::McpStdioServerConfig) -> Vec<String> {
+    let mut out = Vec::new();
+    let safe_name: String = cfg
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe_name.is_empty() {
+        return out;
+    }
+    if let Ok(cmd_val) = serde_json::to_string(&cfg.command.to_string_lossy()) {
+        out.push("-c".to_owned());
+        out.push(format!("mcp_servers.{safe_name}.command={cmd_val}"));
+    }
+    if let Ok(args_val) = serde_json::to_string(&cfg.args) {
+        out.push("-c".to_owned());
+        out.push(format!("mcp_servers.{safe_name}.args={args_val}"));
+    }
+    for (k, v) in &cfg.env {
+        let safe_key: String = k
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if safe_key.is_empty() {
+            continue;
+        }
+        if let Ok(env_val) = serde_json::to_string(v) {
+            out.push("-c".to_owned());
+            out.push(format!("mcp_servers.{safe_name}.env.{safe_key}={env_val}"));
+        }
+    }
+    out
+}
+
 impl LiveCodexProcess {
     fn spawn(
         binary: &Path,
@@ -1031,10 +1071,14 @@ impl LiveCodexProcess {
         pids_dir: Option<&Path>,
         extra_env: &[(String, String)],
         max_line_bytes: usize,
+        mcp_stdio: Option<&crate::harness::McpStdioServerConfig>,
     ) -> Result<Self, AdapterError> {
         let mut cmd = Command::new(binary);
-        cmd.args(["app-server", "--stdio"])
-            .current_dir(cwd)
+        cmd.args(["app-server", "--stdio"]);
+        if let Some(cfg) = mcp_stdio {
+            cmd.args(build_codex_mcp_override_args(cfg));
+        }
+        cmd.current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1254,6 +1298,7 @@ async fn probe_codex_models_fast_with_env(
         None,
         extra_env,
         DEFAULT_MAX_LINE_BYTES,
+        None,
     ) else {
         return Vec::new();
     };
@@ -2857,6 +2902,7 @@ impl HarnessAdapter for CodexAdapter {
             self.config.pids_dir.as_deref(),
             &turn_env,
             self.config.max_line_bytes,
+            spec.mcp_stdio.as_ref(),
         )?;
 
         let mut rt = CodexTurnRuntime::new(spec.session_trust_rules.clone(), turn_channel_id);
@@ -3577,6 +3623,7 @@ impl HarnessAdapter for CodexAdapter {
             self.config.pids_dir.as_deref(),
             &self.config.extra_env,
             self.config.max_line_bytes,
+            None,
         )?;
         let cwd_str = worktree.to_string_lossy().into_owned();
         let default_model = self
@@ -3780,6 +3827,7 @@ impl HarnessAdapter for CodexAdapter {
                 None,
                 &env_for_ch,
                 self.config.max_line_bytes,
+                None,
             ) else {
                 continue;
             };
@@ -4010,5 +4058,31 @@ mod tests {
             classify_codex_command_category("cat <(whoami)", &[]),
             ToolCategory::ShellExec
         );
+    }
+
+    #[test]
+    fn codex_mcp_override_args_forward_command_args_and_env() {
+        let cfg = crate::harness::McpStdioServerConfig {
+            name: "cc-local-orchestrator".to_owned(),
+            command: PathBuf::from("cc-daemon"),
+            args: vec![
+                "mcp-stdio".to_owned(),
+                "--task".to_owned(),
+                "task-s24".to_owned(),
+                "--role".to_owned(),
+                "implementer".to_owned(),
+                "--socket".to_owned(),
+                "/tmp/cc-mcp/m-1.sock".to_owned(),
+            ],
+            env: vec![
+                ("CC_MCP_SOCKET".to_owned(), "/tmp/cc-mcp/m-1.sock".to_owned()),
+                ("CC_MCP_TASK_ID".to_owned(), "task-s24".to_owned()),
+            ],
+        };
+        let args = build_codex_mcp_override_args(&cfg);
+        assert!(args.iter().any(|a| a == r#"mcp_servers.cc-local-orchestrator.command="cc-daemon""#));
+        assert!(args.iter().any(|a| a.starts_with("mcp_servers.cc-local-orchestrator.args=[") && a.contains("mcp-stdio")));
+        assert!(args.iter().any(|a| a == r#"mcp_servers.cc-local-orchestrator.env.CC_MCP_SOCKET="/tmp/cc-mcp/m-1.sock""#));
+        assert!(args.iter().any(|a| a == r#"mcp_servers.cc-local-orchestrator.env.CC_MCP_TASK_ID="task-s24""#));
     }
 }

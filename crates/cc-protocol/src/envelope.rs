@@ -378,12 +378,19 @@ pub enum DomainEvent {
     PlanSubmitted {
         plan_id: String,
         steps_json: String,
+        #[serde(default)]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        plan: Option<Box<crate::domain::PlanDagSnapshot>>,
     },
     PlanDecided {
         plan_id: String,
         approved: bool,
         #[serde(default)]
         feedback: Option<String>,
+        #[serde(default)]
+        decided_by: Option<String>,
     },
     QuotaUpdated {
         harness: HarnessKind,
@@ -606,6 +613,63 @@ impl DomainEvent {
                     .collect::<Vec<_>>()
                     .join(" "),
             ),
+            Self::PlanSubmitted {
+                steps_json,
+                summary,
+                plan,
+                ..
+            } => {
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(s) = summary.as_deref()
+                    && !s.trim().is_empty()
+                {
+                    parts.push(s);
+                }
+                if let Some(p) = plan.as_deref() {
+                    if let Some(ps) = p.summary.as_deref()
+                        && !ps.trim().is_empty()
+                    {
+                        parts.push(ps);
+                    }
+                    for step in &p.steps {
+                        if !step.title.trim().is_empty() {
+                            parts.push(step.title.as_str());
+                        }
+                        if !step.goal.trim().is_empty() {
+                            parts.push(step.goal.as_str());
+                        }
+                    }
+                } else if !steps_json.trim().is_empty() {
+                    parts.push(steps_json.as_str());
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            }
+            Self::PlanDecided {
+                feedback,
+                decided_by,
+                ..
+            } => {
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(fb) = feedback.as_deref()
+                    && !fb.trim().is_empty()
+                {
+                    parts.push(fb);
+                }
+                if let Some(by) = decided_by.as_deref()
+                    && !by.trim().is_empty()
+                {
+                    parts.push(by);
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            }
             Self::GoalIterated {
                 verify_output_excerpt,
                 goal_state,

@@ -892,6 +892,88 @@ export function PairingWorkspaceView() {
               ),
             };
           });
+        } else if (env.event.kind === 'plan_submitted' && env.taskId) {
+          const planEv = env.event;
+          let parsedPlan = planEv.plan;
+          if (!parsedPlan) {
+            try {
+              const rawSteps = JSON.parse(planEv.steps_json) as unknown;
+              if (Array.isArray(rawSteps)) {
+                parsedPlan = {
+                  planId: planEv.plan_id,
+                  taskId: env.taskId,
+                  summary: planEv.summary ?? null,
+                  steps: rawSteps,
+                  status: 'pending_approval',
+                  feedback: null,
+                  decidedBy: null,
+                  createdAtMs: env.tsMs,
+                  decidedAtMs: null,
+                };
+              }
+            } catch {
+              parsedPlan = undefined;
+            }
+          }
+          if (parsedPlan) {
+            const nextPlan = parsedPlan;
+            liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+            setTasksByHost((prev) => {
+              const list = prev[env.hostId] ?? [];
+              if (!list.some((t) => t.taskId === env.taskId)) return prev;
+              return {
+                ...prev,
+                [env.hostId]: list.map((t) => {
+                  if (t.taskId !== env.taskId) return t;
+                  const isTerminal = t.status === 'completed' || t.status === 'cancelled';
+                  return {
+                    ...t,
+                    status: isTerminal ? t.status : ('awaiting_approval' as const),
+                    activePlan: nextPlan,
+                    updatedAtMs: env.tsMs,
+                  };
+                }),
+              };
+            });
+          }
+        } else if (env.event.kind === 'plan_decided' && env.taskId) {
+          const decidedEv = env.event;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) => {
+                if (t.taskId !== env.taskId) return t;
+                const prevPlan = t.activePlan;
+                const nextPlan =
+                  prevPlan && prevPlan.planId === decidedEv.plan_id
+                    ? {
+                        ...prevPlan,
+                        status: decidedEv.approved
+                          ? ('approved' as const)
+                          : ('revision_requested' as const),
+                        feedback: decidedEv.feedback ?? prevPlan.feedback,
+                        decidedBy: decidedEv.decided_by ?? prevPlan.decidedBy,
+                        decidedAtMs: env.tsMs,
+                      }
+                    : prevPlan;
+                const nextStatus =
+                  t.status === 'awaiting_approval' && (t.pendingApprovalCount ?? 0) === 0
+                    ? decidedEv.approved
+                      ? ('running' as const)
+                      : ('planning' as const)
+                    : t.status;
+                return {
+                  ...t,
+                  status: nextStatus,
+                  activePlan: nextPlan,
+                  updatedAtMs: env.tsMs,
+                };
+              }),
+            };
+          });
         } else if (env.event.kind === 'safe_switchback_updated' && env.taskId) {
           const nextSb = env.event.state ?? undefined;
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;

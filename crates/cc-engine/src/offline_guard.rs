@@ -18,16 +18,22 @@ pub struct CausalityWorldSnapshot {
     pub approval_pending: HashMap<String, bool>,
     /// `plan_id -> is_pending` (`false` if already decided).
     pub plan_pending: HashMap<String, bool>,
+    /// `plan_id -> owning task_id` (`S-24` §四 4.2).
+    pub plan_task_ids: HashMap<String, String>,
     /// `task_id -> (status, last_turn_seq)`.
     pub tasks: HashMap<String, (TaskStatus, u32)>,
 }
 
 impl CausalityWorldSnapshot {
-    /// Hydrates live approval pending states and task statuses from `HostStore` (`S-13` / `FD-6`).
+    /// Hydrates live approval pending states, plan states, and task statuses from `HostStore` (`S-13` / `S-24` / `FD-6`).
     pub async fn from_host_store<S: HostStore>(store: &S) -> Result<Self, cc_db::DbError> {
         let mut snap = Self::default();
         for appr in store.list_pending_approvals(None).await? {
             snap.approval_pending.insert(appr.approval_id, true);
+        }
+        for (plan_id, task_id, is_pending) in store.list_plan_causality_states().await? {
+            snap.plan_pending.insert(plan_id.clone(), is_pending);
+            snap.plan_task_ids.insert(plan_id, task_id);
         }
         for task in store.list_tasks(None).await? {
             snap.tasks
@@ -77,12 +83,23 @@ pub fn evaluate_stale_causality(
         ClientCommand::DecidePlan {
             plan_id, feedback, ..
         } => {
+            let task_id = world.plan_task_ids.get(plan_id).cloned();
+            if let Some(ref tid) = task_id
+                && let Some(&(status, _)) = world.tasks.get(tid)
+                && matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+            {
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::TaskTerminal,
+                    restored_draft: feedback.clone(),
+                    task_id,
+                };
+            }
             let pending = world.plan_pending.get(plan_id).copied().unwrap_or(false);
             if !pending {
                 CausalityVerdict::Stale {
                     reason: OfflineSkipReason::PlanAlreadyDecided,
                     restored_draft: feedback.clone(),
-                    task_id: None,
+                    task_id,
                 }
             } else {
                 CausalityVerdict::Fresh

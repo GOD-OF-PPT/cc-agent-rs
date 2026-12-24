@@ -74,6 +74,7 @@ mod unix_claude_adapter_tests {
             project_safe_commands: vec![],
             session_trust_rules: vec![],
             approval_handler: None,
+            mcp_stdio: None,
         }
     }
 

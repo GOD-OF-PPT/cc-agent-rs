@@ -1,6 +1,6 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v3.1（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5` 全部签收收官 + `M3` `S-23` 已签收闭环 `GAS-01`（`M3 1/6`），按序推进 `S-24` → `S-28`）
+- **文档版本**：v3.2（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5` 全部签收收官 + `M3` `S-23`、`S-24` 已签收闭环 `GAS-01` & `SR-09`（`M3 2/6`），按序推进 `S-25` → `S-28`）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
@@ -113,7 +113,7 @@ flowchart TD
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
 | **`S-23`** | [S-23-goal-ratchet-verify-hud.md](S-23-goal-ratchet-verify-hud.md) | `GoalContract` 六原语、`Acceptance Ratchet` 不可篡改锁、独立 `Verify Gate`、安全点 `75%` 自动 `/handoff` 轮转、空转熔断与 `32px` 吸顶棘轮 HUD | `UC-12` / `B-05` | `UI-Visible` | 闭环 **`GAS-01`** | ✅ 已签收收官 (`M3 1/6` · Auto `/goal` · `GAS-01`) |
-| **`S-24`** | [S-24-local-rmcp-plan-dag.md](S-24-local-rmcp-plan-dag.md) | 本地 UDS/Named-Pipe `rmcp 3.16` Server、`mcp-stdio --task <id>` 作用域强隔离与 `submit_plan` 4 步 DAG 计划确认/批注卡 | `UC-13` / `B-04` | `UI-Visible` | `SR-09` (`P99<1ms`, 100% 隔离) | ✅ 规格卡已审定 (`M3 2/6` 待实施) |
+| **`S-24`** | [S-24-local-rmcp-plan-dag.md](S-24-local-rmcp-plan-dag.md) | 本地 UDS/Named-Pipe `rmcp 3.16` Server、`mcp-stdio --task <id>` 作用域强隔离与 `submit_plan` 4 步 DAG 计划确认/批注卡 | `UC-13` / `B-04` | `UI-Visible` | 闭环 **`SR-09`** (`P99=0.736ms<1ms`, 100% 隔离) | ✅ 已签收收官 (`M3 2/6` · Auto `/goal` · `SR-09`) |
 | **`S-25`** | [S-25-five-role-team-dispatch.md](S-25-five-role-team-dispatch.md) | 5 角色 `Team Template` 解耦配置与派发（`dispatch` / `request_changes` / `propose_agents_md_sync` Diff 确认卡）及右栏「团队与监督」拓扑 Tab | `UC-13` / `B-04` | `UI-Visible` | 角色与 Harness 100% 解耦 | ✅ 规格卡已审定 (`M3 3/6` 待实施) |
 | **`S-26`** | [S-26-stateless-supervisor.md](S-26-stateless-supervisor.md) | 独立只读监督者 `Stateless Wakeup`（空闲 0 进程、事件/15m 增量/20m 卡死三触发器、Single-Flight 并发合并锁与 `escalate_to_user` 置顶告警） | `UC-13` / `B-04` | `UI-Visible` | 监督零常驻进程 | ✅ 规格卡已审定 (`M3 4/6` 待实施) |
 | **`S-27`** | [S-27-zero-key-design-pipeline.md](S-27-zero-key-design-pipeline.md) | **零 Key 多模态设计稿闭环**：Codex 订阅 `generate_image` → `BLAKE3` 落盘 → 右栏「设计稿」Tab 双端预览与点击「采用」→ ACP `image` 块直传下游还原 | `UC-14` / `B-03` | `UI-Visible` | 闭环 **`GAS-03`** | ✅ 规格卡已审定 (`M3 5/6` 待实施) |

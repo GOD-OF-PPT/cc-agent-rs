@@ -62,6 +62,12 @@ import { ShellExecRow } from './ShellExecRow';
 import { ThinkingBlock } from './ThinkingBlock';
 import { HandoffDividerCard } from '../handoff';
 import { GoalRatchetHud, isRatchetViolationReason } from '../goal';
+import {
+  PlanApprovalCard,
+  StickyPlanBanner,
+  type PlanDecisionSubmitRequest,
+  type StickyPlanSubmitPhase,
+} from '../plans';
 import '../external-sessions/ExternalSessions.css';
 import {
   QuotaDetailOverlay,
@@ -84,12 +90,15 @@ import {
   applySavedBlockToggles,
   createEmptyStreamState,
   markApprovalOfflineQueued,
+  markPlanOfflineQueued,
   prependBackfillEvents,
   prunePreFailureShellToggles,
   reconcileOfflineQueuedApprovals,
+  reconcileOfflineQueuedPlans,
   reconcileOfflineQueuedPrompts,
   removeOfflineQueuedPrompt,
   toggleHandoffDividerBlock,
+  togglePlanCardBlock,
   toggleRolledBackBlock,
   toggleThinkingBlock,
   toggleToolBlock,
@@ -121,6 +130,8 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'approval_requested',
   'approval_resolved',
   'approval_hibernated',
+  'plan_submitted',
+  'plan_decided',
   'message_delta',
   'message_completed',
   'task_status_changed',
@@ -413,10 +424,19 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     lastVisibleIndex: Number.MAX_SAFE_INTEGER,
   });
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
+  const [highlightedPlanId, setHighlightedPlanId] = useState<string | null>(null);
+  const [stickyPlanSubmitState, setStickyPlanSubmitState] = useState<{
+    planId: string | null;
+    phase: StickyPlanSubmitPhase;
+  }>({ planId: null, phase: 'idle' });
   const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
   const scrollToBottomRef = useRef<(() => void) | null>(null);
   const userScrollBottomRafRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
+  const planHighlightTimerRef = useRef<number | null>(null);
+  const stickyPlanPhaseTimerRef = useRef<number | null>(null);
+  const stickyPlanSlowTimerRef = useRef<number | null>(null);
+  const stickyPlanGenRef = useRef(0);
 
   const imeComposingRef = useRef(false);
   const draftRef = useRef(draft);
@@ -718,6 +738,17 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setQuotaSwitchState({ blockId: null, phase: 'idle' });
     setQuotaSwitchNoticeByBlock({});
     setQuotaDetailOpen(false);
+    setHighlightedPlanId(null);
+    stickyPlanGenRef.current += 1;
+    if (stickyPlanPhaseTimerRef.current !== null) {
+      window.clearTimeout(stickyPlanPhaseTimerRef.current);
+      stickyPlanPhaseTimerRef.current = null;
+    }
+    if (stickyPlanSlowTimerRef.current !== null) {
+      window.clearTimeout(stickyPlanSlowTimerRef.current);
+      stickyPlanSlowTimerRef.current = null;
+    }
+    setStickyPlanSubmitState({ planId: null, phase: 'idle' });
 
     const cached = streamCacheRef.current.get(scopeKey);
     if (cached) {
@@ -795,7 +826,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     const activeIds = new Set(offlineQueue.map((item) => item.clientCmdId));
     for (const [cachedScope, cachedTimeline] of streamCacheRef.current.entries()) {
       const nextPrompts = reconcileOfflineQueuedPrompts(cachedTimeline, activeIds);
-      const next = reconcileOfflineQueuedApprovals(nextPrompts, activeIds);
+      const nextApprovals = reconcileOfflineQueuedApprovals(nextPrompts, activeIds);
+      const next = reconcileOfflineQueuedPlans(nextApprovals, activeIds);
       if (next !== cachedTimeline) {
         streamCacheRef.current.set(cachedScope, next);
         if (cachedScope === scopeKeyRef.current) {
@@ -1056,6 +1088,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
   const supportsTurnRollback = snapshot?.capabilities.supportsTurnRollback !== false;
   const isTaskCancelled = task?.status === 'cancelled';
+  const isTaskTerminal = task?.status === 'cancelled' || task?.status === 'completed';
   const activeHarness = task?.defaultTriple.harness ?? 'claude';
   const activeHarnessLabel = HARNESS_LABEL[activeHarness];
 
@@ -2566,7 +2599,11 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     if (!err) return;
     setStreamActionError(null);
 
-    if (err.recovery.kind === 'reconnect_now') {
+    if (
+      err.recovery.kind === 'reconnect_now' ||
+      err.recovery.kind === 'sync_latest_state' ||
+      err.recovery.kind === 'sync_latest_events'
+    ) {
       if (onReconnectHost) {
         void onReconnectHost();
       } else {
@@ -2661,7 +2698,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           toggled.kind === 'file_edit_row' ||
           toggled.kind === 'shell_exec_row' ||
           toggled.kind === 'handoff_divider' ||
-          toggled.kind === 'rolled_back_group')
+          toggled.kind === 'rolled_back_group' ||
+          (toggled.kind === 'plan_card' && toggled.plan.status !== 'pending_approval'))
       ) {
         let scopeMap = toggledBlocksRef.current.get(targetScope);
         if (!scopeMap) {
@@ -2704,6 +2742,59 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       recordToggleAndCommit(blockId, (prev) => toggleHandoffDividerBlock(prev, blockId));
     },
     [recordToggleAndCommit],
+  );
+
+  const handleTogglePlanCard = useCallback(
+    (blockId: string) => {
+      recordToggleAndCommit(blockId, (prev) => togglePlanCardBlock(prev, blockId));
+    },
+    [recordToggleAndCommit],
+  );
+
+  const handleSubmitPlanDecision = useCallback(
+    async (req: PlanDecisionSubmitRequest) => {
+      const targetScope = scopeKeyRef.current;
+      const ack = await bridge.sendCommand(
+        host.hostId,
+        {
+          type: 'decide_plan',
+          plan_id: req.planId,
+          approved: req.approved,
+          feedback: req.feedback,
+        },
+        req.forceOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
+      );
+      if (ack.queuedOffline) {
+        commitScopeStream(targetScope, (prev) =>
+          markPlanOfflineQueued(prev, req.planId, ack.clientCmdId),
+        );
+      }
+      return { queuedOffline: ack.queuedOffline };
+    },
+    [bridge, commitScopeStream, host.hostId],
+  );
+
+  const handleRevokeOfflinePlan = useCallback(
+    async (planId: string, clientCmdId: string) => {
+      const targetScope = scopeKeyRef.current;
+      if (onRevokeOfflineCmd) {
+        const outcome = await onRevokeOfflineCmd(clientCmdId);
+        if (outcome === 'removed' || outcome === 'already_consumed') {
+          commitScopeStream(targetScope, (prev) =>
+            markPlanOfflineQueued(prev, planId, null),
+          );
+        }
+        return;
+      }
+      await bridge.sendCommand(host.hostId, {
+        type: 'revoke_offline_command',
+        target_cmd_id: clientCmdId,
+      });
+      commitScopeStream(targetScope, (prev) =>
+        markPlanOfflineQueued(prev, planId, null),
+      );
+    },
+    [bridge, commitScopeStream, host.hostId, onRevokeOfflineCmd],
   );
 
   const handleSubmitApprovalDecision = useCallback(
@@ -2753,8 +2844,12 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   );
 
   const handleSyncLatestApprovalState = useCallback(() => {
-    void onReconnectHost?.();
-  }, [onReconnectHost]);
+    if (onReconnectHost) {
+      void onReconnectHost();
+    } else {
+      void bridge.reconnectHostNow(host.hostId);
+    }
+  }, [bridge, host.hostId, onReconnectHost]);
 
   const pendingApprovalPositions = useMemo(() => {
     const indices: Array<{ index: number; approvalId: string }> = [];
@@ -2791,13 +2886,167 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     }, 1800);
   }, [firstOutOfViewPending, pendingApprovalPositions]);
 
+  const pendingPlanPositions = useMemo(() => {
+    const indices: Array<{
+      index: number;
+      planId: string;
+      stepCount: number;
+      offlineQueued: boolean;
+    }> = [];
+    for (let i = 0; i < stream.blocks.length; i += 1) {
+      const b = stream.blocks[i];
+      if (b && b.kind === 'plan_card' && b.plan.status === 'pending_approval') {
+        indices.push({
+          index: i,
+          planId: b.planId,
+          stepCount: b.plan.steps.length,
+          offlineQueued: b.offlineQueuedCmdId !== null,
+        });
+      }
+    }
+    return indices;
+  }, [stream.blocks]);
+
+  const firstOutOfViewPendingPlan = useMemo(() => {
+    if (pendingPlanPositions.length === 0) return null;
+    const out = pendingPlanPositions.find(
+      (entry) =>
+        entry.index < viewportRange.firstVisibleIndex ||
+        entry.index > viewportRange.lastVisibleIndex,
+    );
+    return out ?? null;
+  }, [pendingPlanPositions, viewportRange]);
+
+  const handleJumpToPendingPlan = useCallback(() => {
+    const target = firstOutOfViewPendingPlan ?? pendingPlanPositions[0];
+    if (!target) return;
+    scrollToIndexRef.current?.(target.index);
+    setHighlightedPlanId(target.planId);
+    if (planHighlightTimerRef.current !== null) {
+      window.clearTimeout(planHighlightTimerRef.current);
+    }
+    planHighlightTimerRef.current = window.setTimeout(() => {
+      planHighlightTimerRef.current = null;
+      setHighlightedPlanId(null);
+    }, 1800);
+  }, [firstOutOfViewPendingPlan, pendingPlanPositions]);
+
+  const clearStickyPlanTimers = useCallback(() => {
+    if (stickyPlanPhaseTimerRef.current !== null) {
+      window.clearTimeout(stickyPlanPhaseTimerRef.current);
+      stickyPlanPhaseTimerRef.current = null;
+    }
+    if (stickyPlanSlowTimerRef.current !== null) {
+      window.clearTimeout(stickyPlanSlowTimerRef.current);
+      stickyPlanSlowTimerRef.current = null;
+    }
+  }, []);
+
+  const handleQuickApproveStickyPlan = useCallback(
+    async (forceOfflineMailbox = false) => {
+      const target = firstOutOfViewPendingPlan ?? pendingPlanPositions[0];
+      if (!target || isTaskTerminal || target.offlineQueued) {
+        return;
+      }
+      if (
+        !forceOfflineMailbox &&
+        stickyPlanSubmitState.planId === target.planId &&
+        stickyPlanSubmitState.phase !== 'idle'
+      ) {
+        return;
+      }
+      const gen = ++stickyPlanGenRef.current;
+      clearStickyPlanTimers();
+      setStickyPlanSubmitState({ planId: target.planId, phase: 'locking' });
+      setStreamActionError(null);
+
+      stickyPlanPhaseTimerRef.current = window.setTimeout(() => {
+        if (stickyPlanGenRef.current === gen) {
+          setStickyPlanSubmitState({ planId: target.planId, phase: 'sending' });
+        }
+      }, 150);
+
+      stickyPlanSlowTimerRef.current = window.setTimeout(() => {
+        if (stickyPlanGenRef.current === gen) {
+          setStickyPlanSubmitState({ planId: target.planId, phase: 'slow' });
+        }
+      }, 5_000);
+
+      try {
+        await handleSubmitPlanDecision({
+          planId: target.planId,
+          approved: true,
+          feedback: null,
+          forceOfflineMailbox,
+        });
+        if (stickyPlanGenRef.current !== gen) return;
+        clearStickyPlanTimers();
+        setStickyPlanSubmitState({ planId: null, phase: 'idle' });
+      } catch (err) {
+        if (stickyPlanGenRef.current !== gen) return;
+        clearStickyPlanTimers();
+        setStickyPlanSubmitState({ planId: null, phase: 'idle' });
+        if (isStructuredAppError(err) && err.code === 'PLAN_ALREADY_DECIDED') {
+          // Smooth dual-device convergence (`CS-07`): never render a red error banner on race loser
+          handleSyncLatestApprovalState();
+          return;
+        }
+        setStreamActionError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'INTERNAL_ERROR',
+                hostId: host.alias,
+                harness: null,
+                summary: '批准执行计划失败，请定位至计划卡片重试或同步最新状态',
+                recovery: { kind: 'sync_latest_state', label: '同步最新状态' },
+              },
+        );
+      }
+    },
+    [
+      firstOutOfViewPendingPlan,
+      pendingPlanPositions,
+      isTaskTerminal,
+      stickyPlanSubmitState.planId,
+      stickyPlanSubmitState.phase,
+      clearStickyPlanTimers,
+      handleSubmitPlanDecision,
+      handleSyncLatestApprovalState,
+      host.alias,
+    ],
+  );
+
+  const handleCancelSlowStickyPlan = useCallback(() => {
+    stickyPlanGenRef.current += 1;
+    clearStickyPlanTimers();
+    setStickyPlanSubmitState({ planId: null, phase: 'idle' });
+  }, [clearStickyPlanTimers]);
+
+  // Reset sticky plan submit state & timers whenever its target `planId` leaves pending state
+  useEffect(() => {
+    if (
+      stickyPlanSubmitState.planId !== null &&
+      !pendingPlanPositions.some((p) => p.planId === stickyPlanSubmitState.planId)
+    ) {
+      stickyPlanGenRef.current += 1;
+      clearStickyPlanTimers();
+      setStickyPlanSubmitState({ planId: null, phase: 'idle' });
+    }
+    setStreamActionError((prev) => (prev?.code === 'PLAN_ALREADY_DECIDED' ? null : prev));
+  }, [pendingPlanPositions, stickyPlanSubmitState.planId, clearStickyPlanTimers]);
+
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
       }
+      if (planHighlightTimerRef.current !== null) {
+        window.clearTimeout(planHighlightTimerRef.current);
+      }
+      clearStickyPlanTimers();
     };
-  }, []);
+  }, [clearStickyPlanTimers]);
 
   const renderBlock = useCallback(
     (block: StreamBlock) => {
@@ -2992,6 +3241,30 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
               onSubmitDecision={handleSubmitApprovalDecision}
               onRevokeOfflineDecision={(clientCmdId) =>
                 handleRevokeOfflineApproval(block.approvalId, clientCmdId)
+              }
+              onSyncLatestState={handleSyncLatestApprovalState}
+            />
+          </div>
+        );
+      }
+
+      if (block.kind === 'plan_card') {
+        return (
+          <div className="cc-stream-row-pad">
+            <PlanApprovalCard
+              key={`${host.hostId}:${taskId}:${block.id}`}
+              hostId={host.hostId}
+              hostAlias={host.alias}
+              taskId={taskId}
+              block={block}
+              isTaskTerminal={isTaskTerminal}
+              isOffline={isOffline}
+              isMobile={isMobileViewport}
+              highlighted={highlightedPlanId === block.planId}
+              onToggleExpand={handleTogglePlanCard}
+              onSubmitDecision={handleSubmitPlanDecision}
+              onRevokeOfflineDecision={(clientCmdId) =>
+                handleRevokeOfflinePlan(block.planId, clientCmdId)
               }
               onSyncLatestState={handleSyncLatestApprovalState}
             />
@@ -3376,6 +3649,21 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                           {decisionLabel}
                         </Badge>
                         <span>{`原审批记录：${child.toolName}`}</span>
+                      </div>
+                    );
+                  }
+                  if (child.kind === 'plan_card') {
+                    return (
+                      <div
+                        key={child.id}
+                        className="cc-user-anchor-missing-note"
+                        role="status"
+                        data-testid={`rolled-back-plan-${child.planId}`}
+                      >
+                        <Badge tone="neutral" numeric>
+                          {`原 DAG 计划 · ${child.plan.steps.length} 步`}
+                        </Badge>
+                        <span>{child.plan.summary ?? `计划 ${child.planId}`}</span>
                       </div>
                     );
                   }
@@ -4111,10 +4399,12 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       taskId,
       isOffline,
       isTaskCancelled,
+      isTaskTerminal,
       supportsTurnRollback,
       stream.running,
       rollbackWindowSet,
       highlightedApprovalId,
+      highlightedPlanId,
       task?.defaultTriple,
       task?.channelId,
       quotas,
@@ -4133,9 +4423,12 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       handleToggleToolBlock,
       handleToggleRolledBackBlock,
       handleToggleHandoffDivider,
+      handleTogglePlanCard,
       bridge,
       handleSubmitApprovalDecision,
       handleRevokeOfflineApproval,
+      handleSubmitPlanDecision,
+      handleRevokeOfflinePlan,
       handleSyncLatestApprovalState,
       onOpenHostDoctor,
       onOpenDiffFile,
@@ -4251,15 +4544,29 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           onRevokeOfflineCmd={onRevokeOfflineCmd}
         />
       ) : null}
-      <div className="cc-stream-viewport-shell" ref={viewportHostRef}>
+      <div
+        className={`cc-stream-viewport-shell${firstOutOfViewPendingPlan !== null ? ' cc-stream-viewport-shell--has-sticky-plan' : ''}`}
+        ref={viewportHostRef}
+      >
         {coldLoading && stream.blocks.length === 0 ? (
           <div className="cc-stream-empty-wrap">
-            <Skeleton
-              rows={3}
-              rowHeight={72}
-              label="正在载入任务历史…"
-              data-testid="stream-cold-skeleton"
-            />
+            {task?.activePlan?.status === 'pending_approval' ||
+            task?.status === 'awaiting_approval' ? (
+              <div
+                className="cc-plan-cold-loading"
+                role="status"
+                data-testid="plan-cold-loading-notice"
+              >
+                正在加载待确认执行计划…
+              </div>
+            ) : (
+              <Skeleton
+                rows={3}
+                rowHeight={72}
+                label="正在载入任务历史…"
+                data-testid="stream-cold-skeleton"
+              />
+            )}
           </div>
         ) : stream.blocks.length === 0 && !loadingOlder ? (
           <div className="cc-stream-empty-wrap">
@@ -4312,6 +4619,28 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             data-testid="stream-vlist"
           />
         )}
+        {firstOutOfViewPendingPlan !== null ? (
+          <StickyPlanBanner
+            planId={firstOutOfViewPendingPlan.planId}
+            stepCount={firstOutOfViewPendingPlan.stepCount}
+            pendingCount={pendingPlanPositions.length}
+            isTaskTerminal={isTaskTerminal}
+            isOfflineQueued={firstOutOfViewPendingPlan.offlineQueued}
+            submitPhase={
+              stickyPlanSubmitState.planId === firstOutOfViewPendingPlan.planId
+                ? stickyPlanSubmitState.phase
+                : 'idle'
+            }
+            onJumpToPlan={handleJumpToPendingPlan}
+            onApprovePlan={() => {
+              void handleQuickApproveStickyPlan(false);
+            }}
+            onQueueOffline={() => {
+              void handleQuickApproveStickyPlan(true);
+            }}
+            onCancelSlow={handleCancelSlowStickyPlan}
+          />
+        ) : null}
       </div>
 
       <div className="cc-stream-composer-dock">
