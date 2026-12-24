@@ -164,4 +164,24 @@ describe('S-02 iOS PWA 3-Table Storage & 48 MiB LRU Quota (FD-1)', () => {
     expect(storage.stats().blobBytes).toBe(32 * 1024 * 1024);
     expect(storage.stats().blobCount).toBe(31);
   });
+
+  it('S-27: evicts cold blobs under 32 MiB LRU pressure without evicting active task adopted design mockups', async () => {
+    const storage = new IosThreeTableStorage();
+    storage.setActiveTask('host-mac', 'task-s27');
+    const adoptedHash = 'a'.repeat(64);
+    storage.setActiveTaskAdoptedBlobs([adoptedHash]);
+
+    // Insert adopted design mockup FIRST (oldest timestamp = 1)
+    await storage.insertAssetBlob(adoptedHash, new Uint8Array(2 * 1024 * 1024), 1);
+
+    // Flood 36 MiB of cold blobs (newer timestamps) exceeding the 32 MiB asset_blobs ceiling
+    for (let i = 0; i < 36; i += 1) {
+      await storage.insertAssetBlob(`cold-${i}`, new Uint8Array(1024 * 1024), 1_000 + i);
+    }
+
+    const stats = storage.stats();
+    expect(stats.blobBytes).toBeLessThanOrEqual(ASSET_BLOBS_MAX_BYTES);
+    expect(storage.getAssetBlob(adoptedHash, 99_999)?.byteLength).toBe(2 * 1024 * 1024);
+    expect(storage.getAssetBlob('cold-0', 99_999)).toBeUndefined();
+  });
 });

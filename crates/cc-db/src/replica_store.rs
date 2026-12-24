@@ -10,8 +10,8 @@ use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
     EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind, HostSummary,
     PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, ProjectSummary, QuotaHealth, RiskLevel,
-    SearchHit, SupervisorNoteEntry, SupervisorStatusSnapshot, TaskDetail, TaskTeamTopologySnapshot,
-    TeamTemplateDto, builtin_team_templates,
+    RoleSlot, SearchHit, SupervisorNoteEntry, SupervisorStatusSnapshot, TaskAssetSummary,
+    TaskDetail, TaskTeamTopologySnapshot, TeamTemplateDto, builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -109,6 +109,12 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         &self,
         host_id: &str,
     ) -> impl Future<Output = Result<Vec<TeamTemplateDto>, DbError>> + Send;
+
+    fn list_task_assets(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Vec<TaskAssetSummary>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -955,6 +961,145 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         })
         .await
         .map_err(|e| DbError::WriteFailed(format!("replica list_team_templates join: {e}")))?
+    }
+
+    async fn list_task_assets(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<TaskAssetSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let hid = host_id.to_owned();
+        let tid = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+
+            // Fold `replica_events` for `asset_produced` to enrich `rel_path`, `byte_len`, `role`, `prompt`
+            // without any SQLite schema migration (`S-27` §五).
+            #[derive(Clone)]
+            struct EventAssetMeta {
+                role: RoleSlot,
+                rel_path: Option<String>,
+                byte_len: u64,
+                prompt: Option<String>,
+            }
+            let mut meta_map: std::collections::HashMap<String, EventAssetMeta> =
+                std::collections::HashMap::new();
+            {
+                let mut ev_stmt = conn
+                    .prepare_cached(
+                        "SELECT payload_rmp
+                         FROM replica_events
+                         WHERE host_id = ?1 AND task_id = ?2 AND kind = 'asset_produced'
+                         ORDER BY event_seq ASC",
+                    )
+                    .map_err(map_rusqlite_error)?;
+                let ev_rows = ev_stmt
+                    .query_map(params![hid, tid], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(map_rusqlite_error)?;
+                for row in ev_rows {
+                    let blob = row.map_err(map_rusqlite_error)?;
+                    if let Ok(DomainEvent::AssetProduced {
+                        blake3_hex,
+                        role,
+                        rel_path,
+                        byte_len,
+                        prompt,
+                        ..
+                    }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                    {
+                        let entry = meta_map.entry(blake3_hex).or_insert_with(|| EventAssetMeta {
+                            role: role.clone(),
+                            rel_path: None,
+                            byte_len: 0,
+                            prompt: None,
+                        });
+                        entry.role = role;
+                        if let Some(rp) = rel_path
+                            && !rp.trim().is_empty()
+                        {
+                            entry.rel_path = Some(rp);
+                        }
+                        if byte_len > 0 {
+                            entry.byte_len = byte_len;
+                        }
+                        if let Some(p) = prompt
+                            && !p.trim().is_empty()
+                        {
+                            entry.prompt = Some(p);
+                        }
+                    }
+                }
+            }
+
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT blake3_hex, mime, width, height, state, created_at_ms
+                     FROM replica_assets
+                     WHERE host_id = ?1 AND task_id = ?2
+                     ORDER BY created_at_ms DESC, blake3_hex ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map(params![hid, tid], |r| {
+                    let blake3_hex: String = r.get(0)?;
+                    let mime: String = r.get(1)?;
+                    let width: Option<i64> = r.get(2)?;
+                    let height: Option<i64> = r.get(3)?;
+                    let state_str: String = r.get(4)?;
+                    let created_at_ms: i64 = r.get(5)?;
+                    Ok((blake3_hex, mime, width, height, state_str, created_at_ms))
+                })
+                .map_err(map_rusqlite_error)?;
+
+            let mut out = Vec::new();
+            for row in rows {
+                let (blake3_hex, mime, width_opt, height_opt, state_str, created_at_ms) =
+                    row.map_err(map_rusqlite_error)?;
+                let state = match state_str.as_str() {
+                    "pending" => AssetState::Pending,
+                    "adopted" => AssetState::Adopted,
+                    "rejected" => AssetState::Rejected,
+                    _ => AssetState::Ready,
+                };
+                let default_ext = match mime.to_ascii_lowercase().as_str() {
+                    "image/jpeg" => "jpg",
+                    "image/webp" => "webp",
+                    _ => "png",
+                };
+                let meta = meta_map.get(&blake3_hex);
+                let rel_path = meta
+                    .and_then(|m| m.rel_path.clone())
+                    .unwrap_or_else(|| format!(".agents/task/assets/{blake3_hex}.{default_ext}"));
+                let role = meta
+                    .map(|m| m.role.clone())
+                    .unwrap_or(RoleSlot::Designer);
+                let is_local_ref = matches!(&role, RoleSlot::Custom(s) if s == "local_reference");
+                let kind = if state == AssetState::Ready && rel_path.contains("/input-") && !is_local_ref
+                {
+                    "user_input_image".to_owned()
+                } else {
+                    "design_mockup".to_owned()
+                };
+                out.push(TaskAssetSummary {
+                    task_id: tid.clone(),
+                    blake3_hex,
+                    kind,
+                    mime,
+                    rel_path,
+                    byte_len: meta.map(|m| m.byte_len).unwrap_or(0),
+                    width: width_opt.unwrap_or(0).max(0) as u32,
+                    height: height_opt.unwrap_or(0).max(0) as u32,
+                    role,
+                    state,
+                    prompt: meta.and_then(|m| m.prompt.clone()),
+                    created_at_ms,
+                });
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_task_assets join: {e}")))?
     }
 
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {

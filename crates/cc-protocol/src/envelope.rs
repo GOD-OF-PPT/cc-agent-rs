@@ -245,6 +245,18 @@ pub enum ClientCommand {
         #[serde(default)]
         pause_task: bool,
     },
+    GenerateDesignAsset {
+        task_id: String,
+        prompt: String,
+        #[serde(default)]
+        reference_blake3: Option<String>,
+    },
+    RegisterDesignMockup {
+        task_id: String,
+        blake3_hex: String,
+        #[serde(default)]
+        title: Option<String>,
+    },
     AdoptAsset {
         task_id: String,
         blake3_hex: String,
@@ -486,6 +498,12 @@ pub enum DomainEvent {
         height: u32,
         role: RoleSlot,
         state: AssetState,
+        #[serde(default)]
+        rel_path: Option<String>,
+        #[serde(default)]
+        byte_len: u64,
+        #[serde(default)]
+        prompt: Option<String>,
     },
     ExternalSessionSynced {
         external_id: String,
@@ -628,6 +646,26 @@ impl DomainEvent {
                     .join(" "),
             ),
             Self::TurnSteered { text, .. } => Some(text.clone()),
+            Self::AssetProduced {
+                rel_path, prompt, ..
+            } => {
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(p) = prompt.as_deref()
+                    && !p.trim().is_empty()
+                {
+                    parts.push(p);
+                }
+                if let Some(rp) = rel_path.as_deref()
+                    && !rp.trim().is_empty()
+                {
+                    parts.push(rp);
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            }
             Self::SupervisorNoted {
                 note, escalation, ..
             } => {

@@ -89,7 +89,7 @@ async function assertZeroOverflow(page: Page) {
 
 async function assertZeroFutureStubControls(page: Page) {
   // S-13+ future controls & unintegrated harnesses (`AGY`/`Droid`) must stay hidden (`CS-02` / `S-09` L18)
-  const forbiddenTexts = ['团队与监督', '设计稿', '全局看板', '审批待办', '额度条'];
+  const forbiddenTexts = ['团队与监督', '全局看板', '审批待办', '额度条'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

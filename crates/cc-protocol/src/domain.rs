@@ -1465,6 +1465,26 @@ pub struct ExternalTakeoverInfo {
     pub synced_cursor_bytes: u64,
 }
 
+/// Single-sourced task visual / multimodal asset summary (`S-27` §五 / `GAS-03`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskAssetSummary {
+    pub task_id: String,
+    pub blake3_hex: String,
+    pub kind: String,
+    pub mime: String,
+    pub rel_path: String,
+    pub byte_len: u64,
+    pub width: u32,
+    pub height: u32,
+    pub role: RoleSlot,
+    pub state: AssetState,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    pub created_at_ms: i64,
+}
+
 /// Single-sourced connection, route-tier, and offline mailbox events (`S-05` / `CS-09`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]

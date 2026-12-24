@@ -46,12 +46,16 @@ pub use external_scanner::{
     build_official_resume_command, scan_jsonl_file_zero_copy,
 };
 pub use harness::{
-    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, ChannelProfileConfig, EventSink,
-    HarnessAdapter, HarnessCapabilities, McpStdioServerConfig, MidTurnSteerSignal,
-    PendingToolApprovalRequest, QuotaSample, SteerReceiver, TurnApprovalHandler,
-    TurnImageAttachment, TurnOutcome, TurnSpec, env_var_for_harness, resolve_channel_config_dir,
+    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, ChannelProfileConfig,
+    DesignImageGenerator, DesignImageRequest, EventSink, GeneratedDesignImage, HarnessAdapter,
+    HarnessCapabilities, McpStdioServerConfig, MidTurnSteerSignal, PendingToolApprovalRequest,
+    QuotaSample, SteerReceiver, TurnApprovalHandler, TurnImageAttachment, TurnOutcome, TurnSpec,
+    env_var_for_harness, resolve_channel_config_dir,
 };
-pub use mock::{MockScenarioId, MockTurnGate, ScriptedMockHarness};
+pub use mock::{
+    MockScenarioId, MockTurnGate, RecordedMockTurnDelivery, ScriptedMockHarness,
+    build_deterministic_mock_png,
+};
 #[cfg(unix)]
 pub use process_guard::{UnixProcessGroupGuard, query_process_start_signature};
 #[cfg(windows)]
@@ -217,6 +221,21 @@ impl HarnessAdapter for MultiHarnessAdapter {
             out.extend(droid_q);
         }
         Ok(out)
+    }
+}
+
+impl DesignImageGenerator for MultiHarnessAdapter {
+    fn generate_design_image<'a>(
+        &'a self,
+        req: DesignImageRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<GeneratedDesignImage, cc_protocol::AppError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        self.codex.generate_design_image(req)
     }
 }
 

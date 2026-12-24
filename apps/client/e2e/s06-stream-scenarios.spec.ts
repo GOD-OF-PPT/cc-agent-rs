@@ -90,7 +90,7 @@ async function assertMobileTouchTargets(page: Page) {
 
 async function assertZeroFutureStubControls(page: Page) {
   // S-07..S-09 controls are now live & 100% closed-loop; S-13+ controls remain strictly hidden (`CS-02`)
-  const forbiddenTexts = ['团队与监督', '设计稿', '全局看板'];
+  const forbiddenTexts = ['团队与监督', '全局看板'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

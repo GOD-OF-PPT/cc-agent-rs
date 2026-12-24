@@ -1,9 +1,10 @@
 #![cfg(unix)]
 
 use cc_adapters::{
-    AdapterCancelToken, ApprovalWaitOutcome, CodexAdapter, CodexAdapterConfig, HarnessAdapter,
-    MidTurnSteerSignal, PendingToolApprovalRequest, TurnApprovalHandler, TurnImageAttachment,
-    TurnOutcome, TurnSpec, encode_powershell_utf16le_base64,
+    AdapterCancelToken, ApprovalWaitOutcome, CodexAdapter, CodexAdapterConfig,
+    DesignImageGenerator, DesignImageRequest, HarnessAdapter, MidTurnSteerSignal,
+    PendingToolApprovalRequest, TurnApprovalHandler, TurnImageAttachment, TurnOutcome, TurnSpec,
+    build_deterministic_mock_png, encode_powershell_utf16le_base64,
 };
 use cc_protocol::{
     DomainEvent, EffortLevel, ErrorCode, ExecutorTriple, HarnessKind, PermissionLevel, QuotaHealth,
@@ -894,6 +895,81 @@ async fn codex_quota_probe_error_classification_and_authoritative_handoff() {
         }
     }
     assert!(saw_thinking_summary && saw_thinking_done);
+
+    // 8. S-27 Zero-Key Codex `ImageGenerationThreadItem` capture + AuthExpired fallback error
+    let expected_png = build_deterministic_mock_png(1440, 900, b"codex-s27-zero-key");
+    let png_b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(&expected_png)
+    };
+    let img_bin = tmp.join("fake-codex-img.sh");
+    let img_script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "codex-cli 0.171.0"; exit 0; fi
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"codex-app-server"}}}}}}'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"thread":{{"id":"thread-img-01"}}}}}}'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":3,"result":{{"turn":{{"id":"turn-img-01","status":"inProgress"}}}}}}'
+      if [ "$CODEX_IMG_MODE" = "auth_expired" ]; then
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-img-01","status":"failed","error":{{"message":"401 Unauthorized","codexErrorInfo":{{"httpConnectionFailed":{{"httpStatusCode":401}}}}}}}}}}}}'
+      else
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"item/started","params":{{"item":{{"type":"imageGeneration","id":"img-item-1","revisedPrompt":"Clean dark studio dashboard"}}}}}}'
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"item/completed","params":{{"item":{{"type":"imageGeneration","id":"img-item-1","status":"completed","mimeType":"image/png","revisedPrompt":"Clean dark studio dashboard","result":"data:image/png;base64,{png_b64}"}}}}}}'
+        printf '%s\n' '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-img-01","status":"completed"}}}}}}'
+      fi
+      ;;
+  esac
+done
+"#
+    );
+    std::fs::write(&img_bin, img_script).expect("write fake codex img script");
+    std::fs::set_permissions(&img_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake codex img");
+
+    let img_adapter = CodexAdapter::new(CodexAdapterConfig::with_binary(img_bin.clone()));
+    let generated = img_adapter
+        .generate_design_image(DesignImageRequest {
+            host_id: "host-mac".to_owned(),
+            task_id: "task-s27".to_owned(),
+            worktree_path: worktree.clone(),
+            prompt: "生成暗色线性工坊风格设计稿".to_owned(),
+            reference_image: None,
+            channel_id: Some("default".to_owned()),
+        })
+        .await
+        .expect("CodexAdapter::generate_design_image must capture ImageGenerationThreadItem PNG");
+    assert_eq!(generated.mime, "image/png");
+    assert_eq!(generated.bytes, expected_png);
+    assert_eq!(
+        generated.revised_prompt.as_deref(),
+        Some("Clean dark studio dashboard")
+    );
+
+    let auth_adapter = CodexAdapter::new(
+        CodexAdapterConfig::with_binary(img_bin).with_extra_env(vec![(
+            "CODEX_IMG_MODE".to_owned(),
+            "auth_expired".to_owned(),
+        )]),
+    );
+    let auth_err = auth_adapter
+        .generate_design_image(DesignImageRequest {
+            host_id: "host-mac".to_owned(),
+            task_id: "task-s27".to_owned(),
+            worktree_path: worktree.clone(),
+            prompt: "测试未登录降级引导".to_owned(),
+            reference_image: None,
+            channel_id: None,
+        })
+        .await
+        .expect_err("auth_expired must return structured AppError");
+    assert_eq!(auth_err.code, ErrorCode::HarnessAuthExpired);
+    assert!(auth_err.summary.contains("参考设计稿"));
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

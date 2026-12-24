@@ -384,6 +384,7 @@ describe('S-12 EngineeringStreamView Composer mentions, scoped slash menu, chunk
         },
       ),
       resolveAssetUrl: resolveSpy,
+      listTaskAssets: vi.fn(async () => []),
     };
 
     render(

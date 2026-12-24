@@ -8,8 +8,9 @@ pub mod replica_store;
 
 pub use error::DbError;
 pub use host_store::{
-    AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome, CompactRecentEventSummary,
-    CompactTaskMcpStatus, CrossHarnessHandoffCommit, DeleteTeamTemplateOutcome,
+    AdoptAssetCommitOutcome, AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome,
+    CompactRecentEventSummary, CompactTaskMcpStatus, CrossHarnessHandoffCommit,
+    DeleteTeamTemplateOutcome, DesignAssetCommit, DesignAssetCommitOutcome,
     ExternalSessionSyncCommit, ExternalTakeoverCommit, GoalControlCommit, HOST_SCHEMA_SQL,
     HostMutation, HostStore, MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT, NewHostEvent, PlanDecisionCommit,
     PlanDecisionOutcome, PlanSubmitCommit, ResolveSupervisorEscalationCommit,

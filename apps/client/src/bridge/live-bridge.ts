@@ -4,6 +4,7 @@ import {
   cloneBuiltinEquivalenceGroups,
 } from '../features/quota/quotaResolution';
 import { createBuiltinFlagshipTemplate } from '../features/team/teamValidation';
+import { IosThreeTableStorage } from './wasm-worker/ios-storage';
 import type {
   AppError,
   AuthorizedClientSummary,
@@ -30,6 +31,7 @@ import type {
   QuotaSnapshotDto,
   SearchHit,
   SlashCommandItem,
+  TaskAssetSummary,
   TaskDetail,
   TeamTemplateDto,
   WorkspaceFileMatch,
@@ -404,6 +406,34 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
   const liveProjects = new Map<string, ProjectSummary[]>();
   const liveTasks = new Map<string, TaskDetail[]>();
+  const liveTaskAssets = new Map<string, TaskAssetSummary[]>();
+  const iosAssetStorage = new IosThreeTableStorage();
+  let activeIosTaskScope: { hostId: string; taskId: string } | null = null;
+
+  const syncIosAdoptedPins = (
+    hostId: string,
+    taskId: string,
+    assets: readonly TaskAssetSummary[],
+    activateScope: boolean,
+  ) => {
+    if (getTauriInvoke()) return;
+    if (activateScope) {
+      activeIosTaskScope = { hostId, taskId };
+      iosAssetStorage.setActiveTask(hostId, taskId);
+    } else if (
+      !activeIosTaskScope ||
+      activeIosTaskScope.hostId !== hostId ||
+      activeIosTaskScope.taskId !== taskId
+    ) {
+      // S-27 §4.1: Background task events MUST NEVER unpin the currently opened task's adopted mockups
+      return;
+    }
+    iosAssetStorage.setActiveTaskAdoptedBlobs(
+      assets
+        .filter((a) => a.kind === 'design_mockup' && a.state === 'adopted')
+        .map((a) => a.blake3Hex),
+    );
+  };
   const liveQuotas = new Map<string, QuotaSnapshotDto[]>();
   const liveTeamTemplates = new Map<string, TeamTemplateDto[]>();
 
@@ -1063,6 +1093,52 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     };
                   }),
                 );
+              } else if (ev.event.kind === 'asset_produced' && ev.taskId) {
+                const assetEv = ev.event;
+                const scopeKey = `${hostId}:${ev.taskId}`;
+                const prevAssets = liveTaskAssets.get(scopeKey) ?? [];
+                const ext =
+                  assetEv.mime === 'image/jpeg'
+                    ? 'jpg'
+                    : assetEv.mime === 'image/webp'
+                      ? 'webp'
+                      : 'png';
+                const relPath =
+                  assetEv.rel_path && assetEv.rel_path.trim().length > 0
+                    ? assetEv.rel_path
+                    : `.agents/task/assets/${assetEv.blake3_hex}.${ext}`;
+                const isLocalRefRole =
+                  typeof assetEv.role === 'object' &&
+                  assetEv.role !== null &&
+                  'custom' in assetEv.role &&
+                  assetEv.role.custom === 'local_reference';
+                // Only `ready` `/input-` rows are plain Composer uploads; any `pending`/`adopted`/`rejected`
+                // `AssetProduced` record (including promoted `/input-` assets) is a `design_mockup`.
+                const kind =
+                  assetEv.state === 'ready' && relPath.includes('/input-') && !isLocalRefRole
+                    ? 'user_input_image'
+                    : 'design_mockup';
+                const prevMatch = prevAssets.find((a) => a.blake3Hex === assetEv.blake3_hex);
+                const nextSummary: TaskAssetSummary = {
+                  taskId: ev.taskId,
+                  blake3Hex: assetEv.blake3_hex,
+                  kind,
+                  mime: assetEv.mime,
+                  relPath,
+                  byteLen: assetEv.byte_len || prevMatch?.byteLen || 0,
+                  width: assetEv.width || prevMatch?.width || 0,
+                  height: assetEv.height || prevMatch?.height || 0,
+                  role: assetEv.role,
+                  state: assetEv.state,
+                  prompt: assetEv.prompt ?? prevMatch?.prompt ?? null,
+                  createdAtMs: prevMatch?.createdAtMs ?? ev.tsMs,
+                };
+                const nextList = [
+                  nextSummary,
+                  ...prevAssets.filter((a) => a.blake3Hex !== assetEv.blake3_hex),
+                ].sort((a, b) => b.createdAtMs - a.createdAtMs);
+                liveTaskAssets.set(scopeKey, nextList);
+                syncIosAdoptedPins(hostId, ev.taskId, nextList, false);
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1547,6 +1623,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'delete_team_template' ||
         command.type === 'decide_agents_md_sync' ||
         command.type === 'resolve_supervisor_escalation' ||
+        command.type === 'adopt_asset' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1647,6 +1724,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                                   : command.steer_prompt
                                                     ? `采纳监督建议注入引导（${command.escalation_id}）`
                                                     : `确认监督升级告警已知晓（${command.escalation_id}）`
+                                                : command.type === 'adopt_asset'
+                                                  ? command.adopt
+                                                    ? `采用视觉设计稿（${command.blake3_hex.slice(0, 10)}）`
+                                                    : `淘汰视觉设计稿（${command.blake3_hex.slice(0, 10)}）`
                                       : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
@@ -1684,6 +1765,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'control_goal' ||
                 command.type === 'decide_agents_md_sync' ||
                 command.type === 'resolve_supervisor_escalation' ||
+                command.type === 'adopt_asset' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||
@@ -2045,6 +2127,26 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         }
       }
       return '';
+    },
+    async listTaskAssets(hostId: string, taskId: string): Promise<TaskAssetSummary[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          const rows = await tauriInvoke<TaskAssetSummary[]>('cc_list_task_assets', {
+            hostId,
+            taskId,
+          });
+          if (Array.isArray(rows)) {
+            liveTaskAssets.set(`${hostId}:${taskId}`, rows);
+            return rows;
+          }
+        } catch {
+          // Fall back to live-projected asset summaries
+        }
+      }
+      const fallbackList = [...(liveTaskAssets.get(`${hostId}:${taskId}`) ?? [])];
+      syncIosAdoptedPins(hostId, taskId, fallbackList, true);
+      return fallbackList;
     },
     async readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string> {
       const norm = relPath.trim().replace(/\\/g, '/');

@@ -87,6 +87,7 @@ export type { SupervisorNoteEntry } from './SupervisorNoteEntry';
 export type { SupervisorStatusSnapshot } from './SupervisorStatusSnapshot';
 export type { SupervisorTrigger } from './SupervisorTrigger';
 export type { SyntaxTokenKind } from './SyntaxTokenKind';
+export type { TaskAssetSummary } from './TaskAssetSummary';
 export type { TaskDetail } from './TaskDetail';
 export type { TaskStatus } from './TaskStatus';
 export type { TaskTeamTopologySnapshot } from './TaskTeamTopologySnapshot';

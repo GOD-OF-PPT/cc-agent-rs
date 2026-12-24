@@ -22,20 +22,22 @@ use crate::claude::{
 };
 use crate::doctor::{DoctorProbeConfig, extract_semantic_version, resolve_binary_in_paths};
 use crate::harness::{
-    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, EventSink, HarnessAdapter,
-    HarnessCapabilities, MidTurnSteerSignal, PendingToolApprovalRequest, QuotaSample,
-    SteerReceiver, TurnOutcome, TurnSpec,
+    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, DesignImageGenerator,
+    DesignImageRequest, EventSink, GeneratedDesignImage, HarnessAdapter, HarnessCapabilities,
+    MidTurnSteerSignal, PendingToolApprovalRequest, QuotaSample, SteerReceiver, TurnOutcome,
+    TurnSpec,
 };
 use crate::process_guard::{
     ProcessTreeGuard, configure_tokio_command_process_group, create_native_process_tree_guard,
 };
 use crate::safe_cmd_ast::SafeCommandAstEvaluator;
 use crate::safety_guard::{CommandSafetyGuard, ConstitutionalSafetyGuard, SafetyVerdict};
+use base64::Engine as _;
 use cc_crypto::SecretRedactor;
 use cc_protocol::{
-    AppError, DomainEvent, EffortLevel, ErrorCode, HarnessKind, HarnessModelDescriptor,
-    PermissionLevel, QuotaHealth, RiskLevel, SessionTrustRule, SteerMode, ToolCategory,
-    TurnErrorCategory,
+    AppError, DomainEvent, EffortLevel, ErrorCode, ExecutorTriple, HarnessKind,
+    HarnessModelDescriptor, MAX_ASSET_BYTES, PermissionLevel, QuotaHealth, RiskLevel, RoleSlot,
+    SessionTrustRule, SteerMode, ToolCategory, TurnErrorCategory,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -205,13 +207,17 @@ impl CodexAdapterConfig {
     }
 }
 
-/// Production Codex `app-server` adapter implementing [`HarnessAdapter`] (`S-18`).
+type ImageCaptureSinkMap = Arc<Mutex<HashMap<String, Arc<Mutex<Vec<GeneratedDesignImage>>>>>>;
+
+/// Production Codex `app-server` adapter implementing [`HarnessAdapter`] (`S-18`) and
+/// zero-Key [`DesignImageGenerator`] (`S-27` / `GAS-03`).
 #[derive(Clone)]
 pub struct CodexAdapter {
     config: CodexAdapterConfig,
     redactor: Arc<SecretRedactor>,
     latest_quota: Arc<Mutex<HashMap<String, QuotaSample>>>,
     discovered_models_cache: Arc<Mutex<Vec<HarnessModelDescriptor>>>,
+    image_capture_sinks: ImageCaptureSinkMap,
 }
 
 impl CodexAdapter {
@@ -221,6 +227,7 @@ impl CodexAdapter {
             redactor: Arc::new(SecretRedactor::new()),
             latest_quota: Arc::new(Mutex::new(HashMap::new())),
             discovered_models_cache: Arc::new(Mutex::new(Vec::new())),
+            image_capture_sinks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -865,6 +872,16 @@ struct ThreadItemWire {
     query: Option<String>,
     #[serde(default)]
     success: Option<bool>,
+    #[serde(default)]
+    result: Option<String>,
+    #[serde(default, alias = "b64_json", alias = "image_base64", alias = "data")]
+    image_base64: Option<String>,
+    #[serde(default, alias = "mime_type")]
+    mime_type: Option<String>,
+    #[serde(default, alias = "revised_prompt")]
+    revised_prompt: Option<String>,
+    #[serde(default, alias = "image_path", alias = "output_path", alias = "file_path")]
+    output_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1800,10 +1817,15 @@ struct CodexTurnRuntime {
     quota_exhausted_emitted: bool,
     last_quota_resets_at_ms: Option<i64>,
     last_server_error: Option<(String, Option<CodexErrorInfoWire>, Option<String>)>,
+    image_capture_sink: Option<Arc<Mutex<Vec<GeneratedDesignImage>>>>,
 }
 
 impl CodexTurnRuntime {
-    fn new(initial_trust: Vec<SessionTrustRule>, channel_id: String) -> Self {
+    fn new(
+        initial_trust: Vec<SessionTrustRule>,
+        channel_id: String,
+        image_capture_sink: Option<Arc<Mutex<Vec<GeneratedDesignImage>>>>,
+    ) -> Self {
         Self {
             channel_id,
             started_at: Instant::now(),
@@ -1820,8 +1842,101 @@ impl CodexTurnRuntime {
             quota_exhausted_emitted: false,
             last_quota_resets_at_ms: None,
             last_server_error: None,
+            image_capture_sink,
         }
     }
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn decode_codex_generated_image(
+    item: &ThreadItemWire,
+    worktree: &Path,
+    redactor: &SecretRedactor,
+) -> Option<GeneratedDesignImage> {
+    let raw_bytes = if let Some(encoded) = item
+        .result
+        .as_deref()
+        .or(item.image_base64.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let b64 = if let Some(idx) = encoded.find(";base64,") {
+            &encoded[idx + ";base64,".len()..]
+        } else {
+            encoded
+        };
+        let cleaned: String = b64.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        base64::engine::general_purpose::STANDARD
+            .decode(cleaned)
+            .ok()?
+    } else if let Some(raw_path) = item
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let candidate = Path::new(raw_path);
+        let rel = if candidate.is_absolute() {
+            candidate.strip_prefix(worktree).ok()?.to_path_buf()
+        } else {
+            candidate.to_path_buf()
+        };
+        if rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return None;
+        }
+        let mut cur = worktree.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            let meta = std::fs::symlink_metadata(&cur).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+        std::fs::read(&cur).ok()?
+    } else {
+        return None;
+    };
+
+    if raw_bytes.is_empty() || raw_bytes.len() > MAX_ASSET_BYTES {
+        return None;
+    }
+    let detected_mime = sniff_image_mime(&raw_bytes)?;
+    if let Some(claimed) = item.mime_type.as_deref()
+        && !claimed.trim().is_empty()
+        && !claimed.eq_ignore_ascii_case(detected_mime)
+        && !(claimed.eq_ignore_ascii_case("image/jpg") && detected_mime == "image/jpeg")
+    {
+        return None;
+    }
+    let revised_prompt = item
+        .revised_prompt
+        .as_deref()
+        .map(|p| redactor.redact_cow(p.trim()).into_owned())
+        .filter(|p| !p.is_empty());
+    Some(GeneratedDesignImage {
+        bytes: raw_bytes,
+        mime: detected_mime.to_owned(),
+        revised_prompt,
+    })
 }
 
 impl CodexAdapter {
@@ -2178,6 +2293,31 @@ impl CodexAdapter {
                 )
                 .await;
             }
+            "imageGeneration" | "image_generation" => {
+                self.flush_thinking_if_open(sink, rt).await;
+                rt.active_tools.insert(
+                    item.id.clone(),
+                    ActiveToolTrack {
+                        started_at: Instant::now(),
+                        output_bytes: 0,
+                        truncated: false,
+                        command: None,
+                        file_changes: Vec::new(),
+                    },
+                );
+                self.emit_redacted(
+                    sink,
+                    DomainEvent::ToolCallStarted {
+                        call_id: item.id,
+                        category: ToolCategory::McpCall,
+                        title: "ImageGeneration".to_owned(),
+                        summary: item
+                            .revised_prompt
+                            .unwrap_or_else(|| "Codex 订阅零 Key 设计稿生成".to_owned()),
+                    },
+                )
+                .await;
+            }
             _ => {}
         }
     }
@@ -2319,6 +2459,39 @@ impl CodexAdapter {
                         duration_ms,
                         exit_code: item.exit_code.or(Some(if ok { 0 } else { 1 })),
                         output_truncated: truncated,
+                    },
+                )
+                .await;
+            }
+            "imageGeneration" | "image_generation" => {
+                let track = rt.active_tools.remove(&item.id);
+                let captured =
+                    decode_codex_generated_image(&item, &spec.worktree_path, &self.redactor);
+                let ok = captured.is_some()
+                    && !matches!(
+                        item.status.as_deref(),
+                        Some("failed" | "declined" | "error" | "cancelled")
+                    );
+                if ok
+                    && let Some(img) = captured
+                    && let Some(ref cap_sink) = rt.image_capture_sink
+                    && let Ok(mut guard) = cap_sink.lock()
+                {
+                    guard.push(img);
+                }
+                let duration_ms = track
+                    .as_ref()
+                    .map(|t| t.started_at.elapsed().as_millis() as u64)
+                    .or(item.duration_ms)
+                    .unwrap_or(0);
+                self.emit_redacted(
+                    sink,
+                    DomainEvent::ToolCallCompleted {
+                        call_id: item.id,
+                        ok,
+                        duration_ms,
+                        exit_code: Some(if ok { 0 } else { 1 }),
+                        output_truncated: false,
                     },
                 )
                 .await;
@@ -2905,7 +3078,16 @@ impl HarnessAdapter for CodexAdapter {
             spec.mcp_stdio.as_ref(),
         )?;
 
-        let mut rt = CodexTurnRuntime::new(spec.session_trust_rules.clone(), turn_channel_id);
+        let image_capture_sink = self
+            .image_capture_sinks
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&spec.session_id).cloned());
+        let mut rt = CodexTurnRuntime::new(
+            spec.session_trust_rules.clone(),
+            turn_channel_id,
+            image_capture_sink,
+        );
         let cwd_str = spec.worktree_path.to_string_lossy().into_owned();
         let sandbox = sandbox_for_permission(spec.permission_level);
 
@@ -3897,6 +4079,151 @@ impl HarnessAdapter for CodexAdapter {
             return Ok(collected);
         }
         Ok(all_cached())
+    }
+}
+
+struct ImageSinkGuard {
+    map: ImageCaptureSinkMap,
+    session_id: String,
+}
+
+impl Drop for ImageSinkGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.session_id);
+        }
+    }
+}
+
+impl DesignImageGenerator for CodexAdapter {
+    fn generate_design_image<'a>(
+        &'a self,
+        req: DesignImageRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<GeneratedDesignImage, AppError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            const FALLBACK_SUMMARY: &str =
+                "宿主机 Codex 订阅未登录或生图配额已耗尽，可直接上传本地参考设计稿继续下游实施";
+            if self.resolve_binary().is_none() {
+                return Err(AppError::from_code(
+                    ErrorCode::HarnessNotInstalled,
+                    Some(req.host_id),
+                    Some(HarnessKind::Codex),
+                )
+                .with_summary(FALLBACK_SUMMARY));
+            }
+
+            static DESIGN_IMG_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let session_id = format!(
+                "codex-design-{}-{}",
+                std::process::id(),
+                DESIGN_IMG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let sink_buf = Arc::new(Mutex::new(Vec::<GeneratedDesignImage>::new()));
+            if let Ok(mut guard) = self.image_capture_sinks.lock() {
+                guard.insert(session_id.clone(), Arc::clone(&sink_buf));
+            }
+            let _cleanup_guard = ImageSinkGuard {
+                map: Arc::clone(&self.image_capture_sinks),
+                session_id: session_id.clone(),
+            };
+
+            let default_model = self
+                .effective_model_catalog()
+                .first()
+                .map(|m| m.canonical_id.clone())
+                .unwrap_or_else(|| "gpt-6.2-sol".to_owned());
+            let mut image_attachments = Vec::new();
+            let mut asset_hashes = Vec::new();
+            if let Some(ref_img) = req.reference_image {
+                asset_hashes.push(ref_img.blake3_hex.clone());
+                image_attachments.push(ref_img);
+            }
+
+            let spec = TurnSpec {
+                host_id: req.host_id.clone(),
+                task_id: req.task_id,
+                session_id,
+                turn_seq: 1,
+                role: RoleSlot::Designer,
+                triple: ExecutorTriple {
+                    harness: HarnessKind::Codex,
+                    model_id: default_model,
+                    effort: EffortLevel::High,
+                },
+                channel_id: req.channel_id.unwrap_or_else(|| "default".to_owned()),
+                permission_level: PermissionLevel::ReadOnly,
+                worktree_path: req.worktree_path,
+                prompt: format!(
+                    "Generate a high-resolution UI design mockup image using your native image generation capability for this specification:\n\n{}",
+                    req.prompt.trim()
+                ),
+                mentions: Vec::new(),
+                asset_hashes,
+                expanded_context: None,
+                image_attachments,
+                external_thread_id: None,
+                project_safe_commands: Vec::new(),
+                session_trust_rules: Vec::new(),
+                approval_handler: None,
+                mcp_stdio: None,
+            };
+
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<DomainEvent>(64);
+            let (_steer_tx, steer_rx) = tokio::sync::mpsc::channel::<MidTurnSteerSignal>(4);
+            let cancel = AdapterCancelToken::new();
+            let drain_handle = tokio::spawn(async move {
+                while event_rx.recv().await.is_some() {}
+            });
+
+            let run_res = self.run_turn(spec, event_tx, steer_rx, cancel).await;
+            let _ = drain_handle.await;
+
+            if let Ok(mut captured) = sink_buf.lock()
+                && !captured.is_empty()
+            {
+                return Ok(captured.remove(0));
+            }
+
+            match run_res {
+                Ok(TurnOutcome::Failed {
+                    category,
+                    mut error,
+                    ..
+                }) => {
+                    if matches!(
+                        category,
+                        TurnErrorCategory::AuthExpired | TurnErrorCategory::RateLimitExhausted
+                    ) {
+                        error = error.with_summary(FALLBACK_SUMMARY);
+                    }
+                    Err(error)
+                }
+                Err(AdapterError::NotInstalled { .. }) => Err(AppError::from_code(
+                    ErrorCode::HarnessNotInstalled,
+                    Some(req.host_id),
+                    Some(HarnessKind::Codex),
+                )
+                .with_summary(FALLBACK_SUMMARY)),
+                Err(AdapterError::AuthExpired { .. }) => Err(AppError::from_code(
+                    ErrorCode::HarnessAuthExpired,
+                    Some(req.host_id),
+                    Some(HarnessKind::Codex),
+                )
+                .with_summary(FALLBACK_SUMMARY)),
+                Err(other) => Err(other.to_app_error(Some(req.host_id), Some(HarnessKind::Codex))),
+                _ => Err(AppError::from_code(
+                    ErrorCode::TurnExecutionFailed,
+                    Some(req.host_id),
+                    Some(HarnessKind::Codex),
+                )
+                .with_summary(
+                    "宿主机 Codex 会话未返回有效设计稿图像，请重试或直接上传本地参考设计稿",
+                )),
+            }
+        })
     }
 }
 

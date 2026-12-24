@@ -66,8 +66,9 @@ export class IosThreeTableStorage {
   private readonly pendingDecisions = new Map<string, string>();
   private readonly quotaSnapshots = new Map<string, string>();
   private readonly hotTasks = new Map<string, HotTaskBucket>();
-  // Table 3: asset_blobs (<= 32 MiB access-time LRU)
+  // Table 3: asset_blobs (<= 32 MiB access-time LRU; active task adopted mockups pinned)
   private readonly assetBlobs = new Map<string, CachedBlob>();
+  private readonly pinnedAdoptedBlobs = new Set<string>();
 
   private activeTaskScope: string | null = null;
   private hotEventCount = 0;
@@ -110,8 +111,26 @@ export class IosThreeTableStorage {
   }
 
   setActiveTask(hostId: string | null, taskId: string | null): void {
-    this.activeTaskScope =
+    const nextScope =
       hostId && taskId ? IosThreeTableStorage.taskScope(hostId, taskId) : null;
+    if (this.activeTaskScope !== nextScope) {
+      this.activeTaskScope = nextScope;
+      this.pinnedAdoptedBlobs.clear();
+    }
+  }
+
+  /**
+   * Pins adopted design mockups belonging to the currently active task so `<= 32 MiB` / `48 MiB`
+   * LRU eviction trims cold blobs first and never strips the opened task's adopted visual references (`S-27` §4.1).
+   */
+  setActiveTaskAdoptedBlobs(blake3Hashes: Iterable<string>): void {
+    this.pinnedAdoptedBlobs.clear();
+    for (const hash of blake3Hashes) {
+      const trimmed = hash.trim();
+      if (trimmed) {
+        this.pinnedAdoptedBlobs.add(trimmed);
+      }
+    }
   }
 
   async putPinnedKv(key: string, value: string): Promise<void> {
@@ -370,6 +389,7 @@ export class IosThreeTableStorage {
   private async evictOldestBlob(): Promise<boolean> {
     let oldest: CachedBlob | null = null;
     for (const blob of this.assetBlobs.values()) {
+      if (this.pinnedAdoptedBlobs.has(blob.blake3Hex)) continue;
       if (
         !oldest ||
         blob.lastAccessedMs < oldest.lastAccessedMs ||

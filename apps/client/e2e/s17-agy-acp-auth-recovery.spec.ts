@@ -100,7 +100,6 @@ async function assertZeroM2FutureStubs(page: Page) {
   // Zero Codex/Droid options, zero quota bar, zero /handoff switcher, zero Goal 2.0 HUD.
   const forbiddenTexts = [
     '团队与监督',
-    '设计稿',
     '全局看板',
     '审批待办',
     '额度条',

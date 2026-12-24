@@ -2,6 +2,7 @@ import type {
   AgentsMdSyncProposalDto,
   AppError,
   ApprovalResolution,
+  AssetState,
   ContextMention,
   EventEnvelope,
   ExecutorTriple,
@@ -11,6 +12,7 @@ import type {
   PlanDagSnapshot,
   PlanStepNode,
   RiskLevel,
+  RoleSlot,
   SteerMode,
   SupervisorEscalationDto,
   SupervisorTrigger,
@@ -289,6 +291,27 @@ export interface SupervisorNoteBlock {
   tsMs: number;
 }
 
+export interface DesignAssetBlock {
+  kind: 'design_asset';
+  id: string;
+  blake3Hex: string;
+  eventSeq: number;
+  turnSeq: null;
+  role: RoleSlot;
+  mime: string;
+  relPath: string;
+  byteLen: number;
+  width: number;
+  height: number;
+  state: AssetState;
+  prompt: string | null;
+  offlineQueuedCmdId: string | null;
+  /** CS-05: Pending design cards NEVER auto-collapse; resolved cards honor `userToggled`. */
+  expanded: boolean;
+  userToggled: boolean;
+  tsMs: number;
+}
+
 export type StreamBlock =
   | UserPromptBlock
   | ThinkingBlockItem
@@ -299,6 +322,7 @@ export type StreamBlock =
   | PlanApprovalBlock
   | AgentsMdSyncBlock
   | SupervisorNoteBlock
+  | DesignAssetBlock
   | SteerAnchorItem
   | AssistantMessageBlock
   | TurnErrorBlock
@@ -1348,6 +1372,65 @@ function applySingleEnvelope(
     return;
   }
 
+  if (domain.kind === 'asset_produced') {
+    const ext =
+      domain.mime === 'image/jpeg'
+        ? 'jpg'
+        : domain.mime === 'image/webp'
+          ? 'webp'
+          : 'png';
+    const resolvedRelPath =
+      domain.rel_path && domain.rel_path.trim().length > 0
+        ? domain.rel_path
+        : `.agents/task/assets/${domain.blake3_hex}.${ext}`;
+    const existingIdx = blocks.findIndex(
+      (b) => b.kind === 'design_asset' && b.blake3Hex === domain.blake3_hex,
+    );
+    if (existingIdx >= 0) {
+      const prev = blocks[existingIdx] as DesignAssetBlock;
+      const isPending = domain.state === 'pending';
+      blocks[existingIdx] = {
+        ...prev,
+        eventSeq: ev.eventSeq,
+        role: domain.role,
+        mime: domain.mime || prev.mime,
+        relPath: domain.rel_path || prev.relPath,
+        byteLen: domain.byte_len > 0 ? domain.byte_len : prev.byteLen,
+        width: domain.width > 0 ? domain.width : prev.width,
+        height: domain.height > 0 ? domain.height : prev.height,
+        state: domain.state,
+        prompt: domain.prompt ?? prev.prompt,
+        offlineQueuedCmdId:
+          domain.state === 'adopted' || domain.state === 'rejected'
+            ? null
+            : prev.offlineQueuedCmdId,
+        expanded: isPending ? true : prev.userToggled ? prev.expanded : true,
+        tsMs: ev.tsMs,
+      };
+      return;
+    }
+    blocks.push({
+      kind: 'design_asset',
+      id: `design-asset-${domain.blake3_hex}`,
+      blake3Hex: domain.blake3_hex,
+      eventSeq: ev.eventSeq,
+      turnSeq: null,
+      role: domain.role,
+      mime: domain.mime,
+      relPath: resolvedRelPath,
+      byteLen: domain.byte_len ?? 0,
+      width: domain.width,
+      height: domain.height,
+      state: domain.state,
+      prompt: domain.prompt ?? null,
+      offlineQueuedCmdId: null,
+      expanded: true,
+      userToggled: false,
+      tsMs: ev.tsMs,
+    });
+    return;
+  }
+
   if (domain.kind === 'goal_iterated') {
     const gs = domain.goal_state ?? null;
     blocks.push({
@@ -1713,6 +1796,46 @@ export function reconcileOfflineQueuedAgentsMd(
   return changed ? { ...state, blocks: nextBlocks } : state;
 }
 
+export function markDesignAssetOfflineQueued(
+  state: StreamTimelineState,
+  blake3Hex: string,
+  clientCmdId: string | null,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (block.kind !== 'design_asset' || block.blake3Hex !== blake3Hex) return block;
+    if (block.offlineQueuedCmdId === clientCmdId) return block;
+    changed = true;
+    return {
+      ...block,
+      offlineQueuedCmdId: clientCmdId,
+    };
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
+export function reconcileOfflineQueuedDesignAssets(
+  state: StreamTimelineState,
+  activeQueueCmdIds: ReadonlySet<string>,
+): StreamTimelineState {
+  let changed = false;
+  const nextBlocks = state.blocks.map((block) => {
+    if (
+      block.kind === 'design_asset' &&
+      block.offlineQueuedCmdId !== null &&
+      !activeQueueCmdIds.has(block.offlineQueuedCmdId)
+    ) {
+      changed = true;
+      return {
+        ...block,
+        offlineQueuedCmdId: null,
+      };
+    }
+    return block;
+  });
+  return changed ? { ...state, blocks: nextBlocks } : state;
+}
+
 export function reconcileOfflineQueuedPrompts(
   state: StreamTimelineState,
   activeQueueCmdIds: ReadonlySet<string>,
@@ -1963,6 +2086,39 @@ export function toggleSupervisorNoteBlock(
   };
 }
 
+function mapDesignAssetCardToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (block.kind === 'design_asset' && block.id === blockId) {
+      // CS-05: Pending design cards NEVER collapse
+      if (block.state === 'pending') {
+        return { ...block, expanded: true };
+      }
+      return {
+        ...block,
+        expanded: !block.expanded,
+        userToggled: true,
+      };
+    }
+    if (block.kind === 'rolled_back_group') {
+      const nextChildren = mapDesignAssetCardToggle(block.originalBlocks, blockId);
+      if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+        return { ...block, originalBlocks: nextChildren };
+      }
+    }
+    return block;
+  });
+}
+
+export function toggleDesignAssetCardBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: mapDesignAssetCardToggle(state.blocks, blockId),
+  };
+}
+
 export function isFailedShellExecBlock(block: StreamBlock | undefined): boolean {
   return (
     block?.kind === 'shell_exec_row' &&
@@ -2017,7 +2173,8 @@ function applySavedTogglesToList(
       updated.kind === 'rolled_back_group' ||
       (updated.kind === 'plan_card' && updated.plan.status !== 'pending_approval') ||
       (updated.kind === 'agents_md_sync' && updated.proposal.status !== 'pending_approval') ||
-      (updated.kind === 'supervisor_note' && !updated.escalated)
+      (updated.kind === 'supervisor_note' && !updated.escalated) ||
+      (updated.kind === 'design_asset' && updated.state !== 'pending')
     ) {
       if (updated.expanded === saved && updated.userToggled) return updated;
       changed = true;

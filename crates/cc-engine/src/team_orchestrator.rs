@@ -876,8 +876,32 @@ pub struct McpEscalateToUserReply {
     pub vapid_status: String,
 }
 
+/// Request payload forwarded from local `rmcp` `generate_image` tool (`S-27` / `GAS-03`).
+#[derive(Debug, Clone)]
+pub struct McpGenerateImageRequest {
+    pub task_id: String,
+    pub caller_role: RoleSlot,
+    pub caller_session_id: Option<String>,
+    pub prompt: String,
+    pub reference_blake3: Option<String>,
+}
+
+/// Reply returned by local `rmcp` `generate_image` (`S-27` / `GAS-03`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpGenerateImageReply {
+    pub task_id: String,
+    pub blake3_hex: String,
+    pub rel_path: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+    pub state: String,
+}
+
 /// Object-safe runtime bridge allowing `TaskRoleScopedMcpHandler` (`S-24`) to invoke
-/// `MinimalTaskStreamPump` multi-role orchestration (`S-25`) & stateless supervisor (`S-26`) without circular generics.
+/// `MinimalTaskStreamPump` multi-role orchestration (`S-25`), stateless supervisor (`S-26`),
+/// & zero-Key multimodal design pipeline (`S-27`) without circular generics.
 pub trait TeamMcpRuntimeBridge: Send + Sync + 'static {
     fn dispatch_subtask<'a>(
         &'a self,
@@ -903,6 +927,11 @@ pub trait TeamMcpRuntimeBridge: Send + Sync + 'static {
         &'a self,
         req: McpEscalateToUserRequest,
     ) -> Pin<Box<dyn Future<Output = Result<McpEscalateToUserReply, String>> + Send + 'a>>;
+
+    fn generate_design_image<'a>(
+        &'a self,
+        req: McpGenerateImageRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<McpGenerateImageReply, String>> + Send + 'a>>;
 }
 
 #[cfg(test)]

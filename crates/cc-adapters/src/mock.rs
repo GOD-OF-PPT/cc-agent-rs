@@ -4,9 +4,9 @@
 //! through `cc_crypto::SecretRedactor` before entering `EventSink` (`CS-10`).
 
 use crate::harness::{
-    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, EventSink, HarnessAdapter,
-    HarnessCapabilities, PendingToolApprovalRequest, QuotaSample, SteerReceiver, TurnOutcome,
-    TurnSpec,
+    AdapterCancelToken, AdapterError, ApprovalWaitOutcome, DesignImageGenerator,
+    DesignImageRequest, EventSink, GeneratedDesignImage, HarnessAdapter, HarnessCapabilities,
+    PendingToolApprovalRequest, QuotaSample, SteerReceiver, TurnOutcome, TurnSpec,
 };
 use crate::safe_cmd_ast::SafeCommandAstEvaluator;
 use cc_crypto::SecretRedactor;
@@ -119,6 +119,12 @@ pub enum MockScenarioId {
     Scenario26SingleFlightCoalesceAnd20mStallEscalation,
     /// `S-26` #3: Escalation banner steer/pause/dismiss convergence + Composer draft preservation.
     Scenario26EscalationBannerSteerAndDismiss,
+    /// `S-27` #1 (`GAS-03`): 5-role DAG -> Codex zero-Key `generate_image` -> Adopt -> AGY ACP `image` -> Diff/PR.
+    Scenario27Gas03FiveRoleCodexImageAdoptAgyPr,
+    /// `S-27` #2: Codex unavailable/quota exhausted -> zero-Key fallback local mockup upload -> Adopt -> downstream restore.
+    Scenario27CodexUnavailableFallbackLocalMockup,
+    /// `S-27` #3: Dual-device concurrent Adopt race, offline Adopt mailbox, & iOS 32MiB adopted-asset pinning.
+    Scenario27DualDeviceAdoptRace,
 }
 
 impl MockScenarioId {
@@ -216,6 +222,13 @@ impl MockScenarioId {
             Self::Scenario26EscalationBannerSteerAndDismiss => {
                 "scenario-26-escalation-banner-steer-and-dismiss"
             }
+            Self::Scenario27Gas03FiveRoleCodexImageAdoptAgyPr => {
+                "scenario-27-gas03-five-role-codex-image-adopt-agy-pr"
+            }
+            Self::Scenario27CodexUnavailableFallbackLocalMockup => {
+                "scenario-27-codex-unavailable-fallback-local-mockup"
+            }
+            Self::Scenario27DualDeviceAdoptRace => "scenario-27-dual-device-adopt-race",
         }
     }
 }
@@ -270,6 +283,18 @@ impl MockTurnGate {
     }
 }
 
+/// Recorded downstream turn image-delivery telemetry for `S-27` (`GAS-03`) integration assertions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedMockTurnDelivery {
+    pub role: cc_protocol::RoleSlot,
+    pub harness: HarnessKind,
+    pub image_count: usize,
+    pub asset_hashes: Vec<String>,
+    pub expanded_context: Option<String>,
+}
+
+const MAX_RECORDED_MOCK_TURNS: usize = 64;
+
 /// Deterministic fake `HarnessAdapter` implementing `S-06` §6.1 replay theater.
 #[derive(Clone)]
 pub struct ScriptedMockHarness {
@@ -278,6 +303,9 @@ pub struct ScriptedMockHarness {
     step_delay: Duration,
     thinking_gate: Arc<Mutex<Option<Arc<MockTurnGate>>>>,
     redactor: Arc<SecretRedactor>,
+    design_image_failure: Arc<Mutex<Option<ErrorCode>>>,
+    custom_design_image: Arc<Mutex<Option<GeneratedDesignImage>>>,
+    recorded_deliveries: Arc<Mutex<Vec<RecordedMockTurnDelivery>>>,
 }
 
 impl ScriptedMockHarness {
@@ -288,6 +316,44 @@ impl ScriptedMockHarness {
             step_delay: Duration::from_millis(0),
             thinking_gate: Arc::new(Mutex::new(None)),
             redactor: Arc::new(SecretRedactor::new()),
+            design_image_failure: Arc::new(Mutex::new(None)),
+            custom_design_image: Arc::new(Mutex::new(None)),
+            recorded_deliveries: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn set_design_image_failure(&self, failure: Option<ErrorCode>) {
+        if let Ok(mut guard) = self.design_image_failure.lock() {
+            *guard = failure;
+        }
+    }
+
+    pub fn set_custom_design_image(&self, image: Option<GeneratedDesignImage>) {
+        if let Ok(mut guard) = self.custom_design_image.lock() {
+            *guard = image;
+        }
+    }
+
+    pub fn recorded_turn_deliveries(&self) -> Vec<RecordedMockTurnDelivery> {
+        self.recorded_deliveries
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn record_turn_delivery(&self, spec: &TurnSpec) {
+        if let Ok(mut guard) = self.recorded_deliveries.lock() {
+            if guard.len() >= MAX_RECORDED_MOCK_TURNS {
+                let overflow = guard.len() + 1 - MAX_RECORDED_MOCK_TURNS;
+                guard.drain(..overflow);
+            }
+            guard.push(RecordedMockTurnDelivery {
+                role: spec.role.clone(),
+                harness: spec.triple.harness,
+                image_count: spec.image_attachments.len(),
+                asset_hashes: spec.asset_hashes.clone(),
+                expanded_context: spec.expanded_context.clone(),
+            });
         }
     }
 
@@ -778,8 +844,23 @@ impl ScriptedMockHarness {
             }
             DomainEvent::TurnCompleted { .. }
             | DomainEvent::ThinkingCompleted { .. }
-            | DomainEvent::ToolCallCompleted { .. }
-            | DomainEvent::AssetProduced { .. } => {}
+            | DomainEvent::ToolCallCompleted { .. } => {}
+            DomainEvent::AssetProduced {
+                role,
+                rel_path,
+                prompt,
+                ..
+            } => {
+                if let cc_protocol::RoleSlot::Custom(custom_role) = role {
+                    *custom_role = self.redact(custom_role);
+                }
+                if let Some(rp) = rel_path {
+                    *rp = self.redact(rp);
+                }
+                if let Some(p) = prompt {
+                    *p = self.redact(p);
+                }
+            }
             DomainEvent::GoalIterated {
                 verify_output_excerpt,
                 goal_state,
@@ -2847,6 +2928,44 @@ impl HarnessAdapter for ScriptedMockHarness {
 
         if matches!(
             scenario,
+            MockScenarioId::Scenario27Gas03FiveRoleCodexImageAdoptAgyPr
+                | MockScenarioId::Scenario27CodexUnavailableFallbackLocalMockup
+                | MockScenarioId::Scenario27DualDeviceAdoptRace
+        ) {
+            self.record_turn_delivery(&spec);
+            let reply = format!(
+                "[{:?} · {:?}] 已接收 {} 张采用设计稿原图（ACP ContentBlock::Image + 工作区相对路径），完成高保真代码还原。",
+                spec.role,
+                spec.triple.harness,
+                spec.image_attachments.len()
+            );
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 92.4,
+                    },
+                )
+                .await;
+            let next_thread = spec
+                .external_thread_id
+                .clone()
+                .unwrap_or_else(|| format!("s27-{:?}-thread", spec.role).to_ascii_lowercase());
+            return Ok(TurnOutcome::Completed {
+                token_in: 320,
+                token_out: 148,
+                context_usage_pct: 16.5,
+                duration_ms: 25,
+                external_thread_id: Some(next_thread),
+            });
+        }
+
+        if matches!(
+            scenario,
             MockScenarioId::Scenario26StatelessThreeTriggersZeroIdleProc
                 | MockScenarioId::Scenario26SingleFlightCoalesceAnd20mStallEscalation
                 | MockScenarioId::Scenario26EscalationBannerSteerAndDismiss
@@ -3171,6 +3290,101 @@ impl HarnessAdapter for ScriptedMockHarness {
             health: QuotaHealth::Healthy,
             resets_at_ms: None,
         }])
+    }
+}
+
+/// Builds a compact, syntactically valid PNG (`IHDR` + valid CRC/IDAT/IEND) of arbitrary pixel dimensions
+/// for deterministic `S-27` (`GAS-03`) zero-Key design pipeline replay without external image crates.
+pub fn build_deterministic_mock_png(width: u32, height: u32, salt: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    fn push_chunk(out: &mut Vec<u8>, kind: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        let mut crc_buf = Vec::with_capacity(4 + payload.len());
+        crc_buf.extend_from_slice(kind);
+        crc_buf.extend_from_slice(payload);
+        out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    }
+
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.max(1).to_be_bytes());
+    ihdr.extend_from_slice(&height.max(1).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    // Include deterministic salt in an ancillary `tEXt` chunk so distinct prompts yield distinct BLAKE3 hashes.
+    let mut text_payload = b"Comment\0".to_vec();
+    text_payload.extend_from_slice(salt);
+    push_chunk(&mut out, b"tEXt", &text_payload);
+    // Minimal 1-pixel zlib payload (`78 9c 63 60 60 60 00 00 00 04 00 01`)
+    push_chunk(
+        &mut out,
+        b"IDAT",
+        &[0x78, 0x9C, 0x63, 0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01],
+    );
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+impl DesignImageGenerator for ScriptedMockHarness {
+    fn generate_design_image<'a>(
+        &'a self,
+        req: DesignImageRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<GeneratedDesignImage, AppError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if let Some(fail_code) = self.design_image_failure.lock().ok().and_then(|g| *g) {
+                let mut err = AppError::from_code(
+                    fail_code,
+                    Some(req.host_id),
+                    Some(HarnessKind::Codex),
+                );
+                if matches!(
+                    fail_code,
+                    ErrorCode::HarnessNotInstalled
+                        | ErrorCode::HarnessAuthExpired
+                        | ErrorCode::RateLimitExhausted
+                ) {
+                    err = err.with_summary(
+                        "宿主机 Codex 订阅未登录或生图配额已耗尽，可直接上传本地参考设计稿继续下游实施",
+                    );
+                }
+                return Err(err);
+            }
+            if let Some(custom) = self.custom_design_image.lock().ok().and_then(|g| g.clone()) {
+                return Ok(custom);
+            }
+            let salt = format!(
+                "{}:{}:{}",
+                req.task_id,
+                req.prompt,
+                req.reference_image
+                    .as_ref()
+                    .map(|r| r.blake3_hex.as_str())
+                    .unwrap_or("none")
+            );
+            let bytes = build_deterministic_mock_png(1440, 900, salt.as_bytes());
+            Ok(GeneratedDesignImage {
+                bytes,
+                mime: "image/png".to_owned(),
+                revised_prompt: Some(self.redact(&req.prompt)),
+            })
+        })
     }
 }
 

@@ -392,3 +392,35 @@ pub trait HarnessAdapter: Send + Sync + 'static {
 
     fn probe_quota(&self) -> impl Future<Output = Result<Vec<QuotaSample>, AdapterError>> + Send;
 }
+
+/// Request payload for zero-API-Key visual design image generation via Host Codex subscription (`S-27` / `GAS-03`).
+#[derive(Debug, Clone)]
+pub struct DesignImageRequest {
+    pub host_id: String,
+    pub task_id: String,
+    pub worktree_path: PathBuf,
+    pub prompt: String,
+    pub reference_image: Option<TurnImageAttachment>,
+    pub channel_id: Option<String>,
+}
+
+/// Captured raw image bytes & detected MIME type from a Codex `ImageGenerationThreadItem` (`S-27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedDesignImage {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub revised_prompt: Option<String>,
+}
+
+/// Object-safe Host seam for zero-Key multimodal design image generation (`S-27` §一 #1).
+///
+/// Strictly reuses the Host's logged-in Codex subscription session (`codex app-server`) —
+/// NEVER accepts OpenAI API Keys or extracts OAuth tokens (`B-03`, `domain-spec.md` §6).
+pub trait DesignImageGenerator: Send + Sync {
+    fn generate_design_image<'a>(
+        &'a self,
+        req: DesignImageRequest,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<GeneratedDesignImage, AppError>> + Send + 'a>,
+    >;
+}

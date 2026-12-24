@@ -5,6 +5,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
   type RefObject,
@@ -31,6 +32,8 @@ export interface ResponsiveOverlayProps {
   isDirty?: boolean;
   dirtyConfirm?: DirtyConfirmCopy;
   onKeepEditing?: () => void;
+  /** Optional handle allowing footer cancel buttons inside children to trigger the same `isDirty` guard as Esc/backdrop/X. */
+  requestDismissRef?: MutableRefObject<(() => void) | null>;
   children: ReactNode;
   'data-testid'?: string;
 }
@@ -58,6 +61,7 @@ export function ResponsiveOverlay({
   isDirty = false,
   dirtyConfirm,
   onKeepEditing,
+  requestDismissRef,
   children,
   'data-testid': testId,
 }: ResponsiveOverlayProps) {
@@ -163,6 +167,16 @@ export function ResponsiveOverlay({
     }
     onClose();
   }, [isDirty, onClose]);
+
+  useEffect(() => {
+    if (!requestDismissRef) return;
+    requestDismissRef.current = requestDismiss;
+    return () => {
+      if (requestDismissRef.current === requestDismiss) {
+        requestDismissRef.current = null;
+      }
+    };
+  }, [requestDismissRef, requestDismiss]);
 
   const dismissDirtyConfirmAndRestoreFocus = useCallback(() => {
     setConfirmingDiscard(false);

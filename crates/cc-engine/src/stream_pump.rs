@@ -13,6 +13,10 @@ use crate::checkpoint::{
     MAX_CHECKPOINT_WINDOW, capture_post_turn_tree, capture_pre_turn_tree, execute_turn_rollback,
     prune_checkpoint_refs, resolve_git_dir,
 };
+use crate::design_pipeline::{
+    MIN_DESIGN_PROMPT_CHARS, load_adopted_design_attachments, promote_uploaded_design_mockup,
+    validate_and_persist_design_image,
+};
 use crate::disposal::{DeployLogEvent, GhPrProvider, SystemGhPrProvider, execute_task_disposal};
 use crate::external_takeover::{
     ReleaseExternalSessionCtx, SyncExternalSessionDeltaCtx, TakeoverExternalSessionCtx,
@@ -50,39 +54,39 @@ use crate::supervisor_scheduler::{
 };
 use crate::team_orchestrator::{
     McpAgentsMdProposalReply, McpAgentsMdProposalRequest, McpDispatchReply, McpDispatchRequest,
-    McpEscalateToUserReply, McpEscalateToUserRequest, McpRecordSupervisorNoteReply,
-    McpRecordSupervisorNoteRequest, McpRequestChangesReply, McpRequestChangesRequest,
-    ReadOnlyEnforcingApprovalHandler, TeamMcpRuntimeBridge, apply_approved_agents_md_proposal,
-    is_forced_readonly_role, lease_kind_for_role, prepare_agents_md_proposal,
-    redact_agents_md_proposal, redact_team_template, redact_team_topology,
-    resolve_role_execution_target, role_requires_exclusive_writer_lease,
-    validate_and_sanitize_team_template,
+    McpEscalateToUserReply, McpEscalateToUserRequest, McpGenerateImageReply,
+    McpGenerateImageRequest, McpRecordSupervisorNoteReply, McpRecordSupervisorNoteRequest,
+    McpRequestChangesReply, McpRequestChangesRequest, ReadOnlyEnforcingApprovalHandler,
+    TeamMcpRuntimeBridge, apply_approved_agents_md_proposal, is_forced_readonly_role,
+    lease_kind_for_role, prepare_agents_md_proposal, redact_agents_md_proposal,
+    redact_team_template, redact_team_topology, resolve_role_execution_target,
+    role_requires_exclusive_writer_lease, validate_and_sanitize_team_template,
 };
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
 };
 use cc_adapters::{
-    AdapterCancelToken, CommandSafetyGuard, ConstitutionalSafetyGuard, ExternalScannerConfig,
-    ExternalSessionScanner, HarnessAdapter, HostDoctorProber, MidTurnSteerSignal,
-    TurnApprovalHandler, TurnOutcome, TurnSpec,
+    AdapterCancelToken, CommandSafetyGuard, ConstitutionalSafetyGuard, DesignImageGenerator,
+    DesignImageRequest, ExternalScannerConfig, ExternalSessionScanner, HarnessAdapter,
+    HostDoctorProber, MidTurnSteerSignal, TurnApprovalHandler, TurnOutcome, TurnSpec,
 };
 use cc_crypto::SecretRedactor;
 use cc_db::{
-    AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome, CrossHarnessHandoffCommit,
-    DeleteTeamTemplateOutcome, GoalControlCommit, HostMutation, HostStore, NewHostEvent,
-    PlanDecisionCommit, PlanDecisionOutcome, ResolveSupervisorEscalationCommit,
-    ResolveSupervisorEscalationOutcome, StoredSessionRecord, StoredTurnCheckpointRecord,
-    SupervisorPatrolCommit, TeamTopologyCommit,
+    AdoptAssetCommitOutcome, AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome,
+    CrossHarnessHandoffCommit, DeleteTeamTemplateOutcome, DesignAssetCommitOutcome,
+    GoalControlCommit, HostMutation, HostStore, NewHostEvent, PlanDecisionCommit,
+    PlanDecisionOutcome, ResolveSupervisorEscalationCommit, ResolveSupervisorEscalationOutcome,
+    StoredSessionRecord, StoredTurnCheckpointRecord, SupervisorPatrolCommit, TeamTopologyCommit,
 };
 use cc_protocol::{
-    AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
+    AppError, ApprovalResolution, AssetState, ClientCommand, ClientCommandEnvelope, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope,
     ExecutorTriple, ExternalSessionPreview, ExternalSessionSummary, GoalControlAction,
     GoalRunStatus, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel,
     PlanDecisionStatus, PlanStepStatus, QuotaHealth, QuotaSnapshotDto, RoleSessionRuntimeSummary,
     RoleSlot, RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary,
     SupervisorEscalationDto, SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger,
-    TaskStatus, TeamTemplateDto, builtin_team_templates,
+    TaskAssetSummary, TaskStatus, TeamTemplateDto, builtin_team_templates,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -229,6 +233,18 @@ pub enum StreamCommandOutcome {
         already_resolved: bool,
         event_seq: u64,
     },
+    DesignAssetProduced {
+        task_id: String,
+        asset: Box<TaskAssetSummary>,
+        event_seq: u64,
+    },
+    DesignAssetDecided {
+        task_id: String,
+        blake3_hex: String,
+        state: AssetState,
+        already_converged: bool,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +372,7 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     daemon_bin: PathBuf,
     supervisor_clock: Arc<dyn SupervisorClock>,
     vapid_notifier: Arc<dyn VapidEscalationNotifier>,
+    design_generator: Option<Arc<dyn DesignImageGenerator>>,
     scoped_mcp_servers: Arc<Mutex<HashMap<(String, String), LocalScopedMcpServerHandle>>>,
     team_runtime: Arc<Mutex<HashMap<String, TeamTaskRuntimeState>>>,
     agents_md_decision_lock: Arc<Mutex<()>>,
@@ -385,6 +402,7 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             daemon_bin: self.daemon_bin.clone(),
             supervisor_clock: Arc::clone(&self.supervisor_clock),
             vapid_notifier: Arc::clone(&self.vapid_notifier),
+            design_generator: self.design_generator.clone(),
             scoped_mcp_servers: Arc::clone(&self.scoped_mcp_servers),
             team_runtime: Arc::clone(&self.team_runtime),
             agents_md_decision_lock: Arc::clone(&self.agents_md_decision_lock),
@@ -432,6 +450,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             daemon_bin: PathBuf::from("cc-daemon"),
             supervisor_clock: Arc::new(SystemSupervisorClock),
             vapid_notifier: Arc::new(CoalescingVapidEscalationNotifier::new()),
+            design_generator: None,
             scoped_mcp_servers: Arc::new(Mutex::new(HashMap::new())),
             team_runtime: Arc::new(Mutex::new(HashMap::new())),
             agents_md_decision_lock: Arc::new(Mutex::new(())),
@@ -469,6 +488,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
     /// Injects a custom `VapidEscalationNotifier` (`S-26` 15s burst coalescing & DND test hook).
     pub fn with_vapid_notifier(mut self, notifier: Arc<dyn VapidEscalationNotifier>) -> Self {
         self.vapid_notifier = notifier;
+        self
+    }
+
+    /// Injects the Host zero-Key [`DesignImageGenerator`] (`CodexAdapter` in production, `ScriptedMockHarness` in tests, `S-27`).
+    pub fn with_design_generator(mut self, generator: Arc<dyn DesignImageGenerator>) -> Self {
+        self.design_generator = Some(generator);
         self
     }
 
@@ -865,6 +890,22 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             redact_team_template(tpl, &self.redactor);
         }
         Ok(templates)
+    }
+
+    /// Lists all persisted visual/multimodal assets for a task (`S-27` §五 / `GAS-03`),
+    /// scrubbing any prompt/title text with `SecretRedactor`.
+    pub async fn list_task_assets(&self, task_id: &str) -> Result<Vec<TaskAssetSummary>, AppError> {
+        let mut assets = self
+            .store
+            .list_task_assets(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        for item in &mut assets {
+            if let Some(ref mut prompt) = item.prompt {
+                redact_in_place(prompt, &self.redactor);
+            }
+        }
+        Ok(assets)
     }
 
     pub fn with_daemon_bin(mut self, daemon_bin: impl Into<PathBuf>) -> Self {
@@ -1347,6 +1388,51 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 )
                 .await
             }
+            ClientCommand::GenerateDesignAsset {
+                task_id,
+                prompt,
+                reference_blake3,
+            } => {
+                self.handle_generate_design_asset(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    prompt,
+                    reference_blake3,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::RegisterDesignMockup {
+                task_id,
+                blake3_hex,
+                title,
+            } => {
+                self.handle_register_design_mockup(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    blake3_hex,
+                    title,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::AdoptAsset {
+                task_id,
+                blake3_hex,
+                adopt,
+            } => {
+                self.handle_adopt_asset(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    blake3_hex,
+                    adopt,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -1577,7 +1663,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             Some(&self.host_id),
             Some(resolved_triple.harness),
         )?;
-        let (image_attachments, image_notes_block) = TaskAssetStore::resolve_turn_attachments(
+        let (mut image_attachments, image_notes_block) = TaskAssetStore::resolve_turn_attachments(
             self.store.as_ref(),
             &task_id,
             &resolved_worktree,
@@ -1586,6 +1672,24 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             Some(resolved_triple.harness),
         )
         .await?;
+
+        // S-27 (`GAS-03`): automatically inject all `state == Adopted` design mockups via dual-track
+        // ACP `ContentBlock::Image` + `.agents/task/assets/<blake3>.<ext>` relative paths.
+        let (adopted_attachments, adopted_hashes, adopted_notes_block) =
+            load_adopted_design_attachments(
+                self.store.as_ref(),
+                &task_id,
+                &resolved_worktree,
+                Some(&self.host_id),
+            )
+            .await;
+        let mut combined_asset_hashes = asset_hashes.clone();
+        for (att, hash) in adopted_attachments.into_iter().zip(adopted_hashes.into_iter()) {
+            if !combined_asset_hashes.contains(&hash) {
+                combined_asset_hashes.push(hash);
+                image_attachments.push(att);
+            }
+        }
 
         let mut context_sections = Vec::new();
         let mut pending_handoff_consume_sid: Option<String> = None;
@@ -1617,6 +1721,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         if !image_notes_block.is_empty() {
             context_sections.push(image_notes_block);
         }
+        if !adopted_notes_block.is_empty() {
+            context_sections.push(adopted_notes_block);
+        }
         let expanded_context = if context_sections.is_empty() {
             None
         } else {
@@ -1627,7 +1734,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         for m in &mut redacted_mentions {
             redact_in_place(&mut m.rel_path, &self.redactor);
         }
-        let mut redacted_asset_hashes = asset_hashes.clone();
+        let mut redacted_asset_hashes = combined_asset_hashes;
         for h in &mut redacted_asset_hashes {
             redact_in_place(h, &self.redactor);
         }
@@ -1788,7 +1895,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         triple: triple.clone(),
                         prompt: redacted_prompt.clone(),
                         mentions: redacted_mentions,
-                        asset_hashes: redacted_asset_hashes,
+                        asset_hashes: redacted_asset_hashes.clone(),
                         missing_mentions: redacted_missing_mentions,
                     },
                 },
@@ -1912,7 +2019,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             worktree_path: resolved_worktree,
             prompt: redacted_prompt,
             mentions,
-            asset_hashes,
+            asset_hashes: redacted_asset_hashes,
             expanded_context,
             image_attachments,
             external_thread_id,
@@ -8251,6 +8358,19 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     Some(Arc::clone(&pump.approvals) as Arc<dyn TurnApprovalHandler>)
                 };
 
+            let (subtask_images, subtask_asset_hashes, subtask_design_ctx) =
+                if matches!(role, RoleSlot::Implementer | RoleSlot::Reviewer) {
+                    load_adopted_design_attachments(
+                        pump.store.as_ref(),
+                        &task_id,
+                        &worktree,
+                        Some(&pump.host_id),
+                    )
+                    .await
+                } else {
+                    (Vec::new(), Vec::new(), String::new())
+                };
+
             let spec = TurnSpec {
                 host_id: pump.host_id.clone(),
                 task_id: task_id.clone(),
@@ -8263,9 +8383,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 worktree_path: worktree,
                 prompt: clean_instruction.clone(),
                 mentions: Vec::new(),
-                asset_hashes: Vec::new(),
-                expanded_context: None,
-                image_attachments: Vec::new(),
+                asset_hashes: subtask_asset_hashes,
+                expanded_context: (!subtask_design_ctx.is_empty()).then_some(subtask_design_ctx),
+                image_attachments: subtask_images,
                 external_thread_id: prev_ext_thread.clone(),
                 project_safe_commands: Vec::new(),
                 session_trust_rules: task.session_trust_rules.clone(),
@@ -9063,6 +9183,383 @@ impl<S: HostStore, A: HarnessAdapter> TeamMcpRuntimeBridge for MinimalTaskStream
             })
         })
     }
+
+    fn generate_design_image<'a>(
+        &'a self,
+        req: McpGenerateImageRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<McpGenerateImageReply, String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            if !matches!(req.caller_role, RoleSlot::Orchestrator | RoleSlot::Designer) {
+                return Err(format!(
+                    "ROLE_DENIED: `{}` may not call generate_image (only orchestrator/designer allowed)",
+                    format_role_slot_str(&req.caller_role)
+                ));
+            }
+            let clean_prompt = self.redactor.redact_cow(req.prompt.trim()).into_owned();
+            if clean_prompt.chars().count() < MIN_DESIGN_PROMPT_CHARS {
+                return Err("INVALID_GENERATE_IMAGE: prompt must be at least 4 characters".to_owned());
+            }
+            let Some(task) = self
+                .store
+                .get_task(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+            else {
+                return Err(format!("TASK_NOT_FOUND: `{}`", req.task_id));
+            };
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                return Err(format!("TASK_TERMINAL: `{}`", req.task_id));
+            }
+            let Some(ref generator) = self.design_generator else {
+                return Err(
+                    "HARNESS_NOT_INSTALLED: 宿主机 Codex 订阅未安装或未配置生图驱动，可上传本地参考设计稿继续"
+                        .to_owned(),
+                );
+            };
+
+            let worktree = self.resolve_task_worktree(&task).await;
+            // Acquire `SharedReader` lease so code-writing `Implementer` runs in true parallel (`FD-5`).
+            let _read_lease = self.leases.acquire_shared_reader(&req.task_id).await;
+
+            let reference_image = if let Some(ref_hash) = req
+                .reference_blake3
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (mut imgs, _) = TaskAssetStore::resolve_turn_attachments(
+                    self.store.as_ref(),
+                    &req.task_id,
+                    &worktree,
+                    &[ref_hash.to_owned()],
+                    Some(&self.host_id),
+                    Some(HarnessKind::Codex),
+                )
+                .await
+                .map_err(|e| format!("{:?}: {}", e.code, e.summary))?;
+                imgs.pop()
+            } else {
+                None
+            };
+
+            let generated = generator
+                .generate_design_image(DesignImageRequest {
+                    host_id: self.host_id.clone(),
+                    task_id: req.task_id.clone(),
+                    worktree_path: worktree.clone(),
+                    prompt: clean_prompt.clone(),
+                    reference_image,
+                    channel_id: task.channel_id.clone(),
+                })
+                .await
+                .map_err(|e| format!("{:?}: {}", e.code, e.summary))?;
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let final_prompt = generated.revised_prompt.unwrap_or(clean_prompt);
+
+            let (outcome, _) = validate_and_persist_design_image(
+                self.store.as_ref(),
+                &worktree,
+                &self.redactor,
+                Some(&self.host_id),
+                None,
+                None,
+                Some(task.project_id.clone()),
+                &req.task_id,
+                req.caller_session_id,
+                req.caller_role,
+                &generated.mime,
+                &generated.bytes,
+                Some(&final_prompt),
+                now_ms,
+            )
+            .await
+            .map_err(|e| format!("{:?}: {}", e.code, e.summary))?;
+
+            match outcome {
+                DesignAssetCommitOutcome::Produced { asset, mut envelope } => {
+                    redact_stream_event(&mut envelope.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(*envelope);
+                    Ok(McpGenerateImageReply {
+                        task_id: asset.task_id,
+                        blake3_hex: asset.blake3_hex,
+                        rel_path: asset.rel_path,
+                        mime: asset.mime,
+                        width: asset.width,
+                        height: asset.height,
+                        byte_len: asset.byte_len,
+                        state: "pending".to_owned(),
+                    })
+                }
+                DesignAssetCommitOutcome::Duplicate { .. } => {
+                    Err("DUPLICATE_DESIGN_ASSET".to_owned())
+                }
+                DesignAssetCommitOutcome::TaskNotFound => {
+                    Err(format!("TASK_NOT_FOUND: `{}`", req.task_id))
+                }
+            }
+        })
+    }
+}
+
+impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
+    async fn handle_generate_design_asset(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        prompt: String,
+        reference_blake3: Option<String>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let clean_prompt = self.redactor.redact_cow(prompt.trim()).into_owned();
+        if clean_prompt.chars().count() < MIN_DESIGN_PROMPT_CHARS {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(HarnessKind::Codex),
+            )
+            .with_summary("请描述需要生成的界面布局与交互要素（至少 4 个字符）"));
+        }
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(HarnessKind::Codex),
+            )
+            .with_summary("目标任务不存在，无法生成设计稿"));
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::TaskAlreadyIdle,
+                Some(self.host_id.clone()),
+                Some(HarnessKind::Codex),
+            )
+            .with_summary("当前任务已结束，不可继续生成设计稿"));
+        }
+        let Some(ref generator) = self.design_generator else {
+            return Err(AppError::from_code(
+                ErrorCode::HarnessNotInstalled,
+                Some(self.host_id.clone()),
+                Some(HarnessKind::Codex),
+            )
+            .with_summary(
+                "宿主机 Codex 订阅未登录或生图配额已耗尽，可直接上传本地参考设计稿继续下游实施",
+            ));
+        };
+
+        let worktree = self.resolve_task_worktree(&task).await;
+        // Acquire `SharedReader` lease so concurrent `Implementer` code writes remain unblocked (`FD-5`).
+        let _read_lease = self.leases.acquire_shared_reader(&task_id).await;
+
+        let reference_image = if let Some(ref_hash) = reference_blake3
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let (mut imgs, _) = TaskAssetStore::resolve_turn_attachments(
+                self.store.as_ref(),
+                &task_id,
+                &worktree,
+                &[ref_hash.to_owned()],
+                Some(&self.host_id),
+                Some(HarnessKind::Codex),
+            )
+            .await?;
+            imgs.pop()
+        } else {
+            None
+        };
+
+        let generated = generator
+            .generate_design_image(DesignImageRequest {
+                host_id: self.host_id.clone(),
+                task_id: task_id.clone(),
+                worktree_path: worktree.clone(),
+                prompt: clean_prompt.clone(),
+                reference_image,
+                channel_id: task.channel_id.clone(),
+            })
+            .await?;
+        let final_prompt = generated.revised_prompt.unwrap_or(clean_prompt);
+
+        let (outcome, _) = validate_and_persist_design_image(
+            self.store.as_ref(),
+            &worktree,
+            &self.redactor,
+            Some(&self.host_id),
+            Some(cmd_id),
+            Some(client_pubkey.to_owned()),
+            Some(task.project_id.clone()),
+            &task_id,
+            None,
+            RoleSlot::Designer,
+            &generated.mime,
+            &generated.bytes,
+            Some(&final_prompt),
+            now_ms,
+        )
+        .await?;
+
+        match outcome {
+            DesignAssetCommitOutcome::Produced {
+                asset,
+                mut envelope,
+            } => {
+                let seq = envelope.event_seq;
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::DesignAssetProduced {
+                    task_id,
+                    asset,
+                    event_seq: seq,
+                })
+            }
+            DesignAssetCommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            DesignAssetCommitOutcome::TaskNotFound => Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                Some(HarnessKind::Codex),
+            )
+            .with_summary("目标任务不存在，无法落盘设计稿")),
+        }
+    }
+
+    async fn handle_register_design_mockup(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        blake3_hex: String,
+        title: Option<String>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，无法登记参考设计稿"));
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::TaskAlreadyIdle,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("当前任务已结束，不可继续登记参考设计稿"));
+        }
+        let worktree = self.resolve_task_worktree(&task).await;
+        let _read_lease = self.leases.acquire_shared_reader(&task_id).await;
+
+        let (asset, env_opt, is_dup) = promote_uploaded_design_mockup(
+            self.store.as_ref(),
+            &worktree,
+            &self.redactor,
+            Some(&self.host_id),
+            cmd_id,
+            client_pubkey.to_owned(),
+            Some(task.project_id.clone()),
+            &task_id,
+            &blake3_hex,
+            title.as_deref(),
+            now_ms,
+        )
+        .await?;
+
+        if is_dup {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq: 0 });
+        }
+        let event_seq = if let Some(mut env) = env_opt {
+            let seq = env.event_seq;
+            redact_stream_event(&mut env.event, &self.redactor);
+            let _ = self.broadcast_tx.send(env);
+            seq
+        } else {
+            0
+        };
+        Ok(StreamCommandOutcome::DesignAssetProduced {
+            task_id,
+            asset: Box::new(asset),
+            event_seq,
+        })
+    }
+
+    async fn handle_adopt_asset(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        blake3_hex: String,
+        adopt: bool,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let hash = blake3_hex.trim().to_ascii_lowercase();
+        let outcome = self
+            .store
+            .commit_adopt_asset_idempotent(cmd_id, client_pubkey, &task_id, &hash, adopt, now_ms)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        match outcome {
+            AdoptAssetCommitOutcome::Updated {
+                asset,
+                mut envelope,
+            } => {
+                let seq = envelope.event_seq;
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::DesignAssetDecided {
+                    task_id,
+                    blake3_hex: asset.blake3_hex,
+                    state: asset.state,
+                    already_converged: false,
+                    event_seq: seq,
+                })
+            }
+            AdoptAssetCommitOutcome::AlreadyConverged { asset, result_seq } => {
+                Ok(StreamCommandOutcome::DesignAssetDecided {
+                    task_id,
+                    blake3_hex: asset.blake3_hex,
+                    state: asset.state,
+                    already_converged: true,
+                    event_seq: result_seq,
+                })
+            }
+            AdoptAssetCommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            AdoptAssetCommitOutcome::TaskTerminal { .. } => Err(AppError::from_code(
+                ErrorCode::TaskAlreadyIdle,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("当前任务已结束，不可变更历史设计稿采用状态")),
+            AdoptAssetCommitOutcome::NotFound => Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("未找到对应设计稿资产，无法更新采用状态")),
+        }
+    }
 }
 
 fn fallback_effective_settings(host_id: &str) -> cc_protocol::EffectiveSettings {
@@ -9157,8 +9654,23 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         }
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
-        | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::AssetProduced { .. } => {}
+        | DomainEvent::ToolCallCompleted { .. } => {}
+        DomainEvent::AssetProduced {
+            role,
+            rel_path,
+            prompt,
+            ..
+        } => {
+            if let RoleSlot::Custom(custom_role) = role {
+                redact_in_place(custom_role, redactor);
+            }
+            if let Some(rp) = rel_path {
+                redact_in_place(rp, redactor);
+            }
+            if let Some(p) = prompt {
+                redact_in_place(p, redactor);
+            }
+        }
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**闭环黄金场景 `GAS-03`**）
 - **所属里程碑**：`M3`（5/6，闭环 **`GAS-03`**）
 - **前置依赖切片**：`S-12`, `S-17`, `S-18`, `S-19`, `S-24`, `S-25`, `S-26`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`
 - **预计代码增量**：`~1,250 LoC`（`crates/cc-engine/src/{design_pipeline.rs,mcp_server.rs}`、`crates/cc-adapters/src/codex.rs`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`apps/client/src/features/design/`、`apps/client/e2e/s27-zero-key-design-pipeline.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs}`、`crates/cc-adapters/src/{codex.rs,agy_acp.rs,droid_acp.rs,mock.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/{design_pipeline.rs,asset_store.rs,mcp_server.rs,stream_pump.rs,offline_guard.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{design,stream,pairing}/`、`apps/client/e2e/s27-zero-key-design-pipeline.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -95,22 +95,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-27-gas03-five-role-codex-image-adopt-agy-pr`（**闭环黄金场景 `GAS-03`**）：选择默认 5 角色团队创建任务 → 编排者提交 4 步 DAG → 用户批准计划 → 编排者/设计者调用本地 MCP `generate_image` 经 Codex 订阅零 Key 产出设计稿并落盘 `BLAKE3` → 用户在桌面/iOS 预览点击 `[采用此设计稿]` → 下游 `AGY` 实施者经标准 ACP `ContentBlock::Image` 直读原图还原代码 → `Supervisor` 巡检与 `Reviewer (Droid)` 只读审查产出 `review.md` → 审阅 Diff 并一键 `create_pr`；
-- [ ] `scenario-27-codex-unavailable-fallback-local-mockup`：模拟宿主机未登录 Codex 或生图配额耗尽，验证 `<ErrorBanner />` 零 Key 清晰引导一键 `[上传参考设计稿]` 登记为 `design_mockup` → 点击 `[采用此设计稿]` 后下游 `AGY`/`Droid` 同样收到 ACP `ContentBlock::Image` 完成还原；
-- [ ] `scenario-27-dual-device-adopt-race`：验证桌面与 iPhone 同时审阅同一张 `Pending` 设计稿时的抢先采用平滑收敛、离线信箱采用排队/撤回、以及 iOS `asset_blobs <= 32 MiB` LRU 淘汰不裁剪当前任务采用图。
+- [x] `scenario-27-gas03-five-role-codex-image-adopt-agy-pr`（**闭环黄金场景 `GAS-03`**）：选择默认 5 角色团队创建任务 → 编排者提交 4 步 DAG → 用户批准计划 → 编排者/设计者调用本地 MCP `generate_image` 经 Codex 订阅零 Key 产出设计稿并落盘 `BLAKE3` → 用户在桌面/iOS 预览点击 `[采用此设计稿]` → 下游 `AGY` 实施者经标准 ACP `ContentBlock::Image` 直读原图还原代码 → `Supervisor` 巡检与 `Reviewer (Droid)` 只读审查产出 `review.md` → 审阅 Diff 并一键 `create_pr`；
+- [x] `scenario-27-codex-unavailable-fallback-local-mockup`：模拟宿主机未登录 Codex 或生图配额耗尽，验证 `<ErrorBanner />` 零 Key 清晰引导一键 `[上传参考设计稿]` 登记为 `design_mockup` → 点击 `[采用此设计稿]` 后下游 `AGY`/`Droid` 同样收到 ACP `ContentBlock::Image` 完成还原；
+- [x] `scenario-27-dual-device-adopt-race`：验证桌面与 iPhone 同时审阅同一张 `Pending` 设计稿时的抢先采用平滑收敛、离线信箱采用排队/撤回、以及 iOS `asset_blobs <= 32 MiB` LRU 淘汰不裁剪当前任务采用图。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `GAS-03` 五角色全链路 + `CodexAdapter` `ImageGenerationThreadItem` 捕获 + `BLAKE3` 真实宽高解析 + `AgyAcpAdapter`/`DroidAcpAdapter` ACP `ContentBlock::Image` 双轨注入 + 无 Codex 备选参考图注册与路径防逃逸测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 全可点热区 `>= 44×44px`、提示词输入字号 `>= 16px`、iOS 采用/淘汰主钮 `>= 48px`（淘汰居左、采用居右）、图像显式 `width`/`height` 零 CLS 跳动
-  - [ ] 验证零 OpenAI API Key 输入框、右栏「设计稿」Tab 与流内设计稿采用卡全闭环，且 0% `S-28` Cron / `M4` 未来 UI 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `GAS-03` 五角色全链路 + `CodexAdapter` `ImageGenerationThreadItem` 捕获 + `BLAKE3` 真实宽高解析 + `AgyAcpAdapter`/`DroidAcpAdapter` ACP `ContentBlock::Image` 双轨注入 + 无 Codex 备选参考图注册与路径防逃逸测试）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B`（实测 `374,093 B`）+ `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 全可点热区 `>= 44×44px`、提示词输入字号 `>= 16px`、iOS 采用/淘汰主钮 `>= 48px`（淘汰居左、采用居右）、图像显式 `width`/`height` 零 CLS 跳动
+  - [x] 验证零 OpenAI API Key 输入框、右栏「设计稿」Tab 与流内设计稿采用卡全闭环，且 0% `S-28` Cron / `M4` 未来 UI 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`6f88a88`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（R5 独立审查 `9addcffd-afef-4003-88ba-e1e495b87f52`，0 缺陷，完整闭环 `GAS-03`）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（R5 独立审查 `b08c09a9-fa91-4ca1-8fcc-a4be923449a8`，0 违规）
+- **视觉截图抽检结论（4 象限）**：`PASS`（12 张 `@2x` 高分辨率实机截图 `s27-design-gallery-*` / `s27-design-preview-adopt-*` / `s27-design-stream-card-*` 全量抽检通过，无裁剪/重叠/横向溢出/CLS 跳动，自动签收生效）

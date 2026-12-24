@@ -89,6 +89,7 @@ import type {
   SupervisorEscalationDto,
   SupervisorNoteEntry,
   SupervisorStatusSnapshot,
+  TaskAssetSummary,
   TaskDetail,
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
@@ -264,6 +265,24 @@ export interface PairingFixtureController {
   runScenarioS26RemoteResolveEscalation(
     escalationId?: string,
     opts?: { pauseTask?: boolean },
+    taskId?: string,
+    hostId?: string,
+  ): void;
+  // S-27 Zero-Key Multimodal Design Pipeline controls & deterministic replay scenarios (`GAS-03`)
+  setDesignGenerateLatencyMs(ms: number): void;
+  setFailNextDesignGenerate(code: AppError['code'] | null): void;
+  setDesignAdoptLatencyMs(ms: number): void;
+  setFailNextDesignAdopt(code: AppError['code'] | null): void;
+  seedManyDesignAssets(count: number, taskId?: string, hostId?: string): void;
+  runScenarioS27Gas03FiveRoleCodexImageAdoptAgyPr(
+    taskId?: string,
+    hostId?: string,
+    opts?: { seedScrollableTurns?: boolean },
+  ): void;
+  runScenarioS27CodexUnavailableFallbackLocalMockup(taskId?: string, hostId?: string): void;
+  runScenarioS27DualDeviceAdoptRace(
+    blake3Hex?: string,
+    adopt?: boolean,
     taskId?: string,
     hostId?: string,
   ): void;
@@ -733,6 +752,43 @@ export function createFixtureBridge(): ClientBridge {
   let assetUploadChunkDelayMs = 45;
   let failNextAssetUpload = false;
   const fixtureAssetUrls = new Map<string, string>();
+  const fixtureUploadedMeta = new Map<
+    string,
+    { mime: 'image/png' | 'image/jpeg' | 'image/webp'; byteLen: number; relPath: string }
+  >();
+  const taskAssetsByScope = new Map<string, TaskAssetSummary[]>();
+  let designGenerateLatencyMs = 40;
+  let failNextDesignGenerate: AppError['code'] | null = null;
+  let designAdoptLatencyMs = 35;
+  let failNextDesignAdopt: AppError['code'] | null = null;
+  let designSeqCounter = 1;
+
+  const buildStudioDesignSvgUrl = (
+    title: string,
+    subtitle: string,
+    accentHex = '#5E6AD2',
+    width = 1440,
+    height = 900,
+  ): string => {
+    const safeTitle = title.replace(/[<>&"']/g, '').slice(0, 42);
+    const safeSub = subtitle.replace(/[<>&"']/g, '').slice(0, 68);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 1440 900"><rect width="1440" height="900" fill="#09090B"/><rect x="28" y="28" width="248" height="844" rx="12" fill="#121318" stroke="#262830" stroke-width="2"/><rect x="52" y="56" width="160" height="16" rx="4" fill="${accentHex}"/><rect x="52" y="96" width="200" height="44" rx="8" fill="#191B22" stroke="#2D303A" stroke-width="1.5"/><rect x="52" y="156" width="200" height="44" rx="8" fill="#14161C" stroke="#24262E" stroke-width="1.5"/><rect x="296" y="28" width="744" height="844" rx="12" fill="#0F1015" stroke="#262830" stroke-width="2"/><text x="332" y="88" fill="#F4F5F8" font-family="system-ui,sans-serif" font-size="28" font-weight="600">${safeTitle}</text><text x="332" y="124" fill="#9BA1AE" font-family="system-ui,sans-serif" font-size="18">${safeSub}</text><rect x="332" y="156" width="672" height="220" rx="10" fill="#15171F" stroke="${accentHex}" stroke-width="2"/><rect x="356" y="184" width="220" height="18" rx="4" fill="#2E3240"/><rect x="356" y="220" width="624" height="14" rx="4" fill="#232632"/><rect x="356" y="248" width="540" height="14" rx="4" fill="#232632"/><rect x="356" y="308" width="140" height="40" rx="8" fill="${accentHex}"/><rect x="332" y="404" width="672" height="180" rx="10" fill="#13151B" stroke="#262830" stroke-width="1.5"/><rect x="1060" y="28" width="352" height="844" rx="12" fill="#121318" stroke="#262830" stroke-width="2"/><rect x="1084" y="56" width="304" height="180" rx="8" fill="#191B24" stroke="${accentHex}" stroke-width="2"/><rect x="1084" y="260" width="304" height="180" rx="8" fill="#161820" stroke="#2A2D38" stroke-width="1.5"/><rect x="1084" y="796" width="140" height="48" rx="8" fill="#1D202A" stroke="#343846" stroke-width="1.5"/><rect x="1244" y="796" width="144" height="48" rx="8" fill="#10B981"/></svg>`;
+    return `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`;
+  };
+
+  const upsertFixtureTaskAsset = (
+    hostId: string,
+    taskId: string,
+    asset: TaskAssetSummary,
+  ): TaskAssetSummary[] => {
+    const scope = `${hostId}:${taskId}`;
+    const prev = taskAssetsByScope.get(scope) ?? [];
+    const next = [asset, ...prev.filter((a) => a.blake3Hex !== asset.blake3Hex)].sort(
+      (a, b) => b.createdAtMs - a.createdAtMs,
+    );
+    taskAssetsByScope.set(scope, next);
+    return next;
+  };
   let failNextDoctorWithTimeout = false;
   let doctorRecheckResolvesHealthy = true;
   const harnessAuthOverrideByHost = new Map<
@@ -5009,6 +5065,318 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'generate_design_asset') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+          throw makeError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，恢复在线后可生成或上传设计稿',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          );
+        }
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask || targetTask.status === 'completed' || targetTask.status === 'cancelled') {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '当前任务已处于终态，不可生成新的设计稿',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        const cleanPrompt = sanitizePreviewText(command.prompt.trim());
+        if (cleanPrompt.length < 4) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '请描述需要生成的界面布局与交互要素',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        await delay(designGenerateLatencyMs);
+        if (failNextDesignGenerate) {
+          const code = failNextDesignGenerate;
+          failNextDesignGenerate = null;
+          const isCodexErr =
+            code === 'HARNESS_NOT_INSTALLED' ||
+            code === 'HARNESS_AUTH_EXPIRED' ||
+            code === 'RATE_LIMIT_EXHAUSTED';
+          throw {
+            ...makeError(
+              code,
+              isCodexErr
+                ? '宿主机 Codex 订阅未登录或生图配额已耗尽，可直接上传本地参考设计稿继续下游实施'
+                : '生成视觉设计稿失败，请重试或上传本地参考设计稿',
+              isCodexErr ? 'upload_reference_mockup' : 'retry_operation',
+              isCodexErr ? '上传参考设计稿' : '重试生成',
+              hostAlias,
+            ),
+            harness: 'codex' as const,
+          };
+        }
+        const seqNum = designSeqCounter++;
+        const hash = `d27a${seqNum.toString(16).padStart(4, '0')}e8f3b19c4057a62d8e91c40b73e5a219f8c6d403b2a7e194c508d3a1`;
+        const relPath = `.agents/task/assets/${hash}.png`;
+        const now = Date.now();
+        fixtureAssetUrls.set(
+          `${hostId}:${hash}`,
+          buildStudioDesignSvgUrl(
+            `Codex 零 Key 视觉稿 #${seqNum}`,
+            cleanPrompt,
+            '#5E6AD2',
+            1440,
+            900,
+          ),
+        );
+        const asset: TaskAssetSummary = {
+          taskId: targetTask.taskId,
+          blake3Hex: hash,
+          kind: 'design_mockup',
+          mime: 'image/png',
+          relPath,
+          byteLen: 148_240,
+          width: 1440,
+          height: 900,
+          role: 'designer',
+          state: 'pending',
+          prompt: cleanPrompt,
+          createdAtMs: now,
+        };
+        upsertFixtureTaskAsset(hostId, targetTask.taskId, asset);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-designer`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'asset_produced',
+              blake3_hex: hash,
+              role: 'designer',
+              mime: 'image/png',
+              rel_path: relPath,
+              byte_len: asset.byteLen,
+              width: asset.width,
+              height: asset.height,
+              state: 'pending',
+              prompt: cleanPrompt,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'register_design_mockup') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+          throw makeError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，恢复在线后可生成或上传设计稿',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          );
+        }
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask || targetTask.status === 'completed' || targetTask.status === 'cancelled') {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '当前任务已处于终态，不可登记设计稿',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        await delay(designAdoptLatencyMs);
+        const meta = fixtureUploadedMeta.get(`${hostId}:${command.blake3_hex}`);
+        const mime = meta?.mime ?? 'image/png';
+        const ext = mime === 'image/jpeg' ? 'jpg' : mime === 'image/webp' ? 'webp' : 'png';
+        // Align with Rust `design_pipeline::promote_uploaded_design_mockup` (`rel_path` + `local_reference`)
+        const relPath = `.agents/task/assets/${command.blake3_hex}.${ext}`;
+        const cleanTitle = command.title ? sanitizePreviewText(command.title.trim()) : '本地参考设计稿';
+        const now = Date.now();
+        if (!fixtureAssetUrls.has(`${hostId}:${command.blake3_hex}`)) {
+          fixtureAssetUrls.set(
+            `${hostId}:${command.blake3_hex}`,
+            buildStudioDesignSvgUrl(cleanTitle, '本地上传参考设计稿 · 零 Key 备选链路', '#10B981', 1280, 800),
+          );
+        }
+        const localRefRole = { custom: 'local_reference' };
+        const asset: TaskAssetSummary = {
+          taskId: targetTask.taskId,
+          blake3Hex: command.blake3_hex,
+          kind: 'design_mockup',
+          mime,
+          relPath,
+          byteLen: meta?.byteLen ?? 96_420,
+          width: 1280,
+          height: 800,
+          role: localRefRole,
+          state: 'pending',
+          prompt: cleanTitle,
+          createdAtMs: now,
+        };
+        upsertFixtureTaskAsset(hostId, targetTask.taskId, asset);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-orchestrator`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'asset_produced',
+              blake3_hex: asset.blake3Hex,
+              role: localRefRole,
+              mime: asset.mime,
+              rel_path: asset.relPath,
+              byte_len: asset.byteLen,
+              width: asset.width,
+              height: asset.height,
+              state: 'pending',
+              prompt: cleanTitle,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'adopt_asset') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOfflineNow = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+        if (isOfflineNow || options?.preferOfflineMailbox) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          if (currentUsed + 512 > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱容量已达 8 MiB 上限，请先清理部分离线指令后再试',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const shortHash = command.blake3_hex.slice(0, 10);
+          const summaryLabel = command.adopt
+            ? `采用设计稿（${shortHash}）`
+            : `淘汰设计稿（${shortHash}）`;
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel,
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 512,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(designAdoptLatencyMs);
+        if (failNextDesignAdopt) {
+          const code = failNextDesignAdopt;
+          failNextDesignAdopt = null;
+          throw makeError(
+            code,
+            command.adopt
+              ? '标记设计稿为已采用失败，已恢复原审阅状态'
+              : '标记设计稿为已淘汰失败，已恢复原审阅状态',
+            'retry_operation',
+            '重试操作',
+            hostAlias,
+          );
+        }
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask || targetTask.status === 'completed' || targetTask.status === 'cancelled') {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '当前任务已处于终态，不可变更设计稿状态',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        const scope = `${hostId}:${targetTask.taskId}`;
+        const prevList = taskAssetsByScope.get(scope) ?? [];
+        const match = prevList.find((a) => a.blake3Hex === command.blake3_hex);
+        const nextState = command.adopt ? ('adopted' as const) : ('rejected' as const);
+        const now = Date.now();
+        const updatedAsset: TaskAssetSummary = match
+          ? { ...match, state: nextState }
+          : {
+              taskId: targetTask.taskId,
+              blake3Hex: command.blake3_hex,
+              kind: 'design_mockup',
+              mime: 'image/png',
+              relPath: `.agents/task/assets/${command.blake3_hex}.png`,
+              byteLen: 148_240,
+              width: 1440,
+              height: 900,
+              role: 'designer',
+              state: nextState,
+              prompt: null,
+              createdAtMs: now,
+            };
+        upsertFixtureTaskAsset(hostId, targetTask.taskId, updatedAsset);
+        const clientCmdId = nextCmdId();
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-designer`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'asset_produced',
+              blake3_hex: updatedAsset.blake3Hex,
+              role: updatedAsset.role,
+              mime: updatedAsset.mime,
+              rel_path: updatedAsset.relPath,
+              byte_len: updatedAsset.byteLen,
+              width: updatedAsset.width,
+              height: updatedAsset.height,
+              state: nextState,
+              prompt: updatedAsset.prompt,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (command.type === 'cancel_task') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         await delay(taskCancelLatencyMs);
@@ -5378,7 +5746,16 @@ export function createFixtureBridge(): ClientBridge {
       if (dataUrl) {
         fixtureAssetUrls.set(`${hostId}:${blake3Hex}`, dataUrl);
       }
+      fixtureUploadedMeta.set(`${hostId}:${blake3Hex}`, {
+        mime,
+        byteLen: file.size,
+        relPath,
+      });
       return { blake3Hex, relPath };
+    },
+
+    async listTaskAssets(hostId: string, taskId: string): Promise<TaskAssetSummary[]> {
+      return [...(taskAssetsByScope.get(`${hostId}:${taskId}`) ?? [])];
     },
 
     async listChangedFiles(hostId: string, taskId: string): Promise<ChangedFileSummary[]> {
@@ -5713,6 +6090,13 @@ export function createFixtureBridge(): ClientBridge {
       assetUploadChunkDelayMs = 45;
       failNextAssetUpload = false;
       fixtureAssetUrls.clear();
+      fixtureUploadedMeta.clear();
+      taskAssetsByScope.clear();
+      designGenerateLatencyMs = 40;
+      failNextDesignGenerate = null;
+      designAdoptLatencyMs = 35;
+      failNextDesignAdopt = null;
+      designSeqCounter = 1;
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
       harnessAuthOverrideByHost.clear();
@@ -7738,6 +8122,239 @@ export function createFixtureBridge(): ClientBridge {
         });
       }
       emitEventBatch(targetHostId, batch);
+    },
+
+    setDesignGenerateLatencyMs(ms: number) {
+      designGenerateLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextDesignGenerate(code: AppError['code'] | null) {
+      failNextDesignGenerate = code;
+    },
+
+    setDesignAdoptLatencyMs(ms: number) {
+      designAdoptLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextDesignAdopt(code: AppError['code'] | null) {
+      failNextDesignAdopt = code;
+    },
+
+    seedManyDesignAssets(count: number, taskId?: string, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+      const now = Date.now();
+      const list: TaskAssetSummary[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const hash = `b270${i.toString(16).padStart(4, '0')}a1c3e5f7091b2d4f6a8c0e2a4c6e8091b3d5f7a9c1e30527496b8d0f`;
+        const relPath = `.agents/task/assets/${hash}.png`;
+        fixtureAssetUrls.set(
+          `${targetHostId}:${hash}`,
+          buildStudioDesignSvgUrl(`批量设计稿 #${i + 1}`, 'VirtualList 虚拟列表压测验证', '#5E6AD2'),
+        );
+        list.push({
+          taskId: targetTask.taskId,
+          blake3Hex: hash,
+          kind: 'design_mockup',
+          mime: 'image/png',
+          relPath,
+          byteLen: 120_000 + i * 512,
+          width: 1440,
+          height: 900,
+          role: 'designer',
+          state: i === 0 ? 'adopted' : 'pending',
+          prompt: `批量多模态设计方案 #${i + 1}`,
+          createdAtMs: now - i * 1000,
+        });
+      }
+      taskAssetsByScope.set(`${targetHostId}:${targetTask.taskId}`, list);
+    },
+
+    runScenarioS27Gas03FiveRoleCodexImageAdoptAgyPr(
+      taskId?: string,
+      hostId?: string,
+      opts?: { seedScrollableTurns?: boolean },
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+      const now = Date.now();
+      const hash1 = 'a9c4e7b201f6835d2a9e4c7018b3f56a9d2e4c8017b5f3a6d9c2e80417a5b3f6';
+      const hash2 = 'f28b51d9e407a36c8f12b4e905d7a3c618e2f4b907d5a1c836e4b2f097a5c1d8';
+      const rel1 = `.agents/task/assets/${hash1}.png`;
+      const rel2 = `.agents/task/assets/${hash2}.png`;
+
+      fixtureAssetUrls.set(
+        `${targetHostId}:${hash1}`,
+        buildStudioDesignSvgUrl(
+          'GAS-03 暗色双栏控制中心（主方案）',
+          'Designer 经 Codex 订阅零 Key 生成 · 1440×900',
+          '#5E6AD2',
+          1440,
+          900,
+        ),
+      );
+      fixtureAssetUrls.set(
+        `${targetHostId}:${hash2}`,
+        buildStudioDesignSvgUrl(
+          'GAS-03 移动端紧凑单列方案（备选）',
+          'Orchestrator 补充布局稿 · 1440×900',
+          '#10B981',
+          1440,
+          900,
+        ),
+      );
+
+      const asset1: TaskAssetSummary = {
+        taskId: targetTask.taskId,
+        blake3Hex: hash1,
+        kind: 'design_mockup',
+        mime: 'image/png',
+        relPath: rel1,
+        byteLen: 162_840,
+        width: 1440,
+        height: 900,
+        role: 'designer',
+        state: 'pending',
+        prompt: '极简线性工坊风深色双栏控制台界面，右栏集成设计稿对比与一键采用栏',
+        createdAtMs: now - 10_000,
+      };
+      const asset2: TaskAssetSummary = {
+        taskId: targetTask.taskId,
+        blake3Hex: hash2,
+        kind: 'design_mockup',
+        mime: 'image/png',
+        relPath: rel2,
+        byteLen: 141_200,
+        width: 1440,
+        height: 900,
+        role: 'orchestrator',
+        state: 'adopted',
+        prompt: '移动端 390px 自适应卡片流与 48px 拇指热区采用栏设计稿',
+        createdAtMs: now - 40_000,
+      };
+      upsertFixtureTaskAsset(targetHostId, targetTask.taskId, asset2);
+      upsertFixtureTaskAsset(targetHostId, targetTask.taskId, asset1);
+
+      const batch: EventEnvelope[] = [];
+      if (opts?.seedScrollableTurns) {
+        for (let i = 1; i <= 14; i += 1) {
+          batch.push({
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-implementer`,
+            tsMs: now - (30 - i) * 1000,
+            causalityCmdId: null,
+            event: {
+              kind: 'message_completed',
+              full_text: `GAS-03 协作流 #${i}：5 角色团队已批准 4 步 DAG，等待用户审阅采用设计稿后由 AGY 读图还原。`,
+              tps: 92,
+            },
+          });
+        }
+      }
+      batch.push(
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-orchestrator`,
+          tsMs: now - 40_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'asset_produced',
+            blake3_hex: asset2.blake3Hex,
+            role: asset2.role,
+            mime: asset2.mime,
+            rel_path: asset2.relPath,
+            byte_len: asset2.byteLen,
+            width: asset2.width,
+            height: asset2.height,
+            state: asset2.state,
+            prompt: asset2.prompt,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-designer`,
+          tsMs: now - 10_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'asset_produced',
+            blake3_hex: asset1.blake3Hex,
+            role: asset1.role,
+            mime: asset1.mime,
+            rel_path: asset1.relPath,
+            byte_len: asset1.byteLen,
+            width: asset1.width,
+            height: asset1.height,
+            state: asset1.state,
+            prompt: asset1.prompt,
+          },
+        },
+      );
+      emitEventBatch(targetHostId, batch);
+    },
+
+    runScenarioS27CodexUnavailableFallbackLocalMockup(_taskId?: string, _hostId?: string) {
+      failNextDesignGenerate = 'HARNESS_AUTH_EXPIRED';
+    },
+
+    runScenarioS27DualDeviceAdoptRace(
+      blake3Hex?: string,
+      adopt = true,
+      taskId?: string,
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+      const scope = `${targetHostId}:${targetTask.taskId}`;
+      const list = taskAssetsByScope.get(scope) ?? [];
+      const target = blake3Hex
+        ? list.find((a) => a.blake3Hex === blake3Hex)
+        : list.find((a) => a.state === 'pending') ?? list[0];
+      if (!target) return;
+      const nextState = adopt ? ('adopted' as const) : ('rejected' as const);
+      const now = Date.now();
+      const updated: TaskAssetSummary = { ...target, state: nextState };
+      upsertFixtureTaskAsset(targetHostId, targetTask.taskId, updated);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-designer`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'asset_produced',
+            blake3_hex: updated.blake3Hex,
+            role: updated.role,
+            mime: updated.mime,
+            rel_path: updated.relPath,
+            byte_len: updated.byteLen,
+            width: updated.width,
+            height: updated.height,
+            state: nextState,
+            prompt: updated.prompt,
+          },
+        },
+      ]);
     },
   };
 

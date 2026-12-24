@@ -251,6 +251,7 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
       return makeSampleViewport(relPath);
     }),
     resolveAssetUrl: vi.fn(async () => ''),
+    listTaskAssets: vi.fn(async () => []),
     readTaskArtifact: vi.fn(async () => '# Handoff'),
     listExternalSessions: vi.fn(async () => []),
     previewExternalSession: vi.fn(async () => {

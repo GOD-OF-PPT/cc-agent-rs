@@ -70,7 +70,6 @@ async function assertM2MilestoneExitZeroFutureStubs(page: Page) {
   // and M4 Multi-Host Kanban / Global Quota Dashboard MUST be 0% rendered!
   const forbiddenTexts = [
     '团队与监督',
-    '设计稿',
     '定时自动化',
     '全局看板',
     '全局额度大盘',

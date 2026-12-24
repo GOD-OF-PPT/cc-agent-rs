@@ -39,3 +39,4 @@ export { EmptyState, type EmptyStateProps } from './primitives/EmptyState';
 export { QuietContactFooter } from './primitives/QuietContactFooter';
 export { TextField, type TextFieldProps } from './primitives/TextField';
 export { Skeleton, type SkeletonProps } from './primitives/Skeleton';
+export { HiddenFileInput, type HiddenFileInputProps } from './primitives/HiddenFileInput';

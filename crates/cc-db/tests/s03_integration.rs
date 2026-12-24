@@ -559,6 +559,9 @@ async fn test_03_multi_host_replica_isolation_projections_and_host_removal() {
                     height: 600,
                     role: RoleSlot::Designer,
                     state: AssetState::Pending,
+                    rel_path: None,
+                    byte_len: 0,
+                    prompt: None,
                 },
             },
         ];

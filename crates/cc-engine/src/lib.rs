@@ -4,6 +4,7 @@
 pub mod approval_manager;
 pub mod asset_store;
 pub mod checkpoint;
+pub mod design_pipeline;
 pub mod disposal;
 pub mod external_takeover;
 pub mod file_index;
@@ -31,7 +32,13 @@ pub use approval_manager::{
     build_hibernated_wakeup_prompt, requires_supervised_approval, validate_updated_approval_input,
 };
 pub use asset_store::{
-    AssetChunkIngestOutcome, MAX_ASSETS_PER_TURN, TaskAssetStore, is_valid_blake3_hex, mime_to_ext,
+    AssetChunkIngestOutcome, MAX_ASSETS_PER_TURN, TaskAssetStore, is_valid_blake3_hex,
+    mime_to_ext, probe_image_dimensions,
+};
+pub use design_pipeline::{
+    LOCAL_REFERENCE_ROLE_NAME, MAX_ADOPTED_MOCKUPS_PER_TURN, MIN_DESIGN_PROMPT_CHARS,
+    load_adopted_design_attachments, promote_uploaded_design_mockup,
+    validate_and_persist_design_image,
 };
 pub use checkpoint::{
     CapturedPostTurnTree, CapturedPreTurnTree, DELETED_FILE_SENTINEL,

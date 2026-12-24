@@ -1611,8 +1611,23 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
         }
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
-        | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::AssetProduced { .. } => {}
+        | DomainEvent::ToolCallCompleted { .. } => {}
+        DomainEvent::AssetProduced {
+            role,
+            rel_path,
+            prompt,
+            ..
+        } => {
+            if let cc_protocol::RoleSlot::Custom(custom_role) = role {
+                redact_in_place(custom_role, redactor);
+            }
+            if let Some(rp) = rel_path {
+                redact_in_place(rp, redactor);
+            }
+            if let Some(p) = prompt {
+                redact_in_place(p, redactor);
+            }
+        }
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

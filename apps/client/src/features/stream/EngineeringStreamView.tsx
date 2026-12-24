@@ -13,6 +13,7 @@ import type {
   QuotaSnapshotDto,
   RollbackStrategy,
   SlashCommandItem,
+  TaskAssetSummary,
   TaskDetail,
   WorkspaceFileMatch,
 } from '../../bridge/generated';
@@ -77,6 +78,12 @@ import {
   type ResolveEscalationRequest,
   type StickyAgentsMdSubmitPhase,
 } from '../team';
+import {
+  DesignAssetStreamCard,
+  DesignPreviewOverlay,
+  StickyDesignBanner,
+  type StickyDesignSubmitPhase,
+} from '../design';
 import '../external-sessions/ExternalSessions.css';
 import {
   QuotaDetailOverlay,
@@ -100,15 +107,18 @@ import {
   createEmptyStreamState,
   markApprovalOfflineQueued,
   markAgentsMdOfflineQueued,
+  markDesignAssetOfflineQueued,
   markPlanOfflineQueued,
   prependBackfillEvents,
   prunePreFailureShellToggles,
   reconcileOfflineQueuedAgentsMd,
   reconcileOfflineQueuedApprovals,
+  reconcileOfflineQueuedDesignAssets,
   reconcileOfflineQueuedPlans,
   reconcileOfflineQueuedPrompts,
   removeOfflineQueuedPrompt,
   toggleAgentsMdCardBlock,
+  toggleDesignAssetCardBlock,
   toggleHandoffDividerBlock,
   togglePlanCardBlock,
   toggleRolledBackBlock,
@@ -148,6 +158,7 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'agents_md_sync_proposed',
   'agents_md_sync_decided',
   'supervisor_noted',
+  'asset_produced',
   'message_delta',
   'message_completed',
   'task_status_changed',
@@ -442,6 +453,14 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
   const [highlightedPlanId, setHighlightedPlanId] = useState<string | null>(null);
   const [highlightedAgentsMdId, setHighlightedAgentsMdId] = useState<string | null>(null);
+  const [highlightedDesignHash, setHighlightedDesignHash] = useState<string | null>(null);
+  const [streamPreviewDesignHash, setStreamPreviewDesignHash] = useState<string | null>(null);
+  const [streamPreviewUrlState, setStreamPreviewUrlState] = useState<{
+    blake3Hex: string | null;
+    loading: boolean;
+    error: string | null;
+  }>({ blake3Hex: null, loading: false, error: null });
+  const streamPreviewUrlReqRef = useRef(0);
   const [stickyPlanSubmitState, setStickyPlanSubmitState] = useState<{
     planId: string | null;
     phase: StickyPlanSubmitPhase;
@@ -450,18 +469,26 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     proposalId: string | null;
     phase: StickyAgentsMdSubmitPhase;
   }>({ proposalId: null, phase: 'idle' });
+  const [stickyDesignSubmitState, setStickyDesignSubmitState] = useState<{
+    blake3Hex: string | null;
+    phase: StickyDesignSubmitPhase;
+  }>({ blake3Hex: null, phase: 'idle' });
   const scrollToIndexRef = useRef<((index: number) => void) | null>(null);
   const scrollToBottomRef = useRef<(() => void) | null>(null);
   const userScrollBottomRafRef = useRef<number | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const planHighlightTimerRef = useRef<number | null>(null);
   const agentsMdHighlightTimerRef = useRef<number | null>(null);
+  const designHighlightTimerRef = useRef<number | null>(null);
   const stickyPlanPhaseTimerRef = useRef<number | null>(null);
   const stickyPlanSlowTimerRef = useRef<number | null>(null);
   const stickyPlanGenRef = useRef(0);
   const stickyAgentsMdPhaseTimerRef = useRef<number | null>(null);
   const stickyAgentsMdSlowTimerRef = useRef<number | null>(null);
   const stickyAgentsMdGenRef = useRef(0);
+  const stickyDesignPhaseTimerRef = useRef<number | null>(null);
+  const stickyDesignSlowTimerRef = useRef<number | null>(null);
+  const stickyDesignGenRef = useRef(0);
 
   const imeComposingRef = useRef(false);
   const draftRef = useRef(draft);
@@ -765,6 +792,10 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setQuotaDetailOpen(false);
     setHighlightedPlanId(null);
     setHighlightedAgentsMdId(null);
+    setHighlightedDesignHash(null);
+    setStreamPreviewDesignHash(null);
+    streamPreviewUrlReqRef.current += 1;
+    setStreamPreviewUrlState({ blake3Hex: null, loading: false, error: null });
     stickyPlanGenRef.current += 1;
     if (stickyPlanPhaseTimerRef.current !== null) {
       window.clearTimeout(stickyPlanPhaseTimerRef.current);
@@ -785,6 +816,16 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       stickyAgentsMdSlowTimerRef.current = null;
     }
     setStickyAgentsMdSubmitState({ proposalId: null, phase: 'idle' });
+    stickyDesignGenRef.current += 1;
+    if (stickyDesignPhaseTimerRef.current !== null) {
+      window.clearTimeout(stickyDesignPhaseTimerRef.current);
+      stickyDesignPhaseTimerRef.current = null;
+    }
+    if (stickyDesignSlowTimerRef.current !== null) {
+      window.clearTimeout(stickyDesignSlowTimerRef.current);
+      stickyDesignSlowTimerRef.current = null;
+    }
+    setStickyDesignSubmitState({ blake3Hex: null, phase: 'idle' });
 
     const cached = streamCacheRef.current.get(scopeKey);
     if (cached) {
@@ -864,7 +905,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       const nextPrompts = reconcileOfflineQueuedPrompts(cachedTimeline, activeIds);
       const nextApprovals = reconcileOfflineQueuedApprovals(nextPrompts, activeIds);
       const nextPlans = reconcileOfflineQueuedPlans(nextApprovals, activeIds);
-      const next = reconcileOfflineQueuedAgentsMd(nextPlans, activeIds);
+      const nextAgents = reconcileOfflineQueuedAgentsMd(nextPlans, activeIds);
+      const next = reconcileOfflineQueuedDesignAssets(nextAgents, activeIds);
       if (next !== cachedTimeline) {
         streamCacheRef.current.set(cachedScope, next);
         if (cachedScope === scopeKeyRef.current) {
@@ -1151,12 +1193,18 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     return recent;
   }, [activeSettledTurnSeqs, task?.checkpoints]);
 
-  // Hydrate thumbnail URLs for sent user prompt image hashes (`S-12` §15)
+  // Hydrate thumbnail URLs for sent user prompt image hashes (`S-12` §15) & design mockups (`S-27`)
   useEffect(() => {
     const hashesToLoad: string[] = [];
     for (const block of stream.blocks) {
-      if (block.kind !== 'user_prompt') continue;
-      for (const h of block.assetHashes) {
+      if (block.kind === 'user_prompt') {
+        for (const h of block.assetHashes) {
+          if (h && !resolvedThumbUrlsRef.current[h] && !hashesToLoad.includes(h)) {
+            hashesToLoad.push(h);
+          }
+        }
+      } else if (block.kind === 'design_asset') {
+        const h = block.blake3Hex;
         if (h && !resolvedThumbUrlsRef.current[h] && !hashesToLoad.includes(h)) {
           hashesToLoad.push(h);
         }
@@ -2804,6 +2852,103 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     [recordToggleAndCommit],
   );
 
+  const resolveStreamPreviewUrl = useCallback(
+    (blake3Hex: string, forceRetry = false) => {
+      if (!forceRetry && resolvedThumbUrlsRef.current[blake3Hex]) {
+        setStreamPreviewUrlState({ blake3Hex, loading: false, error: null });
+        return;
+      }
+      const seq = ++streamPreviewUrlReqRef.current;
+      setStreamPreviewUrlState({ blake3Hex, loading: true, error: null });
+      void bridge
+        .resolveAssetUrl(host.hostId, blake3Hex)
+        .then((url) => {
+          if (streamPreviewUrlReqRef.current !== seq) return;
+          if (!url || url.trim().length === 0) {
+            setStreamPreviewUrlState({
+              blake3Hex,
+              loading: false,
+              error: '加载高清设计稿失败，请点击重试解码。',
+            });
+            return;
+          }
+          setResolvedThumbUrls((prev) => ({ ...prev, [blake3Hex]: url }));
+          setStreamPreviewUrlState({ blake3Hex, loading: false, error: null });
+        })
+        .catch(() => {
+          if (streamPreviewUrlReqRef.current !== seq) return;
+          setStreamPreviewUrlState({
+            blake3Hex,
+            loading: false,
+            error: '加载高清设计稿失败，请点击重试解码。',
+          });
+        });
+    },
+    [bridge, host.hostId],
+  );
+
+  useEffect(() => {
+    if (!streamPreviewDesignHash) return;
+    resolveStreamPreviewUrl(streamPreviewDesignHash, false);
+  }, [streamPreviewDesignHash, resolveStreamPreviewUrl]);
+
+  const handleToggleDesignAssetCard = useCallback(
+    (blockId: string) => {
+      recordToggleAndCommit(blockId, (prev) => toggleDesignAssetCardBlock(prev, blockId));
+    },
+    [recordToggleAndCommit],
+  );
+
+  const handleSubmitDesignAdopt = useCallback(
+    async (
+      blake3Hex: string,
+      adopt: boolean,
+      opts?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> => {
+      const targetScope = scopeKeyRef.current;
+      const ack = await bridge.sendCommand(
+        host.hostId,
+        {
+          type: 'adopt_asset',
+          task_id: taskId,
+          blake3_hex: blake3Hex,
+          adopt,
+        },
+        opts?.preferOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
+      );
+      if (ack.queuedOffline) {
+        commitScopeStream(targetScope, (prev) =>
+          markDesignAssetOfflineQueued(prev, blake3Hex, ack.clientCmdId),
+        );
+      }
+      return ack;
+    },
+    [bridge, commitScopeStream, host.hostId, taskId],
+  );
+
+  const handleRevokeOfflineDesignAsset = useCallback(
+    async (blake3Hex: string, clientCmdId: string) => {
+      const targetScope = scopeKeyRef.current;
+      if (onRevokeOfflineCmd) {
+        const outcome = await onRevokeOfflineCmd(clientCmdId);
+        if (outcome === 'removed' || outcome === 'already_consumed') {
+          commitScopeStream(targetScope, (prev) =>
+            markDesignAssetOfflineQueued(prev, blake3Hex, null),
+          );
+        }
+        return;
+      }
+      await bridge.sendCommand(host.hostId, {
+        type: 'revoke_offline_command',
+        target_cmd_id: clientCmdId,
+      });
+      commitScopeStream(targetScope, (prev) =>
+        markDesignAssetOfflineQueued(prev, blake3Hex, null),
+      );
+    },
+    [bridge, commitScopeStream, host.hostId, onRevokeOfflineCmd],
+  );
+
   const handleResolveSupervisorEscalation = useCallback(
     async (req: ResolveEscalationRequest) => {
       return bridge.sendCommand(
@@ -3291,6 +3436,163 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     }
   }, [pendingAgentsMdPositions, stickyAgentsMdSubmitState.proposalId, clearStickyAgentsMdTimers]);
 
+  const findOfflineDesignQueueItem = useCallback(
+    (blake3Hex: string, explicitCmdId: string | null): OfflineQueueItem | null => {
+      if (explicitCmdId) {
+        return offlineQueue.find((q) => q.clientCmdId === explicitCmdId) ?? null;
+      }
+      return (
+        offlineQueue.find(
+          (q) =>
+            q.taskId === taskId &&
+            (q.summaryLabel.includes(blake3Hex.slice(0, 10)) ||
+              q.summaryLabel.includes(blake3Hex.slice(0, 8)) ||
+              q.summaryLabel.includes(blake3Hex)),
+        ) ?? null
+      );
+    },
+    [offlineQueue, taskId],
+  );
+
+  const pendingDesignPositions = useMemo(() => {
+    const indices: Array<{
+      index: number;
+      blake3Hex: string;
+      offlineQueued: boolean;
+    }> = [];
+    for (let i = 0; i < stream.blocks.length; i += 1) {
+      const b = stream.blocks[i];
+      if (b && b.kind === 'design_asset' && b.state === 'pending') {
+        indices.push({
+          index: i,
+          blake3Hex: b.blake3Hex,
+          offlineQueued:
+            findOfflineDesignQueueItem(b.blake3Hex, b.offlineQueuedCmdId) !== null,
+        });
+      }
+    }
+    return indices;
+  }, [stream.blocks, findOfflineDesignQueueItem]);
+
+  const firstOutOfViewPendingDesign = useMemo(() => {
+    if (pendingDesignPositions.length === 0) return null;
+    const out = pendingDesignPositions.find(
+      (entry) =>
+        entry.index < viewportRange.firstVisibleIndex ||
+        entry.index > viewportRange.lastVisibleIndex,
+    );
+    return out ?? null;
+  }, [pendingDesignPositions, viewportRange]);
+
+  const handleJumpToPendingDesign = useCallback(() => {
+    const target = firstOutOfViewPendingDesign ?? pendingDesignPositions[0];
+    if (!target) return;
+    scrollToIndexRef.current?.(target.index);
+    setHighlightedDesignHash(target.blake3Hex);
+    if (designHighlightTimerRef.current !== null) {
+      window.clearTimeout(designHighlightTimerRef.current);
+    }
+    designHighlightTimerRef.current = window.setTimeout(() => {
+      designHighlightTimerRef.current = null;
+      setHighlightedDesignHash(null);
+    }, 1800);
+  }, [firstOutOfViewPendingDesign, pendingDesignPositions]);
+
+  const clearStickyDesignTimers = useCallback(() => {
+    if (stickyDesignPhaseTimerRef.current !== null) {
+      window.clearTimeout(stickyDesignPhaseTimerRef.current);
+      stickyDesignPhaseTimerRef.current = null;
+    }
+    if (stickyDesignSlowTimerRef.current !== null) {
+      window.clearTimeout(stickyDesignSlowTimerRef.current);
+      stickyDesignSlowTimerRef.current = null;
+    }
+  }, []);
+
+  const handleQuickAdoptStickyDesign = useCallback(
+    async (forceOfflineMailbox = false) => {
+      const target = firstOutOfViewPendingDesign ?? pendingDesignPositions[0];
+      if (!target || isTaskTerminal || target.offlineQueued) {
+        return;
+      }
+      if (
+        !forceOfflineMailbox &&
+        stickyDesignSubmitState.blake3Hex === target.blake3Hex &&
+        stickyDesignSubmitState.phase !== 'idle'
+      ) {
+        return;
+      }
+      const gen = ++stickyDesignGenRef.current;
+      clearStickyDesignTimers();
+      setStickyDesignSubmitState({ blake3Hex: target.blake3Hex, phase: 'locking' });
+      setStreamActionError(null);
+
+      stickyDesignPhaseTimerRef.current = window.setTimeout(() => {
+        if (stickyDesignGenRef.current === gen) {
+          setStickyDesignSubmitState({ blake3Hex: target.blake3Hex, phase: 'sending' });
+        }
+      }, 150);
+
+      stickyDesignSlowTimerRef.current = window.setTimeout(() => {
+        if (stickyDesignGenRef.current === gen) {
+          setStickyDesignSubmitState({ blake3Hex: target.blake3Hex, phase: 'slow' });
+        }
+      }, 5_000);
+
+      try {
+        await handleSubmitDesignAdopt(target.blake3Hex, true, {
+          preferOfflineMailbox: forceOfflineMailbox || isOffline,
+        });
+        if (stickyDesignGenRef.current !== gen) return;
+        clearStickyDesignTimers();
+        setStickyDesignSubmitState({ blake3Hex: null, phase: 'idle' });
+      } catch (err) {
+        if (stickyDesignGenRef.current !== gen) return;
+        clearStickyDesignTimers();
+        setStickyDesignSubmitState({ blake3Hex: null, phase: 'idle' });
+        setStreamActionError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'INTERNAL_ERROR',
+                hostId: host.alias,
+                harness: null,
+                summary: '采用设计稿失败，请定位至设计稿卡片重试操作',
+                recovery: { kind: 'retry_operation', label: '重试采用' },
+              },
+        );
+      }
+    },
+    [
+      clearStickyDesignTimers,
+      firstOutOfViewPendingDesign,
+      handleSubmitDesignAdopt,
+      host.alias,
+      isOffline,
+      isTaskTerminal,
+      pendingDesignPositions,
+      stickyDesignSubmitState.blake3Hex,
+      stickyDesignSubmitState.phase,
+    ],
+  );
+
+  const handleCancelSlowStickyDesign = useCallback(() => {
+    stickyDesignGenRef.current += 1;
+    clearStickyDesignTimers();
+    setStickyDesignSubmitState({ blake3Hex: null, phase: 'idle' });
+  }, [clearStickyDesignTimers]);
+
+  useEffect(() => {
+    if (
+      stickyDesignSubmitState.blake3Hex !== null &&
+      !pendingDesignPositions.some((p) => p.blake3Hex === stickyDesignSubmitState.blake3Hex)
+    ) {
+      stickyDesignGenRef.current += 1;
+      clearStickyDesignTimers();
+      setStickyDesignSubmitState({ blake3Hex: null, phase: 'idle' });
+    }
+  }, [pendingDesignPositions, stickyDesignSubmitState.blake3Hex, clearStickyDesignTimers]);
+
   useEffect(() => {
     return () => {
       if (highlightTimerRef.current !== null) {
@@ -3302,10 +3604,14 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       if (agentsMdHighlightTimerRef.current !== null) {
         window.clearTimeout(agentsMdHighlightTimerRef.current);
       }
+      if (designHighlightTimerRef.current !== null) {
+        window.clearTimeout(designHighlightTimerRef.current);
+      }
       clearStickyPlanTimers();
       clearStickyAgentsMdTimers();
+      clearStickyDesignTimers();
     };
-  }, [clearStickyPlanTimers, clearStickyAgentsMdTimers]);
+  }, [clearStickyPlanTimers, clearStickyAgentsMdTimers, clearStickyDesignTimers]);
 
   const renderBlock = useCallback(
     (block: StreamBlock) => {
@@ -3560,6 +3866,45 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
               key={`${host.hostId}:${taskId}:${block.id}`}
               block={block}
               onToggleExpand={handleToggleSupervisorNote}
+            />
+          </div>
+        );
+      }
+
+      if (block.kind === 'design_asset') {
+        const queuedItem = findOfflineDesignQueueItem(
+          block.blake3Hex,
+          block.offlineQueuedCmdId,
+        );
+        return (
+          <div className="cc-stream-row-pad">
+            <DesignAssetStreamCard
+              key={`${host.hostId}:${taskId}:${block.id}`}
+              hostAlias={host.alias}
+              blake3Hex={block.blake3Hex}
+              relPath={block.relPath}
+              mime={block.mime}
+              byteLen={block.byteLen}
+              width={block.width}
+              height={block.height}
+              role={block.role}
+              state={block.state}
+              prompt={block.prompt}
+              resolvedUrl={resolvedThumbUrls[block.blake3Hex] ?? null}
+              expanded={block.expanded}
+              highlighted={highlightedDesignHash === block.blake3Hex}
+              isTaskTerminal={isTaskTerminal}
+              isOffline={isOffline}
+              offlineQueueItem={queuedItem}
+              onToggleExpand={() => handleToggleDesignAssetCard(block.id)}
+              onOpenPreview={() => {
+                setStreamPreviewDesignHash(block.blake3Hex);
+                resolveStreamPreviewUrl(block.blake3Hex, false);
+              }}
+              onAdopt={(opts) => handleSubmitDesignAdopt(block.blake3Hex, true, opts)}
+              onRevokeOfflineCmd={(cmdId) =>
+                handleRevokeOfflineDesignAsset(block.blake3Hex, cmdId)
+              }
             />
           </div>
         );
@@ -3985,6 +4330,25 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                           {child.escalated ? '原监督升级告警' : '原监督巡检笔记'}
                         </Badge>
                         <span>{child.note}</span>
+                      </div>
+                    );
+                  }
+                  if (child.kind === 'design_asset') {
+                    return (
+                      <div
+                        key={child.id}
+                        className="cc-user-anchor-missing-note"
+                        role="status"
+                        data-testid={`rolled-back-design-asset-${child.blake3Hex.slice(0, 10)}`}
+                      >
+                        <Badge tone="neutral">原视觉设计稿</Badge>
+                        {child.prompt ? (
+                          <span>{child.prompt}</span>
+                        ) : (
+                          <span translate="no">
+                            <MiddleTruncate text={child.relPath} />
+                          </span>
+                        )}
                       </div>
                     );
                   }
@@ -4727,6 +5091,12 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       highlightedApprovalId,
       highlightedPlanId,
       highlightedAgentsMdId,
+      highlightedDesignHash,
+      findOfflineDesignQueueItem,
+      resolveStreamPreviewUrl,
+      handleToggleDesignAssetCard,
+      handleSubmitDesignAdopt,
+      handleRevokeOfflineDesignAsset,
       task?.defaultTriple,
       task?.channelId,
       quotas,
@@ -4909,7 +5279,13 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         />
       ) : null}
       <div
-        className={`cc-stream-viewport-shell${firstOutOfViewPendingPlan !== null || firstOutOfViewPendingAgentsMd !== null ? ' cc-stream-viewport-shell--has-sticky-plan' : ''}`}
+        className={`cc-stream-viewport-shell${
+          firstOutOfViewPendingPlan !== null ||
+          firstOutOfViewPendingAgentsMd !== null ||
+          firstOutOfViewPendingDesign !== null
+            ? ' cc-stream-viewport-shell--has-sticky-plan'
+            : ''
+        }`}
         ref={viewportHostRef}
       >
         {coldLoading && stream.blocks.length === 0 ? (
@@ -4983,8 +5359,31 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             data-testid="stream-vlist"
           />
         )}
-        {firstOutOfViewPendingPlan !== null || firstOutOfViewPendingAgentsMd !== null ? (
+        {firstOutOfViewPendingPlan !== null ||
+        firstOutOfViewPendingAgentsMd !== null ||
+        firstOutOfViewPendingDesign !== null ? (
           <div className="cc-stream-bottom-hud-stack">
+            {firstOutOfViewPendingDesign !== null ? (
+              <StickyDesignBanner
+                blake3Hex={firstOutOfViewPendingDesign.blake3Hex}
+                pendingCount={pendingDesignPositions.length}
+                isTaskTerminal={isTaskTerminal}
+                isOfflineQueued={firstOutOfViewPendingDesign.offlineQueued}
+                submitPhase={
+                  stickyDesignSubmitState.blake3Hex === firstOutOfViewPendingDesign.blake3Hex
+                    ? stickyDesignSubmitState.phase
+                    : 'idle'
+                }
+                onJumpToDesign={handleJumpToPendingDesign}
+                onAdoptDesign={() => {
+                  void handleQuickAdoptStickyDesign(false);
+                }}
+                onQueueOffline={() => {
+                  void handleQuickAdoptStickyDesign(true);
+                }}
+                onCancelSlow={handleCancelSlowStickyDesign}
+              />
+            ) : null}
             {firstOutOfViewPendingPlan !== null ? (
               <StickyPlanBanner
                 planId={firstOutOfViewPendingPlan.planId}
@@ -5255,6 +5654,75 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         target={previewTarget}
         onClose={() => setPreviewTarget(null)}
       />
+
+      {(() => {
+        const previewBlock = streamPreviewDesignHash
+          ? stream.blocks.find(
+              (b): b is Extract<StreamBlock, { kind: 'design_asset' }> =>
+                b.kind === 'design_asset' && b.blake3Hex === streamPreviewDesignHash,
+            ) ?? null
+          : null;
+        const previewAssetDto: TaskAssetSummary | null = previewBlock
+          ? {
+              taskId,
+              blake3Hex: previewBlock.blake3Hex,
+              kind: 'design_mockup',
+              mime: previewBlock.mime,
+              relPath: previewBlock.relPath,
+              byteLen: previewBlock.byteLen,
+              width: previewBlock.width,
+              height: previewBlock.height,
+              role: previewBlock.role,
+              state: previewBlock.state,
+              prompt: previewBlock.prompt,
+              createdAtMs: previewBlock.tsMs,
+            }
+          : null;
+        const previewOfflineItem = previewBlock
+          ? findOfflineDesignQueueItem(
+              previewBlock.blake3Hex,
+              previewBlock.offlineQueuedCmdId,
+            )
+          : null;
+        const previewResolvedUrl = previewAssetDto
+          ? resolvedThumbUrls[previewAssetDto.blake3Hex] ?? null
+          : null;
+        const isCurrentPreview =
+          previewAssetDto !== null &&
+          streamPreviewUrlState.blake3Hex === previewAssetDto.blake3Hex;
+        return (
+          <DesignPreviewOverlay
+            open={Boolean(previewAssetDto)}
+            onClose={() => setStreamPreviewDesignHash(null)}
+            hostAlias={host.alias}
+            asset={previewAssetDto}
+            resolvedUrl={previewResolvedUrl}
+            urlLoading={
+              previewAssetDto === null
+                ? false
+                : isCurrentPreview
+                  ? streamPreviewUrlState.loading
+                  : !previewResolvedUrl
+            }
+            urlError={isCurrentPreview ? streamPreviewUrlState.error : null}
+            onRetryResolveUrl={() => {
+              if (previewAssetDto) {
+                resolveStreamPreviewUrl(previewAssetDto.blake3Hex, true);
+              }
+            }}
+            isTaskTerminal={isTaskTerminal}
+            isOffline={isOffline}
+            offlineQueueItem={previewOfflineItem}
+            onAdoptDecision={(hash, adopt, opts) => handleSubmitDesignAdopt(hash, adopt, opts)}
+            onRevokeOfflineCmd={(cmdId) => {
+              if (previewAssetDto) {
+                return handleRevokeOfflineDesignAsset(previewAssetDto.blake3Hex, cmdId);
+              }
+              return undefined;
+            }}
+          />
+        );
+      })()}
 
       <QuotaDetailOverlay
         open={quotaDetailOpen}

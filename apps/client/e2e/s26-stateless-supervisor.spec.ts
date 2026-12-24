@@ -91,7 +91,6 @@ async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline for S-26:
   // S-27 Design tab, S-28 Cron panel, and M4 Multi-Host Kanban / Inbox MUST be 0% rendered!
   const forbiddenTexts = [
-    '设计稿',
     '定时自动化',
     '全局看板',
     '全局额度大盘',

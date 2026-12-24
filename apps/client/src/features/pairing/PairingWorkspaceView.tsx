@@ -16,6 +16,7 @@ import type {
   ProjectPathPreflight,
   ProjectSummary,
   QuotaSnapshotDto,
+  TaskAssetSummary,
   TaskDetail,
   TeamTemplateDto,
 } from '../../bridge/generated';
@@ -79,6 +80,7 @@ import { TerminalPane, type TerminalPrefillCommand } from '../terminal';
 import { ExternalSessionPreviewOverlay } from '../external-sessions';
 import { normalizeChannelId } from '../quota';
 import { TeamTopologyPanel } from '../team';
+import { DesignGalleryPanel } from '../design';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -186,14 +188,24 @@ export function PairingWorkspaceView() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readStoredSidebarCollapsed);
   const [inspectorCollapsed, setInspectorCollapsed] = useState<boolean>(readStoredInspectorCollapsed);
   const [narrowInspectorDrawerOpen, setNarrowInspectorDrawerOpen] = useState<boolean>(false);
-  const [inspectorTab, setInspectorTab] = useState<'diff' | 'pty' | 'team'>('diff');
+  const [inspectorTab, setInspectorTab] = useState<'diff' | 'pty' | 'team' | 'design'>('diff');
   const [ptyActivatedByScope, setPtyActivatedByScope] = useState<Record<string, boolean>>({});
   const [ptyRunningByScope, setPtyRunningByScope] = useState<Record<string, boolean>>({});
   const [ptyPrefillCommand, setPtyPrefillCommand] = useState<TerminalPrefillCommand | null>(null);
   const ptyPrefillSeqRef = useRef(0);
-  const [mobileActivePane, setMobileActivePane] = useState<'stream' | 'diff' | 'pty' | 'team'>(
-    'stream',
-  );
+  const [mobileActivePane, setMobileActivePane] = useState<
+    'stream' | 'diff' | 'pty' | 'team' | 'design'
+  >('stream');
+  const [taskAssetsByScope, setTaskAssetsByScope] = useState<
+    Record<string, TaskAssetSummary[]>
+  >({});
+  const [taskAssetsLoadingByScope, setTaskAssetsLoadingByScope] = useState<
+    Record<string, boolean>
+  >({});
+  const [taskAssetsErrorByScope, setTaskAssetsErrorByScope] = useState<
+    Record<string, AppError | null>
+  >({});
+  const liveTaskAssetsVerRef = useRef<Record<string, number>>({});
   const [focusedDiffTarget, setFocusedDiffTarget] = useState<{
     hostId: string;
     taskId: string;
@@ -1170,6 +1182,54 @@ export function PairingWorkspaceView() {
                 };
               }),
             };
+          });
+        } else if (env.event.kind === 'asset_produced' && env.taskId) {
+          const assetEv = env.event;
+          const scope = `${env.hostId}:${env.taskId}`;
+          liveTaskAssetsVerRef.current[scope] = (liveTaskAssetsVerRef.current[scope] ?? 0) + 1;
+          const ext =
+            assetEv.mime === 'image/jpeg'
+              ? 'jpg'
+              : assetEv.mime === 'image/webp'
+                ? 'webp'
+                : 'png';
+          const relPath =
+            assetEv.rel_path && assetEv.rel_path.trim().length > 0
+              ? assetEv.rel_path
+              : `.agents/task/assets/${assetEv.blake3_hex}.${ext}`;
+          const targetTaskId = env.taskId;
+          setTaskAssetsByScope((prev) => {
+            const list = prev[scope] ?? [];
+            const prevMatch = list.find((a) => a.blake3Hex === assetEv.blake3_hex);
+            const effectiveRelPath = assetEv.rel_path || prevMatch?.relPath || relPath;
+            const isLocalRefRole =
+              typeof assetEv.role === 'object' &&
+              assetEv.role !== null &&
+              'custom' in assetEv.role &&
+              assetEv.role.custom === 'local_reference';
+            const kind =
+              assetEv.state === 'ready' && effectiveRelPath.includes('/input-') && !isLocalRefRole
+                ? 'user_input_image'
+                : 'design_mockup';
+            const nextSummary: TaskAssetSummary = {
+              taskId: targetTaskId,
+              blake3Hex: assetEv.blake3_hex,
+              kind,
+              mime: assetEv.mime || prevMatch?.mime || 'image/png',
+              relPath: effectiveRelPath,
+              byteLen: assetEv.byte_len > 0 ? assetEv.byte_len : prevMatch?.byteLen ?? 0,
+              width: assetEv.width > 0 ? assetEv.width : prevMatch?.width ?? 0,
+              height: assetEv.height > 0 ? assetEv.height : prevMatch?.height ?? 0,
+              role: assetEv.role,
+              state: assetEv.state,
+              prompt: assetEv.prompt ?? prevMatch?.prompt ?? null,
+              createdAtMs: prevMatch?.createdAtMs ?? env.tsMs,
+            };
+            const merged = [
+              nextSummary,
+              ...list.filter((a) => a.blake3Hex !== assetEv.blake3_hex),
+            ].sort((a, b) => b.createdAtMs - a.createdAtMs);
+            return { ...prev, [scope]: merged };
           });
         } else if (env.event.kind === 'safe_switchback_updated' && env.taskId) {
           const nextSb = env.event.state ?? undefined;
@@ -2715,9 +2775,9 @@ export function PairingWorkspaceView() {
     : false;
 
   // Prevent blank void when switching to a task whose PTY has not been lazily activated (`CS-03`/`CS-07`).
-  const effectiveInspectorTab: 'diff' | 'pty' | 'team' =
+  const effectiveInspectorTab: 'diff' | 'pty' | 'team' | 'design' =
     inspectorTab === 'pty' && !activePtyActivated ? 'diff' : inspectorTab;
-  const effectiveMobileActivePane: 'stream' | 'diff' | 'pty' | 'team' =
+  const effectiveMobileActivePane: 'stream' | 'diff' | 'pty' | 'team' | 'design' =
     mobileActivePane === 'pty' && !activePtyActivated ? 'stream' : mobileActivePane;
 
   useEffect(() => {
@@ -2729,7 +2789,7 @@ export function PairingWorkspaceView() {
   }, [activeTaskScopeKey, ptyActivatedByScope]);
 
   const handleSelectInspectorTab = useCallback(
-    (nextTab: 'diff' | 'pty' | 'team') => {
+    (nextTab: 'diff' | 'pty' | 'team' | 'design') => {
       setInspectorTab(nextTab);
       if (nextTab === 'pty' && activeTaskScopeKey) {
         setPtyActivatedByScope((prev) =>
@@ -2741,7 +2801,7 @@ export function PairingWorkspaceView() {
   );
 
   const handleSelectMobilePane = useCallback(
-    (nextPane: 'stream' | 'diff' | 'pty' | 'team') => {
+    (nextPane: 'stream' | 'diff' | 'pty' | 'team' | 'design') => {
       setMobileActivePane(nextPane);
       if (nextPane === 'pty' && activeTaskScopeKey) {
         setPtyActivatedByScope((prev) =>
@@ -2751,6 +2811,42 @@ export function PairingWorkspaceView() {
     },
     [activeTaskScopeKey],
   );
+
+  const refreshTaskAssets = useCallback(
+    async (hostId: string, taskId: string) => {
+      const scope = `${hostId}:${taskId}`;
+      const verBefore = liveTaskAssetsVerRef.current[scope] ?? 0;
+      setTaskAssetsLoadingByScope((prev) => ({ ...prev, [scope]: true }));
+      setTaskAssetsErrorByScope((prev) => ({ ...prev, [scope]: null }));
+      try {
+        const list = await bridge.listTaskAssets(hostId, taskId);
+        if ((liveTaskAssetsVerRef.current[scope] ?? 0) === verBefore) {
+          setTaskAssetsByScope((prev) => ({ ...prev, [scope]: list }));
+        }
+      } catch (err: unknown) {
+        setTaskAssetsErrorByScope((prev) => ({
+          ...prev,
+          [scope]: isStructuredAppError(err)
+            ? err
+            : {
+                code: 'INTERNAL_ERROR',
+                hostId,
+                harness: null,
+                summary: '加载任务视觉设计稿失败，请重试同步',
+                recovery: { kind: 'retry_operation', label: '重试加载' },
+              },
+        }));
+      } finally {
+        setTaskAssetsLoadingByScope((prev) => ({ ...prev, [scope]: false }));
+      }
+    },
+    [bridge],
+  );
+
+  useEffect(() => {
+    if (!activeHost?.hostId || !activeTask?.taskId) return;
+    void refreshTaskAssets(activeHost.hostId, activeTask.taskId);
+  }, [activeHost?.hostId, activeTask?.taskId, refreshTaskAssets]);
 
   const handleUpsertTeamTemplate = useCallback(
     async (
@@ -3008,10 +3104,82 @@ export function PairingWorkspaceView() {
     ) : null;
 
   const activeTeamSubtaskCount = activeTask?.teamTopology?.subtasks.length ?? 0;
+  const activeDesignAssets = activeTaskScopeKey
+    ? (taskAssetsByScope[activeTaskScopeKey] ?? [])
+    : [];
+  const activeDesignMockups = useMemo(
+    () => activeDesignAssets.filter((a) => a.kind === 'design_mockup'),
+    [activeDesignAssets],
+  );
+  const activeDesignPendingCount = useMemo(
+    () => activeDesignMockups.filter((a) => a.state === 'pending').length,
+    [activeDesignMockups],
+  );
+  const activeDesignAssetCount = activeDesignMockups.length;
+  const activeDesignLoading = activeTaskScopeKey
+    ? Boolean(taskAssetsLoadingByScope[activeTaskScopeKey])
+    : false;
+  const activeDesignError = activeTaskScopeKey
+    ? (taskAssetsErrorByScope[activeTaskScopeKey] ?? null)
+    : null;
+
+  const designGalleryNode =
+    activeHost && activeTask ? (
+      <DesignGalleryPanel
+        hostId={activeHost.hostId}
+        hostAlias={activeHost.alias}
+        task={activeTask}
+        assets={activeDesignAssets}
+        loading={activeDesignLoading}
+        loadError={activeDesignError}
+        isOffline={isActiveHostOffline}
+        offlineQueue={activeQueue}
+        onRetryLoad={() => {
+          void refreshTaskAssets(activeHost.hostId, activeTask.taskId);
+        }}
+        onGenerateDesign={async (prompt, referenceBlake3) => {
+          await bridge.sendCommand(activeHost.hostId, {
+            type: 'generate_design_asset',
+            task_id: activeTask.taskId,
+            prompt,
+            reference_blake3: referenceBlake3,
+          });
+        }}
+        onRegisterMockup={async (blake3Hex, title) => {
+          await bridge.sendCommand(activeHost.hostId, {
+            type: 'register_design_mockup',
+            task_id: activeTask.taskId,
+            blake3_hex: blake3Hex,
+            title,
+          });
+        }}
+        onAdoptAsset={async (blake3Hex, adopt, opts) => {
+          return bridge.sendCommand(
+            activeHost.hostId,
+            {
+              type: 'adopt_asset',
+              task_id: activeTask.taskId,
+              blake3_hex: blake3Hex,
+              adopt,
+            },
+            opts,
+          );
+        }}
+        onRevokeOfflineCmd={async (cmdId) => {
+          await handleRevokeOfflineItem(cmdId);
+        }}
+        onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
+      />
+    ) : null;
 
   const handleInspectorTabKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
-      const order: Array<'diff' | 'pty' | 'team'> = ['diff', 'pty', 'team'];
+      const order: Array<'diff' | 'pty' | 'team' | 'design'> = [
+        'diff',
+        'pty',
+        'team',
+        'design',
+      ];
       const idx = order.indexOf(effectiveInspectorTab);
       let nextIdx: number | null = null;
       if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
@@ -3101,6 +3269,28 @@ export function PairingWorkspaceView() {
               ) : null}
             </span>
           </Button>
+          <Button
+            variant={effectiveInspectorTab === 'design' ? 'secondary' : 'ghost'}
+            size="sm"
+            role="tab"
+            aria-selected={effectiveInspectorTab === 'design'}
+            className="cc-inspector-tab"
+            onClick={() => handleSelectInspectorTab('design')}
+            data-testid="inspector-tab-design"
+          >
+            <span className="cc-inspector-tab-inner">
+              <span>设计稿</span>
+              {activeDesignPendingCount > 0 ? (
+                <Badge tone="warning" numeric>
+                  {activeDesignPendingCount}
+                </Badge>
+              ) : activeDesignAssetCount > 0 ? (
+                <Badge tone="neutral" numeric>
+                  {activeDesignAssetCount}
+                </Badge>
+              ) : null}
+            </span>
+          </Button>
         </div>
 
         <div className="cc-inspector-body">
@@ -3132,6 +3322,15 @@ export function PairingWorkspaceView() {
             data-testid="inspector-panel-team"
           >
             {teamTopologyNode}
+          </div>
+          <div
+            className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'design' ? ' cc-inspector-tabpanel--inactive' : ''}`}
+            role="tabpanel"
+            aria-label="视觉设计稿面板"
+            aria-hidden={effectiveInspectorTab !== 'design' || undefined}
+            data-testid="inspector-panel-design"
+          >
+            {designGalleryNode}
           </div>
         </div>
       </div>
@@ -3305,6 +3504,8 @@ export function PairingWorkspaceView() {
             mobileActivePane={effectiveMobileActivePane}
             onSelectMobilePane={handleSelectMobilePane}
             teamSubtaskCount={activeTeamSubtaskCount}
+            designPendingCount={activeDesignPendingCount}
+            designAssetCount={activeDesignAssetCount}
             diffInspectorOpen={diffInspectorOpenForHeader}
             onToggleDiffInspector={handleToggleDiffInspector}
             diffChangedFileCount={activeDiffFileCount}
@@ -3346,6 +3547,10 @@ export function PairingWorkspaceView() {
           ) : isMobile && effectiveMobileActivePane === 'team' ? (
             <div className="cc-mobile-diff-host" data-testid="mobile-team-host">
               {teamTopologyNode}
+            </div>
+          ) : isMobile && effectiveMobileActivePane === 'design' ? (
+            <div className="cc-mobile-diff-host" data-testid="mobile-design-host">
+              {designGalleryNode}
             </div>
           ) : !isMobile || effectiveMobileActivePane === 'stream' ? (
             <EngineeringStreamView
@@ -3627,7 +3832,9 @@ export function PairingWorkspaceView() {
               ? '终端 PTY'
               : effectiveInspectorTab === 'team'
                 ? '团队与监督'
-                : 'Diff 审阅'
+                : effectiveInspectorTab === 'design'
+                  ? '视觉设计稿'
+                  : 'Diff 审阅'
           }
           altitude="overlay"
           desktopVariant="drawer"

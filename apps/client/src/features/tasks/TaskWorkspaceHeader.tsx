@@ -72,9 +72,11 @@ export interface TaskWorkspaceHeaderProps {
   onHandoffOpenChange?: (open: boolean) => void;
   onOpenOfflineQueue?: () => void;
   isMobile?: boolean;
-  mobileActivePane?: 'stream' | 'diff' | 'pty' | 'team';
-  onSelectMobilePane?: (pane: 'stream' | 'diff' | 'pty' | 'team') => void;
+  mobileActivePane?: 'stream' | 'diff' | 'pty' | 'team' | 'design';
+  onSelectMobilePane?: (pane: 'stream' | 'diff' | 'pty' | 'team' | 'design') => void;
   teamSubtaskCount?: number;
+  designPendingCount?: number;
+  designAssetCount?: number;
   diffInspectorOpen?: boolean;
   onToggleDiffInspector?: () => void;
   diffChangedFileCount?: number;
@@ -117,6 +119,8 @@ export function TaskWorkspaceHeader({
   mobileActivePane = 'stream',
   onSelectMobilePane,
   teamSubtaskCount = 0,
+  designPendingCount = 0,
+  designAssetCount = 0,
   diffInspectorOpen = false,
   onToggleDiffInspector,
   diffChangedFileCount = 0,
@@ -779,11 +783,12 @@ export function TaskWorkspaceHeader({
           aria-label="任务视图切换"
           data-testid="mobile-pane-switcher"
           onKeyDown={(e) => {
-            const order: Array<'stream' | 'diff' | 'pty' | 'team'> = [
+            const order: Array<'stream' | 'diff' | 'pty' | 'team' | 'design'> = [
               'stream',
               'diff',
               'pty',
               'team',
+              'design',
             ];
             const idx = order.indexOf(mobileActivePane);
             let nextIdx: number | null = null;
@@ -871,6 +876,28 @@ export function TaskWorkspaceHeader({
               {teamSubtaskCount > 0 ? (
                 <Badge tone="accent" numeric>
                   {teamSubtaskCount}
+                </Badge>
+              ) : null}
+            </span>
+          </Button>
+          <Button
+            variant={mobileActivePane === 'design' ? 'secondary' : 'ghost'}
+            size="sm"
+            className="cc-mobile-pane-tab"
+            aria-selected={mobileActivePane === 'design'}
+            role="tab"
+            onClick={() => onSelectMobilePane('design')}
+            data-testid="mobile-pane-tab-design"
+          >
+            <span className="cc-mobile-pane-tab-inner">
+              <span>设计稿</span>
+              {designPendingCount > 0 ? (
+                <Badge tone="warning" numeric>
+                  {designPendingCount}
+                </Badge>
+              ) : designAssetCount > 0 ? (
+                <Badge tone="neutral" numeric>
+                  {designAssetCount}
                 </Badge>
               ) : null}
             </span>

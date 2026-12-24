@@ -43,6 +43,7 @@ import type {
   SafeSwitchbackState,
   SearchHit,
   SlashCommandItem,
+  TaskAssetSummary,
   SubtaskDispatchSummary,
   TaskDetail,
   TaskTeamTopologySnapshot,
@@ -228,6 +229,9 @@ export interface ClientBridge {
 
   /** Zero-copy media asset URL resolver (`cc-asset://<blake3>` or decrypted Blob URL). */
   resolveAssetUrl(hostId: string, blake3Hex: string): Promise<string>;
+
+  /** Lists persisted visual/multimodal assets for a task (`S-27` §五 / `GAS-03`). */
+  listTaskAssets(hostId: string, taskId: string): Promise<TaskAssetSummary[]>;
 
   /** Restricted read-only `.agents/task/` redacted artifact reader (`S-21` §三/§五). */
   readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string>;

@@ -591,9 +591,10 @@
 
 /* Mobile Segmented Switcher (`会话流 | Diff 审阅 | 终端 | 团队`) */
 .cc-mobile-pane-switcher {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
+  display: flex;
+  align-items: center;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: var(--space-1);
   padding: var(--space-1);
   border-radius: var(--radius-md);
@@ -603,12 +604,17 @@
   min-width: 0;
 }
 
+.cc-mobile-pane-switcher::-webkit-scrollbar {
+  display: none;
+}
+
 .cc-mobile-pane-tab {
-  width: 100%;
+  flex: 1 0 auto;
   min-width: 0;
   min-height: var(--control-h-sm);
-  padding-left: var(--space-1);
-  padding-right: var(--space-1);
+  padding-left: var(--space-2);
+  padding-right: var(--space-2);
+  white-space: nowrap;
   font-size: var(--text-caption);
 }
 

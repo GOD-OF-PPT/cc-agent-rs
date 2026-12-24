@@ -177,8 +177,7 @@ impl TaskAssetStore {
 
         let (width, height) = probe_image_dimensions(&raw_bytes, &transfer.mime);
         let rel_path = format!(".agents/task/assets/input-{}.{ext}", transfer.blake3_hex);
-        let abs_path = worktree_root.join(&rel_path);
-        write_asset_atomically(&abs_path, &raw_bytes, host_id)?;
+        let _ = write_scoped_asset_atomically(worktree_root, &rel_path, &raw_bytes, host_id)?;
 
         let byte_len = raw_bytes.len() as u64;
         store
@@ -247,7 +246,7 @@ impl TaskAssetStore {
                 .flatten();
 
             let (mime, rel_path, abs_path) = if let Some(rec) = db_record {
-                let p = worktree_root.join(&rec.rel_path);
+                let p = resolve_scoped_asset_path_no_symlink(worktree_root, &rec.rel_path, host_id)?;
                 (rec.mime, rec.rel_path, p)
             } else if let Some((mime, rel, abs)) = find_disk_asset_by_hash(worktree_root, hash) {
                 (mime, rel, abs)
@@ -305,7 +304,7 @@ pub fn is_valid_blake3_hex(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn matches_image_magic(bytes: &[u8], mime: &str) -> bool {
+pub(crate) fn matches_image_magic(bytes: &[u8], mime: &str) -> bool {
     match mime.trim().to_ascii_lowercase().as_str() {
         "image/png" => bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
         "image/jpeg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
@@ -314,28 +313,220 @@ fn matches_image_magic(bytes: &[u8], mime: &str) -> bool {
     }
 }
 
-fn probe_image_dimensions(bytes: &[u8], mime: &str) -> (Option<u32>, Option<u32>) {
-    if mime.eq_ignore_ascii_case("image/png") && bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+/// Bounds-safe pixel dimension prober supporting PNG (`IHDR`), JPEG (`SOF0`–`SOF15`),
+/// and WebP (`VP8 `, `VP8L`, `VP8X`) for zero-CLS UI framing (`S-27` §一 #2 & §五).
+pub fn probe_image_dimensions(bytes: &[u8], mime: &str) -> (Option<u32>, Option<u32>) {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => probe_png_dimensions(bytes),
+        "image/jpeg" => probe_jpeg_dimensions(bytes),
+        "image/webp" => probe_webp_dimensions(bytes),
+        _ => (None, None),
+    }
+}
+
+fn probe_png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    if bytes.len() >= 24
+        && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        && &bytes[12..16] == b"IHDR"
+    {
         let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
         let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        return (Some(w), Some(h));
+        if w > 0 && h > 0 {
+            return (Some(w), Some(h));
+        }
     }
     (None, None)
 }
 
-fn find_disk_asset_by_hash(worktree_root: &Path, hash: &str) -> Option<(String, String, PathBuf)> {
+fn probe_jpeg_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return (None, None);
+    }
+    let mut pos = 2usize;
+    while pos + 1 < bytes.len() {
+        // Advance to next 0xFF marker prefix
+        if bytes[pos] != 0xFF {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // Standalone markers without payload length (`SOI`, `EOI`, `TEM`, `RST0..RST7`)
+        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            if marker == 0xD9 {
+                break;
+            }
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let is_sof = (0xC0..=0xCF).contains(&marker)
+            && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+        if is_sof && seg_len >= 7 {
+            let h = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+            if w > 0 && h > 0 {
+                return (Some(w), Some(h));
+            }
+            return (None, None);
+        }
+        pos += seg_len;
+    }
+    (None, None)
+}
+
+fn probe_webp_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return (None, None);
+    }
+    match &bytes[12..16] {
+        b"VP8X" => {
+            if bytes.len() >= 30 {
+                let w = 1 + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+                let h = 1 + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+                return (Some(w), Some(h));
+            }
+            (None, None)
+        }
+        b"VP8 " => {
+            // Standard VP8 lossy keyframe header: 3-byte start code 0x9D 0x01 0x2A at offset 23..26
+            if bytes.len() >= 30 && bytes[23] == 0x9D && bytes[24] == 0x01 && bytes[25] == 0x2A {
+                let raw_w = u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF;
+                let raw_h = u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF;
+                if raw_w > 0 && raw_h > 0 {
+                    return (Some(u32::from(raw_w)), Some(u32::from(raw_h)));
+                }
+            }
+            (None, None)
+        }
+        b"VP8L" => {
+            // Lossless WebP: 0x2F signature at offset 20, packed 14-bit (w-1, h-1) in 4 bytes at 21..25
+            if bytes.len() >= 25 && bytes[20] == 0x2F {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                return (Some(w), Some(h));
+            }
+            (None, None)
+        }
+        _ => (None, None),
+    }
+}
+
+pub(crate) fn find_disk_asset_by_hash(worktree_root: &Path, hash: &str) -> Option<(String, String, PathBuf)> {
     for (ext, mime) in [
         ("png", "image/png"),
         ("jpg", "image/jpeg"),
         ("webp", "image/webp"),
     ] {
-        let rel = format!(".agents/task/assets/input-{hash}.{ext}");
-        let abs = worktree_root.join(&rel);
-        if abs.is_file() {
-            return Some((mime.to_owned(), rel, abs));
+        for rel in [
+            format!(".agents/task/assets/{hash}.{ext}"),
+            format!(".agents/task/assets/input-{hash}.{ext}"),
+        ] {
+            if let Ok(abs) = resolve_scoped_asset_path_no_symlink(worktree_root, &rel, None)
+                && abs.is_file()
+            {
+                return Some((mime.to_owned(), rel, abs));
+            }
         }
     }
     None
+}
+
+/// Validates that `rel_path` stays strictly inside `<worktree_root>/.agents/task/assets/`
+/// with zero `..` traversal and zero symlinks at any existing ancestor or target component (`CS-10`).
+pub(crate) fn resolve_scoped_asset_path_no_symlink(
+    worktree_root: &Path,
+    rel_path: &str,
+    host_id: Option<&str>,
+) -> Result<PathBuf, AppError> {
+    let norm = rel_path.trim().replace('\\', "/");
+    if !norm.starts_with(".agents/task/assets/")
+        || norm.contains('\0')
+        || norm.contains("..")
+        || norm.ends_with('/')
+    {
+        return Err(AppError::from_code(
+            ErrorCode::InvalidProjectConfig,
+            host_id.map(str::to_owned),
+            None,
+        )
+        .with_summary("越权资产路径已被拦截：仅允许写入 .agents/task/assets/ 目录"));
+    }
+    let rel = Path::new(&norm);
+    let mut cur = worktree_root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidProjectConfig,
+                        host_id.map(str::to_owned),
+                        None,
+                    )
+                    .with_summary("检测到符号链接逃逸，已拒绝读写 .agents/task/assets/ 资产"));
+                }
+            }
+            _ => {
+                return Err(AppError::from_code(
+                    ErrorCode::InvalidProjectConfig,
+                    host_id.map(str::to_owned),
+                    None,
+                )
+                .with_summary("越权资产路径已被拦截"));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+/// Atomically persists an asset strictly inside `<worktree_root>/.agents/task/assets/`
+/// after verifying every ancestor directory and target path via `symlink_metadata` (`S-27` §一 #2).
+pub(crate) fn write_scoped_asset_atomically(
+    worktree_root: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+    host_id: Option<&str>,
+) -> Result<PathBuf, AppError> {
+    let target_path = resolve_scoped_asset_path_no_symlink(worktree_root, rel_path, host_id)?;
+    let mut dir = worktree_root.to_path_buf();
+    for seg in [".agents", "task", "assets"] {
+        dir.push(seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(AppError::from_code(
+                    ErrorCode::InvalidProjectConfig,
+                    host_id.map(str::to_owned),
+                    None,
+                )
+                .with_summary("检测到 .agents/task/assets/ 符号链接或非法节点，已拦截写入"));
+            }
+        } else {
+            std::fs::create_dir(&dir).map_err(|_| {
+                AppError::from_code(ErrorCode::DbWriteFailed, host_id.map(str::to_owned), None)
+            })?;
+        }
+    }
+    write_asset_atomically(&target_path, bytes, host_id)?;
+    Ok(target_path)
 }
 
 fn write_asset_atomically(
@@ -374,4 +565,96 @@ fn write_asset_atomically(
 
 fn map_protocol_err(err: ProtocolError, host_id: Option<&str>) -> AppError {
     err.to_app_error(host_id.map(str::to_owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_image_dimensions_parses_png_jpeg_and_all_webp_variants_safely() {
+        // 1. PNG IHDR (1440 x 900)
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1440u32.to_be_bytes());
+        png.extend_from_slice(&900u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        assert_eq!(probe_image_dimensions(&png, "image/png"), (Some(1440), Some(900)));
+
+        // 2. JPEG with APP0 JFIF segment before SOF0 (1280 x 720)
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x06, b'J', b'F', b'I', b'F'];
+        jpeg.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        jpeg.extend_from_slice(&720u16.to_be_bytes());
+        jpeg.extend_from_slice(&1280u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+        assert_eq!(probe_image_dimensions(&jpeg, "image/jpeg"), (Some(1280), Some(720)));
+
+        // 3. WebP VP8X (1024 x 768)
+        let mut webp_x = Vec::new();
+        webp_x.extend_from_slice(b"RIFF");
+        webp_x.extend_from_slice(&22u32.to_le_bytes());
+        webp_x.extend_from_slice(b"WEBP");
+        webp_x.extend_from_slice(b"VP8X");
+        webp_x.extend_from_slice(&10u32.to_le_bytes());
+        webp_x.extend_from_slice(&[0u8; 4]);
+        let w_m1: u32 = 1024 - 1;
+        let h_m1: u32 = 768 - 1;
+        webp_x.extend_from_slice(&[w_m1 as u8, (w_m1 >> 8) as u8, (w_m1 >> 16) as u8]);
+        webp_x.extend_from_slice(&[h_m1 as u8, (h_m1 >> 8) as u8, (h_m1 >> 16) as u8]);
+        assert_eq!(probe_image_dimensions(&webp_x, "image/webp"), (Some(1024), Some(768)));
+
+        // 4. WebP VP8 lossy (800 x 600)
+        let mut webp_lossy = Vec::new();
+        webp_lossy.extend_from_slice(b"RIFF");
+        webp_lossy.extend_from_slice(&22u32.to_le_bytes());
+        webp_lossy.extend_from_slice(b"WEBP");
+        webp_lossy.extend_from_slice(b"VP8 ");
+        webp_lossy.extend_from_slice(&10u32.to_le_bytes());
+        webp_lossy.extend_from_slice(&[0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A]);
+        webp_lossy.extend_from_slice(&800u16.to_le_bytes());
+        webp_lossy.extend_from_slice(&600u16.to_le_bytes());
+        assert_eq!(probe_image_dimensions(&webp_lossy, "image/webp"), (Some(800), Some(600)));
+
+        // 5. WebP VP8L lossless (390 x 844)
+        let mut webp_l = Vec::new();
+        webp_l.extend_from_slice(b"RIFF");
+        webp_l.extend_from_slice(&17u32.to_le_bytes());
+        webp_l.extend_from_slice(b"WEBP");
+        webp_l.extend_from_slice(b"VP8L");
+        webp_l.extend_from_slice(&5u32.to_le_bytes());
+        webp_l.push(0x2F);
+        let packed: u32 = (390 - 1) | ((844 - 1) << 14);
+        webp_l.extend_from_slice(&packed.to_le_bytes());
+        assert_eq!(probe_image_dimensions(&webp_l, "image/webp"), (Some(390), Some(844)));
+
+        // 6. Truncated/malformed headers return (None, None) without panicking
+        assert_eq!(probe_image_dimensions(&[0xFF, 0xD8, 0xFF], "image/jpeg"), (None, None));
+        assert_eq!(probe_image_dimensions(b"RIFF1234WEBP", "image/webp"), (None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scoped_asset_write_blocks_symlink_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "cc_s27_symlink_asset_{}_{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let wt = base.join("wt");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(wt.join(".agents/task")).expect("mkdir");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        std::os::unix::fs::symlink(&outside, wt.join(".agents/task/assets")).expect("symlink");
+
+        let err = write_scoped_asset_atomically(
+            &wt,
+            &format!(".agents/task/assets/{}.png", "a".repeat(64)),
+            b"png",
+            Some("host-1"),
+        )
+        .expect_err("symlink directory must be rejected");
+        assert_eq!(err.code, ErrorCode::InvalidProjectConfig);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

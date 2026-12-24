@@ -8,9 +8,9 @@ use cc_protocol::{
     PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus, ProjectSummary,
     QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding,
     RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, SubtaskDispatchSummary,
-    SupervisorEscalationDto, SupervisorStatusSnapshot, SupervisorTrigger, TaskDetail, TaskStatus,
-    TaskTeamTopologySnapshot, TeamTemplateDto, TurnCheckpointSummary, WorkMode,
-    builtin_equivalence_groups, builtin_team_templates,
+    SupervisorEscalationDto, SupervisorStatusSnapshot, SupervisorTrigger, TaskAssetSummary,
+    TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto, TurnCheckpointSummary,
+    WorkMode, builtin_equivalence_groups, builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -665,6 +665,52 @@ pub enum PlanDecisionOutcome {
     },
 }
 
+/// Atomic design asset production commit payload (`S-27` §五 / `GAS-03`, zero schema migration).
+#[derive(Debug, Clone)]
+pub struct DesignAssetCommit {
+    pub cmd_id: Option<Uuid>,
+    pub client_pubkey: Option<String>,
+    pub project_id: Option<String>,
+    pub session_id: Option<String>,
+    pub asset: StoredTaskAssetRecord,
+    pub role: RoleSlot,
+    pub prompt: Option<String>,
+    pub ts_ms: i64,
+}
+
+/// Structured outcome for `HostStore::commit_design_asset_produced` (`S-27` §五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesignAssetCommitOutcome {
+    Produced {
+        asset: Box<TaskAssetSummary>,
+        envelope: Box<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    TaskNotFound,
+}
+
+/// Structured outcome for `HostStore::commit_adopt_asset_idempotent` (`S-27` §四/§五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdoptAssetCommitOutcome {
+    Updated {
+        asset: Box<TaskAssetSummary>,
+        envelope: Box<EventEnvelope>,
+    },
+    AlreadyConverged {
+        asset: Box<TaskAssetSummary>,
+        result_seq: u64,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    NotFound,
+    TaskTerminal {
+        task_id: String,
+    },
+}
+
 /// L2 Host SSoT Seam (`docs/roadmap-rs.md` §2.3 & `S-03` §3).
 pub trait HostStore: Send + Sync + 'static {
     fn commit_idempotent(
@@ -802,6 +848,26 @@ pub trait HostStore: Send + Sync + 'static {
         task_id: &str,
         blake3_hex: &str,
     ) -> impl Future<Output = Result<Option<StoredTaskAssetRecord>, DbError>> + Send;
+
+    fn list_task_assets(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<Vec<TaskAssetSummary>, DbError>> + Send;
+
+    fn commit_design_asset_produced(
+        &self,
+        commit: DesignAssetCommit,
+    ) -> impl Future<Output = Result<DesignAssetCommitOutcome, DbError>> + Send;
+
+    fn commit_adopt_asset_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        blake3_hex: &str,
+        adopt: bool,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<AdoptAssetCommitOutcome, DbError>> + Send;
 
     fn create_pending_approval(
         &self,
@@ -1237,6 +1303,19 @@ enum WriterCommand {
         req: Box<ResolveSupervisorEscalationCommit>,
         reply: oneshot::Sender<Result<ResolveSupervisorEscalationOutcome, DbError>>,
     },
+    CommitDesignAssetProduced {
+        req: Box<DesignAssetCommit>,
+        reply: oneshot::Sender<Result<DesignAssetCommitOutcome, DbError>>,
+    },
+    CommitAdoptAssetIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        task_id: String,
+        blake3_hex: String,
+        adopt: bool,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<AdoptAssetCommitOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1359,6 +1438,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<ResolveSupervisorEscalationOutcome, DbError>>,
         result: Result<ResolveSupervisorEscalationOutcome, DbError>,
     },
+    CommitDesignAssetProduced {
+        reply: oneshot::Sender<Result<DesignAssetCommitOutcome, DbError>>,
+        result: Result<DesignAssetCommitOutcome, DbError>,
+    },
+    CommitAdoptAssetIdempotent {
+        reply: oneshot::Sender<Result<AdoptAssetCommitOutcome, DbError>>,
+        result: Result<AdoptAssetCommitOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1446,6 +1533,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::CommitResolveSupervisorEscalationIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitDesignAssetProduced { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitAdoptAssetIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -1643,6 +1736,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::CommitResolveSupervisorEscalationIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitDesignAssetProduced { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitAdoptAssetIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -2650,6 +2757,53 @@ impl HostStore for SqliteHostStore {
         })
         .await
         .map_err(|e| DbError::WriteFailed(format!("get_task_asset join: {e}")))?
+    }
+
+    async fn list_task_assets(&self, task_id: &str) -> Result<Vec<TaskAssetSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let task_id = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            load_task_asset_summaries_conn(&conn, &task_id)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_task_assets join: {e}")))?
+    }
+
+    async fn commit_design_asset_produced(
+        &self,
+        commit: DesignAssetCommit,
+    ) -> Result<DesignAssetCommitOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitDesignAssetProduced {
+            req: Box::new(commit),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_adopt_asset_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        blake3_hex: &str,
+        adopt: bool,
+        ts_ms: i64,
+    ) -> Result<AdoptAssetCommitOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitAdoptAssetIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            task_id: task_id.to_owned(),
+            blake3_hex: blake3_hex.to_owned(),
+            adopt,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
 
     async fn create_pending_approval(
@@ -4566,6 +4720,37 @@ fn execute_live_write_batch(
                     reply,
                     result,
                 });
+            }
+            WriterCommand::CommitDesignAssetProduced { req, reply } => {
+                let result = execute_design_asset_produced_tx(&mut tx, host_id, *req);
+                if matches!(result, Ok(DesignAssetCommitOutcome::Produced { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitDesignAssetProduced { reply, result });
+            }
+            WriterCommand::CommitAdoptAssetIdempotent {
+                cmd_id,
+                client_pubkey,
+                task_id,
+                blake3_hex,
+                adopt,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_adopt_asset_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &task_id,
+                    &blake3_hex,
+                    adopt,
+                    ts_ms,
+                );
+                if matches!(result, Ok(AdoptAssetCommitOutcome::Updated { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitAdoptAssetIdempotent { reply, result });
             }
             _ => {}
         }
@@ -8145,12 +8330,13 @@ fn upsert_task_asset_tx(
             task_id, blake3_hex, kind, mime, rel_path, byte_len, width, height, state, created_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(task_id, blake3_hex) DO UPDATE SET
+            kind = CASE WHEN task_assets.kind = 'design_mockup' OR excluded.kind = 'design_mockup' THEN 'design_mockup' ELSE excluded.kind END,
             mime = excluded.mime,
-            rel_path = excluded.rel_path,
+            rel_path = CASE WHEN task_assets.kind = 'design_mockup' AND excluded.kind != 'design_mockup' THEN task_assets.rel_path ELSE excluded.rel_path END,
             byte_len = excluded.byte_len,
             width = COALESCE(excluded.width, task_assets.width),
             height = COALESCE(excluded.height, task_assets.height),
-            state = excluded.state",
+            state = CASE WHEN task_assets.kind = 'design_mockup' AND excluded.kind != 'design_mockup' THEN task_assets.state ELSE excluded.state END",
         params![
             asset.task_id,
             asset.blake3_hex,
@@ -8721,6 +8907,338 @@ fn record_converged_dedup_tx(
     Ok(seq_i64.max(0) as u64)
 }
 
+fn load_asset_event_metadata_conn(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<std::collections::HashMap<String, (RoleSlot, Option<String>)>, DbError> {
+    let mut meta: std::collections::HashMap<String, (RoleSlot, Option<String>)> =
+        std::collections::HashMap::new();
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM event_log
+             WHERE task_id = ?1 AND kind = 'asset_produced'
+             ORDER BY event_seq ASC",
+        )
+        .map_err(map_rusqlite_error)?;
+    let rows = stmt
+        .query_map(params![task_id], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(map_rusqlite_error)?;
+    for row in rows {
+        let blob = row.map_err(map_rusqlite_error)?;
+        if let Ok(DomainEvent::AssetProduced {
+            blake3_hex,
+            role,
+            prompt,
+            ..
+        }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+        {
+            let entry = meta
+                .entry(blake3_hex)
+                .or_insert_with(|| (role.clone(), None));
+            entry.0 = role;
+            if let Some(p) = prompt
+                && !p.trim().is_empty()
+            {
+                entry.1 = Some(p);
+            }
+        }
+    }
+    Ok(meta)
+}
+
+fn load_task_asset_summaries_conn(
+    conn: &Connection,
+    task_id: &str,
+) -> Result<Vec<TaskAssetSummary>, DbError> {
+    let event_meta = load_asset_event_metadata_conn(conn, task_id)?;
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT task_id, blake3_hex, kind, mime, rel_path, byte_len, width, height, state, created_at_ms
+             FROM task_assets
+             WHERE task_id = ?1
+             ORDER BY created_at_ms DESC, blake3_hex ASC",
+        )
+        .map_err(map_rusqlite_error)?;
+    let rows = stmt
+        .query_map(params![task_id], parse_task_asset_row)
+        .map_err(map_rusqlite_error)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let rec = row.map_err(map_rusqlite_error)?;
+        let (role, prompt) = event_meta.get(&rec.blake3_hex).cloned().unwrap_or_else(|| {
+            let fallback_role = if rec.kind == "design_mockup" {
+                RoleSlot::Designer
+            } else {
+                RoleSlot::Custom("user".to_owned())
+            };
+            (fallback_role, None)
+        });
+        out.push(TaskAssetSummary {
+            task_id: rec.task_id,
+            blake3_hex: rec.blake3_hex,
+            kind: rec.kind,
+            mime: rec.mime,
+            rel_path: rec.rel_path,
+            byte_len: rec.byte_len,
+            width: rec.width.unwrap_or(0),
+            height: rec.height.unwrap_or(0),
+            role,
+            state: rec.state,
+            prompt,
+            created_at_ms: rec.created_at_ms,
+        });
+    }
+    Ok(out)
+}
+
+fn execute_design_asset_produced_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    commit: DesignAssetCommit,
+) -> Result<DesignAssetCommitOutcome, DbError> {
+    if let Some(cmd_id) = commit.cmd_id {
+        let cmd_id_str = cmd_id.to_string();
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(DesignAssetCommitOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let project_id: Option<String> = match tx.query_row(
+        "SELECT project_id FROM tasks WHERE task_id = ?1",
+        params![commit.asset.task_id],
+        |r| r.get::<_, String>(0),
+    ) {
+        Ok(pid) => Some(pid),
+        Err(rusqlite::Error::QueryReturnedNoRows) => {
+            return Ok(DesignAssetCommitOutcome::TaskNotFound);
+        }
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+
+    let inserted = upsert_task_asset_tx(tx, &commit.asset)?;
+    if !inserted {
+        return Ok(DesignAssetCommitOutcome::TaskNotFound);
+    }
+
+    let summary = TaskAssetSummary {
+        task_id: commit.asset.task_id.clone(),
+        blake3_hex: commit.asset.blake3_hex.clone(),
+        kind: commit.asset.kind.clone(),
+        mime: commit.asset.mime.clone(),
+        rel_path: commit.asset.rel_path.clone(),
+        byte_len: commit.asset.byte_len,
+        width: commit.asset.width.unwrap_or(0),
+        height: commit.asset.height.unwrap_or(0),
+        role: commit.role.clone(),
+        state: commit.asset.state,
+        prompt: commit.prompt.clone(),
+        created_at_ms: commit.asset.created_at_ms,
+    };
+
+    let envelope = insert_event_row(
+        tx,
+        host_id,
+        commit.project_id.or(project_id),
+        Some(commit.asset.task_id.clone()),
+        commit.session_id,
+        commit.ts_ms,
+        commit.cmd_id,
+        DomainEvent::AssetProduced {
+            blake3_hex: summary.blake3_hex.clone(),
+            mime: summary.mime.clone(),
+            width: summary.width,
+            height: summary.height,
+            role: summary.role.clone(),
+            state: summary.state,
+            rel_path: Some(summary.rel_path.clone()),
+            byte_len: summary.byte_len,
+            prompt: summary.prompt.clone(),
+        },
+    )?;
+
+    if let (Some(cmd_id), Some(client_pk)) = (commit.cmd_id, commit.client_pubkey.as_deref()) {
+        tx.execute(
+            "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                cmd_id.to_string(),
+                client_pk,
+                envelope.event_seq as i64,
+                commit.ts_ms,
+            ],
+        )
+        .map_err(map_rusqlite_error)?;
+    }
+
+    Ok(DesignAssetCommitOutcome::Produced {
+        asset: Box::new(summary),
+        envelope: Box::new(envelope),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_adopt_asset_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    task_id: &str,
+    blake3_hex: &str,
+    adopt: bool,
+    ts_ms: i64,
+) -> Result<AdoptAssetCommitOutcome, DbError> {
+    {
+        let cmd_id_str = cmd_id.to_string();
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(AdoptAssetCommitOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let (project_id, status_str): (String, String) = match tx.query_row(
+        "SELECT project_id, status FROM tasks WHERE task_id = ?1",
+        params![task_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ) {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(AdoptAssetCommitOutcome::NotFound),
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+    let status = parse_task_status(&status_str);
+    if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Ok(AdoptAssetCommitOutcome::TaskTerminal {
+            task_id: task_id.to_owned(),
+        });
+    }
+
+    let existing: StoredTaskAssetRecord = match tx.query_row(
+        "SELECT task_id, blake3_hex, kind, mime, rel_path, byte_len, width, height, state, created_at_ms
+         FROM task_assets
+         WHERE task_id = ?1 AND blake3_hex = ?2
+         LIMIT 1",
+        params![task_id, blake3_hex],
+        parse_task_asset_row,
+    ) {
+        Ok(rec) => rec,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(AdoptAssetCommitOutcome::NotFound),
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+
+    let event_meta = load_asset_event_metadata_conn(tx, task_id)?;
+    let (role, prompt) = event_meta
+        .get(blake3_hex)
+        .cloned()
+        .unwrap_or((RoleSlot::Designer, None));
+
+    let target_state = if adopt {
+        AssetState::Adopted
+    } else {
+        AssetState::Rejected
+    };
+
+    if existing.state == target_state && existing.kind == "design_mockup" {
+        let result_seq =
+            record_converged_dedup_tx(tx, host_id, cmd_id, client_pubkey, task_id, ts_ms)?;
+        let summary = TaskAssetSummary {
+            task_id: existing.task_id,
+            blake3_hex: existing.blake3_hex,
+            kind: existing.kind,
+            mime: existing.mime,
+            rel_path: existing.rel_path,
+            byte_len: existing.byte_len,
+            width: existing.width.unwrap_or(0),
+            height: existing.height.unwrap_or(0),
+            role,
+            state: existing.state,
+            prompt,
+            created_at_ms: existing.created_at_ms,
+        };
+        return Ok(AdoptAssetCommitOutcome::AlreadyConverged {
+            asset: Box::new(summary),
+            result_seq,
+        });
+    }
+
+    tx.execute(
+        "UPDATE task_assets
+         SET kind = 'design_mockup', state = ?3
+         WHERE task_id = ?1 AND blake3_hex = ?2",
+        params![task_id, blake3_hex, asset_state_str(target_state)],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let summary = TaskAssetSummary {
+        task_id: existing.task_id,
+        blake3_hex: existing.blake3_hex,
+        kind: "design_mockup".to_owned(),
+        mime: existing.mime,
+        rel_path: existing.rel_path,
+        byte_len: existing.byte_len,
+        width: existing.width.unwrap_or(0),
+        height: existing.height.unwrap_or(0),
+        role: role.clone(),
+        state: target_state,
+        prompt: prompt.clone(),
+        created_at_ms: existing.created_at_ms,
+    };
+
+    let envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(project_id),
+        Some(task_id.to_owned()),
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::AssetProduced {
+            blake3_hex: summary.blake3_hex.clone(),
+            mime: summary.mime.clone(),
+            width: summary.width,
+            height: summary.height,
+            role,
+            state: target_state,
+            rel_path: Some(summary.rel_path.clone()),
+            byte_len: summary.byte_len,
+            prompt,
+        },
+    )?;
+
+    tx.execute(
+        "INSERT OR IGNORE INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            cmd_id.to_string(),
+            client_pubkey,
+            envelope.event_seq as i64,
+            ts_ms,
+        ],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    Ok(AdoptAssetCommitOutcome::Updated {
+        asset: Box::new(summary),
+        envelope: Box::new(envelope),
+    })
+}
+
 fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
     match cmd {
         WriterCommand::CommitIdempotent { reply, .. } => {
@@ -8799,6 +9317,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::CommitResolveSupervisorEscalationIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitDesignAssetProduced { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitAdoptAssetIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

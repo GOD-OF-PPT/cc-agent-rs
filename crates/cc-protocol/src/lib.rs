@@ -26,8 +26,8 @@ pub use domain::{
     RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier, SafeSwitchbackState, SearchHit,
     SessionTrustRule, SlashCommandItem, SteerMode, SubtaskDispatchSummary,
     SupervisorEscalationDto, SupervisorEscalationSeverity, SupervisorNoteEntry,
-    SupervisorStatusSnapshot, SupervisorTrigger,
-    SyntaxTokenKind, TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
+    SupervisorStatusSnapshot, SupervisorTrigger, SyntaxTokenKind, TaskAssetSummary, TaskDetail,
+    TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
     ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
     WorktreeGcCandidate, builtin_equivalence_groups, builtin_project_fallback_chain,
     builtin_team_templates, default_goal_completion_promise, default_quota_warning_pct,
@@ -276,6 +276,7 @@ mod tests {
         SupervisorNoteEntry::export_all(&cfg).expect("export SupervisorNoteEntry");
         SupervisorStatusSnapshot::export_all(&cfg).expect("export SupervisorStatusSnapshot");
         SyntaxTokenKind::export_all(&cfg).expect("export SyntaxTokenKind");
+        TaskAssetSummary::export_all(&cfg).expect("export TaskAssetSummary");
         TaskDetail::export_all(&cfg).expect("export TaskDetail");
         TaskTeamTopologySnapshot::export_all(&cfg).expect("export TaskTeamTopologySnapshot");
         TeamTemplateDto::export_all(&cfg).expect("export TeamTemplateDto");
@@ -1448,5 +1449,81 @@ mod tests {
         let skip_reason: OfflineSkipReason =
             serde_json::from_str("\"escalation_already_resolved\"").expect("decode skip reason");
         assert_eq!(skip_reason, OfflineSkipReason::EscalationAlreadyResolved);
+    }
+
+    #[test]
+    fn s27_design_pipeline_protocol_roundtrip_and_compat() {
+        let asset = TaskAssetSummary {
+            task_id: "task-s27".into(),
+            blake3_hex: "a".repeat(64),
+            kind: "design_mockup".into(),
+            mime: "image/png".into(),
+            rel_path: format!(".agents/task/assets/{}.png", "a".repeat(64)),
+            byte_len: 12_345,
+            width: 1440,
+            height: 900,
+            role: RoleSlot::Designer,
+            state: AssetState::Pending,
+            prompt: Some("极简线性工坊风移动端仪表盘设计稿".into()),
+            created_at_ms: 1_760_000_222_000,
+        };
+        let (a_bytes, a_comp) = FrameCodec::encode_named(&asset).expect("encode asset summary");
+        let a_dec: TaskAssetSummary =
+            FrameCodec::decode_named(&a_bytes, a_comp).expect("decode asset summary");
+        assert_eq!(a_dec, asset);
+
+        let ev = DomainEvent::AssetProduced {
+            blake3_hex: asset.blake3_hex.clone(),
+            mime: asset.mime.clone(),
+            width: asset.width,
+            height: asset.height,
+            role: asset.role.clone(),
+            state: AssetState::Adopted,
+            rel_path: Some(asset.rel_path.clone()),
+            byte_len: asset.byte_len,
+            prompt: asset.prompt.clone(),
+        };
+        let (ev_bytes, ev_comp) = FrameCodec::encode_named(&ev).expect("encode asset event");
+        let ev_dec: DomainEvent =
+            FrameCodec::decode_named(&ev_bytes, ev_comp).expect("decode asset event");
+        assert_eq!(ev_dec, ev);
+        assert!(ev.searchable_text().is_some_and(|s| s.contains("仪表盘")));
+
+        // Backward compat: legacy AssetProduced payload without rel_path / byte_len / prompt decodes cleanly
+        let legacy_ev: DomainEvent = serde_json::from_str(
+            r#"{"kind":"asset_produced","blake3_hex":"deadbeef","mime":"image/png","width":800,"height":600,"role":"designer","state":"pending"}"#,
+        )
+        .expect("decode legacy asset_produced");
+        assert!(matches!(
+            legacy_ev,
+            DomainEvent::AssetProduced {
+                rel_path: None,
+                byte_len: 0,
+                prompt: None,
+                ..
+            }
+        ));
+
+        for cmd in [
+            ClientCommand::GenerateDesignAsset {
+                task_id: "task-s27".into(),
+                prompt: "生成带暗色极简卡片布局的控制台设计稿".into(),
+                reference_blake3: Some("b".repeat(64)),
+            },
+            ClientCommand::RegisterDesignMockup {
+                task_id: "task-s27".into(),
+                blake3_hex: "c".repeat(64),
+                title: Some("本地参考设计稿 v1".into()),
+            },
+            ClientCommand::AdoptAsset {
+                task_id: "task-s27".into(),
+                blake3_hex: "a".repeat(64),
+                adopt: true,
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&cmd).expect("encode s27 cmd");
+            let dec: ClientCommand = FrameCodec::decode_named(&bytes, comp).expect("decode s27 cmd");
+            assert_eq!(dec, cmd);
+        }
     }
 }
