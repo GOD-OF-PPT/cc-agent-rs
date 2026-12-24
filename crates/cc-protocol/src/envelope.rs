@@ -234,6 +234,17 @@ pub enum ClientCommand {
         proposal_id: String,
         approved: bool,
     },
+    TriggerSupervisorNow {
+        task_id: String,
+    },
+    ResolveSupervisorEscalation {
+        task_id: String,
+        escalation_id: String,
+        #[serde(default)]
+        steer_prompt: Option<String>,
+        #[serde(default)]
+        pause_task: bool,
+    },
     AdoptAsset {
         task_id: String,
         blake3_hex: String,
@@ -464,6 +475,9 @@ pub enum DomainEvent {
         trigger: SupervisorTrigger,
         note: String,
         escalated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        escalation: Option<crate::domain::SupervisorEscalationDto>,
     },
     AssetProduced {
         blake3_hex: String,
@@ -614,7 +628,29 @@ impl DomainEvent {
                     .join(" "),
             ),
             Self::TurnSteered { text, .. } => Some(text.clone()),
-            Self::SupervisorNoted { note, .. } => Some(note.clone()),
+            Self::SupervisorNoted {
+                note, escalation, ..
+            } => {
+                let mut parts: Vec<&str> = Vec::new();
+                if !note.trim().is_empty() {
+                    parts.push(note.as_str());
+                }
+                if let Some(esc) = escalation {
+                    if !esc.summary.trim().is_empty() && esc.summary != *note {
+                        parts.push(esc.summary.as_str());
+                    }
+                    if let Some(action) = esc.suggested_action.as_deref()
+                        && !action.trim().is_empty()
+                    {
+                        parts.push(action);
+                    }
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            }
             Self::TurnFailed { error, .. } => Some(error.summary.clone()),
             Self::ApprovalRequested {
                 tool_name,

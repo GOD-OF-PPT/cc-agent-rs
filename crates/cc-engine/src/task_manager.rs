@@ -438,6 +438,8 @@ impl<S: HostStore> TaskManager<S> {
                     roles,
                     subtasks: Vec::new(),
                     agents_md_proposals: Vec::new(),
+                    supervisor: None,
+                    escalation_history: Vec::new(),
                 };
                 let serialized = serde_json::to_string(&orch).map_err(|_| {
                     AppError::from_code(

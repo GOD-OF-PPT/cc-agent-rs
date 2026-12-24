@@ -11,8 +11,10 @@ use crate::plan_manager::{
     format_role_slot_str, parse_role_slot_str, read_scoped_task_artifact,
     validate_and_sanitize_plan_dag, write_scoped_task_artifact, write_workspace_plan_json,
 };
+use crate::supervisor_scheduler::{parse_escalation_severity_str, parse_supervisor_trigger_str};
 use crate::team_orchestrator::{
-    McpAgentsMdProposalRequest, McpDispatchRequest, McpRequestChangesRequest, TeamMcpRuntimeBridge,
+    McpAgentsMdProposalRequest, McpDispatchRequest, McpEscalateToUserRequest,
+    McpRecordSupervisorNoteRequest, McpRequestChangesRequest, TeamMcpRuntimeBridge,
 };
 use cc_crypto::SecretRedactor;
 use cc_db::{HostStore, PlanSubmitCommit};
@@ -139,6 +141,28 @@ struct ProposeAgentsMdSyncArgs {
     task_id: String,
     rationale: String,
     proposed_content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordSupervisorNoteArgs {
+    task_id: String,
+    summary: String,
+    #[serde(default)]
+    trigger: Option<String>,
+    #[serde(default)]
+    details: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EscalateToUserArgs {
+    task_id: String,
+    summary: String,
+    #[serde(default)]
+    severity: Option<String>,
+    #[serde(default)]
+    trigger: Option<String>,
+    #[serde(default)]
+    suggested_action: Option<String>,
 }
 
 fn current_epoch_ms() -> i64 {
@@ -271,6 +295,27 @@ impl<S: HostStore> TaskRoleScopedMcpHandler<S> {
             &["task_id", "rationale", "proposed_content"],
         );
 
+        let record_supervisor_note_schema = build_tool_schema(
+            vec![
+                ("task_id", json!({"type": "string"})),
+                ("summary", json!({"type": "string"})),
+                ("trigger", json!({"type": "string"})),
+                ("details", json!({"type": "string"})),
+            ],
+            &["task_id", "summary"],
+        );
+
+        let escalate_to_user_schema = build_tool_schema(
+            vec![
+                ("task_id", json!({"type": "string"})),
+                ("summary", json!({"type": "string"})),
+                ("severity", json!({"type": "string"})),
+                ("trigger", json!({"type": "string"})),
+                ("suggested_action", json!({"type": "string"})),
+            ],
+            &["task_id", "summary"],
+        );
+
         vec![
             Tool::new(
                 "submit_plan",
@@ -306,6 +351,16 @@ impl<S: HostStore> TaskRoleScopedMcpHandler<S> {
                 "propose_agents_md_sync",
                 "Propose a Unified Diff update to repository root AGENTS.md awaiting human approval (Orchestrator / Implementer only)",
                 propose_agents_md_schema,
+            ),
+            Tool::new(
+                "record_supervisor_note",
+                "Append a redacted patrol note to .agents/task/supervisor.md and emit SupervisorNoted (Supervisor only)",
+                record_supervisor_note_schema,
+            ),
+            Tool::new(
+                "escalate_to_user",
+                "Raise a sticky human escalation alert with 15s-coalesced DND-aware push wakeup (Supervisor / Orchestrator only)",
+                escalate_to_user_schema,
             ),
         ]
     }
@@ -757,6 +812,100 @@ impl<S: HostStore> ServerHandler for TaskRoleScopedMcpHandler<S> {
                         caller_session_id: self.session_id.clone(),
                         rationale: parsed.rationale,
                         proposed_content: parsed.proposed_content,
+                    })
+                    .await
+                {
+                    Ok(reply) => {
+                        self.metrics.valid_calls.fetch_add(1, Ordering::Relaxed);
+                        let raw = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_owned());
+                        let redacted = self.redactor.redact_cow(&raw).into_owned();
+                        Ok(Self::ok_result(redacted))
+                    }
+                    Err(msg) => Ok(Self::err_result(msg)),
+                }
+            }
+            "record_supervisor_note" => {
+                let parsed: RecordSupervisorNoteArgs = match serde_json::from_value(raw_args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.metrics.rejected_scope.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Self::err_result(format!(
+                            "INVALID_SUPERVISOR_NOTE: malformed record_supervisor_note arguments: {e}"
+                        )));
+                    }
+                };
+                if let Err(err) = self.check_scope(&parsed.task_id) {
+                    return Ok(*err);
+                }
+                if self.bound_role != RoleSlot::Supervisor {
+                    self.metrics.rejected_role.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Self::err_result(format!(
+                        "ROLE_DENIED: `record_supervisor_note` requires role `supervisor`, connection is bound to `{}`",
+                        format_role_slot_str(&self.bound_role)
+                    )));
+                }
+                let Some(ref bridge) = self.team_bridge else {
+                    return Ok(Self::err_result(
+                        "SUPERVISOR_UNAVAILABLE: team runtime bridge is not attached",
+                    ));
+                };
+                match bridge
+                    .record_supervisor_note(McpRecordSupervisorNoteRequest {
+                        task_id: self.bound_task_id.clone(),
+                        caller_role: self.bound_role.clone(),
+                        caller_session_id: self.session_id.clone(),
+                        trigger: parse_supervisor_trigger_str(parsed.trigger.as_deref()),
+                        summary: parsed.summary,
+                        details: parsed.details,
+                    })
+                    .await
+                {
+                    Ok(reply) => {
+                        self.metrics.valid_calls.fetch_add(1, Ordering::Relaxed);
+                        let raw = serde_json::to_string(&reply).unwrap_or_else(|_| "{}".to_owned());
+                        let redacted = self.redactor.redact_cow(&raw).into_owned();
+                        Ok(Self::ok_result(redacted))
+                    }
+                    Err(msg) => Ok(Self::err_result(msg)),
+                }
+            }
+            "escalate_to_user" => {
+                let parsed: EscalateToUserArgs = match serde_json::from_value(raw_args) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.metrics.rejected_scope.fetch_add(1, Ordering::Relaxed);
+                        return Ok(Self::err_result(format!(
+                            "INVALID_ESCALATION: malformed escalate_to_user arguments: {e}"
+                        )));
+                    }
+                };
+                if let Err(err) = self.check_scope(&parsed.task_id) {
+                    return Ok(*err);
+                }
+                if !matches!(
+                    self.bound_role,
+                    RoleSlot::Supervisor | RoleSlot::Orchestrator
+                ) {
+                    self.metrics.rejected_role.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Self::err_result(format!(
+                        "ROLE_DENIED: `escalate_to_user` requires role `supervisor` or `orchestrator`, connection is bound to `{}`",
+                        format_role_slot_str(&self.bound_role)
+                    )));
+                }
+                let Some(ref bridge) = self.team_bridge else {
+                    return Ok(Self::err_result(
+                        "ESCALATION_UNAVAILABLE: team runtime bridge is not attached",
+                    ));
+                };
+                match bridge
+                    .escalate_to_user(McpEscalateToUserRequest {
+                        task_id: self.bound_task_id.clone(),
+                        caller_role: self.bound_role.clone(),
+                        caller_session_id: self.session_id.clone(),
+                        trigger: parse_supervisor_trigger_str(parsed.trigger.as_deref()),
+                        severity: parse_escalation_severity_str(parsed.severity.as_deref()),
+                        summary: parsed.summary,
+                        suggested_action: parsed.suggested_action,
                     })
                     .await
                 {

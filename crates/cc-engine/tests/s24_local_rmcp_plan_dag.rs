@@ -311,8 +311,8 @@ async fn scenario_24_sr09_rmcp_10x100_latency_and_scope_isolation() {
                 .collect();
             assert_eq!(
                 tools.tools.len(),
-                7,
-                "expected 4 S-24 + 3 S-25 scoped MCP tools, got {tool_names:?}"
+                9,
+                "expected 4 S-24 + 3 S-25 + 2 S-26 scoped MCP tools, got {tool_names:?}"
             );
             for expected in [
                 "get_task_status",
@@ -322,6 +322,8 @@ async fn scenario_24_sr09_rmcp_10x100_latency_and_scope_isolation() {
                 "dispatch",
                 "request_changes",
                 "propose_agents_md_sync",
+                "record_supervisor_note",
+                "escalate_to_user",
             ] {
                 assert!(
                     tool_names.contains(expected),

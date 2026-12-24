@@ -1,17 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  AppError,
+  EffectiveSettings,
   PlanStepStatus,
+  QuotaSnapshotDto,
   RoleSessionRuntimeSummary,
   SubtaskDispatchSummary,
+  SupervisorNoteEntry,
   TaskDetail,
 } from '../../bridge/generated';
 import {
   Badge,
   Button,
   EmptyState,
+  ErrorBanner,
   MiddleTruncate,
   VirtualList,
 } from '../../design-system';
+import {
+  formatSupervisorTriggerBadge,
+  supervisorTriggerTone,
+} from './SupervisorNotePill';
 import {
   formatPermissionLabel,
   formatTeamRoleLabel,
@@ -20,18 +29,53 @@ import {
   getHarnessBadgeTone,
   getTeamRoleBadgeTone,
   isForcedReadOnlyRole,
+  isStructuredAppError,
   roleSlotKey,
 } from './teamValidation';
 import './Team.css';
 
 const SUBTASKS_VIRTUALIZE_THRESHOLD = 50;
+const SUPERVISOR_NOTES_VIRTUALIZE_THRESHOLD = 50;
 const REVIEW_ARTIFACT_REL_PATH = '.agents/task/review.md';
+const SUPERVISOR_ARTIFACT_REL_PATH = '.agents/task/supervisor.md';
+
+type SupervisorTriggerPhase = 'idle' | 'silent' | 'inline' | 'slow';
+
+function formatCountdownMmSs(targetMs: number | null | undefined, nowMs: number): string {
+  if (targetMs === null || targetMs === undefined || !Number.isFinite(targetMs)) {
+    return '--:--';
+  }
+  const remainSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  const mins = Math.floor(remainSec / 60);
+  const secs = remainSec % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+const SHORT_CLOCK_FMT = new Intl.DateTimeFormat('zh-CN', {
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+function formatShortTime(tsMs: number): string {
+  try {
+    return SHORT_CLOCK_FMT.format(new Date(tsMs));
+  } catch {
+    return '--:--:--';
+  }
+}
 
 export interface TeamTopologyPanelProps {
   hostId: string;
+  hostAlias?: string;
   task: TaskDetail;
+  isOffline?: boolean;
+  quotas?: readonly QuotaSnapshotDto[];
+  effectiveSettings?: EffectiveSettings | null;
   onManageTeamTemplates: () => void;
   onReadTaskArtifact: (relPath: string) => Promise<string>;
+  onTriggerSupervisorNow?: () => Promise<{ clientCmdId: string; queuedOffline: boolean }>;
 }
 
 function formatSubtaskStatusLabel(
@@ -80,21 +124,28 @@ function subtaskStatusTone(
 }
 
 /**
- * Right-pane & mobile segmented «团队与监督» topology inspector (`S-25` §二/§三).
+ * Right-pane & mobile segmented «团队与监督» topology & Stateless Supervisor inspector (`S-25` + `S-26`).
  *
- * Strictly zero-stub (`CS-02`): renders ONLY `S-25` 5-role runtime matrix, `1 ExclusiveWriter + N SharedReader`
- * subtask topology (`> 50` `<VirtualList />`), and on-demand `.agents/task/review.md` inspection.
- * NEVER renders `S-26` supervisor 3-trigger countdown / `Shared Quota Guard` supervisor throttle badge /
- * `escalate_to_user` banner, `S-27` design tab, `S-28` cron panel, or `M4` UI.
+ * Strictly zero-stub (`CS-02`): unlocks `S-26` Stateless Supervisor section (0-idle-process status,
+ * watermark & `15m`/`20m` tabular-nums countdowns, `Shared Quota Guard` `45m / Low` throttle badge,
+ * `[立即唤醒监督巡检]` with 3-tier latency & guards, and `.agents/task/supervisor.md` reverse-chronological
+ * note stream switching to `<VirtualList />` at `> 50`).
+ * NEVER renders `S-27` design tab, `S-28` cron panel, or `M4` multi-host inbox / kanban / `⌘K`.
  */
 export function TeamTopologyPanel({
   hostId,
+  hostAlias,
   task,
+  isOffline = false,
+  quotas = [],
+  effectiveSettings = null,
   onManageTeamTemplates,
   onReadTaskArtifact,
+  onTriggerSupervisorNow,
 }: TeamTopologyPanelProps) {
   const topology = task.teamTopology ?? null;
   const taskScopeKey = `${hostId}:${task.taskId}`;
+  const isTaskTerminal = task.status === 'completed' || task.status === 'cancelled';
 
   // CS-05 `userToggled = true` immunity for `.agents/task/review.md` disclosure
   const [reviewExpanded, setReviewExpanded] = useState(false);
@@ -107,6 +158,17 @@ export function TeamTopologyPanel({
   const reviewLoadTimerRef = useRef<number | null>(null);
   const reviewFetchSeqRef = useRef(0);
 
+  // S-26 Stateless Supervisor on-demand wakeup & note disclosure states
+  const [supTriggerPhase, setSupTriggerPhase] = useState<SupervisorTriggerPhase>('idle');
+  const [supTriggerError, setSupTriggerError] = useState<AppError | null>(null);
+  const [expandedSupNoteIds, setExpandedSupNoteIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const supTriggerSeqRef = useRef(0);
+  const supInlineTimerRef = useRef<number | null>(null);
+  const supSlowTimerRef = useRef<number | null>(null);
+
   const clearReviewLoadTimer = useCallback(() => {
     if (reviewLoadTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(reviewLoadTimerRef.current);
@@ -114,25 +176,140 @@ export function TeamTopologyPanel({
     }
   }, []);
 
+  const clearSupTriggerTimers = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (supInlineTimerRef.current !== null) {
+      window.clearTimeout(supInlineTimerRef.current);
+      supInlineTimerRef.current = null;
+    }
+    if (supSlowTimerRef.current !== null) {
+      window.clearTimeout(supSlowTimerRef.current);
+      supSlowTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       clearReviewLoadTimer();
+      clearSupTriggerTimers();
     };
-  }, [clearReviewLoadTimer]);
+  }, [clearReviewLoadTimer, clearSupTriggerTimers]);
 
   useEffect(() => {
     if (prevTaskScopeRef.current !== taskScopeKey) {
       prevTaskScopeRef.current = taskScopeKey;
       reviewFetchSeqRef.current += 1;
+      supTriggerSeqRef.current += 1;
       clearReviewLoadTimer();
+      clearSupTriggerTimers();
       setReviewExpanded(false);
       setReviewUserToggled(false);
       setReviewLoading(false);
       setReviewShowLoading(false);
       setReviewContent(null);
       setReviewError(null);
+      setSupTriggerPhase('idle');
+      setSupTriggerError(null);
+      setExpandedSupNoteIds(new Set());
     }
-  }, [taskScopeKey, clearReviewLoadTimer]);
+  }, [taskScopeKey, clearReviewLoadTimer, clearSupTriggerTimers]);
+
+  const supervisor = topology?.supervisor ?? null;
+  const hasCountdowns = Boolean(
+    supervisor?.nextPeriodicCheckAtMs || supervisor?.stallDeadlineAtMs,
+  );
+  useEffect(() => {
+    if (!hasCountdowns || typeof window === 'undefined') return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(id);
+  }, [hasCountdowns]);
+
+  const handleTriggerSupervisorNow = useCallback(async () => {
+    if (!onTriggerSupervisorNow) return;
+    const seq = ++supTriggerSeqRef.current;
+    clearSupTriggerTimers();
+    setSupTriggerPhase('silent');
+    setSupTriggerError(null);
+
+    if (typeof window !== 'undefined') {
+      supInlineTimerRef.current = window.setTimeout(() => {
+        if (supTriggerSeqRef.current === seq) {
+          setSupTriggerPhase('inline');
+        }
+      }, 150);
+      supSlowTimerRef.current = window.setTimeout(() => {
+        if (supTriggerSeqRef.current === seq) {
+          setSupTriggerPhase('slow');
+        }
+      }, 5_000);
+    }
+
+    try {
+      await onTriggerSupervisorNow();
+      if (supTriggerSeqRef.current !== seq) return;
+      clearSupTriggerTimers();
+      setSupTriggerPhase('idle');
+      setSupTriggerError(null);
+    } catch (err) {
+      if (supTriggerSeqRef.current !== seq) return;
+      clearSupTriggerTimers();
+      setSupTriggerPhase('idle');
+      if (isStructuredAppError(err)) {
+        setSupTriggerError(err);
+      } else {
+        setSupTriggerError({
+          code: 'INTERNAL_ERROR',
+          hostId: hostAlias ?? hostId,
+          harness: task.defaultTriple.harness,
+          summary: '唤醒监督者失败，已保留原任务态',
+          recovery: { kind: 'retry_operation', label: '重试操作' },
+        });
+      }
+    }
+  }, [clearSupTriggerTimers, hostAlias, hostId, onTriggerSupervisorNow, task.defaultTriple.harness]);
+
+  const handleCancelSlowSupTrigger = useCallback(() => {
+    supTriggerSeqRef.current += 1;
+    clearSupTriggerTimers();
+    setSupTriggerPhase('idle');
+  }, [clearSupTriggerTimers]);
+
+  const handleToggleSupNote = useCallback((noteId: string) => {
+    setExpandedSupNoteIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(noteId)) {
+        next.delete(noteId);
+      } else {
+        next.add(noteId);
+      }
+      return next;
+    });
+  }, []);
+
+  const derivedQuotaThrottled = useMemo(() => {
+    if (supervisor?.sharedQuotaThrottled) return true;
+    if (!topology || quotas.length === 0) return false;
+    const supRole = topology.roles.find((r) => r.role === 'supervisor');
+    const supHarness = supRole?.resolvedTriple.harness ?? 'claude';
+    const sharesHarness =
+      task.defaultTriple.harness === supHarness ||
+      topology.roles.some(
+        (r) => r.role !== 'supervisor' && r.resolvedTriple.harness === supHarness,
+      );
+    if (!sharesHarness) return false;
+    const warningPct = effectiveSettings?.quotaWarningPct ?? 80;
+    return quotas.some(
+      (q) =>
+        q.harness === supHarness &&
+        (q.health === 'warning' || q.health === 'exhausted' || q.usagePct >= warningPct),
+    );
+  }, [effectiveSettings?.quotaWarningPct, quotas, supervisor?.sharedQuotaThrottled, task.defaultTriple.harness, topology]);
+
+  const reverseChronologicalNotes = useMemo<SupervisorNoteEntry[]>(() => {
+    if (!supervisor || supervisor.recentNotes.length === 0) return [];
+    return [...supervisor.recentNotes].sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }, [supervisor]);
 
   const loadReviewArtifact = useCallback(async () => {
     const seq = ++reviewFetchSeqRef.current;
@@ -267,7 +444,7 @@ export function TeamTopologyPanel({
               <MiddleTruncate text={formatTripleSummary(roleRow.resolvedTriple)} />
             </span>
           </span>
-          <span data-testid={`team-role-ctx-${key}`}>
+          <span className="cc-team-role-ctx" data-testid={`team-role-ctx-${key}`}>
             上下文 {Math.round(roleRow.contextUsagePct)}%
           </span>
         </div>
@@ -446,6 +623,239 @@ export function TeamTopologyPanel({
           ) : null}
         </section>
       ) : null}
+
+      {/* S-26: Stateless Read-Only Supervisor Section */}
+      {(() => {
+        const isSupTriggerBusy = supTriggerPhase !== 'idle';
+        const showSupTriggerActive =
+          supTriggerPhase === 'inline' || supTriggerPhase === 'slow';
+        const supActiveFlight = Boolean(supervisor?.activeFlight) || showSupTriggerActive;
+        const supZeroResident = !supActiveFlight && (supervisor?.zeroResidentProcess ?? true);
+        const coalescedPending = supervisor?.coalescedPendingTriggers ?? 0;
+        const watermarkSeq = supervisor?.lastInspectedEventSeq ?? 0;
+        const nextPeriodicText = formatCountdownMmSs(supervisor?.nextPeriodicCheckAtMs, nowMs);
+        const stallCountdownText = formatCountdownMmSs(supervisor?.stallDeadlineAtMs, nowMs);
+        const supWakeupDisabledReason = isTaskTerminal
+          ? '当前任务已结束，无需唤醒监督巡检'
+          : isOffline
+            ? '宿主机离线，恢复在线后可手动唤醒巡检'
+            : Boolean(supervisor?.activeFlight)
+              ? '已有监督巡检正在执行中，新增触发将自动单飞合并'
+              : undefined;
+
+        const renderSupervisorNoteRow = (entry: SupervisorNoteEntry) => {
+          const isExpanded = entry.escalated || expandedSupNoteIds.has(entry.noteId);
+          const triggerText = formatSupervisorTriggerBadge(entry.trigger);
+          const tone = supervisorTriggerTone(entry.trigger, entry.escalated);
+          const isLong = entry.summary.length > 96;
+
+          return (
+            <article
+              key={entry.noteId}
+              className={`cc-supervisor-note-item${
+                entry.escalated ? ' cc-supervisor-note-item--escalated' : ''
+              }`}
+              data-testid={`supervisor-panel-note-${entry.noteId}`}
+            >
+              <div className="cc-supervisor-note-item-head">
+                <div className="cc-team-role-badges">
+                  <Badge tone={tone}>{triggerText}</Badge>
+                  {entry.escalated ? <Badge tone="danger">升级告警</Badge> : null}
+                </div>
+                <span className="cc-supervisor-note-item-time cc-tabular">
+                  {formatShortTime(entry.createdAtMs)}
+                </span>
+              </div>
+              <p className="cc-supervisor-note-item-summary">
+                {isExpanded || !isLong ? entry.summary : `${entry.summary.slice(0, 96)}…`}
+              </p>
+              {!entry.escalated && isLong ? (
+                <div className="cc-supervisor-note-item-footer">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    aria-expanded={isExpanded}
+                    onClick={() => handleToggleSupNote(entry.noteId)}
+                    data-testid={`supervisor-panel-note-toggle-${entry.noteId}`}
+                  >
+                    {isExpanded ? '收起笔记' : '展开完整笔记'}
+                  </Button>
+                </div>
+              ) : null}
+            </article>
+          );
+        };
+
+        return (
+          <section
+            className="cc-team-section cc-supervisor-section"
+            aria-label="无状态监督巡检"
+            data-testid="supervisor-section"
+          >
+            <div className="cc-team-section-head">
+              <div className="cc-team-role-badges">
+                <h4 className="cc-team-section-title">无状态监督巡检</h4>
+                <Badge tone="warning">强制只读</Badge>
+              </div>
+              <Badge
+                tone={supZeroResident ? 'success' : 'accent'}
+                dot={!supZeroResident}
+                data-testid="supervisor-process-state-badge"
+              >
+                {supZeroResident ? '空闲 · 0 驻留进程' : '正在无状态巡检…'}
+              </Badge>
+            </div>
+
+            {derivedQuotaThrottled ? (
+              <div className="cc-supervisor-badge-row">
+                <Badge tone="warning" data-testid="supervisor-quota-throttle-badge">
+                  共享额度保护 · 已自动降频至 45m / Low
+                </Badge>
+              </div>
+            ) : null}
+
+            <div
+              className="cc-supervisor-telemetry-card"
+              data-testid="supervisor-telemetry-card"
+            >
+              <div className="cc-supervisor-telemetry-line cc-tabular">
+                <span data-testid="supervisor-watermark-summary">
+                  {supZeroResident
+                    ? `空闲 · 0 驻留进程 · 已巡检至事件 #${watermarkSeq} · 下次增量检查 ${nextPeriodicText}`
+                    : `正在以只读权限无状态唤醒监督者巡检进度… · 事件水位 #${watermarkSeq}`}
+                </span>
+              </div>
+              <div className="cc-supervisor-countdown-grid">
+                <div className="cc-supervisor-countdown-chip">
+                  <span className="cc-supervisor-countdown-label">
+                    {derivedQuotaThrottled ? '45m 降频增量检查' : '15m 增量检查'}
+                  </span>
+                  <span
+                    className="cc-supervisor-countdown-val cc-tabular"
+                    data-testid="supervisor-periodic-countdown"
+                  >
+                    {nextPeriodicText}
+                  </span>
+                </div>
+                <div className="cc-supervisor-countdown-chip">
+                  <span className="cc-supervisor-countdown-label">20m 卡死看门狗</span>
+                  <span
+                    className="cc-supervisor-countdown-val cc-tabular"
+                    data-testid="supervisor-stall-countdown"
+                  >
+                    {stallCountdownText}
+                  </span>
+                </div>
+              </div>
+
+              {coalescedPending > 0 ? (
+                <div
+                  className="cc-supervisor-coalesce-bar"
+                  role="status"
+                  data-testid="supervisor-coalesced-bar"
+                >
+                  <Badge tone="accent" numeric>
+                    {`已合并 ${coalescedPending} 条待巡检事件（Single-Flight 防并发冲突）`}
+                  </Badge>
+                  <span>已合并新到达的触发摘要，本轮巡检完成后自动统一汇总…</span>
+                </div>
+              ) : null}
+
+              {supTriggerPhase === 'inline' ? (
+                <div
+                  className="cc-team-status-bar"
+                  role="status"
+                  data-testid="supervisor-wakeup-inline-progress"
+                >
+                  <span>正在以只读权限无状态唤醒监督者巡检进度…</span>
+                </div>
+              ) : null}
+
+              {supTriggerPhase === 'slow' ? (
+                <div
+                  className="cc-team-status-bar"
+                  role="alert"
+                  data-testid="supervisor-wakeup-slow-escape"
+                >
+                  <span>唤醒监督者巡检响应较慢（已等待 5s）</span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={handleCancelSlowSupTrigger}
+                    data-testid="supervisor-wakeup-slow-cancel-btn"
+                  >
+                    取消并恢复
+                  </Button>
+                </div>
+              ) : null}
+
+              {supTriggerError ? (
+                <ErrorBanner
+                  stacked
+                  summary={supTriggerError.summary}
+                  hostLabel={supTriggerError.hostId ?? hostAlias ?? hostId}
+                  harness={supTriggerError.harness ?? task.defaultTriple.harness}
+                  recoveryLabel={supTriggerError.recovery.label || '重试操作'}
+                  onRecover={() => {
+                    void handleTriggerSupervisorNow();
+                  }}
+                  data-testid="supervisor-wakeup-error-banner"
+                />
+              ) : null}
+
+              <div className="cc-supervisor-control-row">
+                <span className="cc-team-review-path" translate="no">
+                  <MiddleTruncate text={SUPERVISOR_ARTIFACT_REL_PATH} />
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={isSupTriggerBusy}
+                  loadingDelayMs={150}
+                  disabled={
+                    !onTriggerSupervisorNow ||
+                    isSupTriggerBusy ||
+                    Boolean(supWakeupDisabledReason)
+                  }
+                  disabledReason={supWakeupDisabledReason}
+                  onClick={() => {
+                    void handleTriggerSupervisorNow();
+                  }}
+                  data-testid="supervisor-trigger-now-btn"
+                >
+                  立即唤醒监督巡检
+                </Button>
+              </div>
+            </div>
+
+            {reverseChronologicalNotes.length === 0 ? (
+              <div data-testid="supervisor-notes-empty">
+                <EmptyState
+                  title="监督者空闲待命"
+                  description="监督者当前处于空闲零进程待命状态，将在关键事件、15 分钟新进展或 20 分钟无进展时自动唤醒"
+                />
+              </div>
+            ) : reverseChronologicalNotes.length > SUPERVISOR_NOTES_VIRTUALIZE_THRESHOLD ? (
+              <div
+                className="cc-supervisor-notes-virtual"
+                data-testid="supervisor-notes-virtual-list"
+              >
+                <VirtualList
+                  items={reverseChronologicalNotes}
+                  getItemKey={(n) => n.noteId}
+                  estimateItemHeight={88}
+                  height={256}
+                  renderItem={(n) => renderSupervisorNoteRow(n)}
+                />
+              </div>
+            ) : (
+              <div className="cc-supervisor-notes-list" data-testid="supervisor-notes-list">
+                {reverseChronologicalNotes.map((n) => renderSupervisorNoteRow(n))}
+              </div>
+            )}
+          </section>
+        );
+      })()}
     </div>
   );
 }

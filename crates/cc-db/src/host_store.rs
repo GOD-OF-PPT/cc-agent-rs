@@ -8,8 +8,9 @@ use cc_protocol::{
     PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus, ProjectSummary,
     QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding,
     RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, SubtaskDispatchSummary,
-    TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto, TurnCheckpointSummary,
-    WorkMode, builtin_equivalence_groups, builtin_team_templates,
+    SupervisorEscalationDto, SupervisorStatusSnapshot, SupervisorTrigger, TaskDetail, TaskStatus,
+    TaskTeamTopologySnapshot, TeamTemplateDto, TurnCheckpointSummary, WorkMode,
+    builtin_equivalence_groups, builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -438,19 +439,45 @@ pub struct StoredTaskOrchestrationState {
     pub subtasks: Vec<SubtaskDispatchSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents_md_proposals: Vec<AgentsMdSyncProposalDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<SupervisorStatusSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escalation_history: Vec<SupervisorEscalationDto>,
 }
 
 impl StoredTaskOrchestrationState {
-    /// Builds the public `TaskTeamTopologySnapshot` projected onto `TaskDetail.team_topology` (`S-25` §五).
+    /// Builds the public `TaskTeamTopologySnapshot` projected onto `TaskDetail.team_topology` (`S-25` / `S-26` §五).
     pub fn to_topology_snapshot(&self) -> Option<TaskTeamTopologySnapshot> {
-        let tpl = self.template.as_ref()?;
-        Some(TaskTeamTopologySnapshot {
-            template_id: tpl.template_id.clone(),
-            template_name: tpl.name.clone(),
-            roles: self.roles.clone(),
-            subtasks: self.subtasks.clone(),
-            agents_md_proposals: self.agents_md_proposals.clone(),
-        })
+        if let Some(tpl) = self.template.as_ref() {
+            return Some(TaskTeamTopologySnapshot {
+                template_id: tpl.template_id.clone(),
+                template_name: tpl.name.clone(),
+                roles: self.roles.clone(),
+                subtasks: self.subtasks.clone(),
+                agents_md_proposals: self.agents_md_proposals.clone(),
+                supervisor: self.supervisor.clone(),
+            });
+        }
+        if self.supervisor.is_some() {
+            let default_tpl = builtin_team_templates().into_iter().next();
+            let (template_id, template_name) = default_tpl
+                .map(|t| (t.template_id, t.name))
+                .unwrap_or_else(|| {
+                    (
+                        cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned(),
+                        "旗舰 5 角色团队".to_owned(),
+                    )
+                });
+            return Some(TaskTeamTopologySnapshot {
+                template_id: self.template_id.clone().unwrap_or(template_id),
+                template_name,
+                roles: self.roles.clone(),
+                subtasks: self.subtasks.clone(),
+                agents_md_proposals: self.agents_md_proposals.clone(),
+                supervisor: self.supervisor.clone(),
+            });
+        }
+        None
     }
 }
 
@@ -510,7 +537,7 @@ pub enum DeleteTeamTemplateOutcome {
     NotFound,
 }
 
-/// Atomic task team topology & subtask status update payload (`S-25` §五).
+/// Atomic task team topology & subtask status update payload (`S-25` / `S-26` §五).
 #[derive(Debug, Clone)]
 pub struct TeamTopologyCommit {
     pub task_id: String,
@@ -520,7 +547,53 @@ pub struct TeamTopologyCommit {
     pub upsert_subtasks: Vec<SubtaskDispatchSummary>,
     pub step_status_updates: Vec<(u32, PlanStepStatus)>,
     pub next_task_status: Option<(TaskStatus, String)>,
+    pub supervisor: Option<SupervisorStatusSnapshot>,
     pub updated_at_ms: i64,
+}
+
+/// Atomic stateless supervisor patrol / note / escalation commit payload (`S-26` §五).
+#[derive(Debug, Clone)]
+pub struct SupervisorPatrolCommit {
+    pub task_id: String,
+    pub session_id: Option<String>,
+    pub template_fallback: Option<TeamTemplateDto>,
+    pub supervisor: SupervisorStatusSnapshot,
+    pub role_update: Option<RoleSessionRuntimeSummary>,
+    pub emit_note: Option<(
+        SupervisorTrigger,
+        String,
+        bool,
+        Option<SupervisorEscalationDto>,
+    )>,
+    pub updated_at_ms: i64,
+}
+
+/// Atomic `ResolveSupervisorEscalation` commit payload (`S-26` §五).
+#[derive(Debug, Clone)]
+pub struct ResolveSupervisorEscalationCommit {
+    pub task_id: String,
+    pub escalation_id: String,
+    pub pause_task: bool,
+    pub resolved_at_ms: i64,
+}
+
+/// Structured outcome for `HostStore::commit_resolve_supervisor_escalation_idempotent` (`S-26` §四/§五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolveSupervisorEscalationOutcome {
+    Applied {
+        escalation: Box<SupervisorEscalationDto>,
+        topology: Box<TaskTeamTopologySnapshot>,
+        envelopes: Vec<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    AlreadyResolved {
+        escalation: Box<SupervisorEscalationDto>,
+        topology: Option<Box<TaskTeamTopologySnapshot>>,
+    },
+    NotFound,
+    TaskTerminal,
 }
 
 /// Atomic `DecideAgentsMdSync` commit payload (`S-25` §五).
@@ -948,10 +1021,58 @@ pub trait HostStore: Send + Sync + 'static {
     fn list_agents_md_causality_states(
         &self,
     ) -> impl Future<Output = Result<Vec<(String, String, bool)>, DbError>> + Send;
+
+    /// Returns `(max_task_event_seq, max_non_supervisor_progress_seq, last_progress_ts_ms)` (`S-26`).
+    fn get_task_progress_watermark(
+        &self,
+        task_id: &str,
+    ) -> impl Future<Output = Result<(u64, u64, Option<i64>), DbError>> + Send;
+
+    /// Atomically updates `StoredTaskOrchestrationState.supervisor` (200-note cap) and appends
+    /// optional `SupervisorNoted` + `TeamTopologyUpdated` (`S-26`).
+    fn commit_supervisor_patrol_event(
+        &self,
+        req: SupervisorPatrolCommit,
+    ) -> impl Future<
+        Output = Result<
+            (
+                SupervisorStatusSnapshot,
+                TaskTeamTopologySnapshot,
+                Vec<EventEnvelope>,
+            ),
+            DbError,
+        >,
+    > + Send;
+
+    /// Idempotently resolves an active supervisor escalation and optionally pauses the task (`S-26`).
+    fn commit_resolve_supervisor_escalation_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: ResolveSupervisorEscalationCommit,
+    ) -> impl Future<Output = Result<ResolveSupervisorEscalationOutcome, DbError>> + Send;
+
+    /// Lists `(escalation_id, task_id, is_pending)` across all tasks for `FD-6` offline causality guard (`S-26`).
+    fn list_escalation_causality_states(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String, bool)>, DbError>> + Send;
+
+    /// Lists `(client_pubkey_hex, vapid_sub_json)` for active mobile push-subscribed clients (`S-26`).
+    fn list_active_vapid_subscriptions(
+        &self,
+    ) -> impl Future<Output = Result<Vec<(String, String)>, DbError>> + Send;
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
 type TeamTopologyCommitResult = Result<(TaskTeamTopologySnapshot, Vec<EventEnvelope>), DbError>;
+type SupervisorPatrolCommitResult = Result<
+    (
+        SupervisorStatusSnapshot,
+        TaskTeamTopologySnapshot,
+        Vec<EventEnvelope>,
+    ),
+    DbError,
+>;
 
 type ExternalTakeoverCommitResult = Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError>;
 type GoalControlCommitResult = Result<(CommitOutcome, Vec<EventEnvelope>), DbError>;
@@ -1106,6 +1227,16 @@ enum WriterCommand {
         req: Box<AgentsMdDecisionCommit>,
         reply: oneshot::Sender<Result<AgentsMdDecisionOutcome, DbError>>,
     },
+    CommitSupervisorPatrolEvent {
+        req: Box<SupervisorPatrolCommit>,
+        reply: oneshot::Sender<SupervisorPatrolCommitResult>,
+    },
+    CommitResolveSupervisorEscalationIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        req: Box<ResolveSupervisorEscalationCommit>,
+        reply: oneshot::Sender<Result<ResolveSupervisorEscalationOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1220,6 +1351,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<AgentsMdDecisionOutcome, DbError>>,
         result: Result<AgentsMdDecisionOutcome, DbError>,
     },
+    CommitSupervisorPatrolEvent {
+        reply: oneshot::Sender<SupervisorPatrolCommitResult>,
+        result: SupervisorPatrolCommitResult,
+    },
+    CommitResolveSupervisorEscalationIdempotent {
+        reply: oneshot::Sender<Result<ResolveSupervisorEscalationOutcome, DbError>>,
+        result: Result<ResolveSupervisorEscalationOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1301,6 +1440,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::CommitAgentsMdDecisionIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitSupervisorPatrolEvent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitResolveSupervisorEscalationIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -1484,6 +1629,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::CommitAgentsMdDecisionIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitSupervisorPatrolEvent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitResolveSupervisorEscalationIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -3287,6 +3446,150 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("list_agents_md_causality_states join: {e}")))?
     }
+
+    async fn get_task_progress_watermark(
+        &self,
+        task_id: &str,
+    ) -> Result<(u64, u64, Option<i64>), DbError> {
+        let inner = Arc::clone(&self.inner);
+        let tid = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let max_all: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(event_seq), 0) FROM event_log WHERE task_id = ?1",
+                    params![tid],
+                    |r| r.get(0),
+                )
+                .map_err(map_rusqlite_error)?;
+            let (max_prog, last_ts): (i64, Option<i64>) = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(event_seq), 0), MAX(ts_ms)
+                     FROM event_log
+                     WHERE task_id = ?1
+                       AND kind NOT IN ('supervisor_noted', 'team_topology_updated')",
+                    params![tid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(map_rusqlite_error)?;
+            Ok((max_all.max(0) as u64, max_prog.max(0) as u64, last_ts))
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_task_progress_watermark join: {e}")))?
+    }
+
+    async fn commit_supervisor_patrol_event(
+        &self,
+        req: SupervisorPatrolCommit,
+    ) -> Result<
+        (
+            SupervisorStatusSnapshot,
+            TaskTeamTopologySnapshot,
+            Vec<EventEnvelope>,
+        ),
+        DbError,
+    > {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitSupervisorPatrolEvent {
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_resolve_supervisor_escalation_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: ResolveSupervisorEscalationCommit,
+    ) -> Result<ResolveSupervisorEscalationOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitResolveSupervisorEscalationIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_escalation_causality_states(
+        &self,
+    ) -> Result<Vec<(String, String, bool)>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT task_id, team_template_json
+                     FROM tasks
+                     WHERE team_template_json IS NOT NULL",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut states = Vec::new();
+            for row in rows {
+                let (task_id, raw) = row.map_err(map_rusqlite_error)?;
+                let orch = parse_orchestration_state(raw.as_deref());
+                let mut seen = std::collections::HashSet::new();
+                if let Some(active) = orch.supervisor.as_ref().and_then(|s| s.active_escalation.as_ref()) {
+                    seen.insert(active.escalation_id.clone());
+                    states.push((
+                        active.escalation_id.clone(),
+                        task_id.clone(),
+                        !active.acknowledged,
+                    ));
+                }
+                for hist in orch.escalation_history {
+                    if seen.insert(hist.escalation_id.clone()) {
+                        states.push((hist.escalation_id, task_id.clone(), !hist.acknowledged));
+                    }
+                }
+            }
+            Ok(states)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_escalation_causality_states join: {e}")))?
+    }
+
+    async fn list_active_vapid_subscriptions(&self) -> Result<Vec<(String, String)>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT client_pubkey_hex, vapid_sub_json
+                     FROM authorized_clients
+                     WHERE revoked_at_ms IS NULL
+                       AND vapid_sub_json IS NOT NULL
+                       AND TRIM(vapid_sub_json) != ''",
+                )
+                .map_err(map_rusqlite_error)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(map_rusqlite_error)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(map_rusqlite_error)?);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_active_vapid_subscriptions join: {e}")))?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -4232,6 +4535,37 @@ fn execute_live_write_batch(
                 }
                 pending_replies
                     .push(PendingReply::CommitAgentsMdDecisionIdempotent { reply, result });
+            }
+            WriterCommand::CommitSupervisorPatrolEvent { req, reply } => {
+                let result = execute_supervisor_patrol_event_tx(&mut tx, host_id, *req);
+                if matches!(result, Ok((_, _, ref envs)) if !envs.is_empty()) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitSupervisorPatrolEvent { reply, result });
+            }
+            WriterCommand::CommitResolveSupervisorEscalationIdempotent {
+                cmd_id,
+                client_pubkey,
+                req,
+                reply,
+            } => {
+                let result = execute_resolve_supervisor_escalation_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *req,
+                );
+                if matches!(
+                    result,
+                    Ok(ResolveSupervisorEscalationOutcome::Applied { .. })
+                ) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitResolveSupervisorEscalationIdempotent {
+                    reply,
+                    result,
+                });
             }
             _ => {}
         }
@@ -7203,6 +7537,10 @@ fn execute_team_topology_update_tx(
         }
     }
 
+    if let Some(supervisor) = req.supervisor {
+        orch.supervisor = Some(supervisor);
+    }
+
     let topology = orch.to_topology_snapshot().unwrap_or_else(|| {
         TaskTeamTopologySnapshot {
             template_id: orch
@@ -7213,6 +7551,7 @@ fn execute_team_topology_update_tx(
             roles: orch.roles.clone(),
             subtasks: orch.subtasks.clone(),
             agents_md_proposals: orch.agents_md_proposals.clone(),
+            supervisor: orch.supervisor.clone(),
         }
     });
     let serialized_orch = serde_json::to_string(&orch).map_err(|e| {
@@ -7448,6 +7787,319 @@ fn execute_agents_md_decision_idempotent_tx(
         proposal: Box::new(updated_proposal),
         topology,
         envelopes: vec![env],
+    })
+}
+
+const MAX_SUPERVISOR_NOTES_WINDOW: usize = 200;
+const MAX_ESCALATION_HISTORY_WINDOW: usize = 64;
+
+fn execute_supervisor_patrol_event_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    mut req: SupervisorPatrolCommit,
+) -> Result<
+    (
+        SupervisorStatusSnapshot,
+        TaskTeamTopologySnapshot,
+        Vec<EventEnvelope>,
+    ),
+    DbError,
+> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let task_meta: Option<(String, Option<String>)> = sp
+        .query_row(
+            "SELECT project_id, team_template_json FROM tasks WHERE task_id = ?1",
+            params![req.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((project_id, raw_orch)) = task_meta else {
+        return Err(DbError::InvalidArgument(format!(
+            "supervisor patrol target task '{}' not found",
+            req.task_id
+        )));
+    };
+
+    let mut orch = parse_orchestration_state(raw_orch.as_deref());
+    if orch.template.is_none()
+        && let Some(tpl) = req.template_fallback
+    {
+        orch.template_id = Some(tpl.template_id.clone());
+        orch.template = Some(tpl);
+    }
+    if let Some(role_row) = req.role_update {
+        if let Some(existing) = orch.roles.iter_mut().find(|r| r.role == role_row.role) {
+            *existing = role_row;
+        } else {
+            orch.roles.push(role_row);
+        }
+    }
+
+    // Cap `recent_notes` to the latest 200 entries (`S-26` §五).
+    if req.supervisor.recent_notes.len() > MAX_SUPERVISOR_NOTES_WINDOW {
+        let excess = req.supervisor.recent_notes.len() - MAX_SUPERVISOR_NOTES_WINDOW;
+        req.supervisor.recent_notes.drain(0..excess);
+    }
+
+    // Track escalations in bounded `escalation_history` for `FD-6` offline causality guard.
+    if let Some(ref active_esc) = req.supervisor.active_escalation {
+        if let Some(slot) = orch
+            .escalation_history
+            .iter_mut()
+            .find(|e| e.escalation_id == active_esc.escalation_id)
+        {
+            *slot = active_esc.clone();
+        } else {
+            orch.escalation_history.push(active_esc.clone());
+            if orch.escalation_history.len() > MAX_ESCALATION_HISTORY_WINDOW {
+                let excess = orch.escalation_history.len() - MAX_ESCALATION_HISTORY_WINDOW;
+                orch.escalation_history.drain(0..excess);
+            }
+        }
+    }
+
+    let mut envelopes = Vec::with_capacity(2);
+    if let Some((trigger, note, escalated, escalation)) = req.emit_note {
+        let note_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(project_id.clone()),
+            Some(req.task_id.clone()),
+            req.session_id.clone(),
+            req.updated_at_ms,
+            None,
+            DomainEvent::SupervisorNoted {
+                trigger,
+                note,
+                escalated,
+                escalation,
+            },
+        )?;
+        envelopes.push(note_env);
+    }
+
+    orch.supervisor = Some(req.supervisor.clone());
+    let topology = orch.to_topology_snapshot().unwrap_or_else(|| {
+        TaskTeamTopologySnapshot {
+            template_id: orch
+                .template_id
+                .clone()
+                .unwrap_or_else(|| cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned()),
+            template_name: "旗舰 5 角色团队".to_owned(),
+            roles: orch.roles.clone(),
+            subtasks: orch.subtasks.clone(),
+            agents_md_proposals: orch.agents_md_proposals.clone(),
+            supervisor: orch.supervisor.clone(),
+        }
+    });
+
+    let serialized_orch = serde_json::to_string(&orch).map_err(|e| {
+        DbError::InvalidArgument(format!("serialize StoredTaskOrchestrationState: {e}"))
+    })?;
+    sp.execute(
+        "UPDATE tasks SET team_template_json = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+        params![req.task_id, serialized_orch, req.updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let topo_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id),
+        Some(req.task_id),
+        req.session_id,
+        req.updated_at_ms,
+        None,
+        DomainEvent::TeamTopologyUpdated {
+            topology: Box::new(topology.clone()),
+        },
+    )?;
+    envelopes.push(topo_env);
+
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok((req.supervisor, topology, envelopes))
+}
+
+fn execute_resolve_supervisor_escalation_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    req: ResolveSupervisorEscalationCommit,
+) -> Result<ResolveSupervisorEscalationOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(ResolveSupervisorEscalationOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let task_meta: Option<(String, String, Option<String>)> = sp
+        .query_row(
+            "SELECT project_id, status, team_template_json FROM tasks WHERE task_id = ?1",
+            params![req.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .ok();
+    let Some((project_id, prev_status_s, raw_orch)) = task_meta else {
+        return Ok(ResolveSupervisorEscalationOutcome::NotFound);
+    };
+    let prev_status = parse_task_status(&prev_status_s);
+    if matches!(prev_status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Ok(ResolveSupervisorEscalationOutcome::TaskTerminal);
+    }
+
+    let mut orch = parse_orchestration_state(raw_orch.as_deref());
+    let active_matches = orch
+        .supervisor
+        .as_ref()
+        .and_then(|s| s.active_escalation.as_ref())
+        .is_some_and(|e| e.escalation_id == req.escalation_id);
+
+    if active_matches {
+        let already_ack = orch
+            .supervisor
+            .as_ref()
+            .and_then(|s| s.active_escalation.as_ref())
+            .is_some_and(|e| e.acknowledged);
+        if already_ack {
+            let esc = orch
+                .supervisor
+                .as_ref()
+                .and_then(|s| s.active_escalation.clone())
+                .ok_or_else(|| DbError::Corrupted("missing active escalation".into()))?;
+            let topology = orch.to_topology_snapshot().map(Box::new);
+            return Ok(ResolveSupervisorEscalationOutcome::AlreadyResolved {
+                escalation: Box::new(esc),
+                topology,
+            });
+        }
+    } else if let Some(hist) = orch
+        .escalation_history
+        .iter()
+        .find(|e| e.escalation_id == req.escalation_id)
+        .cloned()
+    {
+        if hist.acknowledged {
+            let topology = orch.to_topology_snapshot().map(Box::new);
+            return Ok(ResolveSupervisorEscalationOutcome::AlreadyResolved {
+                escalation: Box::new(hist),
+                topology,
+            });
+        }
+    } else {
+        return Ok(ResolveSupervisorEscalationOutcome::NotFound);
+    }
+
+    let mut updated_esc: Option<SupervisorEscalationDto> = None;
+    if let Some(sup) = orch.supervisor.as_mut()
+        && let Some(active) = sup.active_escalation.as_mut()
+        && active.escalation_id == req.escalation_id
+    {
+        active.acknowledged = true;
+        updated_esc = Some(active.clone());
+    }
+    if let Some(hist) = orch
+        .escalation_history
+        .iter_mut()
+        .find(|e| e.escalation_id == req.escalation_id)
+    {
+        hist.acknowledged = true;
+        if updated_esc.is_none() {
+            updated_esc = Some(hist.clone());
+        }
+    }
+    let Some(resolved_esc) = updated_esc else {
+        return Ok(ResolveSupervisorEscalationOutcome::NotFound);
+    };
+
+    let topology = orch.to_topology_snapshot().unwrap_or_else(|| {
+        TaskTeamTopologySnapshot {
+            template_id: orch
+                .template_id
+                .clone()
+                .unwrap_or_else(|| cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned()),
+            template_name: "旗舰 5 角色团队".to_owned(),
+            roles: orch.roles.clone(),
+            subtasks: orch.subtasks.clone(),
+            agents_md_proposals: orch.agents_md_proposals.clone(),
+            supervisor: orch.supervisor.clone(),
+        }
+    });
+    let serialized_orch = serde_json::to_string(&orch).map_err(|e| {
+        DbError::InvalidArgument(format!("serialize StoredTaskOrchestrationState: {e}"))
+    })?;
+
+    let mut envelopes = Vec::with_capacity(2);
+    if req.pause_task {
+        sp.execute(
+            "UPDATE tasks SET team_template_json = ?2, status = 'paused_standby', updated_at_ms = ?3 WHERE task_id = ?1",
+            params![req.task_id, serialized_orch, req.resolved_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+    } else {
+        sp.execute(
+            "UPDATE tasks SET team_template_json = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+            params![req.task_id, serialized_orch, req.resolved_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+    }
+
+    let topo_env = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id.clone()),
+        Some(req.task_id.clone()),
+        None,
+        req.resolved_at_ms,
+        Some(cmd_id),
+        DomainEvent::TeamTopologyUpdated {
+            topology: Box::new(topology.clone()),
+        },
+    )?;
+    let dedup_seq = i64::try_from(topo_env.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    envelopes.push(topo_env);
+
+    if req.pause_task && prev_status != TaskStatus::PausedStandby {
+        let status_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(project_id),
+            Some(req.task_id),
+            None,
+            req.resolved_at_ms,
+            Some(cmd_id),
+            DomainEvent::TaskStatusChanged {
+                status: TaskStatus::PausedStandby,
+                reason: Some("已响应监督升级告警并暂停任务等待人工介入".to_owned()),
+            },
+        )?;
+        envelopes.push(status_env);
+    }
+
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, dedup_seq, req.resolved_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(ResolveSupervisorEscalationOutcome::Applied {
+        escalation: Box::new(resolved_esc),
+        topology: Box::new(topology),
+        envelopes,
     })
 }
 
@@ -8141,6 +8793,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::CommitAgentsMdDecisionIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitSupervisorPatrolEvent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitResolveSupervisorEscalationIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

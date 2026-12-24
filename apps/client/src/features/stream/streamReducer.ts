@@ -12,6 +12,8 @@ import type {
   PlanStepNode,
   RiskLevel,
   SteerMode,
+  SupervisorEscalationDto,
+  SupervisorTrigger,
   ToolCategory,
 } from '../../bridge/generated';
 
@@ -272,6 +274,21 @@ export interface AgentsMdSyncBlock {
   tsMs: number;
 }
 
+export interface SupervisorNoteBlock {
+  kind: 'supervisor_note';
+  id: string;
+  eventSeq: number;
+  turnSeq: null;
+  trigger: SupervisorTrigger;
+  note: string;
+  escalated: boolean;
+  escalation: SupervisorEscalationDto | null;
+  /** CS-05: escalated notes NEVER collapse; normal notes honor `userToggled = true`. */
+  expanded: boolean;
+  userToggled: boolean;
+  tsMs: number;
+}
+
 export type StreamBlock =
   | UserPromptBlock
   | ThinkingBlockItem
@@ -281,6 +298,7 @@ export type StreamBlock =
   | ApprovalCardBlock
   | PlanApprovalBlock
   | AgentsMdSyncBlock
+  | SupervisorNoteBlock
   | SteerAnchorItem
   | AssistantMessageBlock
   | TurnErrorBlock
@@ -1106,6 +1124,24 @@ function applySingleEnvelope(
     return;
   }
 
+  if (domain.kind === 'supervisor_noted') {
+    const escalated = Boolean(domain.escalated);
+    blocks.push({
+      kind: 'supervisor_note',
+      id: `sup-note-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: null,
+      trigger: domain.trigger,
+      note: domain.note,
+      escalated,
+      escalation: domain.escalation ?? null,
+      expanded: escalated,
+      userToggled: false,
+      tsMs: ev.tsMs,
+    });
+    return;
+  }
+
   if (domain.kind === 'turn_steered') {
     const waitingToolCallId = domain.waiting_tool_call_id ?? null;
     const optIdx = blocks.findIndex(
@@ -1894,6 +1930,39 @@ export function toggleAgentsMdCardBlock(
   };
 }
 
+function mapSupervisorNoteToggle(blocks: StreamBlock[], blockId: string): StreamBlock[] {
+  return blocks.map((block) => {
+    if (block.kind === 'supervisor_note' && block.id === blockId) {
+      // CS-05: escalated SupervisorNoted alerts NEVER auto-collapse or collapse on click
+      if (block.escalated) {
+        return { ...block, expanded: true };
+      }
+      return {
+        ...block,
+        expanded: !block.expanded,
+        userToggled: true,
+      };
+    }
+    if (block.kind === 'rolled_back_group') {
+      const nextChildren = mapSupervisorNoteToggle(block.originalBlocks, blockId);
+      if (nextChildren.some((c, idx) => c !== block.originalBlocks[idx])) {
+        return { ...block, originalBlocks: nextChildren };
+      }
+    }
+    return block;
+  });
+}
+
+export function toggleSupervisorNoteBlock(
+  state: StreamTimelineState,
+  blockId: string,
+): StreamTimelineState {
+  return {
+    ...state,
+    blocks: mapSupervisorNoteToggle(state.blocks, blockId),
+  };
+}
+
 export function isFailedShellExecBlock(block: StreamBlock | undefined): boolean {
   return (
     block?.kind === 'shell_exec_row' &&
@@ -1947,7 +2016,8 @@ function applySavedTogglesToList(
       updated.kind === 'handoff_divider' ||
       updated.kind === 'rolled_back_group' ||
       (updated.kind === 'plan_card' && updated.plan.status !== 'pending_approval') ||
-      (updated.kind === 'agents_md_sync' && updated.proposal.status !== 'pending_approval')
+      (updated.kind === 'agents_md_sync' && updated.proposal.status !== 'pending_approval') ||
+      (updated.kind === 'supervisor_note' && !updated.escalated)
     ) {
       if (updated.expanded === saved && updated.userToggled) return updated;
       changed = true;

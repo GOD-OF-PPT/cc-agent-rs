@@ -1331,7 +1331,20 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 }
             }
         }
-        DomainEvent::SupervisorNoted { note, .. } => redact_in_place(note, redactor),
+        DomainEvent::SupervisorNoted {
+            note, escalation, ..
+        } => {
+            redact_in_place(note, redactor);
+            if let Some(esc) = escalation {
+                if let Some(cc_protocol::RoleSlot::Custom(custom_role)) = &mut esc.raised_by {
+                    redact_in_place(custom_role, redactor);
+                }
+                redact_in_place(&mut esc.summary, redactor);
+                if let Some(action) = &mut esc.suggested_action {
+                    redact_in_place(action, redactor);
+                }
+            }
+        }
         DomainEvent::OfflineCommandSkipped { restored_draft, .. } => {
             if let Some(draft) = restored_draft {
                 redact_in_place(draft, redactor);
@@ -1439,6 +1452,21 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                     redact_in_place(&mut prop.proposed_content, redactor);
                     if let Some(by) = &mut prop.decided_by {
                         redact_in_place(by, redactor);
+                    }
+                }
+                if let Some(sup) = &mut topo.supervisor {
+                    if let Some(esc) = &mut sup.active_escalation {
+                        if let Some(cc_protocol::RoleSlot::Custom(custom_role)) = &mut esc.raised_by
+                        {
+                            redact_in_place(custom_role, redactor);
+                        }
+                        redact_in_place(&mut esc.summary, redactor);
+                        if let Some(action) = &mut esc.suggested_action {
+                            redact_in_place(action, redactor);
+                        }
+                    }
+                    for note in &mut sup.recent_notes {
+                        redact_in_place(&mut note.summary, redactor);
                     }
                 }
             }
@@ -1666,6 +1694,20 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 redact_in_place(&mut prop.proposed_content, redactor);
                 if let Some(by) = &mut prop.decided_by {
                     redact_in_place(by, redactor);
+                }
+            }
+            if let Some(sup) = &mut topology.supervisor {
+                if let Some(esc) = &mut sup.active_escalation {
+                    if let Some(cc_protocol::RoleSlot::Custom(custom_role)) = &mut esc.raised_by {
+                        redact_in_place(custom_role, redactor);
+                    }
+                    redact_in_place(&mut esc.summary, redactor);
+                    if let Some(action) = &mut esc.suggested_action {
+                        redact_in_place(action, redactor);
+                    }
+                }
+                for note in &mut sup.recent_notes {
+                    redact_in_place(&mut note.summary, redactor);
                 }
             }
         }

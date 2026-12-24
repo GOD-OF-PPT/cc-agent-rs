@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单）
 - **所属里程碑**：`M3`（4/6，监督零常驻进程）
 - **前置依赖切片**：`S-20`, `S-24`, `S-25`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`（Auto `/goal` · 双轴 `/review` R2 全绿签收）
 - **预计代码增量**：`~1,050 LoC`（`crates/cc-engine/src/{supervisor_scheduler.rs,mcp_server.rs}`、`apps/client/src/features/team/`、`apps/client/e2e/s26-stateless-supervisor.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/{supervisor_scheduler.rs,mcp_server.rs,team_orchestrator.rs,stream_pump.rs,offline_guard.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{team,stream,projects,pairing,connection}/`、`apps/client/e2e/s26-stateless-supervisor.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -98,22 +98,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-26-stateless-three-triggers-zero-idle-proc`：使用可注入确定性 `Clock` 推进 `15m`（无新事件时断言 `0` 唤醒、`0` 子进程、`0` Token）、写入新子任务事件后推进 `15m`（断言单次无状态唤醒记录笔记后子进程立即退出归 `0`），并注入共用订阅 `>= 80%` `Warning` 验证 `Shared Quota Guard` 严格按 `S-20` 契约降频至 `45m (15m × 3)` + `EffortLevel::Low` 并在右栏显露降频徽标，同时验证 `Supervisor` 调 `request_changes` 与 `Orchestrator` 调 `escalate_to_user` 白名单均放行；
-- [ ] `scenario-26-single-flight-coalesce-and-20m-stall-escalation`：在一次监督巡检在途期间并发投递 `Event` + `Periodic15m`（断言 Single-Flight 合并仅拉起 1 次后续 `resume`、峰值监督子进程数恒 `<= 1`），随后推进 `20m` 零事件触发 `Stall20m` 看门狗调用 `escalate_to_user`；
-- [ ] `scenario-26-escalation-banner-steer-and-dismiss`：前端渲染顶栏 `SupervisorEscalationBanner` 与左栏告警角标，验证 `[采纳建议注入引导]`、`[暂停任务人工介入]` 与双端抢先 `[标记已知晓]` 平滑收起，且 Composer 既有未发送草稿零丢失。
+- [x] `scenario-26-stateless-three-triggers-zero-idle-proc`：使用可注入确定性 `Clock` 推进 `15m`（无新事件时断言 `0` 唤醒、`0` 子进程、`0` Token）、写入新子任务事件后推进 `15m`（断言单次无状态唤醒记录笔记后子进程立即退出归 `0`），并注入共用订阅 `>= 80%` `Warning` 验证 `Shared Quota Guard` 严格按 `S-20` 契约降频至 `45m (15m × 3)` + `EffortLevel::Low` 并在右栏显露降频徽标，同时验证 `Supervisor` 调 `request_changes` 与 `Orchestrator` 调 `escalate_to_user` 白名单均放行；
+- [x] `scenario-26-single-flight-coalesce-and-20m-stall-escalation`：在一次监督巡检在途期间并发投递 `Event` + `Periodic15m`（断言 Single-Flight 合并仅拉起 1 次后续 `resume`、峰值监督子进程数恒 `<= 1`），随后推进 `20m` 零事件触发 `Stall20m` 看门狗调用 `escalate_to_user`；
+- [x] `scenario-26-escalation-banner-steer-and-dismiss`：前端渲染顶栏 `SupervisorEscalationBanner` 与左栏告警角标，验证 `[采纳建议注入引导]`、`[暂停任务人工介入]` 与双端抢先 `[标记已知晓]` 平滑收起，且 Composer 既有未发送草稿零丢失。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含可注入 `Clock` 三触发器、无进展零唤醒、Single-Flight 并发合并锁、`Shared Quota Guard` 降频、空闲 `0` 常驻进程断言、`Supervisor` 强制 `read_only` 源码写拦截与 `escalate_to_user` VAPID 合并触发）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`
-  - [ ] 验证右栏监督状态与笔记流、`SupervisorNoted` 胶囊 `userToggled` 免疫、顶栏升级告警横幅处置闭环，且 0% `S-27` 设计稿 Tab / `S-28` Cron / `M4` 未来 UI 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含可注入 `Clock` 三触发器、无进展零唤醒、Single-Flight 并发合并锁、`Shared Quota Guard` 降频与 `PausedQuotaExhausted` 暂停、空闲 `0` 常驻进程断言、`Supervisor` 强制 `read_only` 源码写拦截与 `escalate_to_user` VAPID 合并触发）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 = 371,751 B < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（主建议动作 `>= 48px`）
+  - [x] 验证右栏监督状态与笔记流、`SupervisorNoted` 胶囊 `userToggled` 免疫、顶栏升级告警横幅处置闭环，且 0% `S-27` 设计稿 Tab / `S-28` Cron / `M4` 未来 UI 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`e29c344`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（R2 `da4f3171-4409-4f1a-830f-84f789ad00a2`：0 Blocker / 0 Major / 0 Minor；已复核 R1 4 项改进闭环）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（R2 `fa45753e-5f5f-4465-a802-ea748d470c91`：0 违规；`check-ui-standards.mjs` 0 违规、`WASM_GZIP=371,751 B`、`SUPPORTED_USER_VERSION=2` 零迁移）
+- **视觉截图抽检结论（4 象限）**：`PASS`（Desktop `1440×900` Dark/Light 与 iOS `390×844` Dark/Light 共 8 张 `@2x` 截图高分实检通过，已修复 Desktop `.cc-team-role-ctx` 换行、iOS 告警横幅 `flex-shrink: 0` 折叠与规范 `Claude` Harness 徽标）

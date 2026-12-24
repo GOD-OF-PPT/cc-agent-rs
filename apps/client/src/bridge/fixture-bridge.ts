@@ -86,6 +86,9 @@ import type {
   SearchHit,
   SlashCommandItem,
   SubtaskDispatchSummary,
+  SupervisorEscalationDto,
+  SupervisorNoteEntry,
+  SupervisorStatusSnapshot,
   TaskDetail,
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
@@ -239,6 +242,28 @@ export interface PairingFixtureController {
   ): void;
   runScenarioS25RemoteIphoneApproveAgentsMd(
     proposalId?: string,
+    taskId?: string,
+    hostId?: string,
+  ): void;
+  // S-26 Stateless Read-Only Supervisor controls & deterministic replay scenarios
+  setSupervisorTriggerLatencyMs(ms: number): void;
+  setFailNextSupervisorTrigger(code: AppError['code'] | null): void;
+  setEscalationResolveLatencyMs(ms: number): void;
+  setFailNextEscalationResolve(code: AppError['code'] | null): void;
+  runScenarioS26ThreeTriggersAndQuotaThrottle(
+    taskId?: string,
+    hostId?: string,
+    opts?: { noteCount?: number; sharedQuotaThrottled?: boolean },
+  ): void;
+  runScenarioS26SingleFlightCoalesceAndStallEscalation(
+    taskId?: string,
+    hostId?: string,
+    opts?: { seedScrollableTurns?: boolean; escalationId?: string; coalescedPending?: number },
+  ): void;
+  runScenarioS26EmitNormalNote(note: string, taskId?: string, hostId?: string): void;
+  runScenarioS26RemoteResolveEscalation(
+    escalationId?: string,
+    opts?: { pauseTask?: boolean },
     taskId?: string,
     hostId?: string,
   ): void;
@@ -661,6 +686,10 @@ export function createFixtureBridge(): ClientBridge {
   let teamTemplateLatencyMs = 40;
   let agentsMdDecisionLatencyMs = 40;
   let failNextAgentsMdDecision: AppError['code'] | null = null;
+  let supervisorTriggerLatencyMs = 40;
+  let failNextSupervisorTrigger: AppError['code'] | null = null;
+  let escalationResolveLatencyMs = 40;
+  let failNextEscalationResolve: AppError['code'] | null = null;
 
   function ensureTeamTemplates(hostId: string): TeamTemplateDto[] {
     let list = teamTemplatesByHost.get(hostId);
@@ -4727,6 +4756,259 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'trigger_supervisor_now') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          throw makeError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，恢复在线后可手动唤醒巡检',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          );
+        }
+        await delay(supervisorTriggerLatencyMs);
+        if (failNextSupervisorTrigger) {
+          const code = failNextSupervisorTrigger;
+          failNextSupervisorTrigger = null;
+          throw makeError(
+            code,
+            '唤醒监督者失败，已保留原任务态',
+            'retry_operation',
+            '重试操作',
+            hostAlias,
+          );
+        }
+        const now = Date.now();
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        const clientCmdId = nextCmdId();
+        const noteSummary =
+          '已以只读权限完成按需无状态巡检，确认无阻塞风险，监督进程已退出归零。';
+        const nextEventSeq = ++doctorEventSeq;
+        if (targetTask?.teamTopology) {
+          const prevSup: SupervisorStatusSnapshot = targetTask.teamTopology.supervisor ?? {
+            activeFlight: false,
+            zeroResidentProcess: true,
+            lastInspectedEventSeq: nextEventSeq,
+            lastWakeupAtMs: now,
+            nextPeriodicCheckAtMs: now + 15 * 60 * 1000,
+            stallDeadlineAtMs: now + 20 * 60 * 1000,
+            sharedQuotaThrottled: false,
+            coalescedPendingTriggers: 0,
+            activeEscalation: null,
+            recentNotes: [],
+          };
+          const newEntry: SupervisorNoteEntry = {
+            noteId: `sn-manual-${nextEventSeq}`,
+            trigger: 'event',
+            summary: noteSummary,
+            escalated: false,
+            createdAtMs: now,
+          };
+          const nextSup: SupervisorStatusSnapshot = {
+            ...prevSup,
+            activeFlight: false,
+            zeroResidentProcess: true,
+            lastInspectedEventSeq: nextEventSeq,
+            lastWakeupAtMs: now,
+            nextPeriodicCheckAtMs:
+              now + (prevSup.sharedQuotaThrottled ? 45 : 15) * 60 * 1000,
+            coalescedPendingTriggers: 0,
+            recentNotes: [...prevSup.recentNotes, newEntry].slice(-200),
+          };
+          const nextTopo: TaskTeamTopologySnapshot = {
+            ...targetTask.teamTopology,
+            supervisor: nextSup,
+          };
+          tasksByHost.set(
+            hostId,
+            existingTasks.map((t) =>
+              t.taskId === command.task_id
+                ? { ...t, teamTopology: nextTopo, updatedAtMs: now }
+                : t,
+            ),
+          );
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: nextEventSeq,
+              projectId: targetTask.projectId,
+              taskId: targetTask.taskId,
+              sessionId: `sess-${targetTask.taskId}-supervisor`,
+              tsMs: now,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'supervisor_noted',
+                trigger: 'event',
+                note: noteSummary,
+                escalated: false,
+              },
+            },
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: targetTask.projectId,
+              taskId: targetTask.taskId,
+              sessionId: `sess-${targetTask.taskId}-supervisor`,
+              tsMs: now,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'team_topology_updated',
+                topology: nextTopo,
+              },
+            },
+          ]);
+        }
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'resolve_supervisor_escalation') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        if (isOffline) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const summaryLabel = command.pause_task
+            ? `响应监督升级告警并暂停任务（${command.escalation_id}）`
+            : command.steer_prompt
+              ? `采纳监督建议注入引导（${command.escalation_id}）`
+              : `确认监督升级告警已知晓（${command.escalation_id}）`;
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel,
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: 'offline',
+              routeTier: 'offline',
+              rttUs: null,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 512,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(escalationResolveLatencyMs);
+        if (failNextEscalationResolve) {
+          const code = failNextEscalationResolve;
+          failNextEscalationResolve = null;
+          throw makeError(
+            code,
+            '处置监督升级告警失败，已保留告警条与原任务态',
+            'retry_operation',
+            '重试操作',
+            hostAlias,
+          );
+        }
+
+        const now = Date.now();
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        const clientCmdId = nextCmdId();
+        const eventsToEmit: EventEnvelope[] = [];
+        if (targetTask?.teamTopology?.supervisor) {
+          const prevSup = targetTask.teamTopology.supervisor;
+          const nextEsc =
+            prevSup.activeEscalation &&
+            prevSup.activeEscalation.escalationId === command.escalation_id
+              ? { ...prevSup.activeEscalation, acknowledged: true }
+              : prevSup.activeEscalation;
+          const nextTopo: TaskTeamTopologySnapshot = {
+            ...targetTask.teamTopology,
+            supervisor: {
+              ...prevSup,
+              activeEscalation: nextEsc,
+            },
+          };
+          const nextStatus = command.pause_task ? 'paused_standby' : targetTask.status;
+          tasksByHost.set(
+            hostId,
+            existingTasks.map((t) =>
+              t.taskId === command.task_id
+                ? {
+                    ...t,
+                    status: nextStatus,
+                    teamTopology: nextTopo,
+                    updatedAtMs: now,
+                  }
+                : t,
+            ),
+          );
+          eventsToEmit.push({
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-supervisor`,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'team_topology_updated',
+              topology: nextTopo,
+            },
+          });
+          if (command.pause_task) {
+            eventsToEmit.push({
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: targetTask.projectId,
+              taskId: targetTask.taskId,
+              sessionId: null,
+              tsMs: now + 1,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'task_status_changed',
+                status: 'paused_standby',
+                reason: '已响应监督升级告警并暂停任务等待人工介入',
+              },
+            });
+          } else if (command.steer_prompt && command.steer_prompt.trim()) {
+            eventsToEmit.push({
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: targetTask.projectId,
+              taskId: targetTask.taskId,
+              sessionId: `sess-${targetTask.taskId}-implementer`,
+              tsMs: now + 1,
+              causalityCmdId: clientCmdId,
+              event: {
+                kind: 'turn_steered',
+                turn_seq: Math.max(1, targetTask.lastTurnSeq),
+                mode: 'native_live',
+                text: command.steer_prompt.trim(),
+                waiting_tool_call_id: null,
+              },
+            });
+          }
+          emitEventBatch(hostId, eventsToEmit);
+        }
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (command.type === 'cancel_task') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         await delay(taskCancelLatencyMs);
@@ -7083,6 +7365,379 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    setSupervisorTriggerLatencyMs(ms: number) {
+      supervisorTriggerLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextSupervisorTrigger(code: AppError['code'] | null) {
+      failNextSupervisorTrigger = code;
+    },
+
+    setEscalationResolveLatencyMs(ms: number) {
+      escalationResolveLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextEscalationResolve(code: AppError['code'] | null) {
+      failNextEscalationResolve = code;
+    },
+
+    runScenarioS26ThreeTriggersAndQuotaThrottle(
+      taskId?: string,
+      hostId?: string,
+      opts?: { noteCount?: number; sharedQuotaThrottled?: boolean },
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+
+      const now = Date.now();
+      const throttled = opts?.sharedQuotaThrottled ?? true;
+      const noteCount = opts?.noteCount ?? 3;
+      const notes: SupervisorNoteEntry[] = [];
+      const triggers: Array<'event' | 'periodic15m' | 'stall20m'> = [
+        'event',
+        'periodic15m',
+        'event',
+      ];
+      for (let i = 0; i < noteCount; i += 1) {
+        notes.push({
+          noteId: `sn-s26-${i + 1}`,
+          trigger: triggers[i % triggers.length]!,
+          summary:
+            i === 0
+              ? '子任务完成后完成只读核查：测试日志正常，无写租约冲突，监督子进程已归零。'
+              : `第 ${i + 1} 轮无状态增量巡检：事件水位正常推进，空闲 0 驻留进程。`,
+          escalated: false,
+          createdAtMs: now - (noteCount - i) * 60_000,
+        });
+      }
+
+      const supervisorSnap: SupervisorStatusSnapshot = {
+        activeFlight: false,
+        zeroResidentProcess: true,
+        lastInspectedEventSeq: 142,
+        lastWakeupAtMs: now - 30_000,
+        nextPeriodicCheckAtMs: now + (throttled ? 45 : 15) * 60 * 1000,
+        stallDeadlineAtMs: now + 20 * 60 * 1000,
+        sharedQuotaThrottled: throttled,
+        coalescedPendingTriggers: 0,
+        activeEscalation: null,
+        recentNotes: notes,
+      };
+
+      const baseTopo = targetTask.teamTopology ?? {
+        templateId: BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID,
+        templateName: '旗舰 5 角色团队',
+        roles: [
+          {
+            role: 'orchestrator' as const,
+            resolvedTriple: { harness: 'claude' as const, modelId: 'claude-opus-5-5', effort: 'high' as const },
+            permissionLevel: 'supervised' as const,
+            activeProcess: false,
+            waitingWriteLease: false,
+            contextUsagePct: 16,
+            updatedAtMs: now,
+          },
+          {
+            role: 'implementer' as const,
+            resolvedTriple: { harness: 'claude' as const, modelId: 'claude-sonnet-4-6', effort: 'high' as const },
+            permissionLevel: 'supervised' as const,
+            activeProcess: true,
+            waitingWriteLease: false,
+            contextUsagePct: 38,
+            updatedAtMs: now,
+          },
+          {
+            role: 'supervisor' as const,
+            resolvedTriple: {
+              harness: 'claude' as const,
+              modelId: 'claude-sonnet-4-6',
+              effort: throttled ? ('low' as const) : ('medium' as const),
+            },
+            permissionLevel: 'read_only' as const,
+            activeProcess: false,
+            waitingWriteLease: false,
+            contextUsagePct: 9,
+            updatedAtMs: now,
+          },
+        ],
+        subtasks: [],
+        agentsMdProposals: [],
+      };
+      const nextTopo: TaskTeamTopologySnapshot = {
+        ...baseTopo,
+        supervisor: supervisorSnap,
+      };
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId ? { ...t, teamTopology: nextTopo, updatedAtMs: now } : t,
+        ),
+      );
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-supervisor`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'supervisor_noted',
+            trigger: 'periodic15m',
+            note: notes[notes.length - 1]?.summary ?? '无状态只读巡检完成。',
+            escalated: false,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-supervisor`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'team_topology_updated',
+            topology: nextTopo,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS26SingleFlightCoalesceAndStallEscalation(
+      taskId?: string,
+      hostId?: string,
+      opts?: { seedScrollableTurns?: boolean; escalationId?: string; coalescedPending?: number },
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+
+      const now = Date.now();
+      const escalationId = opts?.escalationId ?? 'esc-s26-stall-1';
+      const batch: EventEnvelope[] = [];
+      if (opts?.seedScrollableTurns) {
+        for (let i = 1; i <= 14; i += 1) {
+          batch.push({
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: `sess-${targetTask.taskId}-implementer`,
+            tsMs: now - (20 - i) * 1000,
+            causalityCmdId: null,
+            event: {
+              kind: 'message_completed',
+              full_text: `任务执行流 #${i}：正在编译工作区依赖并等待只读监督者校验构建进展。`,
+              tps: 88,
+            },
+          });
+        }
+      }
+
+      const esc: SupervisorEscalationDto = {
+        escalationId,
+        taskId: targetTask.taskId,
+        raisedBy: 'supervisor',
+        trigger: 'stall20m',
+        severity: 'critical',
+        summary: '检测到构建持续卡在依赖锁，建议暂停并切换执行器',
+        suggestedAction: '清理 Cargo 锁文件并切换备用执行器继续编译',
+        acknowledged: false,
+        createdAtMs: now,
+      };
+      const prevSup = targetTask.teamTopology?.supervisor;
+      const coalesced = opts?.coalescedPending ?? 2;
+      const nextSup: SupervisorStatusSnapshot = {
+        activeFlight: false,
+        zeroResidentProcess: true,
+        lastInspectedEventSeq: Math.max(prevSup?.lastInspectedEventSeq ?? 0, 158),
+        lastWakeupAtMs: now,
+        nextPeriodicCheckAtMs: now + 45 * 60 * 1000,
+        stallDeadlineAtMs: now + 20 * 60 * 1000,
+        sharedQuotaThrottled: prevSup?.sharedQuotaThrottled ?? true,
+        coalescedPendingTriggers: coalesced,
+        activeEscalation: esc,
+        recentNotes: [
+          ...(prevSup?.recentNotes ?? []),
+          {
+            noteId: `sn-${escalationId}`,
+            trigger: 'stall20m' as const,
+            summary: esc.summary,
+            escalated: true,
+            createdAtMs: now,
+          },
+        ].slice(-200),
+      };
+      const baseTopo = targetTask.teamTopology ?? {
+        templateId: BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID,
+        templateName: '旗舰 5 角色团队',
+        roles: [
+          {
+            role: 'supervisor' as const,
+            resolvedTriple: { harness: 'claude' as const, modelId: 'claude-sonnet-4-6', effort: 'low' as const },
+            permissionLevel: 'read_only' as const,
+            activeProcess: false,
+            waitingWriteLease: false,
+            contextUsagePct: 11,
+            updatedAtMs: now,
+          },
+        ],
+        subtasks: [],
+        agentsMdProposals: [],
+      };
+      const nextTopo: TaskTeamTopologySnapshot = {
+        ...baseTopo,
+        supervisor: nextSup,
+      };
+
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? { ...t, status: 'running', teamTopology: nextTopo, updatedAtMs: now }
+            : t,
+        ),
+      );
+      batch.push(
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-supervisor`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'supervisor_noted',
+            trigger: 'stall20m',
+            note: esc.summary,
+            escalated: true,
+            escalation: esc,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-supervisor`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'team_topology_updated',
+            topology: nextTopo,
+          },
+        },
+      );
+      emitEventBatch(targetHostId, batch);
+    },
+
+    runScenarioS26EmitNormalNote(note: string, taskId?: string, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+      const now = Date.now();
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-supervisor`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'supervisor_noted',
+            trigger: 'event',
+            note,
+            escalated: false,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS26RemoteResolveEscalation(
+      escalationId?: string,
+      opts?: { pauseTask?: boolean },
+      taskId?: string,
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask || !targetTask.teamTopology?.supervisor) return;
+      const prevSup = targetTask.teamTopology.supervisor;
+      const targetEscId = escalationId ?? prevSup.activeEscalation?.escalationId;
+      if (!targetEscId || prevSup.activeEscalation?.escalationId !== targetEscId) return;
+      const now = Date.now();
+      const nextTopo: TaskTeamTopologySnapshot = {
+        ...targetTask.teamTopology,
+        supervisor: {
+          ...prevSup,
+          activeEscalation: {
+            ...prevSup.activeEscalation,
+            acknowledged: true,
+          },
+        },
+      };
+      const pause = Boolean(opts?.pauseTask);
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? {
+                ...t,
+                status: pause ? 'paused_standby' : t.status,
+                teamTopology: nextTopo,
+                updatedAtMs: now,
+              }
+            : t,
+        ),
+      );
+      const batch: EventEnvelope[] = [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: `sess-${targetTask.taskId}-supervisor`,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'team_topology_updated',
+            topology: nextTopo,
+          },
+        },
+      ];
+      if (pause) {
+        batch.push({
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 1,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_status_changed',
+            status: 'paused_standby',
+            reason: 'iPhone 16 Pro 已暂停任务等待人工介入',
+          },
+        });
+      }
+      emitEventBatch(targetHostId, batch);
     },
   };
 

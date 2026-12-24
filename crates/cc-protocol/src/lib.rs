@@ -24,7 +24,9 @@ pub use domain::{
     PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight, ProjectSummary,
     QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel, RoleSessionRuntimeSummary,
     RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier, SafeSwitchbackState, SearchHit,
-    SessionTrustRule, SlashCommandItem, SteerMode, SubtaskDispatchSummary, SupervisorTrigger,
+    SessionTrustRule, SlashCommandItem, SteerMode, SubtaskDispatchSummary,
+    SupervisorEscalationDto, SupervisorEscalationSeverity, SupervisorNoteEntry,
+    SupervisorStatusSnapshot, SupervisorTrigger,
     SyntaxTokenKind, TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
     ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
     WorktreeGcCandidate, builtin_equivalence_groups, builtin_project_fallback_chain,
@@ -268,6 +270,11 @@ mod tests {
         SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
         StreamKind::export_all(&cfg).expect("export StreamKind");
         SubtaskDispatchSummary::export_all(&cfg).expect("export SubtaskDispatchSummary");
+        SupervisorEscalationDto::export_all(&cfg).expect("export SupervisorEscalationDto");
+        SupervisorEscalationSeverity::export_all(&cfg)
+            .expect("export SupervisorEscalationSeverity");
+        SupervisorNoteEntry::export_all(&cfg).expect("export SupervisorNoteEntry");
+        SupervisorStatusSnapshot::export_all(&cfg).expect("export SupervisorStatusSnapshot");
         SyntaxTokenKind::export_all(&cfg).expect("export SyntaxTokenKind");
         TaskDetail::export_all(&cfg).expect("export TaskDetail");
         TaskTeamTopologySnapshot::export_all(&cfg).expect("export TaskTeamTopologySnapshot");
@@ -1305,6 +1312,7 @@ mod tests {
                 updated_at_ms: 1_760_000_000_000,
             }],
             agents_md_proposals: vec![proposal.clone()],
+            supervisor: None,
         };
 
         for ev in [
@@ -1349,5 +1357,96 @@ mod tests {
         let skip_reason: OfflineSkipReason =
             serde_json::from_str("\"agents_md_sync_already_decided\"").expect("decode skip reason");
         assert_eq!(skip_reason, OfflineSkipReason::AgentsMdSyncAlreadyDecided);
+    }
+
+    #[test]
+    fn s26_stateless_supervisor_protocol_roundtrip_and_compat() {
+        let esc = SupervisorEscalationDto {
+            escalation_id: "esc-s26-001".into(),
+            task_id: "task-s26".into(),
+            raised_by: Some(RoleSlot::Supervisor),
+            trigger: SupervisorTrigger::Stall20m,
+            severity: SupervisorEscalationSeverity::Critical,
+            summary: "检测到构建持续卡在依赖锁，建议暂停并切换执行器".into(),
+            suggested_action: Some("暂停构建并清理 Cargo 锁文件后重试".into()),
+            acknowledged: false,
+            created_at_ms: 1_760_000_120_000,
+        };
+        let note = SupervisorNoteEntry {
+            note_id: "sn-001".into(),
+            trigger: SupervisorTrigger::Periodic15m,
+            summary: "15m 增量巡检正常，子任务持续推进".into(),
+            escalated: false,
+            created_at_ms: 1_760_000_060_000,
+        };
+        let status = SupervisorStatusSnapshot {
+            active_flight: false,
+            zero_resident_process: true,
+            last_inspected_event_seq: 142,
+            last_wakeup_at_ms: Some(1_760_000_060_000),
+            next_periodic_check_at_ms: Some(1_760_002_760_000),
+            stall_deadline_at_ms: Some(1_760_001_260_000),
+            shared_quota_throttled: true,
+            coalesced_pending_triggers: 0,
+            active_escalation: Some(esc.clone()),
+            recent_notes: vec![note],
+        };
+        let topo = TaskTeamTopologySnapshot {
+            template_id: BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.into(),
+            template_name: "旗舰 5 角色团队".into(),
+            roles: vec![],
+            subtasks: vec![],
+            agents_md_proposals: vec![],
+            supervisor: Some(status),
+        };
+
+        for ev in [
+            DomainEvent::TeamTopologyUpdated {
+                topology: Box::new(topo),
+            },
+            DomainEvent::SupervisorNoted {
+                trigger: SupervisorTrigger::Stall20m,
+                note: esc.summary.clone(),
+                escalated: true,
+                escalation: Some(esc.clone()),
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&ev).expect("encode s26 ev");
+            let dec: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("decode s26 ev");
+            assert_eq!(dec, ev);
+        }
+
+        // Backward compat: legacy SupervisorNoted JSON without `escalation` decodes cleanly
+        let legacy_noted: DomainEvent = serde_json::from_str(
+            r#"{"kind":"supervisor_noted","trigger":"event","note":"ok","escalated":false}"#,
+        )
+        .expect("decode legacy supervisor_noted");
+        assert!(matches!(
+            legacy_noted,
+            DomainEvent::SupervisorNoted {
+                escalation: None,
+                ..
+            }
+        ));
+
+        for cmd in [
+            ClientCommand::TriggerSupervisorNow {
+                task_id: "task-s26".into(),
+            },
+            ClientCommand::ResolveSupervisorEscalation {
+                task_id: "task-s26".into(),
+                escalation_id: "esc-s26-001".into(),
+                steer_prompt: Some("按建议切换执行器".into()),
+                pause_task: false,
+            },
+        ] {
+            let (bytes, comp) = FrameCodec::encode_named(&cmd).expect("encode s26 cmd");
+            let dec: ClientCommand = FrameCodec::decode_named(&bytes, comp).expect("decode s26 cmd");
+            assert_eq!(dec, cmd);
+        }
+
+        let skip_reason: OfflineSkipReason =
+            serde_json::from_str("\"escalation_already_resolved\"").expect("decode skip reason");
+        assert_eq!(skip_reason, OfflineSkipReason::EscalationAlreadyResolved);
     }
 }

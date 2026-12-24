@@ -41,13 +41,22 @@ use crate::plan_manager::{
     PLAN_MAX_FEEDBACK_CHARS, PLAN_MIN_FEEDBACK_CHARS, format_role_slot_str, redact_plan_dag,
     write_scoped_task_artifact, write_workspace_plan_json,
 };
+use crate::supervisor_scheduler::{
+    CoalescingVapidEscalationNotifier, SUPERVISOR_MAX_RECENT_NOTES, SUPERVISOR_MAX_SUMMARY_CHARS,
+    SUPERVISOR_STALL_WATCHDOG_MS, SupervisorClock, SupervisorTickDecision, SystemSupervisorClock,
+    VapidEscalationNotifier, VapidEscalationOutcome, append_supervisor_markdown_entry,
+    compute_supervisor_schedule_policy, evaluate_supervisor_tick, redact_supervisor_escalation,
+    redact_supervisor_status,
+};
 use crate::team_orchestrator::{
     McpAgentsMdProposalReply, McpAgentsMdProposalRequest, McpDispatchReply, McpDispatchRequest,
-    McpRequestChangesReply, McpRequestChangesRequest, ReadOnlyEnforcingApprovalHandler,
-    TeamMcpRuntimeBridge, apply_approved_agents_md_proposal, is_forced_readonly_role,
-    lease_kind_for_role, prepare_agents_md_proposal, redact_agents_md_proposal,
-    redact_team_template, redact_team_topology, resolve_role_execution_target,
-    role_requires_exclusive_writer_lease, validate_and_sanitize_team_template,
+    McpEscalateToUserReply, McpEscalateToUserRequest, McpRecordSupervisorNoteReply,
+    McpRecordSupervisorNoteRequest, McpRequestChangesReply, McpRequestChangesRequest,
+    ReadOnlyEnforcingApprovalHandler, TeamMcpRuntimeBridge, apply_approved_agents_md_proposal,
+    is_forced_readonly_role, lease_kind_for_role, prepare_agents_md_proposal,
+    redact_agents_md_proposal, redact_team_template, redact_team_topology,
+    resolve_role_execution_target, role_requires_exclusive_writer_lease,
+    validate_and_sanitize_team_template,
 };
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
@@ -61,8 +70,9 @@ use cc_crypto::SecretRedactor;
 use cc_db::{
     AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome, CrossHarnessHandoffCommit,
     DeleteTeamTemplateOutcome, GoalControlCommit, HostMutation, HostStore, NewHostEvent,
-    PlanDecisionCommit, PlanDecisionOutcome, StoredSessionRecord, StoredTurnCheckpointRecord,
-    TeamTopologyCommit,
+    PlanDecisionCommit, PlanDecisionOutcome, ResolveSupervisorEscalationCommit,
+    ResolveSupervisorEscalationOutcome, StoredSessionRecord, StoredTurnCheckpointRecord,
+    SupervisorPatrolCommit, TeamTopologyCommit,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
@@ -70,8 +80,9 @@ use cc_protocol::{
     ExecutorTriple, ExternalSessionPreview, ExternalSessionSummary, GoalControlAction,
     GoalRunStatus, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel,
     PlanDecisionStatus, PlanStepStatus, QuotaHealth, QuotaSnapshotDto, RoleSessionRuntimeSummary,
-    RoleSlot, RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary, TaskStatus,
-    TeamTemplateDto, builtin_team_templates,
+    RoleSlot, RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary,
+    SupervisorEscalationDto, SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger,
+    TaskStatus, TeamTemplateDto, builtin_team_templates,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -205,6 +216,19 @@ pub enum StreamCommandOutcome {
         approved: bool,
         event_seq: u64,
     },
+    SupervisorTriggered {
+        task_id: String,
+        coalesced: bool,
+        event_seq: u64,
+    },
+    SupervisorEscalationResolved {
+        task_id: String,
+        escalation_id: String,
+        paused_task: bool,
+        steered: bool,
+        already_resolved: bool,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +301,14 @@ struct TeamTaskRuntimeState {
     orchestrator_running: bool,
     pending_orchestrator_notifications: Vec<String>,
     orchestrator_wakeup_count: u32,
+    supervisor_in_flight: bool,
+    supervisor_pending_digest: Vec<(SupervisorTrigger, String)>,
+    supervisor_wakeup_count: u32,
+    supervisor_peak_active_procs: usize,
+    supervisor_last_effective_effort: Option<EffortLevel>,
+    supervisor_recorded_note_in_flight: bool,
+    supervisor_consecutive_turn_failures: u32,
+    supervisor_last_periodic_anchor_ms: Option<i64>,
 }
 
 /// RAII FIFO waiter notification guard so queued `ExclusiveWriter` tasks always wake the next
@@ -322,6 +354,8 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     transient_retry_base_delay: Duration,
     redactor: Arc<SecretRedactor>,
     daemon_bin: PathBuf,
+    supervisor_clock: Arc<dyn SupervisorClock>,
+    vapid_notifier: Arc<dyn VapidEscalationNotifier>,
     scoped_mcp_servers: Arc<Mutex<HashMap<(String, String), LocalScopedMcpServerHandle>>>,
     team_runtime: Arc<Mutex<HashMap<String, TeamTaskRuntimeState>>>,
     agents_md_decision_lock: Arc<Mutex<()>>,
@@ -349,6 +383,8 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             transient_retry_base_delay: self.transient_retry_base_delay,
             redactor: Arc::clone(&self.redactor),
             daemon_bin: self.daemon_bin.clone(),
+            supervisor_clock: Arc::clone(&self.supervisor_clock),
+            vapid_notifier: Arc::clone(&self.vapid_notifier),
             scoped_mcp_servers: Arc::clone(&self.scoped_mcp_servers),
             team_runtime: Arc::clone(&self.team_runtime),
             agents_md_decision_lock: Arc::clone(&self.agents_md_decision_lock),
@@ -394,6 +430,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             transient_retry_base_delay: Duration::from_secs(1),
             redactor: Arc::new(SecretRedactor::new()),
             daemon_bin: PathBuf::from("cc-daemon"),
+            supervisor_clock: Arc::new(SystemSupervisorClock),
+            vapid_notifier: Arc::new(CoalescingVapidEscalationNotifier::new()),
             scoped_mcp_servers: Arc::new(Mutex::new(HashMap::new())),
             team_runtime: Arc::new(Mutex::new(HashMap::new())),
             agents_md_decision_lock: Arc::new(Mutex::new(())),
@@ -420,6 +458,400 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             .get(task_id)
             .map(|rt| rt.orchestrator_wakeup_count)
             .unwrap_or(0)
+    }
+
+    /// Injects a deterministic `SupervisorClock` for zero-sleep `S-26` trigger tests.
+    pub fn with_supervisor_clock(mut self, clock: Arc<dyn SupervisorClock>) -> Self {
+        self.supervisor_clock = clock;
+        self
+    }
+
+    /// Injects a custom `VapidEscalationNotifier` (`S-26` 15s burst coalescing & DND test hook).
+    pub fn with_vapid_notifier(mut self, notifier: Arc<dyn VapidEscalationNotifier>) -> Self {
+        self.vapid_notifier = notifier;
+        self
+    }
+
+    /// Returns total stateless wakeups executed for `RoleSlot::Supervisor` on `task_id` (`S-26`).
+    pub async fn supervisor_wakeup_count(&self, task_id: &str) -> u32 {
+        let guard = self.team_runtime.lock().await;
+        guard
+            .get(task_id)
+            .map(|rt| rt.supervisor_wakeup_count)
+            .unwrap_or(0)
+    }
+
+    /// Returns peak concurrent `Supervisor` subprocess count ever observed on `task_id` (`<= 1`, `S-26`).
+    pub async fn supervisor_peak_active_processes(&self, task_id: &str) -> usize {
+        let guard = self.team_runtime.lock().await;
+        guard
+            .get(task_id)
+            .map(|rt| rt.supervisor_peak_active_procs)
+            .unwrap_or(0)
+    }
+
+    /// Returns the last `EffortLevel` used by `Supervisor` on `task_id` (`EffortLevel::Low` under Shared Quota Guard).
+    pub async fn supervisor_last_effective_effort(&self, task_id: &str) -> Option<EffortLevel> {
+        let guard = self.team_runtime.lock().await;
+        guard
+            .get(task_id)
+            .and_then(|rt| rt.supervisor_last_effective_effort)
+    }
+
+    /// Waits deterministically until any in-flight `Supervisor` patrol on `task_id` exits to 0 processes.
+    pub async fn wait_supervisor_idle(&self, task_id: &str, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let idle = {
+                let guard = self.team_runtime.lock().await;
+                match guard.get(task_id) {
+                    None => true,
+                    Some(rt) => {
+                        !rt.supervisor_in_flight
+                            && rt.supervisor_pending_digest.is_empty()
+                            && rt.active_role_counts.get("supervisor").copied().unwrap_or(0) == 0
+                    }
+                }
+            };
+            if idle {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Evaluates `Periodic15m` (or `45m` throttled under `Shared Quota Guard`) and `Stall20m`
+    /// triggers across all active team tasks using the injected `SupervisorClock` (`S-26` §一 #1).
+    /// Returns the number of tasks woken (or coalesced) by this tick.
+    pub async fn tick_supervisor_schedulers(&self) -> Result<usize, AppError> {
+        let now_ms = self.supervisor_clock.now_ms();
+        let tasks = self
+            .store
+            .list_tasks(None)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let settings = self
+            .store
+            .get_effective_settings()
+            .await
+            .unwrap_or_else(|_| fallback_effective_settings(&self.host_id));
+        let quotas: Vec<QuotaSnapshotDto> = self
+            .store
+            .list_quota_snapshots()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(QuotaSnapshotDto::from)
+            .collect();
+        let doctor = self.store.get_host_doctor_report().await.ok().flatten();
+
+        let mut triggered_count = 0usize;
+        for task in tasks {
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                continue;
+            }
+            let Some(orch) = self
+                .store
+                .get_task_orchestration_state(&task.task_id)
+                .await
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            let Some(template) = orch.template.as_ref() else {
+                continue;
+            };
+
+            let policy = compute_supervisor_schedule_policy(
+                &task,
+                template,
+                &quotas,
+                &settings,
+                doctor.as_ref(),
+                now_ms,
+            );
+            let (_, current_progress_seq, last_progress_ts_opt) = self
+                .store
+                .get_task_progress_watermark(&task.task_id)
+                .await
+                .unwrap_or((0, 0, Some(task.updated_at_ms)));
+            let last_progress_ts_ms = last_progress_ts_opt.unwrap_or(task.created_at_ms);
+
+            let (
+                existing_sup_opt,
+                last_inspected_seq,
+                base_periodic_anchor_ms,
+                stall_deadline_opt,
+            ) = if let Some(ref sup) = orch.supervisor {
+                let anchor = {
+                    let rt_guard = self.team_runtime.lock().await;
+                    rt_guard
+                        .get(&task.task_id)
+                        .and_then(|r| r.supervisor_last_periodic_anchor_ms)
+                        .or(sup.last_wakeup_at_ms)
+                        .unwrap_or(task.created_at_ms)
+                };
+                (
+                    Some(sup.clone()),
+                    sup.last_inspected_event_seq,
+                    anchor,
+                    sup.stall_deadline_at_ms,
+                )
+            } else {
+                // On a freshly created team task with no turns/subtasks yet, the creation event itself
+                // is the baseline watermark so 15m with zero new events yields 0 wakeups & 0 tokens.
+                let baseline_seq = if task.last_turn_seq == 0 && orch.subtasks.is_empty() {
+                    current_progress_seq
+                } else {
+                    0
+                };
+                (None, baseline_seq, task.created_at_ms, None)
+            };
+
+            // Dynamically recompute periodic due time from `base_periodic_anchor_ms + policy.periodic_interval_ms`
+            // so switching into `Shared Quota Guard` (`Warning >= 80%`) immediately stretches 15m -> 45m,
+            // and `PausedQuotaExhausted` (`100%`) holds automated periodic checks until reset window!
+            let effective_next_periodic_at_ms = if policy.paused_quota_exhausted {
+                policy
+                    .quota_resets_at_ms
+                    .filter(|&r| r > now_ms)
+                    .unwrap_or_else(|| {
+                        base_periodic_anchor_ms
+                            .max(now_ms)
+                            .saturating_add(policy.periodic_interval_ms)
+                    })
+            } else {
+                base_periodic_anchor_ms.saturating_add(policy.periodic_interval_ms)
+            };
+            let effective_stall_deadline =
+                if matches!(task.status, TaskStatus::Running | TaskStatus::Planning) {
+                    let from_progress =
+                        last_progress_ts_ms.saturating_add(SUPERVISOR_STALL_WATCHDOG_MS);
+                    Some(stall_deadline_opt.map_or(from_progress, |prev| prev.max(from_progress)))
+                } else {
+                    None
+                };
+
+            let decision = evaluate_supervisor_tick(
+                task.status,
+                now_ms,
+                current_progress_seq,
+                last_inspected_seq,
+                last_progress_ts_ms,
+                effective_next_periodic_at_ms,
+                effective_stall_deadline,
+                policy.periodic_interval_ms,
+            );
+
+            match decision {
+                SupervisorTickDecision::NotDue => {
+                    // If `shared_quota_throttled` or countdowns drifted, refresh snapshot without spawning any process.
+                    let needs_sync = existing_sup_opt.as_ref().is_none_or(|s| {
+                        s.shared_quota_throttled != policy.shared_quota_throttled
+                            || s.next_periodic_check_at_ms != Some(effective_next_periodic_at_ms)
+                            || s.stall_deadline_at_ms != effective_stall_deadline
+                    });
+                    if needs_sync {
+                        let mut next_sup = existing_sup_opt.unwrap_or(SupervisorStatusSnapshot {
+                            active_flight: false,
+                            zero_resident_process: true,
+                            last_inspected_event_seq: last_inspected_seq,
+                            last_wakeup_at_ms: None,
+                            next_periodic_check_at_ms: Some(effective_next_periodic_at_ms),
+                            stall_deadline_at_ms: effective_stall_deadline,
+                            shared_quota_throttled: policy.shared_quota_throttled,
+                            coalesced_pending_triggers: 0,
+                            active_escalation: None,
+                            recent_notes: Vec::new(),
+                        });
+                        next_sup.shared_quota_throttled = policy.shared_quota_throttled;
+                        next_sup.next_periodic_check_at_ms = Some(effective_next_periodic_at_ms);
+                        next_sup.stall_deadline_at_ms = effective_stall_deadline;
+                        if let Ok((_, _, envs)) = self
+                            .store
+                            .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                                task_id: task.task_id.clone(),
+                                session_id: None,
+                                template_fallback: None,
+                                supervisor: next_sup,
+                                role_update: None,
+                                emit_note: None,
+                                updated_at_ms: now_ms,
+                            })
+                            .await
+                        {
+                            for mut env in envs {
+                                redact_stream_event(&mut env.event, &self.redactor);
+                                let _ = self.broadcast_tx.send(env);
+                            }
+                        }
+                    }
+                }
+                SupervisorTickDecision::SkipPeriodicNoNewEvents {
+                    next_periodic_check_at_ms,
+                } => {
+                    // Zero wakeups, zero subprocess spawns, zero tokens!
+                    {
+                        let mut rt_map = self.team_runtime.lock().await;
+                        let rt = rt_map.entry(task.task_id.clone()).or_default();
+                        rt.supervisor_last_periodic_anchor_ms = Some(now_ms);
+                    }
+                    let mut next_sup = existing_sup_opt.unwrap_or(SupervisorStatusSnapshot {
+                        active_flight: false,
+                        zero_resident_process: true,
+                        last_inspected_event_seq: last_inspected_seq,
+                        last_wakeup_at_ms: None,
+                        next_periodic_check_at_ms: Some(next_periodic_check_at_ms),
+                        stall_deadline_at_ms: effective_stall_deadline,
+                        shared_quota_throttled: policy.shared_quota_throttled,
+                        coalesced_pending_triggers: 0,
+                        active_escalation: None,
+                        recent_notes: Vec::new(),
+                    });
+                    next_sup.shared_quota_throttled = policy.shared_quota_throttled;
+                    next_sup.next_periodic_check_at_ms = Some(next_periodic_check_at_ms);
+                    next_sup.stall_deadline_at_ms = effective_stall_deadline;
+                    next_sup.zero_resident_process = !next_sup.active_flight;
+                    if let Ok((_, _, envs)) = self
+                        .store
+                        .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                            task_id: task.task_id.clone(),
+                            session_id: None,
+                            template_fallback: None,
+                            supervisor: next_sup,
+                            role_update: None,
+                            emit_note: None,
+                            updated_at_ms: now_ms,
+                        })
+                        .await
+                    {
+                        for mut env in envs {
+                            redact_stream_event(&mut env.event, &self.redactor);
+                            let _ = self.broadcast_tx.send(env);
+                        }
+                    }
+                }
+                SupervisorTickDecision::FirePeriodic {
+                    current_progress_seq: prog_seq,
+                    last_inspected_event_seq: prev_seq,
+                    ..
+                } => {
+                    {
+                        let mut rt_map = self.team_runtime.lock().await;
+                        let rt = rt_map.entry(task.task_id.clone()).or_default();
+                        rt.supervisor_last_periodic_anchor_ms = Some(now_ms);
+                    }
+                    if policy.paused_quota_exhausted {
+                        // Subscription quota is 100% exhausted (`S-20` `PausedQuotaExhausted`):
+                        // pause automated periodic Supervisor wakeups with 0 subprocess spawns.
+                        let paused_next_due = policy
+                            .quota_resets_at_ms
+                            .filter(|&r| r > now_ms)
+                            .unwrap_or_else(|| now_ms.saturating_add(policy.periodic_interval_ms));
+                        let mut next_sup = existing_sup_opt.unwrap_or(SupervisorStatusSnapshot {
+                            active_flight: false,
+                            zero_resident_process: true,
+                            last_inspected_event_seq: last_inspected_seq,
+                            last_wakeup_at_ms: None,
+                            next_periodic_check_at_ms: Some(paused_next_due),
+                            stall_deadline_at_ms: effective_stall_deadline,
+                            shared_quota_throttled: true,
+                            coalesced_pending_triggers: 0,
+                            active_escalation: None,
+                            recent_notes: Vec::new(),
+                        });
+                        next_sup.shared_quota_throttled = true;
+                        next_sup.next_periodic_check_at_ms = Some(paused_next_due);
+                        next_sup.stall_deadline_at_ms = effective_stall_deadline;
+                        next_sup.zero_resident_process = !next_sup.active_flight;
+                        if let Ok((_, _, envs)) = self
+                            .store
+                            .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                                task_id: task.task_id.clone(),
+                                session_id: None,
+                                template_fallback: None,
+                                supervisor: next_sup,
+                                role_update: None,
+                                emit_note: None,
+                                updated_at_ms: now_ms,
+                            })
+                            .await
+                        {
+                            for mut env in envs {
+                                redact_stream_event(&mut env.event, &self.redactor);
+                                let _ = self.broadcast_tx.send(env);
+                            }
+                        }
+                        continue;
+                    }
+                    let digest = format!(
+                        "定时增量巡检：事件水位由 #{prev_seq} 推进至 #{prog_seq}{}",
+                        if policy.shared_quota_throttled {
+                            "（共享额度保护 45m / Low 降频模式）"
+                        } else {
+                            ""
+                        }
+                    );
+                    self.enqueue_supervisor_wakeup(
+                        &task.task_id,
+                        SupervisorTrigger::Periodic15m,
+                        digest,
+                        now_ms,
+                    )
+                    .await;
+                    triggered_count += 1;
+                }
+                SupervisorTickDecision::FireStall {
+                    stalled_ms,
+                    next_stall_deadline_at_ms,
+                } => {
+                    let mut next_sup = existing_sup_opt.unwrap_or(SupervisorStatusSnapshot {
+                        active_flight: false,
+                        zero_resident_process: true,
+                        last_inspected_event_seq: last_inspected_seq,
+                        last_wakeup_at_ms: None,
+                        next_periodic_check_at_ms: Some(effective_next_periodic_at_ms),
+                        stall_deadline_at_ms: Some(next_stall_deadline_at_ms),
+                        shared_quota_throttled: policy.shared_quota_throttled,
+                        coalesced_pending_triggers: 0,
+                        active_escalation: None,
+                        recent_notes: Vec::new(),
+                    });
+                    next_sup.stall_deadline_at_ms = Some(next_stall_deadline_at_ms);
+                    next_sup.shared_quota_throttled = policy.shared_quota_throttled;
+                    let _ = self
+                        .store
+                        .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                            task_id: task.task_id.clone(),
+                            session_id: None,
+                            template_fallback: None,
+                            supervisor: next_sup,
+                            role_update: None,
+                            emit_note: None,
+                            updated_at_ms: now_ms,
+                        })
+                        .await;
+                    let minutes = stalled_ms / 60_000;
+                    let digest = format!(
+                        "20 分钟卡死看门狗触发：任务处于 {:?} 态且已连续 {minutes} 分钟无新事件推进，请只读诊断卡死根因并按需升级人工告警",
+                        task.status
+                    );
+                    self.enqueue_supervisor_wakeup(
+                        &task.task_id,
+                        SupervisorTrigger::Stall20m,
+                        digest,
+                        now_ms,
+                    )
+                    .await;
+                    triggered_count += 1;
+                }
+            }
+        }
+        Ok(triggered_count)
     }
 
     /// Lists all Host SSoT 5-role team templates (`S-25` §五).
@@ -885,6 +1317,32 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     task_id,
                     proposal_id,
                     approved,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::TriggerSupervisorNow { task_id } => {
+                self.handle_trigger_supervisor_now(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::ResolveSupervisorEscalation {
+                task_id,
+                escalation_id,
+                steer_prompt,
+                pause_task,
+            } => {
+                self.handle_resolve_supervisor_escalation(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    escalation_id,
+                    steer_prompt,
+                    pause_task,
                     now_ms,
                 )
                 .await
@@ -1864,6 +2322,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             if is_team_managed {
                 let role_key = format_role_slot_str(&spec.role);
                 let mut should_drain_orch_wakeup = false;
+                let mut supervisor_event_reason: Option<String> = None;
                 {
                     let mut rt_map = pump_for_switchback.team_runtime.lock().await;
                     if let Some(rt) = rt_map.get_mut(&task_id) {
@@ -1876,6 +2335,23 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                             } else {
                                 should_drain_orch_wakeup = true;
                             }
+                        }
+                        if final_session_status == "hibernated" {
+                            supervisor_event_reason = Some(
+                                "检测到审批挂起超温休眠（ApprovalHibernated），触发只读监督巡检"
+                                    .to_owned(),
+                            );
+                        } else if final_session_status == "failed" {
+                            rt.supervisor_consecutive_turn_failures =
+                                rt.supervisor_consecutive_turn_failures.saturating_add(1);
+                            if rt.supervisor_consecutive_turn_failures >= 2 {
+                                supervisor_event_reason = Some(format!(
+                                    "检测到连续 {} 轮执行失败（TurnFailed），触发只读监督巡检",
+                                    rt.supervisor_consecutive_turn_failures
+                                ));
+                            }
+                        } else if turn_completed_normally {
+                            rt.supervisor_consecutive_turn_failures = 0;
                         }
                     }
                 }
@@ -1893,6 +2369,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 if should_drain_orch_wakeup {
                     pump_for_switchback
                         .spawn_orchestrator_wakeup_loop(task_id.clone(), ts_cursor + 2);
+                }
+                if let Some(sup_reason) = supervisor_event_reason {
+                    pump_for_switchback
+                        .enqueue_supervisor_wakeup(
+                            &task_id,
+                            SupervisorTrigger::Event,
+                            sup_reason,
+                            ts_cursor + 2,
+                        )
+                        .await;
                 }
             }
 
@@ -4234,6 +4720,27 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 for env in &envelopes {
                     let _ = self.broadcast_tx.send(env.clone());
                 }
+                let is_team_task = self
+                    .store
+                    .get_task_orchestration_state(&task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|o| o.template)
+                    .is_some();
+                if is_team_task {
+                    let handoff_digest = format!(
+                        "发生跨 Harness /handoff 热切换至 {:?} · {}，触发只读监督巡检确认上下文连续性",
+                        target.harness, target.model_id
+                    );
+                    self.enqueue_supervisor_wakeup(
+                        &task_id,
+                        SupervisorTrigger::Event,
+                        handoff_digest,
+                        now_ms + 1,
+                    )
+                    .await;
+                }
                 Ok((
                     StreamCommandOutcome::ExecutorSwitched {
                         task_id,
@@ -6179,6 +6686,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 upsert_subtasks: Vec::new(),
                 step_status_updates: Vec::new(),
                 next_task_status: None,
+                supervisor: None,
                 updated_at_ms: now_ms,
             })
             .await
@@ -6188,6 +6696,775 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 let _ = self.broadcast_tx.send(env);
             }
         }
+    }
+
+    async fn handle_trigger_supervisor_now(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let clean_task_id = task_id.trim().to_owned();
+        let Some(task) = self
+            .store
+            .get_task(&clean_task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，无法唤醒监督巡检"));
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::TaskAlreadyIdle,
+                Some(self.host_id.clone()),
+                Some(task.default_triple.harness),
+            )
+            .with_summary("当前任务已结束，无需唤醒监督巡检"));
+        }
+        let has_team = self
+            .store
+            .get_task_orchestration_state(&clean_task_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|o| o.template)
+            .is_some();
+        if !has_team {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidTeamTemplate,
+                Some(self.host_id.clone()),
+                Some(task.default_triple.harness),
+            )
+            .with_summary("当前任务未绑定团队模板，无法唤醒独立只读监督者"));
+        }
+
+        let ts_ms = self.supervisor_clock.now_ms().max(now_ms);
+        let coalesced = self
+            .enqueue_supervisor_wakeup(
+                &clean_task_id,
+                SupervisorTrigger::Event,
+                "用户主动请求立即唤醒只读监督巡检".to_owned(),
+                ts_ms,
+            )
+            .await;
+
+        let event_seq = self
+            .store
+            .record_converged_dedup(cmd_id, client_pubkey, &clean_task_id, ts_ms)
+            .await
+            .unwrap_or(0);
+
+        Ok(StreamCommandOutcome::SupervisorTriggered {
+            task_id: clean_task_id,
+            coalesced,
+            event_seq,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_resolve_supervisor_escalation(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        escalation_id: String,
+        steer_prompt: Option<String>,
+        pause_task: bool,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let clean_task_id = task_id.trim().to_owned();
+        let clean_esc_id = escalation_id.trim().to_owned();
+        if clean_task_id.is_empty() || clean_esc_id.is_empty() {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("升级告警参数不完整，无法处置告警"));
+        }
+
+        let outcome = self
+            .store
+            .commit_resolve_supervisor_escalation_idempotent(
+                cmd_id,
+                client_pubkey,
+                ResolveSupervisorEscalationCommit {
+                    task_id: clean_task_id.clone(),
+                    escalation_id: clean_esc_id.clone(),
+                    pause_task,
+                    resolved_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match outcome {
+            ResolveSupervisorEscalationOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            ResolveSupervisorEscalationOutcome::NotFound => Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("未找到对应的监督升级告警记录")),
+            ResolveSupervisorEscalationOutcome::TaskTerminal => Err(AppError::from_code(
+                ErrorCode::TaskAlreadyIdle,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("当前任务已终结，无需再处置历史升级告警")),
+            ResolveSupervisorEscalationOutcome::AlreadyResolved { topology, .. } => {
+                // Dual-device calm idempotent convergence (`S-26` §4.2 Row 2):
+                // another terminal already handled this escalation; converge cleanly with zero error.
+                let dedup_seq = self
+                    .store
+                    .record_converged_dedup(cmd_id, client_pubkey, &clean_task_id, now_ms)
+                    .await
+                    .unwrap_or(0);
+                if let Some(mut topo) = topology {
+                    redact_team_topology(&mut topo, &self.redactor);
+                    if let Ok(envs) = self
+                        .store
+                        .append_system_events(vec![NewHostEvent {
+                            project_id: self
+                                .store
+                                .get_task(&clean_task_id)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|t| t.project_id),
+                            task_id: Some(clean_task_id.clone()),
+                            session_id: None,
+                            ts_ms: now_ms,
+                            causality_cmd_id: Some(cmd_id),
+                            event: DomainEvent::TeamTopologyUpdated { topology: topo },
+                        }])
+                        .await
+                    {
+                        for env in envs {
+                            let _ = self.broadcast_tx.send(env);
+                        }
+                    }
+                }
+                Ok(StreamCommandOutcome::SupervisorEscalationResolved {
+                    task_id: clean_task_id,
+                    escalation_id: clean_esc_id,
+                    paused_task: false,
+                    steered: false,
+                    already_resolved: true,
+                    event_seq: dedup_seq,
+                })
+            }
+            ResolveSupervisorEscalationOutcome::Applied { envelopes, .. } => {
+                let event_seq = envelopes.last().map(|e| e.event_seq).unwrap_or(0);
+                for mut env in envelopes {
+                    redact_stream_event(&mut env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(env);
+                }
+
+                if pause_task {
+                    // Safely pause any running turn without deleting dirty files (`S-26` §4.1).
+                    let _ = self.handle_interrupt_task(&clean_task_id).await;
+                    return Ok(StreamCommandOutcome::SupervisorEscalationResolved {
+                        task_id: clean_task_id,
+                        escalation_id: clean_esc_id,
+                        paused_task: true,
+                        steered: false,
+                        already_resolved: false,
+                        event_seq,
+                    });
+                }
+
+                let mut steered = false;
+                if let Some(raw_prompt) = steer_prompt {
+                    let clean_prompt = self.redactor.redact_cow(raw_prompt.trim()).into_owned();
+                    if !clean_prompt.is_empty() {
+                        if self.is_task_running(&clean_task_id).await {
+                            if self
+                                .handle_steer_turn(&clean_task_id, clean_prompt, false)
+                                .await
+                                .is_ok()
+                            {
+                                steered = true;
+                            }
+                        } else {
+                            let follow_cmd_id = Uuid::now_v7();
+                            if self
+                                .handle_send_turn(
+                                    follow_cmd_id,
+                                    client_pubkey,
+                                    clean_task_id.clone(),
+                                    clean_prompt,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    None,
+                                    now_ms + 1,
+                                )
+                                .await
+                                .is_ok()
+                            {
+                                steered = true;
+                            }
+                        }
+                    }
+                }
+
+                Ok(StreamCommandOutcome::SupervisorEscalationResolved {
+                    task_id: clean_task_id,
+                    escalation_id: clean_esc_id,
+                    paused_task: false,
+                    steered,
+                    already_resolved: false,
+                    event_seq,
+                })
+            }
+        }
+    }
+
+    /// Enqueues a `(trigger, digest)` onto the `(task_id, RoleSlot::Supervisor)` Single-Flight lock (`S-26` §一 #2).
+    /// Returns `true` if coalesced into an already-running supervisor flight without spawning a 2nd process.
+    pub async fn enqueue_supervisor_wakeup(
+        &self,
+        task_id: &str,
+        trigger: SupervisorTrigger,
+        digest: String,
+        now_ms: i64,
+    ) -> bool {
+        let clean_digest = self.redactor.redact_cow(digest.trim()).into_owned();
+        let (should_spawn, pending_len) = {
+            let mut rt_map = self.team_runtime.lock().await;
+            let rt = rt_map.entry(task_id.to_owned()).or_default();
+            rt.supervisor_pending_digest.push((trigger, clean_digest));
+            let len = rt.supervisor_pending_digest.len() as u32;
+            if rt.supervisor_in_flight {
+                (false, len)
+            } else {
+                rt.supervisor_in_flight = true;
+                (true, len)
+            }
+        };
+
+        if !should_spawn {
+            // Update `coalesced_pending_triggers` immediately so UI displays the Single-Flight coalescing indicator.
+            if let Ok(Some(orch)) = self.store.get_task_orchestration_state(task_id).await
+                && let Some(mut sup) = orch.supervisor
+            {
+                sup.active_flight = true;
+                sup.zero_resident_process = false;
+                sup.coalesced_pending_triggers = pending_len;
+                if let Ok((_, _, envs)) = self
+                    .store
+                    .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                        task_id: task_id.to_owned(),
+                        session_id: None,
+                        template_fallback: None,
+                        supervisor: sup,
+                        role_update: None,
+                        emit_note: None,
+                        updated_at_ms: now_ms,
+                    })
+                    .await
+                {
+                    for mut env in envs {
+                        redact_stream_event(&mut env.event, &self.redactor);
+                        let _ = self.broadcast_tx.send(env);
+                    }
+                }
+            }
+            return true;
+        }
+
+        self.spawn_supervisor_single_flight_loop(task_id.to_owned(), now_ms);
+        false
+    }
+
+    fn spawn_supervisor_single_flight_loop(&self, task_id: String, start_ms: i64) {
+        let pump = self.clone();
+        tokio::spawn(async move {
+            let mut ts = start_ms;
+            loop {
+                let batch = {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    let rt = rt_map.entry(task_id.clone()).or_default();
+                    if rt.supervisor_pending_digest.is_empty() {
+                        rt.supervisor_in_flight = false;
+                        return;
+                    }
+                    rt.supervisor_wakeup_count = rt.supervisor_wakeup_count.saturating_add(1);
+                    rt.supervisor_recorded_note_in_flight = false;
+                    std::mem::take(&mut rt.supervisor_pending_digest)
+                };
+
+                let Some(task) = pump.store.get_task(&task_id).await.ok().flatten() else {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    if let Some(rt) = rt_map.get_mut(&task_id) {
+                        rt.supervisor_in_flight = false;
+                    }
+                    return;
+                };
+                if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    if let Some(rt) = rt_map.get_mut(&task_id) {
+                        rt.supervisor_in_flight = false;
+                    }
+                    return;
+                }
+
+                let orch_state = pump
+                    .store
+                    .get_task_orchestration_state(&task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let template = orch_state.template.clone().unwrap_or_else(|| {
+                    builtin_team_templates()
+                        .into_iter()
+                        .next()
+                        .unwrap_or(TeamTemplateDto {
+                            template_id: cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned(),
+                            name: "旗舰 5 角色团队".to_owned(),
+                            bindings: Vec::new(),
+                            is_builtin: true,
+                            updated_at_ms: 0,
+                        })
+                });
+                let settings = pump
+                    .store
+                    .get_effective_settings()
+                    .await
+                    .unwrap_or_else(|_| fallback_effective_settings(&pump.host_id));
+                let quotas: Vec<QuotaSnapshotDto> = pump
+                    .store
+                    .list_quota_snapshots()
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(QuotaSnapshotDto::from)
+                    .collect();
+                let doctor = pump.store.get_host_doctor_report().await.ok().flatten();
+                let now_clock = pump.supervisor_clock.now_ms().max(ts);
+                ts = now_clock;
+
+                let policy = compute_supervisor_schedule_policy(
+                    &task,
+                    &template,
+                    &quotas,
+                    &settings,
+                    doctor.as_ref(),
+                    ts,
+                );
+                let resolved = policy.resolved_target.clone();
+                // Priority pick across coalesced batch: Stall20m > Event > Periodic15m.
+                let primary_trigger = if batch.iter().any(|(t, _)| *t == SupervisorTrigger::Stall20m)
+                {
+                    SupervisorTrigger::Stall20m
+                } else if batch.iter().any(|(t, _)| *t == SupervisorTrigger::Event) {
+                    SupervisorTrigger::Event
+                } else {
+                    SupervisorTrigger::Periodic15m
+                };
+
+                let worktree = pump.resolve_task_worktree(&task).await;
+                let existing_sess = pump
+                    .store
+                    .get_active_session(&task_id, RoleSlot::Supervisor)
+                    .await
+                    .ok()
+                    .flatten();
+                let session_id = existing_sess
+                    .as_ref()
+                    .map(|s| s.session_id.clone())
+                    .unwrap_or_else(|| format!("sess-{task_id}-supervisor"));
+                let prev_ext_thread = existing_sess
+                    .as_ref()
+                    .and_then(|s| s.external_thread_id.clone());
+                let prev_lineage = existing_sess
+                    .as_ref()
+                    .map(|s| s.lineage_bridge_json.clone())
+                    .unwrap_or_else(|| "{}".to_owned());
+
+                // Supervisor strictly acquires `SharedReader` lease (NEVER blocks `ExclusiveWriter` indefinitely and NEVER writes source code).
+                let read_lease = pump.leases.acquire_shared_reader(&task_id).await;
+                let next_turn_seq = {
+                    let mut guard = pump.tasks.lock().await;
+                    let entry = guard.entry(task_id.clone()).or_default();
+                    entry.last_turn_seq = entry.last_turn_seq.max(task.last_turn_seq) + 1;
+                    entry.last_turn_seq
+                };
+
+                {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    let rt = rt_map.entry(task_id.clone()).or_default();
+                    let active_now = {
+                        let cnt = rt.active_role_counts.entry("supervisor".to_owned()).or_insert(0);
+                        *cnt += 1;
+                        *cnt
+                    };
+                    if active_now > rt.supervisor_peak_active_procs {
+                        rt.supervisor_peak_active_procs = active_now;
+                    }
+                    rt.supervisor_last_effective_effort = Some(resolved.triple.effort);
+                    rt.supervisor_last_periodic_anchor_ms = Some(ts);
+                }
+
+                let (_, pre_prog_seq, pre_prog_ts_opt) = pump
+                    .store
+                    .get_task_progress_watermark(&task_id)
+                    .await
+                    .unwrap_or((0, 0, None));
+                let pre_stall_deadline =
+                    matches!(task.status, TaskStatus::Running | TaskStatus::Planning).then(|| {
+                        pre_prog_ts_opt
+                            .unwrap_or(task.created_at_ms)
+                            .saturating_add(SUPERVISOR_STALL_WATCHDOG_MS)
+                    });
+                let mut active_sup_snap = orch_state.supervisor.clone().unwrap_or(
+                    SupervisorStatusSnapshot {
+                        active_flight: true,
+                        zero_resident_process: false,
+                        last_inspected_event_seq: pre_prog_seq,
+                        last_wakeup_at_ms: Some(ts),
+                        next_periodic_check_at_ms: Some(ts.saturating_add(policy.periodic_interval_ms)),
+                        stall_deadline_at_ms: pre_stall_deadline,
+                        shared_quota_throttled: policy.shared_quota_throttled,
+                        coalesced_pending_triggers: 0,
+                        active_escalation: None,
+                        recent_notes: Vec::new(),
+                    },
+                );
+                active_sup_snap.active_flight = true;
+                active_sup_snap.zero_resident_process = false;
+                active_sup_snap.last_wakeup_at_ms = Some(ts);
+                active_sup_snap.shared_quota_throttled = policy.shared_quota_throttled;
+                active_sup_snap.coalesced_pending_triggers = 0;
+                active_sup_snap.next_periodic_check_at_ms =
+                    Some(ts.saturating_add(policy.periodic_interval_ms));
+                active_sup_snap.stall_deadline_at_ms = pre_stall_deadline.map(|from_prog| {
+                    active_sup_snap
+                        .stall_deadline_at_ms
+                        .map_or(from_prog, |prev| prev.max(from_prog))
+                });
+                let active_role_row = RoleSessionRuntimeSummary {
+                    role: RoleSlot::Supervisor,
+                    resolved_triple: resolved.triple.clone(),
+                    permission_level: PermissionLevel::ReadOnly,
+                    active_process: true,
+                    waiting_write_lease: false,
+                    context_usage_pct: existing_sess
+                        .as_ref()
+                        .map(|s| s.context_usage_pct)
+                        .unwrap_or(0.0),
+                    updated_at_ms: ts,
+                };
+                if let Ok((_, _, envs)) = pump
+                    .store
+                    .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                        task_id: task_id.clone(),
+                        session_id: Some(session_id.clone()),
+                        template_fallback: Some(template.clone()),
+                        supervisor: active_sup_snap,
+                        role_update: Some(active_role_row),
+                        emit_note: None,
+                        updated_at_ms: ts,
+                    })
+                    .await
+                {
+                    for mut env in envs {
+                        redact_stream_event(&mut env.event, &pump.redactor);
+                        let _ = pump.broadcast_tx.send(env);
+                    }
+                }
+
+                let wakeup_prompt = pump
+                    .redactor
+                    .redact_cow(&format!(
+                        "[Supervisor Stateless ReadOnly Wakeup · trigger={:?}]\n{}",
+                        primary_trigger,
+                        batch
+                            .iter()
+                            .map(|(trig, line)| format!("- [{trig:?}] {line}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ))
+                    .into_owned();
+                let _ = pump
+                    .store
+                    .upsert_session(StoredSessionRecord {
+                        session_id: session_id.clone(),
+                        task_id: task_id.clone(),
+                        role_slot: RoleSlot::Supervisor,
+                        session_kind: "managed".to_owned(),
+                        triple: resolved.triple.clone(),
+                        channel_id: resolved.channel_id.clone(),
+                        permission_level: PermissionLevel::ReadOnly,
+                        external_thread_id: prev_ext_thread.clone(),
+                        context_usage_pct: existing_sess
+                            .as_ref()
+                            .map(|s| s.context_usage_pct)
+                            .unwrap_or(0.0),
+                        lineage_bridge_json: prev_lineage.clone(),
+                        switched_from_id: None,
+                        switched_to_id: None,
+                        status: "active".to_owned(),
+                        updated_at_ms: ts,
+                    })
+                    .await;
+
+                let mcp_stdio = pump
+                    .ensure_task_mcp_stdio_config(
+                        &task_id,
+                        RoleSlot::Supervisor,
+                        worktree.clone(),
+                        Some(session_id.clone()),
+                    )
+                    .await;
+                let readonly_handler: Arc<dyn TurnApprovalHandler> = Arc::new(
+                    ReadOnlyEnforcingApprovalHandler::new(
+                        RoleSlot::Supervisor,
+                        Some(Arc::clone(&pump.approvals) as Arc<dyn TurnApprovalHandler>),
+                    ),
+                );
+                let spec = TurnSpec {
+                    host_id: pump.host_id.clone(),
+                    task_id: task_id.clone(),
+                    session_id: session_id.clone(),
+                    turn_seq: next_turn_seq,
+                    role: RoleSlot::Supervisor,
+                    triple: resolved.triple.clone(),
+                    channel_id: resolved.channel_id.clone(),
+                    permission_level: PermissionLevel::ReadOnly,
+                    worktree_path: worktree.clone(),
+                    prompt: wakeup_prompt,
+                    mentions: Vec::new(),
+                    asset_hashes: Vec::new(),
+                    expanded_context: None,
+                    image_attachments: Vec::new(),
+                    external_thread_id: prev_ext_thread.clone(),
+                    project_safe_commands: Vec::new(),
+                    session_trust_rules: Vec::new(),
+                    approval_handler: Some(readonly_handler),
+                    mcp_stdio,
+                };
+
+                let (event_tx, mut event_rx) = mpsc::channel::<DomainEvent>(64);
+                let (_steer_tx, steer_rx) = mpsc::channel::<MidTurnSteerSignal>(8);
+                let cancel = AdapterCancelToken::new();
+                let fwd_handle = tokio::spawn(async move {
+                    let mut final_msg = None::<String>;
+                    while let Some(ev) = event_rx.recv().await {
+                        if let DomainEvent::MessageCompleted { full_text, .. } = ev {
+                            final_msg = Some(full_text);
+                        }
+                    }
+                    final_msg
+                });
+
+                let outcome = pump.adapter.run_turn(spec, event_tx, steer_rx, cancel).await;
+                let final_msg = fwd_handle.await.ok().flatten();
+                let finish_ts = pump.supervisor_clock.now_ms().max(ts + 1);
+                ts = finish_ts;
+
+                let (next_ext, ctx_pct) = match outcome {
+                    Ok(TurnOutcome::Completed {
+                        context_usage_pct,
+                        external_thread_id,
+                        ..
+                    }) => (external_thread_id.or(prev_ext_thread), context_usage_pct),
+                    Ok(TurnOutcome::Failed {
+                        external_thread_id, ..
+                    })
+                    | Ok(TurnOutcome::Hibernated {
+                        external_thread_id, ..
+                    }) => (external_thread_id.or(prev_ext_thread), 0.0),
+                    _ => (prev_ext_thread, 0.0),
+                };
+
+                // Immediately mark supervisor session idle & drop SharedReader lease (`zero_resident_process = true`).
+                let _ = pump
+                    .store
+                    .upsert_session(StoredSessionRecord {
+                        session_id: session_id.clone(),
+                        task_id: task_id.clone(),
+                        role_slot: RoleSlot::Supervisor,
+                        session_kind: "managed".to_owned(),
+                        triple: resolved.triple.clone(),
+                        channel_id: resolved.channel_id.clone(),
+                        permission_level: PermissionLevel::ReadOnly,
+                        external_thread_id: next_ext,
+                        context_usage_pct: ctx_pct,
+                        lineage_bridge_json: prev_lineage,
+                        switched_from_id: None,
+                        switched_to_id: None,
+                        status: "idle".to_owned(),
+                        updated_at_ms: ts,
+                    })
+                    .await;
+                drop(read_lease);
+
+                let (recorded_explicit_note, pending_after) = {
+                    let mut rt_map = pump.team_runtime.lock().await;
+                    if let Some(rt) = rt_map.get_mut(&task_id) {
+                        if let Some(cnt) = rt.active_role_counts.get_mut("supervisor") {
+                            *cnt = cnt.saturating_sub(1);
+                        }
+                        (
+                            rt.supervisor_recorded_note_in_flight,
+                            rt.supervisor_pending_digest.len() as u32,
+                        )
+                    } else {
+                        (false, 0)
+                    }
+                };
+
+                // Refresh latest orchestration state, task status, & progress watermark AFTER turn completion.
+                let latest_orch = pump
+                    .store
+                    .get_task_orchestration_state(&task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let latest_task_status = pump
+                    .store
+                    .get_task(&task_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|t| t.status)
+                    .unwrap_or(task.status);
+                let (_, post_prog_seq, post_prog_ts_opt) = pump
+                    .store
+                    .get_task_progress_watermark(&task_id)
+                    .await
+                    .unwrap_or((0, pre_prog_seq, pre_prog_ts_opt));
+                let post_stall_deadline =
+                    matches!(latest_task_status, TaskStatus::Running | TaskStatus::Planning).then(
+                        || {
+                            post_prog_ts_opt
+                                .unwrap_or(task.created_at_ms)
+                                .saturating_add(SUPERVISOR_STALL_WATCHDOG_MS)
+                        },
+                    );
+
+                let mut idle_sup_snap = latest_orch.supervisor.unwrap_or(SupervisorStatusSnapshot {
+                    active_flight: false,
+                    zero_resident_process: true,
+                    last_inspected_event_seq: post_prog_seq,
+                    last_wakeup_at_ms: Some(ts),
+                    next_periodic_check_at_ms: Some(ts.saturating_add(policy.periodic_interval_ms)),
+                    stall_deadline_at_ms: post_stall_deadline,
+                    shared_quota_throttled: policy.shared_quota_throttled,
+                    coalesced_pending_triggers: pending_after,
+                    active_escalation: None,
+                    recent_notes: Vec::new(),
+                });
+                idle_sup_snap.active_flight = pending_after > 0;
+                idle_sup_snap.zero_resident_process = pending_after == 0;
+                idle_sup_snap.last_inspected_event_seq =
+                    idle_sup_snap.last_inspected_event_seq.max(post_prog_seq);
+                idle_sup_snap.last_wakeup_at_ms = Some(ts);
+                idle_sup_snap.next_periodic_check_at_ms =
+                    Some(ts.saturating_add(policy.periodic_interval_ms));
+                idle_sup_snap.stall_deadline_at_ms = post_stall_deadline.map(|from_prog| {
+                    idle_sup_snap
+                        .stall_deadline_at_ms
+                        .map_or(from_prog, |prev| prev.max(from_prog))
+                });
+                idle_sup_snap.shared_quota_throttled = policy.shared_quota_throttled;
+                idle_sup_snap.coalesced_pending_triggers = pending_after;
+
+                let mut auto_emit_note = None;
+                if !recorded_explicit_note {
+                    let raw_summary = final_msg.unwrap_or_else(|| {
+                        batch
+                            .iter()
+                            .map(|(_, s)| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join("；")
+                    });
+                    let clean_summary: String = pump
+                        .redactor
+                        .redact_cow(raw_summary.trim())
+                        .chars()
+                        .take(SUPERVISOR_MAX_SUMMARY_CHARS)
+                        .collect();
+                    let note_summary = if clean_summary.is_empty() {
+                        "无状态只读巡检完成，未发现阻塞异常，已释放监督进程。".to_owned()
+                    } else {
+                        clean_summary
+                    };
+                    let _ = append_supervisor_markdown_entry(
+                        &worktree,
+                        primary_trigger,
+                        &RoleSlot::Supervisor,
+                        false,
+                        &note_summary,
+                        None,
+                        ts,
+                        &pump.redactor,
+                    );
+                    let note_entry = SupervisorNoteEntry {
+                        note_id: format!("sn-{}", Uuid::now_v7().simple()),
+                        trigger: primary_trigger,
+                        summary: note_summary.clone(),
+                        escalated: false,
+                        created_at_ms: ts,
+                    };
+                    idle_sup_snap.recent_notes.push(note_entry);
+                    if idle_sup_snap.recent_notes.len() > SUPERVISOR_MAX_RECENT_NOTES {
+                        let excess = idle_sup_snap.recent_notes.len() - SUPERVISOR_MAX_RECENT_NOTES;
+                        idle_sup_snap.recent_notes.drain(0..excess);
+                    }
+                    auto_emit_note = Some((primary_trigger, note_summary, false, None));
+                }
+
+                let idle_role_row = RoleSessionRuntimeSummary {
+                    role: RoleSlot::Supervisor,
+                    resolved_triple: resolved.triple,
+                    permission_level: PermissionLevel::ReadOnly,
+                    active_process: false,
+                    waiting_write_lease: false,
+                    context_usage_pct: ctx_pct,
+                    updated_at_ms: ts,
+                };
+                if let Ok((_, _, envs)) = pump
+                    .store
+                    .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                        task_id: task_id.clone(),
+                        session_id: Some(session_id),
+                        template_fallback: None,
+                        supervisor: idle_sup_snap,
+                        role_update: Some(idle_role_row),
+                        emit_note: auto_emit_note,
+                        updated_at_ms: ts,
+                    })
+                    .await
+                {
+                    for mut env in envs {
+                        redact_stream_event(&mut env.event, &pump.redactor);
+                        let _ = pump.broadcast_tx.send(env);
+                    }
+                }
+                ts += 1;
+            }
+        });
     }
 
     async fn enqueue_orchestrator_wakeup(&self, task_id: &str, notification: String, now_ms: i64) {
@@ -6782,6 +8059,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 upsert_subtasks: vec![subtask_summary],
                 step_status_updates: step_updates,
                 next_task_status,
+                supervisor: None,
                 updated_at_ms: now_ms,
             })
             .await
@@ -6868,6 +8146,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                                 .map(|no| vec![(no, PlanStepStatus::Running)])
                                 .unwrap_or_default(),
                             next_task_status: None,
+                            supervisor: None,
                             updated_at_ms: ts,
                         })
                         .await
@@ -7212,6 +8491,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         .map(|no| vec![(no, final_step_status)])
                         .unwrap_or_default(),
                     next_task_status: None,
+                    supervisor: None,
                     updated_at_ms: ts + 1,
                 })
                 .await
@@ -7229,8 +8509,15 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 final_step_status,
                 final_msg.as_deref().unwrap_or(&summary_excerpt)
             );
-            pump.enqueue_orchestrator_wakeup(&task_id, note, ts + 2)
+            pump.enqueue_orchestrator_wakeup(&task_id, note.clone(), ts + 2)
                 .await;
+            pump.enqueue_supervisor_wakeup(
+                &task_id,
+                SupervisorTrigger::Event,
+                note,
+                ts + 2,
+            )
+            .await;
         });
 
         Ok(reply)
@@ -7371,6 +8658,7 @@ impl<S: HostStore, A: HarnessAdapter> TeamMcpRuntimeBridge for MinimalTaskStream
                         .map(|no| vec![(no, PlanStepStatus::ChangesRequested)])
                         .unwrap_or_default(),
                     next_task_status: None,
+                    supervisor: None,
                     updated_at_ms: now_ms,
                 })
                 .await
@@ -7467,6 +8755,312 @@ impl<S: HostStore, A: HarnessAdapter> TeamMcpRuntimeBridge for MinimalTaskStream
                 let _ = self.broadcast_tx.send(env);
             }
             Ok(reply)
+        })
+    }
+
+    fn record_supervisor_note<'a>(
+        &'a self,
+        req: McpRecordSupervisorNoteRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<McpRecordSupervisorNoteReply, String>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if req.caller_role != RoleSlot::Supervisor {
+                return Err(format!(
+                    "ROLE_DENIED: `record_supervisor_note` requires role `supervisor`, got `{}`",
+                    format_role_slot_str(&req.caller_role)
+                ));
+            }
+            let Some(task) = self
+                .store
+                .get_task(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+            else {
+                return Err(format!("TASK_NOT_FOUND: `{}`", req.task_id));
+            };
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                return Err(format!("TASK_TERMINAL: `{}`", req.task_id));
+            }
+            let clean_summary: String = self
+                .redactor
+                .redact_cow(req.summary.trim())
+                .chars()
+                .take(SUPERVISOR_MAX_SUMMARY_CHARS)
+                .collect();
+            if clean_summary.is_empty() {
+                return Err("INVALID_SUPERVISOR_NOTE: summary must not be empty".to_owned());
+            }
+
+            let now_ms = self.supervisor_clock.now_ms();
+            let worktree = self.resolve_task_worktree(&task).await;
+            append_supervisor_markdown_entry(
+                &worktree,
+                req.trigger,
+                &req.caller_role,
+                false,
+                &clean_summary,
+                req.details.as_deref(),
+                now_ms,
+                &self.redactor,
+            )?;
+
+            let orch = self
+                .store
+                .get_task_orchestration_state(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+                .unwrap_or_default();
+            let (_, current_prog_seq, _) = self
+                .store
+                .get_task_progress_watermark(&req.task_id)
+                .await
+                .unwrap_or((0, 0, None));
+            let active_flight = {
+                let mut rt_map = self.team_runtime.lock().await;
+                let rt = rt_map.entry(req.task_id.clone()).or_default();
+                rt.supervisor_recorded_note_in_flight = true;
+                rt.supervisor_in_flight
+            };
+            let note_id = format!("sn-{}", Uuid::now_v7().simple());
+            let mut sup = orch.supervisor.unwrap_or(SupervisorStatusSnapshot {
+                active_flight,
+                zero_resident_process: !active_flight,
+                last_inspected_event_seq: current_prog_seq,
+                last_wakeup_at_ms: Some(now_ms),
+                next_periodic_check_at_ms: None,
+                stall_deadline_at_ms: None,
+                shared_quota_throttled: false,
+                coalesced_pending_triggers: 0,
+                active_escalation: None,
+                recent_notes: Vec::new(),
+            });
+            sup.last_inspected_event_seq = sup.last_inspected_event_seq.max(current_prog_seq);
+            sup.last_wakeup_at_ms = Some(now_ms);
+            sup.recent_notes.push(SupervisorNoteEntry {
+                note_id: note_id.clone(),
+                trigger: req.trigger,
+                summary: clean_summary.clone(),
+                escalated: false,
+                created_at_ms: now_ms,
+            });
+            if sup.recent_notes.len() > SUPERVISOR_MAX_RECENT_NOTES {
+                let excess = sup.recent_notes.len() - SUPERVISOR_MAX_RECENT_NOTES;
+                sup.recent_notes.drain(0..excess);
+            }
+            redact_supervisor_status(&mut sup, &self.redactor);
+            let watermark = sup.last_inspected_event_seq;
+
+            let (_, _, envelopes) = self
+                .store
+                .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                    task_id: req.task_id.clone(),
+                    session_id: req.caller_session_id,
+                    template_fallback: None,
+                    supervisor: sup,
+                    role_update: None,
+                    emit_note: Some((req.trigger, clean_summary, false, None)),
+                    updated_at_ms: now_ms,
+                })
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?;
+            for mut env in envelopes {
+                redact_stream_event(&mut env.event, &self.redactor);
+                let _ = self.broadcast_tx.send(env);
+            }
+
+            Ok(McpRecordSupervisorNoteReply {
+                note_id,
+                task_id: req.task_id,
+                artifact_path: ".agents/task/supervisor.md".to_owned(),
+                last_inspected_event_seq: watermark,
+            })
+        })
+    }
+
+    fn escalate_to_user<'a>(
+        &'a self,
+        req: McpEscalateToUserRequest,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<McpEscalateToUserReply, String>> + Send + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if !matches!(
+                req.caller_role,
+                RoleSlot::Supervisor | RoleSlot::Orchestrator
+            ) {
+                return Err(format!(
+                    "ROLE_DENIED: `escalate_to_user` requires role `supervisor` or `orchestrator`, got `{}`",
+                    format_role_slot_str(&req.caller_role)
+                ));
+            }
+            let Some(task) = self
+                .store
+                .get_task(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+            else {
+                return Err(format!("TASK_NOT_FOUND: `{}`", req.task_id));
+            };
+            if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                return Err(format!("TASK_TERMINAL: `{}`", req.task_id));
+            }
+            let clean_summary: String = self
+                .redactor
+                .redact_cow(req.summary.trim())
+                .chars()
+                .take(SUPERVISOR_MAX_SUMMARY_CHARS)
+                .collect();
+            if clean_summary.is_empty() {
+                return Err("INVALID_ESCALATION: summary must not be empty".to_owned());
+            }
+            let clean_suggested = req
+                .suggested_action
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| {
+                    self.redactor
+                        .redact_cow(s)
+                        .chars()
+                        .take(SUPERVISOR_MAX_SUMMARY_CHARS)
+                        .collect::<String>()
+                });
+
+            let now_ms = self.supervisor_clock.now_ms();
+            let worktree = self.resolve_task_worktree(&task).await;
+            append_supervisor_markdown_entry(
+                &worktree,
+                req.trigger,
+                &req.caller_role,
+                true,
+                &clean_summary,
+                clean_suggested.as_deref(),
+                now_ms,
+                &self.redactor,
+            )?;
+
+            let orch = self
+                .store
+                .get_task_orchestration_state(&req.task_id)
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?
+                .unwrap_or_default();
+            let (_, current_prog_seq, _) = self
+                .store
+                .get_task_progress_watermark(&req.task_id)
+                .await
+                .unwrap_or((0, 0, None));
+            let active_flight = {
+                let mut rt_map = self.team_runtime.lock().await;
+                let rt = rt_map.entry(req.task_id.clone()).or_default();
+                if req.caller_role == RoleSlot::Supervisor {
+                    rt.supervisor_recorded_note_in_flight = true;
+                }
+                rt.supervisor_in_flight
+            };
+
+            let escalation_id = format!("esc-{}", Uuid::now_v7().simple());
+            let mut escalation = SupervisorEscalationDto {
+                escalation_id: escalation_id.clone(),
+                task_id: req.task_id.clone(),
+                raised_by: Some(req.caller_role),
+                trigger: req.trigger,
+                severity: req.severity,
+                summary: clean_summary.clone(),
+                suggested_action: clean_suggested,
+                acknowledged: false,
+                created_at_ms: now_ms,
+            };
+            redact_supervisor_escalation(&mut escalation, &self.redactor);
+
+            let mut sup = orch.supervisor.unwrap_or(SupervisorStatusSnapshot {
+                active_flight,
+                zero_resident_process: !active_flight,
+                last_inspected_event_seq: current_prog_seq,
+                last_wakeup_at_ms: Some(now_ms),
+                next_periodic_check_at_ms: None,
+                stall_deadline_at_ms: None,
+                shared_quota_throttled: false,
+                coalesced_pending_triggers: 0,
+                active_escalation: None,
+                recent_notes: Vec::new(),
+            });
+            sup.last_inspected_event_seq = sup.last_inspected_event_seq.max(current_prog_seq);
+            sup.last_wakeup_at_ms = Some(now_ms);
+            sup.active_escalation = Some(escalation.clone());
+            sup.recent_notes.push(SupervisorNoteEntry {
+                note_id: format!("sn-{}", Uuid::now_v7().simple()),
+                trigger: req.trigger,
+                summary: clean_summary.clone(),
+                escalated: true,
+                created_at_ms: now_ms,
+            });
+            if sup.recent_notes.len() > SUPERVISOR_MAX_RECENT_NOTES {
+                let excess = sup.recent_notes.len() - SUPERVISOR_MAX_RECENT_NOTES;
+                sup.recent_notes.drain(0..excess);
+            }
+            redact_supervisor_status(&mut sup, &self.redactor);
+
+            let (_, _, envelopes) = self
+                .store
+                .commit_supervisor_patrol_event(SupervisorPatrolCommit {
+                    task_id: req.task_id.clone(),
+                    session_id: req.caller_session_id,
+                    template_fallback: None,
+                    supervisor: sup,
+                    role_update: None,
+                    emit_note: Some((
+                        req.trigger,
+                        clean_summary,
+                        true,
+                        Some(escalation),
+                    )),
+                    updated_at_ms: now_ms,
+                })
+                .await
+                .map_err(|e| format!("DB_ERROR: {e}"))?;
+            for mut env in envelopes {
+                redact_stream_event(&mut env.event, &self.redactor);
+                let _ = self.broadcast_tx.send(env);
+            }
+
+            // Trigger `S-05` 15s burst-coalesced + DND-aware content-free VAPID wakeup (`B-07`).
+            let settings = self
+                .store
+                .get_effective_settings()
+                .await
+                .unwrap_or_else(|_| fallback_effective_settings(&self.host_id));
+            let subs = self
+                .store
+                .list_active_vapid_subscriptions()
+                .await
+                .unwrap_or_default();
+            let vapid_out = self.vapid_notifier.notify_escalation(
+                &self.host_id,
+                &req.task_id,
+                &settings,
+                &subs,
+                now_ms,
+            );
+            let vapid_status = match vapid_out {
+                VapidEscalationOutcome::Dispatched { .. } => "dispatched".to_owned(),
+                VapidEscalationOutcome::Coalesced { .. } => "coalesced_15s".to_owned(),
+                VapidEscalationOutcome::SuppressedDnd { .. } => "suppressed_dnd".to_owned(),
+            };
+
+            Ok(McpEscalateToUserReply {
+                escalation_id,
+                task_id: req.task_id,
+                escalated: true,
+                vapid_status,
+            })
         })
     }
 }
@@ -7720,8 +9314,13 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 }
             }
         }
-        DomainEvent::SupervisorNoted { note, .. } => {
+        DomainEvent::SupervisorNoted {
+            note, escalation, ..
+        } => {
             redact_in_place(note, redactor);
+            if let Some(esc) = escalation {
+                redact_supervisor_escalation(esc, redactor);
+            }
         }
         DomainEvent::OfflineCommandSkipped { restored_draft, .. } => {
             if let Some(draft) = restored_draft {

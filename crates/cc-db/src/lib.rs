@@ -12,11 +12,13 @@ pub use host_store::{
     CompactTaskMcpStatus, CrossHarnessHandoffCommit, DeleteTeamTemplateOutcome,
     ExternalSessionSyncCommit, ExternalTakeoverCommit, GoalControlCommit, HOST_SCHEMA_SQL,
     HostMutation, HostStore, MAX_BEFORE_LIMIT, MAX_REPLAY_LIMIT, NewHostEvent, PlanDecisionCommit,
-    PlanDecisionOutcome, PlanSubmitCommit, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION,
+    PlanDecisionOutcome, PlanSubmitCommit, ResolveSupervisorEscalationCommit,
+    ResolveSupervisorEscalationOutcome, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION,
     SqliteHostStore, StoredApprovalRecord, StoredExternalTakeoverMeta, StoredQuotaSnapshotRecord,
     StoredSessionRecord, StoredTaskAssetRecord, StoredTaskOrchestrationState,
-    StoredTurnCheckpointRecord, TeamTopologyCommit, is_valid_task_status_transition,
-    parse_external_takeover_meta_from_lineage, parse_orchestration_state,
+    StoredTurnCheckpointRecord, SupervisorPatrolCommit, TeamTopologyCommit,
+    is_valid_task_status_transition, parse_external_takeover_meta_from_lineage,
+    parse_orchestration_state,
 };
 pub use replica_store::{
     CLIENT_REPLICA_SCHEMA_SQL, ClientReplicaStore, SqliteClientReplicaStore,

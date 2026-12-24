@@ -113,6 +113,12 @@ pub enum MockScenarioId {
     Scenario25ReviewerRequestChangesAndReadonlyLock,
     /// `S-25` #3: `propose_agents_md_sync` Unified Diff confirmation card, baseline conflict & atomic apply.
     Scenario25AgentsMdDiffProposalApproveReject,
+    /// `S-26` #1: Deterministic clock 3-trigger wakeup, 0 idle processes, Shared Quota Guard 45m/Low throttle & role allowlists.
+    Scenario26StatelessThreeTriggersZeroIdleProc,
+    /// `S-26` #2: Single-Flight coalescing (peak <= 1 supervisor proc) + 20m stall watchdog calling `escalate_to_user`.
+    Scenario26SingleFlightCoalesceAnd20mStallEscalation,
+    /// `S-26` #3: Escalation banner steer/pause/dismiss convergence + Composer draft preservation.
+    Scenario26EscalationBannerSteerAndDismiss,
 }
 
 impl MockScenarioId {
@@ -200,6 +206,15 @@ impl MockScenarioId {
             }
             Self::Scenario25AgentsMdDiffProposalApproveReject => {
                 "scenario-25-agents-md-diff-proposal-approve-reject"
+            }
+            Self::Scenario26StatelessThreeTriggersZeroIdleProc => {
+                "scenario-26-stateless-three-triggers-zero-idle-proc"
+            }
+            Self::Scenario26SingleFlightCoalesceAnd20mStallEscalation => {
+                "scenario-26-single-flight-coalesce-and-20m-stall-escalation"
+            }
+            Self::Scenario26EscalationBannerSteerAndDismiss => {
+                "scenario-26-escalation-banner-steer-and-dismiss"
             }
         }
     }
@@ -472,8 +487,19 @@ impl ScriptedMockHarness {
                     }
                 }
             }
-            DomainEvent::SupervisorNoted { note, .. } => {
+            DomainEvent::SupervisorNoted {
+                note, escalation, ..
+            } => {
                 *note = self.redact(note);
+                if let Some(esc) = escalation {
+                    if let Some(cc_protocol::RoleSlot::Custom(custom_role)) = &mut esc.raised_by {
+                        *custom_role = self.redact(custom_role);
+                    }
+                    esc.summary = self.redact(&esc.summary);
+                    if let Some(action) = &mut esc.suggested_action {
+                        *action = self.redact(action);
+                    }
+                }
             }
             DomainEvent::OfflineCommandSkipped { restored_draft, .. } => {
                 if let Some(draft) = restored_draft {
@@ -583,6 +609,22 @@ impl ScriptedMockHarness {
                         prop.proposed_content = self.redact(&prop.proposed_content);
                         if let Some(by) = &mut prop.decided_by {
                             *by = self.redact(by);
+                        }
+                    }
+                    if let Some(sup) = &mut topo.supervisor {
+                        if let Some(esc) = &mut sup.active_escalation {
+                            if let Some(cc_protocol::RoleSlot::Custom(custom_role)) =
+                                &mut esc.raised_by
+                            {
+                                *custom_role = self.redact(custom_role);
+                            }
+                            esc.summary = self.redact(&esc.summary);
+                            if let Some(action) = &mut esc.suggested_action {
+                                *action = self.redact(action);
+                            }
+                        }
+                        for note in &mut sup.recent_notes {
+                            note.summary = self.redact(&note.summary);
                         }
                     }
                 }
@@ -813,6 +855,21 @@ impl ScriptedMockHarness {
                     prop.proposed_content = self.redact(&prop.proposed_content);
                     if let Some(by) = &mut prop.decided_by {
                         *by = self.redact(by);
+                    }
+                }
+                if let Some(sup) = &mut topology.supervisor {
+                    if let Some(esc) = &mut sup.active_escalation {
+                        if let Some(cc_protocol::RoleSlot::Custom(custom_role)) = &mut esc.raised_by
+                        {
+                            *custom_role = self.redact(custom_role);
+                        }
+                        esc.summary = self.redact(&esc.summary);
+                        if let Some(action) = &mut esc.suggested_action {
+                            *action = self.redact(action);
+                        }
+                    }
+                    for note in &mut sup.recent_notes {
+                        note.summary = self.redact(&note.summary);
                     }
                 }
             }
@@ -2785,6 +2842,58 @@ impl HarnessAdapter for ScriptedMockHarness {
                 context_usage_pct: 12.0,
                 duration_ms: 25,
                 external_thread_id: Some("s25-agents-md-thread".to_owned()),
+            });
+        }
+
+        if matches!(
+            scenario,
+            MockScenarioId::Scenario26StatelessThreeTriggersZeroIdleProc
+                | MockScenarioId::Scenario26SingleFlightCoalesceAnd20mStallEscalation
+                | MockScenarioId::Scenario26EscalationBannerSteerAndDismiss
+        ) {
+            if let Some(gate) = self.thinking_gate.lock().ok().and_then(|g| g.clone()) {
+                gate.signal_entered_thinking();
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        return Ok(TurnOutcome::Interrupted { duration_ms: 40 });
+                    }
+                    _ = gate.wait_release() => {}
+                }
+            }
+            let reply = if spec.role == cc_protocol::RoleSlot::Supervisor {
+                format!(
+                    "[Supervisor Stateless Patrol · effort={:?}] 巡检完成：已以只读权限复核进展，进程即将退出归零。",
+                    spec.triple.effort
+                )
+            } else {
+                format!(
+                    "[{:?}] 已接收指令并继续推进：{}",
+                    spec.role,
+                    spec.prompt.lines().next().unwrap_or("执行引导")
+                )
+            };
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 96.0,
+                    },
+                )
+                .await;
+            let next_thread = spec
+                .external_thread_id
+                .clone()
+                .unwrap_or_else(|| format!("s26-{:?}-thread", spec.role).to_ascii_lowercase());
+            return Ok(TurnOutcome::Completed {
+                token_in: 180,
+                token_out: 72,
+                context_usage_pct: 11.5,
+                duration_ms: 20,
+                external_thread_id: Some(next_thread),
             });
         }
 

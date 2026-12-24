@@ -16,6 +16,7 @@ use crate::quota_router::{
     clamp_effort_for_harness, compute_effective_quota_health, effective_usage_pct,
     normalize_channel_id,
 };
+use crate::supervisor_scheduler::redact_supervisor_status;
 use cc_adapters::{ApprovalWaitOutcome, PendingToolApprovalRequest, TurnApprovalHandler};
 use cc_crypto::SecretRedactor;
 use cc_protocol::{
@@ -126,6 +127,9 @@ pub fn redact_team_topology(
     }
     for prop in &mut topology.agents_md_proposals {
         redact_agents_md_proposal(prop, redactor);
+    }
+    if let Some(ref mut sup) = topology.supervisor {
+        redact_supervisor_status(sup, redactor);
     }
 }
 
@@ -522,6 +526,12 @@ pub fn is_readonly_role_tool_allowed(
         return Ok(());
     }
 
+    if *role == RoleSlot::Supervisor
+        && matches!(lower.as_str(), "record_supervisor_note" | "escalate_to_user")
+    {
+        return Ok(());
+    }
+
     if lower == "write_artifact"
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(input_json)
         && let Some(rel) = val.get("rel_path").and_then(|v| v.as_str())
@@ -531,8 +541,13 @@ pub fn is_readonly_role_tool_allowed(
         return Ok(());
     }
 
+    let allowed_artifact = if *role == RoleSlot::Supervisor {
+        ".agents/task/supervisor.md"
+    } else {
+        ".agents/task/review.md"
+    };
     Err(format!(
-        "ROLE_READONLY_LOCKED: 角色 `{role_str}` 受架构安全边界强制只读锁定，已拦截越权工具 `{tool_name}`（仅允许读取代码与写入 .agents/task/review.md）"
+        "ROLE_READONLY_LOCKED: 角色 `{role_str}` 受架构安全边界强制只读锁定，已拦截越权工具 `{tool_name}`（仅允许读取代码与写入 {allowed_artifact}）"
     ))
 }
 
@@ -820,8 +835,49 @@ pub struct McpAgentsMdProposalReply {
     pub status: String,
 }
 
+/// Request payload forwarded from local `rmcp` `record_supervisor_note` tool (`S-26`).
+#[derive(Debug, Clone)]
+pub struct McpRecordSupervisorNoteRequest {
+    pub task_id: String,
+    pub caller_role: RoleSlot,
+    pub caller_session_id: Option<String>,
+    pub trigger: cc_protocol::SupervisorTrigger,
+    pub summary: String,
+    pub details: Option<String>,
+}
+
+/// Reply returned by local `rmcp` `record_supervisor_note` (`S-26`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpRecordSupervisorNoteReply {
+    pub note_id: String,
+    pub task_id: String,
+    pub artifact_path: String,
+    pub last_inspected_event_seq: u64,
+}
+
+/// Request payload forwarded from local `rmcp` `escalate_to_user` tool (`S-26`).
+#[derive(Debug, Clone)]
+pub struct McpEscalateToUserRequest {
+    pub task_id: String,
+    pub caller_role: RoleSlot,
+    pub caller_session_id: Option<String>,
+    pub trigger: cc_protocol::SupervisorTrigger,
+    pub severity: cc_protocol::SupervisorEscalationSeverity,
+    pub summary: String,
+    pub suggested_action: Option<String>,
+}
+
+/// Reply returned by local `rmcp` `escalate_to_user` (`S-26`).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct McpEscalateToUserReply {
+    pub escalation_id: String,
+    pub task_id: String,
+    pub escalated: bool,
+    pub vapid_status: String,
+}
+
 /// Object-safe runtime bridge allowing `TaskRoleScopedMcpHandler` (`S-24`) to invoke
-/// `MinimalTaskStreamPump` multi-role orchestration (`S-25`) without circular generics.
+/// `MinimalTaskStreamPump` multi-role orchestration (`S-25`) & stateless supervisor (`S-26`) without circular generics.
 pub trait TeamMcpRuntimeBridge: Send + Sync + 'static {
     fn dispatch_subtask<'a>(
         &'a self,
@@ -837,6 +893,16 @@ pub trait TeamMcpRuntimeBridge: Send + Sync + 'static {
         &'a self,
         req: McpAgentsMdProposalRequest,
     ) -> Pin<Box<dyn Future<Output = Result<McpAgentsMdProposalReply, String>> + Send + 'a>>;
+
+    fn record_supervisor_note<'a>(
+        &'a self,
+        req: McpRecordSupervisorNoteRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<McpRecordSupervisorNoteReply, String>> + Send + 'a>>;
+
+    fn escalate_to_user<'a>(
+        &'a self,
+        req: McpEscalateToUserRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<McpEscalateToUserReply, String>> + Send + 'a>>;
 }
 
 #[cfg(test)]

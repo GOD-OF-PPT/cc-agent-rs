@@ -85,16 +85,13 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertZeroFutureStubs(page: Page) {
-  // CS-02 Zero-Stub redline for S-25:
-  // S-26 supervisor 3-trigger countdown / escalate_to_user, S-27 Design tab,
-  // S-28 Cron panel, and M4 Multi-Host Kanban MUST be 0% rendered!
+  // CS-02 Zero-Stub redline:
+  // S-27 Design tab, S-28 Cron panel, and M4 Multi-Host Kanban MUST be 0% rendered!
   const forbiddenTexts = [
     '设计稿',
     '定时自动化',
     '全局看板',
     '全局额度大盘',
-    '自动监督倒计时',
-    '升级人工介入',
   ];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {

@@ -408,6 +408,20 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                           const isTaskSelected = task.taskId === activeTaskId;
                           const statusMeta = getTaskStatusMeta(task.status);
                           const branchText = task.branchName ?? task.baseBranch ?? project.defaultBranch;
+                          const activeEscalation =
+                            task.teamTopology?.supervisor?.activeEscalation &&
+                            !task.teamTopology.supervisor.activeEscalation.acknowledged
+                              ? task.teamTopology.supervisor.activeEscalation
+                              : null;
+                          const dotTone = activeEscalation
+                            ? 'danger'
+                            : task.pendingApprovalCount > 0
+                              ? 'warning'
+                              : statusMeta.tone;
+                          const dotPulse =
+                            Boolean(activeEscalation) ||
+                            task.pendingApprovalCount > 0 ||
+                            statusMeta.pulse;
                           return (
                             <div
                               key={task.taskId}
@@ -425,32 +439,39 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                                 <span className="cc-task-tree-inner">
                                   <span className="cc-task-tree-top">
                                     <span
-                                      className={`cc-task-status-dot cc-task-status-dot--${
-                                        task.pendingApprovalCount > 0 ? 'warning' : statusMeta.tone
-                                      }${
-                                        task.pendingApprovalCount > 0 || statusMeta.pulse
-                                          ? ' cc-task-status-dot--pulse'
-                                          : ''
+                                      className={`cc-task-status-dot cc-task-status-dot--${dotTone}${
+                                        dotPulse ? ' cc-task-status-dot--pulse' : ''
                                       }`}
                                       data-testid={
-                                        task.pendingApprovalCount > 0 ||
-                                        task.status === 'awaiting_approval'
-                                          ? `task-pending-approval-dot-${task.taskId}`
-                                          : undefined
+                                        activeEscalation
+                                          ? `task-escalation-dot-${task.taskId}`
+                                          : task.pendingApprovalCount > 0 ||
+                                              task.status === 'awaiting_approval'
+                                            ? `task-pending-approval-dot-${task.taskId}`
+                                            : undefined
                                       }
                                       aria-hidden="true"
                                     />
                                     <span className="cc-task-tree-title">{task.title}</span>
-                                    <Badge
-                                      tone={
-                                        task.pendingApprovalCount > 0 ? 'warning' : statusMeta.tone
-                                      }
-                                      numeric={task.pendingApprovalCount > 0}
-                                    >
-                                      {task.pendingApprovalCount > 0
-                                        ? `待审批 ${task.pendingApprovalCount}`
-                                        : statusMeta.label}
-                                    </Badge>
+                                    {activeEscalation ? (
+                                      <Badge
+                                        tone="danger"
+                                        data-testid={`task-escalation-badge-${task.taskId}`}
+                                      >
+                                        升级告警
+                                      </Badge>
+                                    ) : (
+                                      <Badge
+                                        tone={
+                                          task.pendingApprovalCount > 0 ? 'warning' : statusMeta.tone
+                                        }
+                                        numeric={task.pendingApprovalCount > 0}
+                                      >
+                                        {task.pendingApprovalCount > 0
+                                          ? `待审批 ${task.pendingApprovalCount}`
+                                          : statusMeta.label}
+                                      </Badge>
+                                    )}
                                   </span>
                                   <span className="cc-task-tree-bottom">
                                     <span className="cc-task-tree-branch" translate="no">

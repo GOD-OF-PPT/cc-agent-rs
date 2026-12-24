@@ -24,12 +24,16 @@ pub struct CausalityWorldSnapshot {
     pub agents_md_pending: HashMap<String, bool>,
     /// `proposal_id -> owning task_id` (`S-25` §四 4.2).
     pub agents_md_task_ids: HashMap<String, String>,
+    /// `escalation_id -> is_pending` (`false` if already acknowledged/resolved, `S-26` §四 4.2).
+    pub escalation_pending: HashMap<String, bool>,
+    /// `escalation_id -> owning task_id` (`S-26` §四 4.2).
+    pub escalation_task_ids: HashMap<String, String>,
     /// `task_id -> (status, last_turn_seq)`.
     pub tasks: HashMap<String, (TaskStatus, u32)>,
 }
 
 impl CausalityWorldSnapshot {
-    /// Hydrates live approval pending states, plan states, AGENTS.md proposal states, and task statuses from `HostStore` (`S-13` / `S-24` / `S-25` / `FD-6`).
+    /// Hydrates live approval pending states, plan states, AGENTS.md proposal states, supervisor escalation states, and task statuses from `HostStore` (`S-13` / `S-24` / `S-25` / `S-26` / `FD-6`).
     pub async fn from_host_store<S: HostStore>(store: &S) -> Result<Self, cc_db::DbError> {
         let mut snap = Self::default();
         for appr in store.list_pending_approvals(None).await? {
@@ -43,6 +47,11 @@ impl CausalityWorldSnapshot {
             snap.agents_md_pending
                 .insert(proposal_id.clone(), is_pending);
             snap.agents_md_task_ids.insert(proposal_id, task_id);
+        }
+        for (escalation_id, task_id, is_pending) in store.list_escalation_causality_states().await? {
+            snap.escalation_pending
+                .insert(escalation_id.clone(), is_pending);
+            snap.escalation_task_ids.insert(escalation_id, task_id);
         }
         for task in store.list_tasks(None).await? {
             snap.tasks
@@ -147,6 +156,53 @@ pub fn evaluate_stale_causality(
             } else {
                 CausalityVerdict::Fresh
             }
+        }
+        ClientCommand::ResolveSupervisorEscalation {
+            task_id,
+            escalation_id,
+            steer_prompt,
+            ..
+        } => {
+            let resolved_task_id = world
+                .escalation_task_ids
+                .get(escalation_id)
+                .cloned()
+                .unwrap_or_else(|| task_id.clone());
+            if let Some(&(status, _)) = world.tasks.get(&resolved_task_id)
+                && matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+            {
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::TaskTerminal,
+                    restored_draft: steer_prompt.clone(),
+                    task_id: Some(resolved_task_id),
+                };
+            }
+            let pending = world
+                .escalation_pending
+                .get(escalation_id)
+                .copied()
+                .unwrap_or(false);
+            if !pending {
+                CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::EscalationAlreadyResolved,
+                    restored_draft: steer_prompt.clone(),
+                    task_id: Some(resolved_task_id),
+                }
+            } else {
+                CausalityVerdict::Fresh
+            }
+        }
+        ClientCommand::TriggerSupervisorNow { task_id } => {
+            if let Some(&(status, _)) = world.tasks.get(task_id)
+                && matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+            {
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::TaskTerminal,
+                    restored_draft: None,
+                    task_id: Some(task_id.clone()),
+                };
+            }
+            CausalityVerdict::Fresh
         }
         ClientCommand::SendTurn {
             task_id,

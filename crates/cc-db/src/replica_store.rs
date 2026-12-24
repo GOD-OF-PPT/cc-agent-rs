@@ -10,7 +10,8 @@ use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, DiffCommentItem, DomainEvent,
     EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind, HostSummary,
     PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, ProjectSummary, QuotaHealth, RiskLevel,
-    SearchHit, TaskDetail, TeamTemplateDto, builtin_team_templates,
+    SearchHit, SupervisorNoteEntry, SupervisorStatusSnapshot, TaskDetail, TaskTeamTopologySnapshot,
+    TeamTemplateDto, builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -1118,6 +1119,14 @@ fn enrich_replica_tasks_from_events(
              ORDER BY event_seq ASC",
         )
         .map_err(map_rusqlite_error)?;
+    let mut sup_note_stmt = conn
+        .prepare_cached(
+            "SELECT event_seq, ts_ms, payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'supervisor_noted'
+             ORDER BY event_seq ASC",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1379,6 +1388,72 @@ fn enrich_replica_tasks_from_events(
                         PlanDecisionStatus::RevisionRequested
                     };
                     existing.decided_by = decided_by;
+                }
+            }
+        }
+
+        // Fold any `supervisor_noted` events newer than the latest `team_topology_updated` snapshot (`S-26` §五).
+        let sup_rows = sup_note_stmt
+            .query_map(params![host_id, task.task_id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(map_rusqlite_error)?;
+        for sup_row in sup_rows {
+            let (seq, ts_ms, blob) = sup_row.map_err(map_rusqlite_error)?;
+            if seq <= topo_seq {
+                continue;
+            }
+            if let Ok(DomainEvent::SupervisorNoted {
+                trigger,
+                note,
+                escalated,
+                escalation,
+            }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+            {
+                let topo = task.team_topology.get_or_insert_with(|| {
+                    Box::new(TaskTeamTopologySnapshot {
+                        template_id: cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned(),
+                        template_name: "旗舰 5 角色团队".to_owned(),
+                        roles: Vec::new(),
+                        subtasks: Vec::new(),
+                        agents_md_proposals: Vec::new(),
+                        supervisor: None,
+                    })
+                });
+                let sup = topo.supervisor.get_or_insert(SupervisorStatusSnapshot {
+                    active_flight: false,
+                    zero_resident_process: true,
+                    last_inspected_event_seq: seq.max(0) as u64,
+                    last_wakeup_at_ms: Some(ts_ms),
+                    next_periodic_check_at_ms: None,
+                    stall_deadline_at_ms: None,
+                    shared_quota_throttled: false,
+                    coalesced_pending_triggers: 0,
+                    active_escalation: None,
+                    recent_notes: Vec::new(),
+                });
+                sup.last_inspected_event_seq = sup.last_inspected_event_seq.max(seq.max(0) as u64);
+                sup.last_wakeup_at_ms = Some(ts_ms);
+                let note_id = format!("sn-seq-{seq}");
+                if !sup.recent_notes.iter().any(|n| n.note_id == note_id) {
+                    sup.recent_notes.push(SupervisorNoteEntry {
+                        note_id,
+                        trigger,
+                        summary: note,
+                        escalated,
+                        created_at_ms: ts_ms,
+                    });
+                    if sup.recent_notes.len() > 200 {
+                        let excess = sup.recent_notes.len() - 200;
+                        sup.recent_notes.drain(0..excess);
+                    }
+                }
+                if escalated && let Some(esc) = escalation {
+                    sup.active_escalation = Some(esc);
                 }
             }
         }

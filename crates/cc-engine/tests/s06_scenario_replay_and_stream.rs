@@ -97,7 +97,9 @@ async fn scenario_06_happy_stream_steer_interrupt_over_36b_aead_with_vps_stopped
                 | Ok(StreamCommandOutcome::PlanDecided { event_seq, .. })
                 | Ok(StreamCommandOutcome::TeamTemplateUpserted { event_seq, .. })
                 | Ok(StreamCommandOutcome::TeamTemplateDeleted { event_seq, .. })
-                | Ok(StreamCommandOutcome::AgentsMdSyncDecided { event_seq, .. }) => Ok((
+                | Ok(StreamCommandOutcome::AgentsMdSyncDecided { event_seq, .. })
+                | Ok(StreamCommandOutcome::SupervisorTriggered { event_seq, .. })
+                | Ok(StreamCommandOutcome::SupervisorEscalationResolved { event_seq, .. }) => Ok((
                     CommandAck {
                         client_cmd_id: cmd_id,
                         queued_offline: false,

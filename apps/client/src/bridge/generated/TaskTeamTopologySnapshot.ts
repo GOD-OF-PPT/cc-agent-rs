@@ -2,8 +2,9 @@
 import type { AgentsMdSyncProposalDto } from "./AgentsMdSyncProposalDto";
 import type { RoleSessionRuntimeSummary } from "./RoleSessionRuntimeSummary";
 import type { SubtaskDispatchSummary } from "./SubtaskDispatchSummary";
+import type { SupervisorStatusSnapshot } from "./SupervisorStatusSnapshot";
 
 /**
- * Full multi-role team topology snapshot projected onto `TaskDetail.team_topology` (`S-25` §五).
+ * Full multi-role team topology snapshot projected onto `TaskDetail.team_topology` (`S-25` / `S-26` §五).
  */
-export type TaskTeamTopologySnapshot = { templateId: string, templateName: string, roles: Array<RoleSessionRuntimeSummary>, subtasks: Array<SubtaskDispatchSummary>, agentsMdProposals: Array<AgentsMdSyncProposalDto>, };
+export type TaskTeamTopologySnapshot = { templateId: string, templateName: string, roles: Array<RoleSessionRuntimeSummary>, subtasks: Array<SubtaskDispatchSummary>, agentsMdProposals: Array<AgentsMdSyncProposalDto>, supervisor?: SupervisorStatusSnapshot, };

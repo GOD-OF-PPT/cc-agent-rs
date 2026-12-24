@@ -202,6 +202,19 @@ fn redact_agents_md_proposal_in_place(
     }
 }
 
+fn redact_supervisor_escalation_in_place(
+    esc: &mut cc_protocol::SupervisorEscalationDto,
+    redactor: &SecretRedactor,
+) {
+    if let Some(role) = &mut esc.raised_by {
+        redact_role_slot_in_place(role, redactor);
+    }
+    redact_in_place(&mut esc.summary, redactor);
+    if let Some(action) = &mut esc.suggested_action {
+        redact_in_place(action, redactor);
+    }
+}
+
 fn redact_team_topology_in_place(
     topology: &mut cc_protocol::TaskTeamTopologySnapshot,
     redactor: &SecretRedactor,
@@ -221,6 +234,14 @@ fn redact_team_topology_in_place(
     }
     for prop in &mut topology.agents_md_proposals {
         redact_agents_md_proposal_in_place(prop, redactor);
+    }
+    if let Some(sup) = &mut topology.supervisor {
+        if let Some(esc) = &mut sup.active_escalation {
+            redact_supervisor_escalation_in_place(esc, redactor);
+        }
+        for note in &mut sup.recent_notes {
+            redact_in_place(&mut note.summary, redactor);
+        }
     }
 }
 
@@ -463,8 +484,13 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
                 }
             }
         }
-        DomainEvent::SupervisorNoted { note, .. } => {
+        DomainEvent::SupervisorNoted {
+            note, escalation, ..
+        } => {
             redact_in_place(note, redactor);
+            if let Some(esc) = escalation {
+                redact_supervisor_escalation_in_place(esc, redactor);
+            }
         }
         DomainEvent::OfflineCommandSkipped { restored_draft, .. } => {
             if let Some(draft) = restored_draft {

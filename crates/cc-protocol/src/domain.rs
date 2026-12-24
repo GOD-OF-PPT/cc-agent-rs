@@ -226,6 +226,7 @@ pub enum OfflineSkipReason {
     ApprovalAlreadyResolved,
     PlanAlreadyDecided,
     AgentsMdSyncAlreadyDecided,
+    EscalationAlreadyResolved,
     TaskTerminal,
     TurnSeqStale,
 }
@@ -566,7 +567,70 @@ pub struct AgentsMdSyncProposalDto {
     pub created_at_ms: i64,
 }
 
-/// Full multi-role team topology snapshot projected onto `TaskDetail.team_topology` (`S-25` §五).
+/// Severity level for a human-escalated supervisor alert (`S-26` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum SupervisorEscalationSeverity {
+    Warning,
+    Critical,
+}
+
+/// Active or historical supervisor/orchestrator escalation alert (`S-26` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorEscalationDto {
+    pub escalation_id: String,
+    pub task_id: String,
+    #[serde(default)]
+    pub raised_by: Option<RoleSlot>,
+    pub trigger: SupervisorTrigger,
+    pub severity: SupervisorEscalationSeverity,
+    pub summary: String,
+    #[serde(default)]
+    pub suggested_action: Option<String>,
+    pub acknowledged: bool,
+    pub created_at_ms: i64,
+}
+
+/// Structured note recorded in `.agents/task/supervisor.md` (`S-26` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorNoteEntry {
+    pub note_id: String,
+    pub trigger: SupervisorTrigger,
+    pub summary: String,
+    pub escalated: bool,
+    pub created_at_ms: i64,
+}
+
+/// Real-time runtime status, watermarks, countdowns, and recent note window (max 200) for
+/// the stateless read-only Supervisor (`S-26` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SupervisorStatusSnapshot {
+    pub active_flight: bool,
+    pub zero_resident_process: bool,
+    pub last_inspected_event_seq: u64,
+    #[serde(default)]
+    pub last_wakeup_at_ms: Option<i64>,
+    #[serde(default)]
+    pub next_periodic_check_at_ms: Option<i64>,
+    #[serde(default)]
+    pub stall_deadline_at_ms: Option<i64>,
+    pub shared_quota_throttled: bool,
+    #[serde(default)]
+    pub coalesced_pending_triggers: u32,
+    #[serde(default)]
+    pub active_escalation: Option<SupervisorEscalationDto>,
+    #[serde(default)]
+    pub recent_notes: Vec<SupervisorNoteEntry>,
+}
+
+/// Full multi-role team topology snapshot projected onto `TaskDetail.team_topology` (`S-25` / `S-26` §五).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -578,6 +642,9 @@ pub struct TaskTeamTopologySnapshot {
     pub subtasks: Vec<SubtaskDispatchSummary>,
     #[serde(default)]
     pub agents_md_proposals: Vec<AgentsMdSyncProposalDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub supervisor: Option<SupervisorStatusSnapshot>,
 }
 
 /// Client device form factor registered in `authorized_clients`.

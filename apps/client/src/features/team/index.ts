@@ -9,6 +9,19 @@ export {
   type StickyAgentsMdSubmitPhase,
 } from './StickyAgentsMdBanner';
 export {
+  SupervisorEscalationBanner,
+  type EscalationActionKind,
+  type EscalationSubmitPhase,
+  type ResolveEscalationRequest,
+  type SupervisorEscalationBannerProps,
+} from './SupervisorEscalationBanner';
+export {
+  SupervisorNotePill,
+  formatSupervisorTriggerBadge,
+  supervisorTriggerTone,
+  type SupervisorNotePillProps,
+} from './SupervisorNotePill';
+export {
   TeamTemplatesSettingsPane,
   type TeamTemplatesSettingsPaneProps,
 } from './TeamTemplatesSettingsPane';

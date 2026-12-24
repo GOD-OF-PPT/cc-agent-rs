@@ -1009,6 +1009,60 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     };
                   }),
                 );
+              } else if (ev.event.kind === 'supervisor_noted' && ev.taskId) {
+                const notedEv = ev.event;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) => {
+                    if (t.taskId !== ev.taskId || !t.teamTopology) return t;
+                    const prevSup = t.teamTopology.supervisor ?? {
+                      activeFlight: false,
+                      zeroResidentProcess: true,
+                      lastInspectedEventSeq: ev.eventSeq,
+                      lastWakeupAtMs: ev.tsMs,
+                      nextPeriodicCheckAtMs: null,
+                      stallDeadlineAtMs: null,
+                      sharedQuotaThrottled: false,
+                      coalescedPendingTriggers: 0,
+                      activeEscalation: null,
+                      recentNotes: [],
+                    };
+                    const noteId = `sn-seq-${ev.eventSeq}`;
+                    const nextNotes = prevSup.recentNotes.some((n) => n.noteId === noteId)
+                      ? prevSup.recentNotes
+                      : [
+                          ...prevSup.recentNotes,
+                          {
+                            noteId,
+                            trigger: notedEv.trigger,
+                            summary: notedEv.note,
+                            escalated: notedEv.escalated,
+                            createdAtMs: ev.tsMs,
+                          },
+                        ].slice(-200);
+                    return {
+                      ...t,
+                      teamTopology: {
+                        ...t.teamTopology,
+                        supervisor: {
+                          ...prevSup,
+                          lastInspectedEventSeq: Math.max(
+                            prevSup.lastInspectedEventSeq,
+                            ev.eventSeq,
+                          ),
+                          lastWakeupAtMs: ev.tsMs,
+                          activeEscalation:
+                            notedEv.escalated && notedEv.escalation
+                              ? notedEv.escalation
+                              : prevSup.activeEscalation,
+                          recentNotes: nextNotes,
+                        },
+                      },
+                      updatedAtMs: ev.tsMs,
+                    };
+                  }),
+                );
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1492,6 +1546,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'upsert_team_template' ||
         command.type === 'delete_team_template' ||
         command.type === 'decide_agents_md_sync' ||
+        command.type === 'resolve_supervisor_escalation' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1586,6 +1641,12 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                               ? command.approved
                                                 ? '批准写入仓库根 AGENTS.md'
                                                 : '拒绝仓库根 AGENTS.md 更改'
+                                              : command.type === 'resolve_supervisor_escalation'
+                                                ? command.pause_task
+                                                  ? `响应监督升级告警并暂停任务（${command.escalation_id}）`
+                                                  : command.steer_prompt
+                                                    ? `采纳监督建议注入引导（${command.escalation_id}）`
+                                                    : `确认监督升级告警已知晓（${command.escalation_id}）`
                                       : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
@@ -1622,6 +1683,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'sync_external_session_delta' ||
                 command.type === 'control_goal' ||
                 command.type === 'decide_agents_md_sync' ||
+                command.type === 'resolve_supervisor_escalation' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||

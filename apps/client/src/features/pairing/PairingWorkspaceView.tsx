@@ -1116,6 +1116,61 @@ export function PairingWorkspaceView() {
               }),
             };
           });
+        } else if (env.event.kind === 'supervisor_noted' && env.taskId) {
+          const notedEv = env.event;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) => {
+                if (t.taskId !== env.taskId || !t.teamTopology) return t;
+                const prevSup = t.teamTopology.supervisor ?? {
+                  activeFlight: false,
+                  zeroResidentProcess: true,
+                  lastInspectedEventSeq: env.eventSeq,
+                  lastWakeupAtMs: env.tsMs,
+                  nextPeriodicCheckAtMs: null,
+                  stallDeadlineAtMs: null,
+                  sharedQuotaThrottled: false,
+                  coalescedPendingTriggers: 0,
+                  activeEscalation: null,
+                  recentNotes: [],
+                };
+                const noteId = `sn-seq-${env.eventSeq}`;
+                const nextNotes = prevSup.recentNotes.some((n) => n.noteId === noteId)
+                  ? prevSup.recentNotes
+                  : [
+                      ...prevSup.recentNotes,
+                      {
+                        noteId,
+                        trigger: notedEv.trigger,
+                        summary: notedEv.note,
+                        escalated: notedEv.escalated,
+                        createdAtMs: env.tsMs,
+                      },
+                    ].slice(-200);
+                return {
+                  ...t,
+                  teamTopology: {
+                    ...t.teamTopology,
+                    supervisor: {
+                      ...prevSup,
+                      lastInspectedEventSeq: Math.max(prevSup.lastInspectedEventSeq, env.eventSeq),
+                      lastWakeupAtMs: env.tsMs,
+                      activeEscalation:
+                        notedEv.escalated && notedEv.escalation
+                          ? notedEv.escalation
+                          : prevSup.activeEscalation,
+                      recentNotes: nextNotes,
+                    },
+                  },
+                  updatedAtMs: env.tsMs,
+                };
+              }),
+            };
+          });
         } else if (env.event.kind === 'safe_switchback_updated' && env.taskId) {
           const nextSb = env.event.state ?? undefined;
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
@@ -2934,10 +2989,20 @@ export function PairingWorkspaceView() {
     activeHost && activeTask ? (
       <TeamTopologyPanel
         hostId={activeHost.hostId}
+        hostAlias={activeHost.alias}
         task={activeTask}
+        isOffline={isActiveHostOffline}
+        quotas={activeQuotas}
+        effectiveSettings={activeSettings}
         onManageTeamTemplates={() => handleOpenDoctorSettings('team_templates')}
         onReadTaskArtifact={(relPath) =>
           bridge.readTaskArtifact(activeHost.hostId, activeTask.taskId, relPath)
+        }
+        onTriggerSupervisorNow={() =>
+          bridge.sendCommand(activeHost.hostId, {
+            type: 'trigger_supervisor_now',
+            task_id: activeTask.taskId,
+          })
         }
       />
     ) : null;

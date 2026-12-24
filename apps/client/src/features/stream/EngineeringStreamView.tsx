@@ -71,7 +71,10 @@ import {
 import {
   AgentsMdSyncCard,
   StickyAgentsMdBanner,
+  SupervisorEscalationBanner,
+  SupervisorNotePill,
   type AgentsMdDecisionSubmitRequest,
+  type ResolveEscalationRequest,
   type StickyAgentsMdSubmitPhase,
 } from '../team';
 import '../external-sessions/ExternalSessions.css';
@@ -109,6 +112,7 @@ import {
   toggleHandoffDividerBlock,
   togglePlanCardBlock,
   toggleRolledBackBlock,
+  toggleSupervisorNoteBlock,
   toggleThinkingBlock,
   toggleToolBlock,
   type SteerAnchorItem,
@@ -143,6 +147,7 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'plan_decided',
   'agents_md_sync_proposed',
   'agents_md_sync_decided',
+  'supervisor_noted',
   'message_delta',
   'message_completed',
   'task_status_changed',
@@ -2732,7 +2737,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           toggled.kind === 'handoff_divider' ||
           toggled.kind === 'rolled_back_group' ||
           (toggled.kind === 'plan_card' && toggled.plan.status !== 'pending_approval') ||
-          (toggled.kind === 'agents_md_sync' && toggled.proposal.status !== 'pending_approval'))
+          (toggled.kind === 'agents_md_sync' && toggled.proposal.status !== 'pending_approval') ||
+          (toggled.kind === 'supervisor_note' && !toggled.escalated))
       ) {
         let scopeMap = toggledBlocksRef.current.get(targetScope);
         if (!scopeMap) {
@@ -2789,6 +2795,30 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       recordToggleAndCommit(blockId, (prev) => toggleAgentsMdCardBlock(prev, blockId));
     },
     [recordToggleAndCommit],
+  );
+
+  const handleToggleSupervisorNote = useCallback(
+    (blockId: string) => {
+      recordToggleAndCommit(blockId, (prev) => toggleSupervisorNoteBlock(prev, blockId));
+    },
+    [recordToggleAndCommit],
+  );
+
+  const handleResolveSupervisorEscalation = useCallback(
+    async (req: ResolveEscalationRequest) => {
+      return bridge.sendCommand(
+        host.hostId,
+        {
+          type: 'resolve_supervisor_escalation',
+          task_id: taskId,
+          escalation_id: req.escalationId,
+          steer_prompt: req.steerPrompt,
+          pause_task: req.pauseTask,
+        },
+        req.preferOfflineMailbox ? { preferOfflineMailbox: true } : undefined,
+      );
+    },
+    [bridge, host.hostId, taskId],
   );
 
   const handleSubmitAgentsMdDecision = useCallback(
@@ -3523,6 +3553,18 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         );
       }
 
+      if (block.kind === 'supervisor_note') {
+        return (
+          <div className="cc-stream-row-pad">
+            <SupervisorNotePill
+              key={`${host.hostId}:${taskId}:${block.id}`}
+              block={block}
+              onToggleExpand={handleToggleSupervisorNote}
+            />
+          </div>
+        );
+      }
+
       if (block.kind === 'steer') {
         if (
           block.mode === 'soft_preempt' &&
@@ -3928,6 +3970,21 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                       >
                         <Badge tone="neutral">原 AGENTS.md 提案</Badge>
                         <span>{child.proposal.rationale}</span>
+                      </div>
+                    );
+                  }
+                  if (child.kind === 'supervisor_note') {
+                    return (
+                      <div
+                        key={child.id}
+                        className="cc-user-anchor-missing-note"
+                        role="status"
+                        data-testid={`rolled-back-supervisor-note-${child.eventSeq}`}
+                      >
+                        <Badge tone={child.escalated ? 'danger' : 'neutral'}>
+                          {child.escalated ? '原监督升级告警' : '原监督巡检笔记'}
+                        </Badge>
+                        <span>{child.note}</span>
                       </div>
                     );
                   }
@@ -4698,6 +4755,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       handleRevokeOfflineAgentsMd,
       handleRevokeOfflinePlan,
       handleSyncLatestApprovalState,
+      handleToggleSupervisorNote,
       onOpenHostDoctor,
       onOpenDiffFile,
       onOpenTerminalRelogin,
@@ -4797,8 +4855,46 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     [offlineQueue, taskId],
   );
 
+  const activeSupervisorEscalation =
+    task?.teamTopology?.supervisor?.activeEscalation &&
+    !task.teamTopology.supervisor.activeEscalation.acknowledged
+      ? task.teamTopology.supervisor.activeEscalation
+      : null;
+
+  const offlineEscalationQueueItem = useMemo(() => {
+    if (!activeSupervisorEscalation) return null;
+    return (
+      offlineQueue.find(
+        (item) =>
+          item.taskId === taskId &&
+          item.summaryLabel.includes(activeSupervisorEscalation.escalationId),
+      ) ?? null
+    );
+  }, [activeSupervisorEscalation, offlineQueue, taskId]);
+
   return (
     <section className="cc-stream-workspace" data-testid="engineering-stream-workspace">
+      {task && activeSupervisorEscalation ? (
+        <SupervisorEscalationBanner
+          hostId={host.hostId}
+          hostAlias={host.alias}
+          taskId={task.taskId}
+          harness={task.defaultTriple.harness}
+          escalation={activeSupervisorEscalation}
+          isTaskTerminal={isTaskTerminal}
+          isOffline={isOffline}
+          isMobile={isMobileViewport}
+          offlineQueueItem={offlineEscalationQueueItem}
+          onResolve={handleResolveSupervisorEscalation}
+          onRevokeOfflineCmd={
+            onRevokeOfflineCmd
+              ? async (cmdId) => {
+                  await onRevokeOfflineCmd(cmdId);
+                }
+              : undefined
+          }
+        />
+      ) : null}
       {task && onOpenGoalContract && onControlGoal ? (
         <GoalRatchetHud
           task={task}
