@@ -1,10 +1,10 @@
 use crate::domain::{
     ApprovalResolution, AssetState, ChangedFileSummary, ClientForm, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, EffectiveSettings, ExecutorTriple,
-    GoalControlAction, HarnessKind, OfflineSkipReason, PermissionLevel, ProjectSummary,
-    QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SafeSwitchbackState, SessionTrustRule,
-    SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory, TurnErrorCategory,
-    WorkMode,
+    GoalControlAction, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel,
+    ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SafeSwitchbackState,
+    SessionTrustRule, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory,
+    TurnErrorCategory, WorkMode,
 };
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -419,6 +419,13 @@ pub enum DomainEvent {
         locked_ac_count: u32,
         total_ac_count: u32,
         rotated: bool,
+        #[serde(default)]
+        verify_output_excerpt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        goal_state: Option<Box<GoalStateSnapshot>>,
+        #[serde(default)]
+        circuit_broken: bool,
     },
     SupervisorNoted {
         trigger: SupervisorTrigger,
@@ -599,6 +606,33 @@ impl DomainEvent {
                     .collect::<Vec<_>>()
                     .join(" "),
             ),
+            Self::GoalIterated {
+                verify_output_excerpt,
+                goal_state,
+                ..
+            } => {
+                let mut parts: Vec<&str> = Vec::new();
+                if let Some(gs) = goal_state.as_deref() {
+                    if !gs.contract.objective.trim().is_empty() {
+                        parts.push(gs.contract.objective.as_str());
+                    }
+                    if let Some(reason) = gs.status_reason.as_deref()
+                        && !reason.trim().is_empty()
+                    {
+                        parts.push(reason);
+                    }
+                }
+                if let Some(excerpt) = verify_output_excerpt.as_deref()
+                    && !excerpt.trim().is_empty()
+                {
+                    parts.push(excerpt);
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(" "))
+                }
+            }
             _ => None,
         }
     }

@@ -417,6 +417,7 @@ pub async fn takeover_external_session<S: HostStore>(
         checkpoints: None,
         safe_switchback: None,
         external_takeover: Some(Box::new(meta.to_public_info())),
+        goal_state: None,
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
     };

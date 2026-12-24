@@ -4,10 +4,10 @@ use cc_protocol::{
     AppError, ApprovalResolution, AssetState, AuthorizedClientSummary, ClientForm, ContextMention,
     DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent,
     EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple, ExternalPreviewEntry,
-    ExternalTakeoverInfo, HarnessKind, HostDoctorReport, PermissionLevel, ProjectSummary,
-    QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSlot, RollbackStrategy, SafeSwitchbackState,
-    SearchHit, SessionTrustRule, TaskDetail, TaskStatus, TurnCheckpointSummary, WorkMode,
-    builtin_equivalence_groups,
+    ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind, HostDoctorReport, PermissionLevel,
+    ProjectSummary, QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSlot, RollbackStrategy,
+    SafeSwitchbackState, SearchHit, SessionTrustRule, TaskDetail, TaskStatus,
+    TurnCheckpointSummary, WorkMode, builtin_equivalence_groups,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -403,6 +403,19 @@ pub struct ExternalSessionSyncCommit {
     pub updated_at_ms: i64,
 }
 
+/// Atomic Goal Mode 2.0 state update + `GoalIterated` (+ optional `TaskStatusChanged`) payload (`S-23` §五).
+#[derive(Debug, Clone)]
+pub struct GoalControlCommit {
+    pub task_id: String,
+    pub session_id: Option<String>,
+    pub goal_state: GoalStateSnapshot,
+    pub next_task_status: Option<TaskStatus>,
+    pub status_change_reason: Option<String>,
+    pub rotated: bool,
+    pub circuit_broken: bool,
+    pub updated_at_ms: i64,
+}
+
 /// L2 Host SSoT Seam (`docs/roadmap-rs.md` §2.3 & `S-03` §3).
 pub trait HostStore: Send + Sync + 'static {
     fn commit_idempotent(
@@ -656,9 +669,25 @@ pub trait HostStore: Send + Sync + 'static {
         client_pubkey: &str,
         req: ExternalSessionSyncCommit,
     ) -> impl Future<Output = Result<CommitOutcome, DbError>> + Send;
+
+    /// Atomically persists a client `ControlGoal` mutation (`tasks.goal_contract_json` + optional
+    /// `tasks.status` + `DomainEvent::GoalIterated` + optional `TaskStatusChanged`) idempotently (`S-23`).
+    fn commit_goal_control_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: GoalControlCommit,
+    ) -> impl Future<Output = Result<(CommitOutcome, Vec<EventEnvelope>), DbError>> + Send;
+
+    /// Atomically persists a background post-turn Goal Mode 2.0 iteration settlement (`S-23`).
+    fn commit_goal_settlement(
+        &self,
+        req: GoalControlCommit,
+    ) -> impl Future<Output = Result<Vec<EventEnvelope>, DbError>> + Send;
 }
 
 type ExternalTakeoverCommitResult = Result<(CommitOutcome, String, Vec<EventEnvelope>), DbError>;
+type GoalControlCommitResult = Result<(CommitOutcome, Vec<EventEnvelope>), DbError>;
 
 enum WriterCommand {
     CommitIdempotent {
@@ -759,6 +788,16 @@ enum WriterCommand {
         req: Box<ExternalSessionSyncCommit>,
         reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
     },
+    CommitGoalControlIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        req: Box<GoalControlCommit>,
+        reply: oneshot::Sender<GoalControlCommitResult>,
+    },
+    CommitGoalSettlement {
+        req: Box<GoalControlCommit>,
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -837,6 +876,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<CommitOutcome, DbError>>,
         result: Result<CommitOutcome, DbError>,
     },
+    CommitGoalControlIdempotent {
+        reply: oneshot::Sender<GoalControlCommitResult>,
+        result: GoalControlCommitResult,
+    },
+    CommitGoalSettlement {
+        reply: oneshot::Sender<Result<Vec<EventEnvelope>, DbError>>,
+        result: Result<Vec<EventEnvelope>, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -891,6 +938,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::CommitExternalSessionSyncIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitGoalControlIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitGoalSettlement { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -1011,6 +1064,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::CommitExternalSessionSyncIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitGoalControlIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitGoalSettlement { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -1690,7 +1757,7 @@ impl HostStore for SqliteHostStore {
             if let Some(pid) = project_filter {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
                      FROM tasks
                      WHERE project_id = ?1
                      ORDER BY created_at_ms DESC, task_id DESC",
@@ -1705,7 +1772,7 @@ impl HostStore for SqliteHostStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
                      FROM tasks
                      ORDER BY created_at_ms DESC, task_id DESC",
                     )
@@ -1736,7 +1803,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
                  FROM tasks
                  WHERE task_id = ?1",
                 )
@@ -1767,7 +1834,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json
                  FROM tasks
                  WHERE project_id = ?1
                    AND work_mode = 'main_dir'
@@ -2319,6 +2386,36 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn commit_goal_control_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        req: GoalControlCommit,
+    ) -> Result<(CommitOutcome, Vec<EventEnvelope>), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitGoalControlIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn commit_goal_settlement(
+        &self,
+        req: GoalControlCommit,
+    ) -> Result<Vec<EventEnvelope>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitGoalSettlement {
+            req: Box::new(req),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -2617,6 +2714,13 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         .as_deref()
         .and_then(parse_external_takeover_meta_from_lineage)
         .map(|m| Box::new(m.to_public_info()));
+    let goal_contract_json: Option<String> = row.get(18)?;
+    let goal_state = goal_contract_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| serde_json::from_str::<GoalStateSnapshot>(raw).ok())
+        .map(Box::new);
     Ok(TaskDetail {
         host_id: host_id.to_owned(),
         task_id: row.get(0)?,
@@ -2637,6 +2741,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         checkpoints: None,
         safe_switchback,
         external_takeover,
+        goal_state,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -3082,6 +3187,31 @@ fn execute_live_write_batch(
                 }
                 pending_replies
                     .push(PendingReply::CommitExternalSessionSyncIdempotent { reply, result });
+            }
+            WriterCommand::CommitGoalControlIdempotent {
+                cmd_id,
+                client_pubkey,
+                req,
+                reply,
+            } => {
+                let result = execute_goal_control_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *req,
+                );
+                if matches!(result, Ok((CommitOutcome::Applied { .. }, _))) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitGoalControlIdempotent { reply, result });
+            }
+            WriterCommand::CommitGoalSettlement { req, reply } => {
+                let result = execute_goal_settlement_tx(&mut tx, host_id, *req);
+                if matches!(result, Ok(ref envs) if !envs.is_empty()) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitGoalSettlement { reply, result });
             }
             _ => {}
         }
@@ -5356,6 +5486,172 @@ fn execute_external_session_sync_idempotent_tx(
     })
 }
 
+fn persist_goal_state_and_events_in_sp(
+    sp: &rusqlite::Savepoint<'_>,
+    host_id: &str,
+    causality_cmd_id: Option<Uuid>,
+    req: GoalControlCommit,
+) -> Result<Vec<EventEnvelope>, DbError> {
+    let task_meta: Option<(String, String)> = sp
+        .query_row(
+            "SELECT project_id, status FROM tasks WHERE task_id = ?1",
+            params![req.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let Some((project_id, prev_status_s)) = task_meta else {
+        return Err(DbError::InvalidArgument(format!(
+            "goal control target task '{}' not found",
+            req.task_id
+        )));
+    };
+    let prev_status = parse_task_status(&prev_status_s);
+    if matches!(prev_status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Err(DbError::InvalidArgument(format!(
+            "cannot mutate goal state on terminal task '{}'",
+            req.task_id
+        )));
+    }
+    let serialized_goal = serde_json::to_string(&req.goal_state)
+        .map_err(|e| DbError::InvalidArgument(format!("serialize GoalStateSnapshot: {e}")))?;
+
+    let mut envelopes = Vec::with_capacity(2);
+    if let Some(next_status) = req.next_task_status
+        && next_status != prev_status
+    {
+        sp.execute(
+            "UPDATE tasks
+             SET goal_contract_json = ?2, status = ?3, updated_at_ms = ?4
+             WHERE task_id = ?1",
+            params![
+                req.task_id,
+                serialized_goal,
+                task_status_str(next_status),
+                req.updated_at_ms
+            ],
+        )
+        .map_err(map_rusqlite_error)?;
+        let status_env = insert_event_row(
+            sp,
+            host_id,
+            Some(project_id.clone()),
+            Some(req.task_id.clone()),
+            req.session_id.clone(),
+            req.updated_at_ms,
+            causality_cmd_id,
+            DomainEvent::TaskStatusChanged {
+                status: next_status,
+                reason: req.status_change_reason.clone(),
+            },
+        )?;
+        envelopes.push(status_env);
+    } else {
+        sp.execute(
+            "UPDATE tasks
+             SET goal_contract_json = ?2, updated_at_ms = ?3
+             WHERE task_id = ?1",
+            params![req.task_id, serialized_goal, req.updated_at_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+    }
+
+    let locked_ac_count = u32::try_from(
+        req.goal_state
+            .contract
+            .acceptance_criteria
+            .iter()
+            .filter(|ac| ac.locked)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let total_ac_count =
+        u32::try_from(req.goal_state.contract.acceptance_criteria.len()).unwrap_or(u32::MAX);
+
+    let goal_env = insert_event_row(
+        sp,
+        host_id,
+        Some(project_id),
+        Some(req.task_id),
+        req.session_id,
+        req.updated_at_ms,
+        causality_cmd_id,
+        DomainEvent::GoalIterated {
+            iteration: req.goal_state.current_iteration,
+            verify_exit_code: req.goal_state.last_verify_exit_code,
+            locked_ac_count,
+            total_ac_count,
+            rotated: req.rotated,
+            verify_output_excerpt: req.goal_state.last_verify_output_excerpt.clone(),
+            goal_state: Some(Box::new(req.goal_state)),
+            circuit_broken: req.circuit_broken,
+        },
+    )?;
+    envelopes.push(goal_env);
+    Ok(envelopes)
+}
+
+fn execute_goal_control_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    req: GoalControlCommit,
+) -> Result<(CommitOutcome, Vec<EventEnvelope>), DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok((
+                    CommitOutcome::Duplicate {
+                        result_seq: seq.max(0) as u64,
+                    },
+                    Vec::new(),
+                ));
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let updated_at_ms = req.updated_at_ms;
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let envelopes = persist_goal_state_and_events_in_sp(&sp, host_id, Some(cmd_id), req)?;
+    let Some(last_env) = envelopes.last().cloned() else {
+        return Err(DbError::WriteFailed(
+            "goal control commit produced no events".to_owned(),
+        ));
+    };
+    let seq_i64 = i64::try_from(last_env.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, updated_at_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok((
+        CommitOutcome::Applied {
+            envelope: Box::new(last_env),
+        },
+        envelopes,
+    ))
+}
+
+fn execute_goal_settlement_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    req: GoalControlCommit,
+) -> Result<Vec<EventEnvelope>, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let envelopes = persist_goal_state_and_events_in_sp(&sp, host_id, None, req)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(envelopes)
+}
+
 fn reset_active_session_tx(
     tx: &mut rusqlite::Transaction<'_>,
     task_id: &str,
@@ -6019,6 +6315,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::CommitExternalSessionSyncIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitGoalControlIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitGoalSettlement { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

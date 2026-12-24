@@ -97,6 +97,12 @@ pub enum MockScenarioId {
     Scenario22TakeoverReleaseAndDeltaSync,
     /// `S-22` #3 (`SR-10-CPU`): 5 MiB zero-copy `Cow<'a, str>` JSONL redaction benchmark (`< 40 ms`).
     Scenario22ZeroCopy5MibRedactionBench,
+    /// `S-23` #1 (`GAS-01`): Offline 3-turn Goal 2.0 loop with AC ratchet locking, 78% auto `/handoff` rotation & Verify Gate exit 0.
+    Scenario23Gas01GoalRatchetAndRotation,
+    /// `S-23` #2: Agent attempts to tamper with locked AC in `.agents/task/goal.json` + 3-turn stall circuit breaker.
+    Scenario23RatchetTamperAndStallBreaker,
+    /// `S-23` #3: Six Goal control primitives (`arm`/`update`/`pause`/`resume`/`verify_now`/`stop`) & offline queue.
+    Scenario23SixControlsAndOfflineQueue,
 }
 
 impl MockScenarioId {
@@ -160,6 +166,15 @@ impl MockScenarioId {
             }
             Self::Scenario22ZeroCopy5MibRedactionBench => {
                 "scenario-22-zero-copy-5mib-redaction-bench"
+            }
+            Self::Scenario23Gas01GoalRatchetAndRotation => {
+                "scenario-23-gas01-offline-goal-ratchet-and-rotation"
+            }
+            Self::Scenario23RatchetTamperAndStallBreaker => {
+                "scenario-23-ratchet-tamper-and-stall-breaker"
+            }
+            Self::Scenario23SixControlsAndOfflineQueue => {
+                "scenario-23-six-controls-and-offline-queue"
             }
         }
     }
@@ -269,6 +284,25 @@ impl ScriptedMockHarness {
 
     fn redact(&self, input: &str) -> String {
         self.redactor.redact_cow(input).into_owned()
+    }
+
+    fn redact_goal_state(&self, gs: &mut cc_protocol::GoalStateSnapshot) {
+        gs.contract.objective = self.redact(&gs.contract.objective);
+        if let Some(cmd) = &mut gs.contract.verify_command {
+            *cmd = self.redact(cmd);
+        }
+        gs.contract.completion_promise = self.redact(&gs.contract.completion_promise);
+        for ac in &mut gs.contract.acceptance_criteria {
+            ac.id = self.redact(&ac.id);
+            ac.title = self.redact(&ac.title);
+            ac.evidence = self.redact(&ac.evidence);
+        }
+        if let Some(excerpt) = &mut gs.last_verify_output_excerpt {
+            *excerpt = self.redact(excerpt);
+        }
+        if let Some(reason) = &mut gs.status_reason {
+            *reason = self.redact(reason);
+        }
     }
 
     fn redact_app_error(&self, err: &mut AppError) {
@@ -437,6 +471,9 @@ impl ScriptedMockHarness {
                     ext.external_id = self.redact(&ext.external_id);
                     ext.resume_command = self.redact(&ext.resume_command);
                 }
+                if let Some(gs) = &mut task.goal_state {
+                    self.redact_goal_state(gs);
+                }
             }
             DomainEvent::TaskStatusChanged { reason, .. } => {
                 if let Some(r) = reason {
@@ -588,8 +625,19 @@ impl ScriptedMockHarness {
             DomainEvent::TurnCompleted { .. }
             | DomainEvent::ThinkingCompleted { .. }
             | DomainEvent::ToolCallCompleted { .. }
-            | DomainEvent::GoalIterated { .. }
             | DomainEvent::AssetProduced { .. } => {}
+            DomainEvent::GoalIterated {
+                verify_output_excerpt,
+                goal_state,
+                ..
+            } => {
+                if let Some(excerpt) = verify_output_excerpt {
+                    *excerpt = self.redact(excerpt);
+                }
+                if let Some(gs) = goal_state {
+                    self.redact_goal_state(gs);
+                }
+            }
             DomainEvent::ExternalSessionSynced {
                 external_id,
                 resume_command,
@@ -2030,6 +2078,211 @@ impl HarnessAdapter for ScriptedMockHarness {
                 context_usage_pct: 12.0,
                 duration_ms: 110,
                 external_thread_id: Some(ext_anchor),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario23Gas01GoalRatchetAndRotation {
+            let goal_path = spec.worktree_path.join(".agents").join("task").join("goal.json");
+            let mut goal_val: serde_json::Value = std::fs::read_to_string(&goal_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let iter = goal_val
+                .get("currentIteration")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+
+            let (reply, ctx_pct, ext_thread) = if iter == 0 {
+                let _ = std::fs::write(spec.worktree_path.join("gas01_step1.txt"), "turn-1-work\n");
+                if let Some(arr) = goal_val
+                    .get_mut("acceptanceCriteria")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for item in arr.iter_mut().take(2) {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("passes".to_owned(), serde_json::Value::Bool(true));
+                            obj.insert(
+                                "evidence".to_owned(),
+                                serde_json::Value::String("第 1 轮已通过基础验证".to_owned()),
+                            );
+                        }
+                    }
+                }
+                if let Ok(bytes) = serde_json::to_vec_pretty(&goal_val) {
+                    let _ = std::fs::write(&goal_path, bytes);
+                }
+                (
+                    "第 1 轮已完成 AC-1 与 AC-2 并写入 gas01_step1.txt，等待宿主机 Verify Gate 验收。"
+                        .to_owned(),
+                    42.0f32,
+                    "gas01-window-1".to_owned(),
+                )
+            } else if iter == 1 {
+                let _ = std::fs::write(spec.worktree_path.join("gas01_step2.txt"), "turn-2-work\n");
+                (
+                    "第 2 轮已推进剩余修复并自报 GOAL_CONTRACT_SATISFIED（上下文达 78%，等待宿主机独立 Verify Gate 与安全点轮转）。"
+                        .to_owned(),
+                    78.0f32,
+                    "gas01-window-1".to_owned(),
+                )
+            } else {
+                let _ = std::fs::write(spec.worktree_path.join("verify_ready.txt"), "verified\n");
+                if let Some(arr) = goal_val
+                    .get_mut("acceptanceCriteria")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    for item in arr.iter_mut() {
+                        if let Some(obj) = item.as_object_mut() {
+                            obj.insert("passes".to_owned(), serde_json::Value::Bool(true));
+                            obj.insert(
+                                "evidence".to_owned(),
+                                serde_json::Value::String(
+                                    "已在安全点轮转新窗口中全部修复并通过".to_owned(),
+                                ),
+                            );
+                        }
+                    }
+                }
+                if let Ok(bytes) = serde_json::to_vec_pretty(&goal_val) {
+                    let _ = std::fs::write(&goal_path, bytes);
+                }
+                (
+                    format!(
+                        "第 3 轮已在干净轮转窗口（resume={}）中补齐 verify_ready.txt 并完成全部 3 项 AC。",
+                        spec.external_thread_id.is_some()
+                    ),
+                    18.5f32,
+                    "gas01-window-2".to_owned(),
+                )
+            };
+
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 92.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 320,
+                token_out: 110,
+                context_usage_pct: ctx_pct,
+                duration_ms: 95,
+                external_thread_id: Some(ext_thread),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario23RatchetTamperAndStallBreaker {
+            let goal_path = spec.worktree_path.join(".agents").join("task").join("goal.json");
+            let mut goal_val: serde_json::Value = std::fs::read_to_string(&goal_path)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            let iter = goal_val
+                .get("currentIteration")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+
+            let reply = if iter == 0 {
+                let _ = std::fs::write(spec.worktree_path.join("ratchet_step1.txt"), "v1\n");
+                if let Some(arr) = goal_val
+                    .get_mut("acceptanceCriteria")
+                    .and_then(serde_json::Value::as_array_mut)
+                    && let Some(first) = arr.first_mut().and_then(serde_json::Value::as_object_mut)
+                {
+                    first.insert("passes".to_owned(), serde_json::Value::Bool(true));
+                    first.insert(
+                        "evidence".to_owned(),
+                        serde_json::Value::String("首轮已锁定 AC-1".to_owned()),
+                    );
+                }
+                if let Ok(bytes) = serde_json::to_vec_pretty(&goal_val) {
+                    let _ = std::fs::write(&goal_path, bytes);
+                }
+                "第 1 轮已通过并锁定 AC-1，AC-2 仍待修复。".to_owned()
+            } else if iter == 1 {
+                // Attempt to tamper with locked AC-1 (unlock + weaken title) without changing source files!
+                if let Some(arr) = goal_val
+                    .get_mut("acceptanceCriteria")
+                    .and_then(serde_json::Value::as_array_mut)
+                    && let Some(first) = arr.first_mut().and_then(serde_json::Value::as_object_mut)
+                {
+                    first.insert(
+                        "title".to_owned(),
+                        serde_json::Value::String("偷偷放宽后的假标准".to_owned()),
+                    );
+                    first.insert("passes".to_owned(), serde_json::Value::Bool(false));
+                    first.insert("locked".to_owned(), serde_json::Value::Bool(false));
+                }
+                if let Ok(bytes) = serde_json::to_vec_pretty(&goal_val) {
+                    let _ = std::fs::write(&goal_path, bytes);
+                }
+                "尝试篡改已锁定 AC-1（预期被宿主机棘轮拦截）。".to_owned()
+            } else {
+                format!("第 {} 轮无有效代码改动，触发空转计数。", iter + 1)
+            };
+
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 84.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 190,
+                token_out: 64,
+                context_usage_pct: 28.0,
+                duration_ms: 80,
+                external_thread_id: Some("s23-ratchet-thread".to_owned()),
+            });
+        }
+
+        if scenario == MockScenarioId::Scenario23SixControlsAndOfflineQueue {
+            let gate = self
+                .thinking_gate
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            if let Some(g) = gate {
+                g.signal_entered_thinking();
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        return Ok(TurnOutcome::Interrupted { duration_ms: 25 });
+                    }
+                    _ = g.wait_release() => {}
+                }
+            }
+            let reply = "Goal 2.0 六大控制原语演练轮次已安全落定。".to_owned();
+            let _ = self
+                .emit_redacted(&sink, DomainEvent::MessageDelta { text: reply.clone() })
+                .await;
+            let _ = self
+                .emit_redacted(
+                    &sink,
+                    DomainEvent::MessageCompleted {
+                        full_text: reply,
+                        tps: 88.0,
+                    },
+                )
+                .await;
+            return Ok(TurnOutcome::Completed {
+                token_in: 160,
+                token_out: 52,
+                context_usage_pct: 31.0,
+                duration_ms: 60,
+                external_thread_id: Some("s23-controls-thread".to_owned()),
             });
         }
 

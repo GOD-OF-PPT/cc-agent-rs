@@ -51,6 +51,8 @@ pub enum ErrorCode {
     RollbackCheckpointExpired,
     DisposalDeployFailed,
     HandoffArtifactFailed,
+    InvalidGoalContract,
+    GoalRatchetViolation,
     InternalError,
 }
 
@@ -310,6 +312,16 @@ impl AppError {
                 "跨执行器交接包生成失败，已安全保持原执行器会话不变",
                 "retry_handoff_switch",
                 "重试切换",
+            ),
+            ErrorCode::InvalidGoalContract => (
+                "Goal 2.0 契约参数无效或验证命令未通过安全校验，请检查标注字段",
+                "focus_invalid_field",
+                "定位错误字段",
+            ),
+            ErrorCode::GoalRatchetViolation => (
+                "检测到已锁定验收项被尝试篡改，棘轮保护已拦截并维持原锁定标准",
+                "view_locked_ratchet",
+                "查看锁定清单",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

@@ -66,11 +66,10 @@ async function assertZeroOverflow(page: Page) {
 
 async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline:
-  // S-22 external sessions, S-23 Goal 2.0 HUD, and S-30 global quota dashboard MUST NOT render.
-  // (S-21 cross-harness `/handoff` Popover & Safe-Point Switchback shipped in S-21.)
+  // S-25 team supervision and S-30 global quota dashboard MUST NOT render.
+  // (S-21 `/handoff`, S-22 external sessions & S-23 Goal 2.0 shipped.)
   const forbiddenTexts = [
     '团队与监督',
-    'Goal 2.0',
     '全局额度大盘',
   ];
   const bodyText = await page.locator('body').innerText();

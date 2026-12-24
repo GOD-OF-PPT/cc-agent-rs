@@ -257,6 +257,7 @@ async fn seed_project_and_task(
         checkpoints: None,
         safe_switchback: None,
         external_takeover: None,
+        goal_state: None,
         created_at_ms: now_ms + 2,
         updated_at_ms: now_ms + 2,
     };

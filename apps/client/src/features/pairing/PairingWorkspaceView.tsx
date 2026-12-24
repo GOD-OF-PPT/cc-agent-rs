@@ -6,6 +6,7 @@ import type {
   DiffCommentItem,
   EffectiveSettings,
   ExternalSessionSummary,
+  GoalControlAction,
   HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
@@ -48,6 +49,7 @@ import {
   type StreamHostCache,
 } from '../stream';
 import { TaskDisposalOverlay } from '../disposal';
+import { GoalContractOverlay, writePersistedGoalDraft, goalContractDtoToDraft } from '../goal';
 import {
   HostDoctorSettingsOverlay,
   hasDoctorEnvironmentWarning,
@@ -223,6 +225,8 @@ export function PairingWorkspaceView() {
   const [upgradeGuideOpen, setUpgradeGuideOpen] = useState(false);
   const [disposalOpen, setDisposalOpen] = useState(false);
   const [handoffOverlayOpen, setHandoffOverlayOpen] = useState(false);
+  const [goalOverlayOpen, setGoalOverlayOpen] = useState(false);
+  const [restoredGoalDraftJson, setRestoredGoalDraftJson] = useState<string | null>(null);
   const [activeStreamRunning, setActiveStreamRunning] = useState(false);
   const [autoSubmitTurnInjection, setAutoSubmitTurnInjection] =
     useState<AutoSubmitTurnInjection | null>(null);
@@ -245,8 +249,10 @@ export function PairingWorkspaceView() {
     useState<RestoredDraftInjection | null>(null);
 
   const hostSwitcherRef = useRef<HTMLDivElement | null>(null);
+  const queuedGoalDraftByCmdIdRef = useRef<Map<string, { hostId: string; taskId: string; contractJson: string }>>(new Map());
   const draftInjectSeqRef = useRef(0);
   const selectedHostIdRef = useRef<string | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
   const hostLoadSeqRef = useRef(0);
   const liveSnapshotVerRef = useRef<Record<string, number>>({});
   const liveQueueVerRef = useRef<Record<string, number>>({});
@@ -645,6 +651,7 @@ export function PairingWorkspaceView() {
         setUpgradeGuideOpen(false);
         setDisposalOpen(false);
         setHandoffOverlayOpen(false);
+        setGoalOverlayOpen(false);
         setPreviewExternalSession(null);
         setRevokeError(null);
         setRevokedNotice(notice);
@@ -860,6 +867,25 @@ export function PairingWorkspaceView() {
                       ...t,
                       defaultTriple: nextTriple,
                       channelId: nextChannel ?? t.channelId ?? 'default',
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
+            };
+          });
+        } else if (env.event.kind === 'goal_iterated' && env.taskId && env.event.goal_state) {
+          const nextGoalState = env.event.goal_state;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      goalState: nextGoalState,
                       updatedAtMs: env.tsMs,
                     }
                   : t,
@@ -1483,6 +1509,32 @@ export function PairingWorkspaceView() {
             target_cmd_id: clientCmdId,
           });
           outcome = 'removed';
+          const savedGoalDraft = queuedGoalDraftByCmdIdRef.current.get(clientCmdId);
+          if (savedGoalDraft) {
+            queuedGoalDraftByCmdIdRef.current.delete(clientCmdId);
+            try {
+              const parsed = JSON.parse(savedGoalDraft.contractJson) as {
+                objective?: string;
+                acceptanceCriteria?: unknown[];
+              };
+              if (parsed && typeof parsed.objective === 'string' && Array.isArray(parsed.acceptanceCriteria)) {
+                writePersistedGoalDraft(
+                  savedGoalDraft.hostId,
+                  savedGoalDraft.taskId,
+                  goalContractDtoToDraft(parsed as Parameters<typeof goalContractDtoToDraft>[0]),
+                );
+              }
+            } catch {
+              // Ignore malformed draft snapshot
+            }
+            if (
+              selectedHostIdRef.current === savedGoalDraft.hostId &&
+              activeTaskIdRef.current === savedGoalDraft.taskId
+            ) {
+              setRestoredGoalDraftJson(savedGoalDraft.contractJson);
+              setGoalOverlayOpen(true);
+            }
+          }
         } catch (err) {
           if (isStructuredAppError(err) && err.code === 'OFFLINE_CMD_ALREADY_CONSUMED') {
             // Graceful non-error transition per S-05 §3 & §4.2 (event_seq synced by bridge & refreshed below)
@@ -1545,6 +1597,17 @@ export function PairingWorkspaceView() {
   );
 
   const handleRestoreSkippedDraft = useCallback((draftText: string) => {
+    try {
+      const parsed = JSON.parse(draftText) as Record<string, unknown>;
+      if (parsed && typeof parsed.objective === 'string' && Array.isArray(parsed.acceptanceCriteria)) {
+        setRestoredGoalDraftJson(draftText);
+        setGoalOverlayOpen(true);
+        setSkippedNotice(null);
+        return;
+      }
+    } catch {
+      // Plain text composer draft
+    }
     draftInjectSeqRef.current += 1;
     setRestoredDraftInjection({ token: draftInjectSeqRef.current, text: draftText });
     setSkippedNotice(null);
@@ -2413,10 +2476,13 @@ export function PairingWorkspaceView() {
 
   const activeHostIdForMemo = activeHost?.hostId ?? null;
   const activeTaskIdForMemo = activeTask?.taskId ?? null;
+  activeTaskIdRef.current = activeTaskIdForMemo;
 
   useEffect(() => {
     setDisposalOpen(false);
     setHandoffOverlayOpen(false);
+    setGoalOverlayOpen(false);
+    setRestoredGoalDraftJson(null);
     const cachedRunning =
       activeHostIdForMemo && activeTaskScopeKey
         ? Boolean(getHostStreamCache(activeHostIdForMemo).timelines.get(activeTaskScopeKey)?.running)
@@ -2811,6 +2877,7 @@ export function PairingWorkspaceView() {
               );
             }}
             onOpenTerminalRelogin={handleOpenTerminalRelogin}
+            onOpenGoalContract={() => setGoalOverlayOpen(true)}
           />
           {isMobile && effectiveMobileActivePane === 'diff' ? (
             <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
@@ -2837,6 +2904,18 @@ export function PairingWorkspaceView() {
               onOpenHostDoctor={handleOpenHostDoctorModal}
               onOpenQuotaSettings={handleOpenQuotaSettings}
               onOpenHandoffSwitcher={() => setHandoffOverlayOpen(true)}
+              onOpenGoalContract={() => setGoalOverlayOpen(true)}
+              onControlGoal={async (action: GoalControlAction, opts) => {
+                return bridge.sendCommand(
+                  activeHost.hostId,
+                  {
+                    type: 'control_goal',
+                    task_id: activeTask.taskId,
+                    action,
+                  },
+                  opts,
+                );
+              }}
               onOpenDiffFile={handleOpenDiffFile}
               onOpenTerminalRelogin={handleOpenTerminalRelogin}
               onOpenMobileTerminalPane={handleOpenMobileTerminalPane}
@@ -3161,6 +3240,44 @@ export function PairingWorkspaceView() {
         }}
         onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
       />
+
+      {activeHost && activeTask ? (
+        <GoalContractOverlay
+          key={`${activeHost.hostId}:${activeTask.taskId}`}
+          open={goalOverlayOpen}
+          onClose={() => setGoalOverlayOpen(false)}
+          task={activeTask}
+          hostAlias={activeHost.alias}
+          isOffline={
+            activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
+          }
+          isMobile={isMobile}
+          restoredDraftJson={restoredGoalDraftJson}
+          onConsumeRestoredDraft={() => setRestoredGoalDraftJson(null)}
+          onSubmitAction={async (action, opts) => {
+            const res = await bridge.sendCommand(
+              activeHost.hostId,
+              {
+                type: 'control_goal',
+                task_id: activeTask.taskId,
+                action,
+              },
+              opts,
+            );
+            if (
+              res.queuedOffline &&
+              (action.action === 'arm' || action.action === 'update')
+            ) {
+              queuedGoalDraftByCmdIdRef.current.set(res.clientCmdId, {
+                hostId: activeHost.hostId,
+                taskId: activeTask.taskId,
+                contractJson: action.contract_json,
+              });
+            }
+            return res;
+          }}
+        />
+      ) : null}
 
       {activeHost && activeProject && activeTask ? (
         <TaskDisposalOverlay

@@ -210,6 +210,7 @@ while True:
             checkpoints: None,
             safe_switchback: None,
             external_takeover: None,
+            goal_state: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };

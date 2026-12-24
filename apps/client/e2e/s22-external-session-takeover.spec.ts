@@ -65,12 +65,10 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertM2MilestoneExitZeroFutureStubs(page: Page) {
-  // CS-02 / S-22 §6.2 M2 Milestone Exit Audit:
-  // M3 Goal 2.0 HUD, /goal, DAG Plan card, Team & Supervisor, Design Artifacts, Cron,
+  // CS-02 Zero-Stub redline:
+  // S-25 Team & Supervisor, S-27 Design Artifacts, S-28 Cron,
   // and M4 Multi-Host Kanban / Global Quota Dashboard MUST be 0% rendered!
   const forbiddenTexts = [
-    'Goal 2.0',
-    '/goal',
     '团队与监督',
     '设计稿',
     '定时自动化',

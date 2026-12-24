@@ -964,6 +964,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         checkpoints: None,
         safe_switchback: None,
         external_takeover: None,
+        goal_state: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1026,6 +1027,15 @@ fn enrich_replica_tasks_from_events(
              LIMIT 1",
         )
         .map_err(map_rusqlite_error)?;
+    let mut goal_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'goal_iterated'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1044,6 +1054,7 @@ fn enrich_replica_tasks_from_events(
                     task.session_trust_rules = created.session_trust_rules;
                     task.safe_switchback = created.safe_switchback;
                     task.external_takeover = created.external_takeover;
+                    task.goal_state = created.goal_state;
                     task.created_at_ms = created.created_at_ms;
                 }
             }
@@ -1127,6 +1138,20 @@ fn enrich_replica_tasks_from_events(
                         resume_command: resume_command.unwrap_or(prev_cmd),
                         synced_cursor_bytes: prev_cursor,
                     }));
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        match goal_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
+            Ok(blob) => {
+                if let Ok(DomainEvent::GoalIterated {
+                    goal_state: Some(gs),
+                    ..
+                }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    task.goal_state = Some(gs);
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}

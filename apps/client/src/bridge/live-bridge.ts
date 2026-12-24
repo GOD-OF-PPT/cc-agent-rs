@@ -836,6 +836,17 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                       : t,
                   ),
                 );
+              } else if (ev.event.kind === 'goal_iterated' && ev.taskId && ev.event.goal_state) {
+                const nextGoalState = ev.event.goal_state;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? { ...t, goalState: nextGoalState, updatedAtMs: ev.tsMs }
+                      : t,
+                  ),
+                );
               } else if (ev.event.kind === 'offline_command_skipped') {
                 emitConnectionEvent({
                   type: 'offline_command_skipped',
@@ -1289,6 +1300,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'cancel_safe_switchback' ||
         command.type === 'release_external_session' ||
         command.type === 'sync_external_session_delta' ||
+        command.type === 'control_goal' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1359,7 +1371,19 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                   ? '释放外部会话回本地终端 CLI'
                                   : command.type === 'sync_external_session_delta'
                                     ? '按字节游标同步外部终端新增对话'
-                                    : command.type === 'resolve_approval'
+                                    : command.type === 'control_goal'
+                                      ? command.action.action === 'arm'
+                                        ? '启用 Goal 2.0 自主闭环契约'
+                                        : command.action.action === 'update'
+                                          ? '更新 Goal 2.0 棘轮契约'
+                                          : command.action.action === 'pause'
+                                            ? '暂停 Goal 2.0 自动续跑'
+                                            : command.action.action === 'resume'
+                                              ? '恢复 Goal 2.0 自动续跑'
+                                              : command.action.action === 'verify_now'
+                                                ? '运行 Goal 2.0 独立 Verify Gate'
+                                                : '终止 Goal 2.0 自主模式'
+                                      : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
                                       ? '拒绝执行'
@@ -1393,6 +1417,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'cancel_safe_switchback' ||
                 command.type === 'release_external_session' ||
                 command.type === 'sync_external_session_delta' ||
+                command.type === 'control_goal' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||
@@ -1517,6 +1542,12 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       fallbackItems.push({
         name: '/handoff',
         description: '提取权威交接包并无损热切至其他执行器（保留全部代码与技能血统）',
+        scope: 'builtin',
+        template: null,
+      });
+      fallbackItems.push({
+        name: '/goal',
+        description: '挂载或管理 Goal 2.0 自主闭环棘轮契约（锁定 AC + 独立 Verify Gate）',
         scope: 'builtin',
         template: null,
       });

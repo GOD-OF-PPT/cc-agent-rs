@@ -264,6 +264,76 @@ pub enum GoalControlAction {
     VerifyNow,
 }
 
+/// Autonomous Goal Mode 2.0 lifecycle status (`S-23` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalRunStatus {
+    ArmedRunning,
+    Paused,
+    CircuitBroken,
+    Completed,
+    Stopped,
+}
+
+/// Single acceptance criterion entry protected by the `Acceptance Ratchet` (`S-23` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalAcceptanceCriterion {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub passes: bool,
+    #[serde(default)]
+    pub evidence: String,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// Default completion sentinel for `GoalContractDto` (`S-23` §一 / `domain-spec.md` §4.1).
+pub fn default_goal_completion_promise() -> String {
+    "GOAL_CONTRACT_SATISFIED".to_owned()
+}
+
+/// Authoritative Goal Mode 2.0 contract persisted in `tasks.goal_contract_json` (`S-23` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalContractDto {
+    pub objective: String,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<GoalAcceptanceCriterion>,
+    #[serde(default)]
+    pub verify_command: Option<String>,
+    pub max_iterations: u32,
+    #[serde(default)]
+    pub auto_rotate_context: bool,
+    pub context_rotate_percent: u8,
+    #[serde(default = "default_goal_completion_promise")]
+    pub completion_promise: String,
+}
+
+/// Runtime projection of a task's Goal Mode 2.0 contract and ratchet progress (`S-23` §五).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalStateSnapshot {
+    pub contract: GoalContractDto,
+    pub status: GoalRunStatus,
+    pub current_iteration: u32,
+    #[serde(default)]
+    pub context_usage_pct: f32,
+    #[serde(default)]
+    pub last_verify_exit_code: Option<i32>,
+    #[serde(default)]
+    pub last_verify_output_excerpt: Option<String>,
+    #[serde(default)]
+    pub consecutive_stalled_turns: u32,
+    #[serde(default)]
+    pub status_reason: Option<String>,
+}
+
 /// Client device form factor registered in `authorized_clients`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -678,8 +748,8 @@ pub struct SessionTrustRule {
     pub created_at_ms: i64,
 }
 
-/// Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五, `S-13` §五).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+/// Task projection summary/detail (`ClientBridge::getTaskDetail` & `listTasks`, `S-09` §五, `S-13` §五, `S-23` §五).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskDetail {
@@ -714,6 +784,9 @@ pub struct TaskDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub external_takeover: Option<Box<ExternalTakeoverInfo>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub goal_state: Option<Box<GoalStateSnapshot>>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]

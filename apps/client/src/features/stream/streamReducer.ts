@@ -5,6 +5,7 @@ import type {
   EventEnvelope,
   ExecutorTriple,
   ExternalPreviewEntry,
+  GoalRunStatus,
   HarnessKind,
   RiskLevel,
   SteerMode,
@@ -208,6 +209,26 @@ export interface ExternalSyncBannerBlock {
   tsMs: number;
 }
 
+export interface GoalIterationBlock {
+  kind: 'goal_iteration';
+  id: string;
+  eventSeq: number;
+  turnSeq: null;
+  iteration: number;
+  maxIterations: number | null;
+  lockedAcCount: number;
+  totalAcCount: number;
+  verifyExitCode: number | null;
+  verifyOutputExcerpt: string | null;
+  rotated: boolean;
+  circuitBroken: boolean;
+  goalStatus: GoalRunStatus | null;
+  statusReason: string | null;
+  contextUsagePct: number | null;
+  contextRotatePercent: number;
+  tsMs: number;
+}
+
 export interface RolledBackAttemptBlock {
   kind: 'rolled_back_group';
   id: string;
@@ -233,6 +254,7 @@ export type StreamBlock =
   | TurnErrorBlock
   | HandoffDividerBlock
   | ExternalSyncBannerBlock
+  | GoalIterationBlock
   | RolledBackAttemptBlock;
 
 export interface StreamTimelineState {
@@ -1080,6 +1102,30 @@ function applySingleEnvelope(
       assetHashes: matchedPromptBlock ? [...matchedPromptBlock.assetHashes] : [],
       error: domain.error,
       retryable: domain.retryable,
+      tsMs: ev.tsMs,
+    });
+    return;
+  }
+
+  if (domain.kind === 'goal_iterated') {
+    const gs = domain.goal_state ?? null;
+    blocks.push({
+      kind: 'goal_iteration',
+      id: `goal-iter-seq-${ev.eventSeq}`,
+      eventSeq: ev.eventSeq,
+      turnSeq: null,
+      iteration: domain.iteration,
+      maxIterations: gs?.contract.maxIterations ?? null,
+      lockedAcCount: domain.locked_ac_count,
+      totalAcCount: domain.total_ac_count,
+      verifyExitCode: domain.verify_exit_code,
+      verifyOutputExcerpt: domain.verify_output_excerpt ?? gs?.lastVerifyOutputExcerpt ?? null,
+      rotated: domain.rotated,
+      circuitBroken: domain.circuit_broken,
+      goalStatus: gs?.status ?? null,
+      statusReason: gs?.statusReason ?? null,
+      contextUsagePct: gs ? gs.contextUsagePct : null,
+      contextRotatePercent: gs?.contract.contextRotatePercent ?? 75,
       tsMs: ev.tsMs,
     });
     return;

@@ -1,10 +1,10 @@
-//! Two-level strictly scoped `/` slash command catalog (`S-12` / `S-16` / `S-21` & `FD-2` §2.4 / `CS-02`).
+//! Two-level strictly scoped `/` slash command catalog (`S-12` / `S-16` / `S-21` / `S-23` & `FD-2` §2.4 / `CS-02`).
 //!
 //! - **Group 1 (`scope = "builtin"`)**: ONLY platform built-ins that are 100% closed-loop:
 //!   `/doctor` (Host Doctor & Settings), `/new` (reset session thread in same Worktree),
-//!   `/undo` (rollback last turn checkpoint & restore prompt, unlocked in `S-16`), and
-//!   `/handoff` (lossless cross-harness handoff & Safe-Point Switchback, unlocked in `S-21`).
-//!   NEVER includes `/goal` (`S-23`) until that slice lands!
+//!   `/undo` (rollback last turn checkpoint & restore prompt, unlocked in `S-16`),
+//!   `/handoff` (lossless cross-harness handoff & Safe-Point Switchback, unlocked in `S-21`), and
+//!   `/goal` (Goal Mode 2.0 ratchet contract & independent Verify Gate, unlocked in `S-23`).
 //! - **Group 2 (`scope = "skill"` & `scope = "harness"`)**:
 //!   - Workspace universal skills from `.agents/skills/*/SKILL.md` (`scope = "skill"`)
 //!   - Active-Harness-ONLY commands (`scope = "harness"`):
@@ -48,6 +48,13 @@ pub fn list_scoped_slash_commands(
         SlashCommandItem {
             name: "/handoff".to_owned(),
             description: "提取权威交接包并无损热切至其他执行器（保留全部代码与技能血统）"
+                .to_owned(),
+            scope: "builtin".to_owned(),
+            template: None,
+        },
+        SlashCommandItem {
+            name: "/goal".to_owned(),
+            description: "挂载或管理 Goal 2.0 自主闭环棘轮契约（锁定 AC + 独立 Verify Gate）"
                 .to_owned(),
             scope: "builtin".to_owned(),
             template: None,

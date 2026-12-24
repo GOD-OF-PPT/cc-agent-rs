@@ -384,10 +384,9 @@ fn slash_catalog_strictly_isolates_active_harness_and_excludes_future_stubs() {
         claude_names.contains(&"/handoff"),
         "S-21 unlocks /handoff in Group 1 builtins"
     );
-    // CS-02 Zero-Stub: no future slice commands
     assert!(
-        !claude_names.contains(&"/goal"),
-        "Future unimplemented command /goal must not appear yet"
+        claude_names.contains(&"/goal"),
+        "S-23 unlocks /goal in Group 1 builtins"
     );
 
     let codex_cmds = list_scoped_slash_commands(&tmp, HarnessKind::Codex, &redactor);
@@ -482,6 +481,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         checkpoints: None,
                         safe_switchback: None,
                         external_takeover: None,
+                        goal_state: None,
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },

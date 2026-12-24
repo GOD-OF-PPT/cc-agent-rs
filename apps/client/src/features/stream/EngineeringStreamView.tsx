@@ -61,6 +61,7 @@ import { RollbackConfirmCard } from './RollbackConfirmCard';
 import { ShellExecRow } from './ShellExecRow';
 import { ThinkingBlock } from './ThinkingBlock';
 import { HandoffDividerCard } from '../handoff';
+import { GoalRatchetHud, isRatchetViolationReason } from '../goal';
 import '../external-sessions/ExternalSessions.css';
 import {
   QuotaDetailOverlay,
@@ -126,6 +127,7 @@ const STREAM_EVENT_KINDS: ReadonlySet<DomainEvent['kind']> = new Set([
   'handoff_prepared',
   'executor_switched',
   'external_session_synced',
+  'goal_iterated',
 ]);
 
 const HARNESS_LABEL: Record<HarnessKind, string> = {
@@ -333,6 +335,11 @@ export interface EngineeringStreamViewProps {
   onOpenHostDoctor?: () => void;
   onOpenQuotaSettings?: () => void;
   onOpenHandoffSwitcher?: () => void;
+  onOpenGoalContract?: () => void;
+  onControlGoal?: (
+    action: import('../../bridge/generated').GoalControlAction,
+    options?: { preferOfflineMailbox?: boolean },
+  ) => Promise<{ queuedOffline: boolean }>;
   onOpenDiffFile?: (relPath: string) => void;
   /** Desktop `HARNESS_AUTH_EXPIRED` recovery: open right-pane PTY & prefill `agy login` / `claude login` without newline (`S-17` §三 row 4). */
   onOpenTerminalRelogin?: (commandText: string) => void;
@@ -368,6 +375,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   onOpenHostDoctor,
   onOpenQuotaSettings,
   onOpenHandoffSwitcher,
+  onOpenGoalContract,
+  onControlGoal,
   onOpenDiffFile,
   onOpenTerminalRelogin,
   onOpenMobileTerminalPane,
@@ -1519,6 +1528,14 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         return;
       }
 
+      if (item.name === '/goal') {
+        if (isTaskCancelled || task?.status === 'completed') return;
+        const { nextText } = replaceComposerTriggerRange(draft, activeTrigger, '');
+        setDraft(nextText);
+        onOpenGoalContract?.();
+        return;
+      }
+
       if (item.name === '/undo') {
         if (!supportsTurnRollback || isTaskCancelled) return;
         const { nextText } = replaceComposerTriggerRange(draft, activeTrigger, '');
@@ -1583,6 +1600,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       setDraft,
       onOpenHostDoctor,
       onOpenHandoffSwitcher,
+      onOpenGoalContract,
+      task?.status,
       isTaskCancelled,
       executeResetTaskSession,
       supportsTurnRollback,
@@ -3128,6 +3147,109 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         );
       }
 
+      if (block.kind === 'goal_iteration') {
+        const isRatchetViolation = isRatchetViolationReason(block.statusReason);
+        const showGoalErrorBanner = block.circuitBroken || isRatchetViolation;
+        const cardMod = block.circuitBroken
+          ? ' cc-goal-iter-card--broken'
+          : block.rotated
+            ? ' cc-goal-iter-card--rotated'
+            : block.verifyExitCode === 0 && block.lockedAcCount >= block.totalAcCount && block.totalAcCount > 0
+              ? ' cc-goal-iter-card--passed'
+              : '';
+        return (
+          <div className="cc-stream-row-pad">
+            <section
+              className={`cc-goal-iter-card${cardMod}`}
+              role="status"
+              data-testid="stream-goal-iteration-row"
+              data-iteration={block.iteration}
+              data-rotated={block.rotated ? 'true' : 'false'}
+              data-circuit-broken={block.circuitBroken ? 'true' : 'false'}
+            >
+              <div className="cc-goal-iter-head">
+                <Badge tone={block.circuitBroken ? 'danger' : 'accent'} dot numeric>
+                  {block.iteration === 0
+                    ? 'Goal 2.0 契约更新'
+                    : block.maxIterations
+                      ? `Goal 2.0 · 第 ${block.iteration}/${block.maxIterations} 轮`
+                      : `Goal 2.0 · 第 ${block.iteration} 轮`}
+                </Badge>
+                <Badge tone="success" numeric>
+                  {`AC ${block.lockedAcCount}/${block.totalAcCount} 已锁定`}
+                </Badge>
+                {block.verifyExitCode !== null ? (
+                  <Badge tone={block.verifyExitCode === 0 ? 'success' : 'danger'} numeric>
+                    {block.verifyExitCode === 0
+                      ? 'Verify 退出码 0'
+                      : `Verify 退出码 ${block.verifyExitCode}`}
+                  </Badge>
+                ) : null}
+                {block.rotated ? (
+                  <Badge tone="accent" dot data-testid="stream-goal-rotated-badge">
+                    {`${block.contextRotatePercent}% 安全点已自动 /handoff 轮转`}
+                  </Badge>
+                ) : null}
+                {block.circuitBroken ? (
+                  <Badge tone="danger" dot data-testid="stream-goal-circuit-broken-badge">
+                    已触发空转 / 上限熔断
+                  </Badge>
+                ) : null}
+              </div>
+              {showGoalErrorBanner ? (
+                <ErrorBanner
+                  stacked
+                  tone={block.circuitBroken ? 'danger' : 'warning'}
+                  hostLabel={host.alias}
+                  harness={task?.defaultTriple.harness ?? 'claude'}
+                  extraTags={
+                    block.verifyExitCode !== null ? (
+                      <Badge tone={block.verifyExitCode === 0 ? 'success' : 'danger'} numeric>
+                        {`退出码 ${block.verifyExitCode}`}
+                      </Badge>
+                    ) : undefined
+                  }
+                  summary={
+                    block.statusReason ||
+                    (block.circuitBroken
+                      ? '连续 3 轮无有效进展，Goal 2.0 已自动熔断暂停以防空烧额度'
+                      : '检测到已锁定验收项被尝试篡改，宿主机棘轮锁已拦截并自动恢复')
+                  }
+                  recoveryLabel={block.circuitBroken ? '调整契约并恢复' : '立即运行 Verify Gate'}
+                  onRecover={
+                    block.circuitBroken
+                      ? onOpenGoalContract
+                      : onControlGoal
+                        ? () => {
+                            void onControlGoal(
+                              { action: 'verify_now' },
+                              { preferOfflineMailbox: isOffline },
+                            );
+                          }
+                        : onOpenGoalContract
+                  }
+                  data-testid={
+                    block.circuitBroken
+                      ? 'stream-goal-circuit-broken-banner'
+                      : 'stream-goal-ratchet-violation-banner'
+                  }
+                  data-error-code={
+                    block.circuitBroken ? 'GOAL_CIRCUIT_BROKEN' : 'GOAL_RATCHET_VIOLATION'
+                  }
+                />
+              ) : block.statusReason ? (
+                <p className="cc-goal-iter-reason">{block.statusReason}</p>
+              ) : null}
+              {block.verifyOutputExcerpt ? (
+                <pre className="cc-goal-verify-log" translate="no">
+                  {block.verifyOutputExcerpt}
+                </pre>
+              ) : null}
+            </section>
+          </div>
+        );
+      }
+
       if (block.kind === 'rolled_back_group') {
         const renderRolledBackGroup = (group: Extract<StreamBlock, { kind: 'rolled_back_group' }>): ReactNode => (
           <section
@@ -4019,6 +4141,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       onOpenDiffFile,
       onOpenTerminalRelogin,
       onOpenMobileTerminalPane,
+      onOpenGoalContract,
+      onControlGoal,
       isMobileViewport,
       softPreemptNowMs,
       forcePreemptingSteerId,
@@ -4103,8 +4227,30 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       />
     ) : null;
 
+  const offlineGoalQueueItems = useMemo(
+    () =>
+      offlineQueue.filter(
+        (item) =>
+          item.taskId === taskId && item.summaryLabel.includes('Goal 2.0'),
+      ),
+    [offlineQueue, taskId],
+  );
+
   return (
     <section className="cc-stream-workspace" data-testid="engineering-stream-workspace">
+      {task && onOpenGoalContract && onControlGoal ? (
+        <GoalRatchetHud
+          task={task}
+          hostAlias={host.alias}
+          isOffline={isOffline}
+          isMobile={isMobileViewport}
+          isTurnRunning={stream.running}
+          offlineGoalQueueItems={offlineGoalQueueItems}
+          onControlGoal={onControlGoal}
+          onOpenEditContract={onOpenGoalContract}
+          onRevokeOfflineCmd={onRevokeOfflineCmd}
+        />
+      ) : null}
       <div className="cc-stream-viewport-shell" ref={viewportHostRef}>
         {coldLoading && stream.blocks.length === 0 ? (
           <div className="cc-stream-empty-wrap">

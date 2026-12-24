@@ -30,6 +30,10 @@ import {
   computeEffectiveQuotaHealth,
   normalizeChannelId,
 } from '../features/quota/quotaResolution';
+import {
+  GOAL_DEFAULT_COMPLETION_PROMISE,
+  isDangerousVerifyCommand,
+} from '../features/goal/goalValidation';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AppError,
@@ -48,6 +52,8 @@ import type {
   ExternalSessionPreview,
   ExternalSessionSummary,
   ExternalTakeoverInfo,
+  GoalContractDto,
+  GoalStateSnapshot,
   HostConnectionSnapshot,
   HostDoctorReport,
   HarnessChannelDescriptor,
@@ -180,6 +186,17 @@ export interface PairingFixtureController {
   setExternalActionLatencyMs(ms: number): void;
   setFailNextExternalScan(fail: boolean): void;
   setForceRaceLockOnNextTakeover(externalId: string | null): void;
+  // S-23 Goal Mode 2.0 ratchet, Verify Gate, 75% auto-rotation & stall circuit breaker controls
+  setGoalControlLatencyMs(ms: number): void;
+  setFailNextGoalControl(code: AppError['code'] | null): void;
+  simulateRemoteGoalStateUpdated(
+    taskId: string,
+    goalState: GoalStateSnapshot,
+    opts?: { rotated?: boolean; circuitBroken?: boolean; taskStatus?: TaskDetail['status'] },
+    hostId?: string,
+  ): void;
+  runScenarioS23Gas01Cycle(taskId?: string, hostId?: string): void;
+  runScenarioS23RatchetTamperAndStall(taskId?: string, hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -662,6 +679,8 @@ export function createFixtureBridge(): ClientBridge {
   let externalActionLatencyMs = 30;
   let failNextExternalScan = false;
   let forceRaceLockExternalId: string | null = null;
+  let goalControlLatencyMs = 30;
+  let failNextGoalControl: AppError['code'] | null = null;
 
   const buildOfficialResumeCommand = (harness: HarnessKind, externalId: string): string => {
     switch (harness) {
@@ -795,7 +814,14 @@ export function createFixtureBridge(): ClientBridge {
         for (const ev of events) {
           if (ev.taskId !== next.taskId) continue;
           if (next.status === 'completed' || next.status === 'cancelled') continue;
-          if (ev.event.kind === 'turn_started') {
+          if (ev.event.kind === 'goal_iterated' && ev.event.goal_state) {
+            next = {
+              ...next,
+              goalState: ev.event.goal_state,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          } else if (ev.event.kind === 'turn_started') {
             next = {
               ...next,
               status: 'running',
@@ -3016,6 +3042,359 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'control_goal') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOffline =
+          Boolean(options?.preferOfflineMailbox) ||
+          snap?.routeTier === 'offline' ||
+          snap?.phase === 'offline';
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const targetTask = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!targetTask) {
+          throw makeError(
+            'INVALID_GOAL_CONTRACT',
+            '目标任务不存在，请刷新任务列表后重试',
+            'sync_latest_events',
+            '同步最新状态',
+            hostAlias,
+          );
+        }
+        if (targetTask.status === 'completed' || targetTask.status === 'cancelled') {
+          throw makeError(
+            'INVALID_GOAL_CONTRACT',
+            '当前任务已处于终态，无法操作 Goal 2.0 契约',
+            'dismiss',
+            '我知道了',
+            hostAlias,
+          );
+        }
+
+        if (isOffline) {
+          const existing = queueByHost.get(hostId) ?? [];
+          const currentUsed = existing.reduce((sum, item) => sum + item.byteLen, 0);
+          const payloadBytes = 768;
+          if (currentUsed + payloadBytes > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱已满（8 MiB），请撤回部分待发指令或等待宿主机上线',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const actionLabel =
+            command.action.action === 'arm'
+              ? '启用 Goal 2.0 自主闭环契约'
+              : command.action.action === 'update'
+                ? '更新 Goal 2.0 棘轮契约'
+                : command.action.action === 'pause'
+                  ? '暂停 Goal 2.0 自动续跑'
+                  : command.action.action === 'resume'
+                    ? '恢复 Goal 2.0 自动续跑'
+                    : command.action.action === 'verify_now'
+                      ? '运行 Goal 2.0 独立 Verify Gate'
+                      : '终止 Goal 2.0 自主模式';
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel: actionLabel,
+            byteLen: payloadBytes,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existing, item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(goalControlLatencyMs);
+        if (failNextGoalControl) {
+          const code = failNextGoalControl;
+          failNextGoalControl = null;
+          throw makeError(
+            code,
+            code === 'GOAL_RATCHET_VIOLATION'
+              ? '检测到已锁定验收项被尝试篡改，棘轮保护已拦截并维持原锁定标准'
+              : 'Goal 2.0 契约参数无效或验证命令未通过安全校验，请检查标注字段',
+            code === 'GOAL_RATCHET_VIOLATION' ? 'view_locked_ratchet' : 'focus_invalid_field',
+            code === 'GOAL_RATCHET_VIOLATION' ? '查看锁定清单' : '定位错误字段',
+            hostAlias,
+          );
+        }
+
+        const parseAndValidateContract = (rawJson: string): GoalContractDto => {
+          let parsed: GoalContractDto;
+          try {
+            parsed = JSON.parse(rawJson) as GoalContractDto;
+          } catch {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              'Goal 2.0 契约 JSON 格式无效，请检查字段后重试',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const objective = (parsed.objective ?? '').trim();
+          const criteria = Array.isArray(parsed.acceptanceCriteria)
+            ? parsed.acceptanceCriteria
+            : [];
+          if (!objective || criteria.length === 0 || criteria.some((c) => !c.title?.trim())) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              '请填写目标与至少 1 条验收标准后再启用',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const verifyCommand = parsed.verifyCommand?.trim() || null;
+          if (verifyCommand && isDangerousVerifyCommand(verifyCommand)) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              '验证命令命中系统安全护栏，禁止保存',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const maxIterations = Number(parsed.maxIterations);
+          const rotatePct = Number(parsed.contextRotatePercent);
+          if (
+            !Number.isInteger(maxIterations) ||
+            maxIterations < 1 ||
+            maxIterations > 50 ||
+            !Number.isInteger(rotatePct) ||
+            rotatePct < 50 ||
+            rotatePct > 95
+          ) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              'Goal 2.0 契约参数无效或验证命令未通过安全校验，请检查标注字段',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          return {
+            objective,
+            acceptanceCriteria: criteria.map((ac, idx) => ({
+              id: ac.id?.trim() || `ac-${idx + 1}`,
+              title: ac.title.trim(),
+              passes: Boolean(ac.passes),
+              evidence: (ac.evidence ?? '').trim(),
+              locked: Boolean(ac.locked || ac.passes),
+            })),
+            verifyCommand,
+            maxIterations,
+            autoRotateContext: Boolean(parsed.autoRotateContext),
+            contextRotatePercent: rotatePct,
+            completionPromise: parsed.completionPromise?.trim() || GOAL_DEFAULT_COMPLETION_PROMISE,
+          };
+        };
+
+        const checkRatchet = (prev: GoalContractDto, next: GoalContractDto) => {
+          const byId = new Map(next.acceptanceCriteria.map((a) => [a.id, a]));
+          for (const prevAc of prev.acceptanceCriteria) {
+            if (!prevAc.locked) continue;
+            const cand = byId.get(prevAc.id);
+            if (!cand || cand.title !== prevAc.title || !cand.locked || !cand.passes) {
+              throw makeError(
+                'GOAL_RATCHET_VIOLATION',
+                '检测到已锁定验收项被尝试篡改，棘轮保护已拦截并维持原锁定标准',
+                'view_locked_ratchet',
+                '查看锁定清单',
+                hostAlias,
+              );
+            }
+          }
+        };
+
+        const prevGoal = targetTask.goalState ?? null;
+        let nextGoal: GoalStateSnapshot;
+        let nextTaskStatus: TaskDetail['status'] | null = null;
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+
+        if (command.action.action === 'arm') {
+          const contract = parseAndValidateContract(command.action.contract_json);
+          if (prevGoal) checkRatchet(prevGoal.contract, contract);
+          nextGoal = {
+            contract,
+            status: 'armed_running',
+            currentIteration: 0,
+            contextUsagePct: prevGoal?.contextUsagePct ?? 18,
+            lastVerifyExitCode: null,
+            lastVerifyOutputExcerpt: null,
+            consecutiveStalledTurns: 0,
+            statusReason: '已启用 Goal 2.0 自主闭环，正在按棘轮契约推进首轮迭代',
+          };
+        } else if (command.action.action === 'update') {
+          if (!prevGoal) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              '当前任务尚未挂载 Goal 2.0 契约，请先启用',
+              'focus_invalid_field',
+              '定位错误字段',
+              hostAlias,
+            );
+          }
+          const contract = parseAndValidateContract(command.action.contract_json);
+          checkRatchet(prevGoal.contract, contract);
+          nextGoal = {
+            ...prevGoal,
+            contract,
+            statusReason: '已保存 Goal 2.0 契约调整并同步 .agents/task/goal.json',
+          };
+        } else if (command.action.action === 'pause') {
+          if (!prevGoal) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              '当前任务尚未挂载 Goal 2.0 契约',
+              'dismiss',
+              '我知道了',
+              hostAlias,
+            );
+          }
+          nextGoal = {
+            ...prevGoal,
+            status: 'paused',
+            statusReason: '已暂停 Goal 2.0 自动续跑；如存在在途轮次将在本轮安全落定后停止',
+          };
+          nextTaskStatus = 'paused_standby';
+        } else if (command.action.action === 'resume') {
+          if (!prevGoal) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              '当前任务尚未挂载 Goal 2.0 契约',
+              'dismiss',
+              '我知道了',
+              hostAlias,
+            );
+          }
+          nextGoal = {
+            ...prevGoal,
+            status: 'armed_running',
+            consecutiveStalledTurns: 0,
+            statusReason: '已恢复 Goal 2.0 自主闭环，正在续跑下一轮迭代',
+          };
+        } else if (command.action.action === 'verify_now') {
+          if (!prevGoal) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              '当前任务尚未挂载 Goal 2.0 契约',
+              'dismiss',
+              '我知道了',
+              hostAlias,
+            );
+          }
+          const allPassed =
+            prevGoal.contract.acceptanceCriteria.length > 0 &&
+            prevGoal.contract.acceptanceCriteria.every((ac) => ac.passes);
+          const exitCode = allPassed ? 0 : 1;
+          nextGoal = {
+            ...prevGoal,
+            status: allPassed ? 'completed' : prevGoal.status,
+            lastVerifyExitCode: exitCode,
+            lastVerifyOutputExcerpt: allPassed
+              ? '[Verify Gate] exit 0 · 全部单元测试与静态合规校验通过'
+              : '[Verify Gate] exit 1 · 仍有未锁定验收项待完成，已保留最新脱敏输出',
+            statusReason: allPassed
+              ? 'Goal 2.0 全部验收标准已锁定且宿主机 Verify Gate 验证通过，等待审阅 Diff'
+              : '宿主机 Verify Gate 验证未通过（退出码 1）',
+          };
+          if (allPassed) {
+            nextTaskStatus = 'under_review';
+          }
+        } else {
+          if (!prevGoal) {
+            throw makeError(
+              'INVALID_GOAL_CONTRACT',
+              '当前任务尚未挂载 Goal 2.0 契约',
+              'dismiss',
+              '我知道了',
+              hostAlias,
+            );
+          }
+          nextGoal = {
+            ...prevGoal,
+            status: 'stopped',
+            statusReason: '已终止 Goal 2.0 自主模式，已保留全部代码改动与普通会话历史',
+          };
+          nextTaskStatus = 'paused_standby';
+        }
+
+        const scopeKey = `${hostId}:${targetTask.taskId}`;
+        const artifacts = ensureArtifactMap(scopeKey);
+        artifacts.set('.agents/task/goal.json', JSON.stringify(nextGoal.contract, null, 2));
+
+        const lockedCount = nextGoal.contract.acceptanceCriteria.filter((a) => a.locked).length;
+        const totalCount = nextGoal.contract.acceptanceCriteria.length;
+        const outEvents: EventEnvelope[] = [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'goal_iterated',
+              iteration: nextGoal.currentIteration,
+              verify_exit_code: nextGoal.lastVerifyExitCode,
+              locked_ac_count: lockedCount,
+              total_ac_count: totalCount,
+              rotated: false,
+              verify_output_excerpt: nextGoal.lastVerifyOutputExcerpt,
+              goal_state: nextGoal,
+              circuit_broken: nextGoal.status === 'circuit_broken',
+            },
+          },
+        ];
+        if (nextTaskStatus) {
+          tasksByHost.set(
+            hostId,
+            existingTasks.map((t) =>
+              t.taskId === targetTask.taskId
+                ? { ...t, status: nextTaskStatus, goalState: nextGoal, updatedAtMs: now }
+                : t,
+            ),
+          );
+          outEvents.push({
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetTask.projectId,
+            taskId: targetTask.taskId,
+            sessionId: null,
+            tsMs: now + 1,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_status_changed',
+              status: nextTaskStatus,
+              reason: nextGoal.statusReason,
+            },
+          });
+        } else {
+          tasksByHost.set(
+            hostId,
+            existingTasks.map((t) =>
+              t.taskId === targetTask.taskId ? { ...t, goalState: nextGoal, updatedAtMs: now } : t,
+            ),
+          );
+        }
+        emitEventBatch(hostId, outEvents);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (command.type === 'switch_executor') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         const isOffline =
@@ -3848,6 +4227,12 @@ export function createFixtureBridge(): ClientBridge {
         {
           name: '/handoff',
           description: '提取权威交接包并无损热切至其他执行器（保留全部代码与技能血统）',
+          scope: 'builtin',
+          template: null,
+        },
+        {
+          name: '/goal',
+          description: '启用或管理当前任务 Goal Mode 2.0 自主闭环与验收棘轮',
           scope: 'builtin',
           template: null,
         },
@@ -5105,6 +5490,366 @@ export function createFixtureBridge(): ClientBridge {
 
     setForceRaceLockOnNextTakeover(externalId: string | null) {
       forceRaceLockExternalId = externalId;
+    },
+
+    setGoalControlLatencyMs(ms: number) {
+      goalControlLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextGoalControl(code: AppError['code'] | null) {
+      failNextGoalControl = code;
+    },
+
+    simulateRemoteGoalStateUpdated(taskId, goalState, opts, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask = existingTasks.find((t) => t.taskId === taskId) ?? existingTasks[0];
+      if (!targetTask) return;
+      const now = Date.now();
+      const lockedCount = goalState.contract.acceptanceCriteria.filter((a) => a.locked).length;
+      const totalCount = goalState.contract.acceptanceCriteria.length;
+      const nextStatus = opts?.taskStatus ?? targetTask.status;
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? { ...t, status: nextStatus, goalState, updatedAtMs: now }
+            : t,
+        ),
+      );
+      const events: EventEnvelope[] = [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'goal_iterated',
+            iteration: goalState.currentIteration,
+            verify_exit_code: goalState.lastVerifyExitCode,
+            locked_ac_count: lockedCount,
+            total_ac_count: totalCount,
+            rotated: Boolean(opts?.rotated),
+            verify_output_excerpt: goalState.lastVerifyOutputExcerpt,
+            goal_state: goalState,
+            circuit_broken: Boolean(opts?.circuitBroken || goalState.status === 'circuit_broken'),
+          },
+        },
+      ];
+      if (opts?.taskStatus) {
+        events.push({
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 1,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_status_changed',
+            status: opts.taskStatus,
+            reason: goalState.statusReason,
+          },
+        });
+      }
+      emitEventBatch(targetHostId, events);
+    },
+
+    runScenarioS23Gas01Cycle(taskId?: string, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+      const baseContract: GoalContractDto = targetTask.goalState?.contract ?? {
+        objective: '断外网零中继本地全闭环完成 Goal 2.0 验收棘轮与安全点自动轮转（GAS-01）',
+        acceptanceCriteria: [
+          { id: 'ac-1', title: '实现不可篡改 Acceptance Ratchet 锁定逻辑', passes: false, evidence: '', locked: false },
+          { id: 'ac-2', title: '宿主机独立 Verify Gate 绑定进程树回收与脱敏截断', passes: false, evidence: '', locked: false },
+          { id: 'ac-3', title: '安全点 75% 自动 /handoff 轮转并全量通过验证', passes: false, evidence: '', locked: false },
+        ],
+        verifyCommand: 'cargo test -p cc-engine --test s23_goal_ratchet_verify_hud',
+        maxIterations: 10,
+        autoRotateContext: true,
+        contextRotatePercent: 75,
+        completionPromise: GOAL_DEFAULT_COMPLETION_PROMISE,
+      };
+      const now = Date.now();
+      // Turn 1: lock first 2 ACs, Verify exit 1
+      const c1: GoalContractDto = {
+        ...baseContract,
+        acceptanceCriteria: baseContract.acceptanceCriteria.map((ac, i) =>
+          i < 2 ? { ...ac, passes: true, locked: true, evidence: '第 1 轮单元测试通过并锁定' } : { ...ac },
+        ),
+      };
+      const s1: GoalStateSnapshot = {
+        contract: c1,
+        status: 'armed_running',
+        currentIteration: 1,
+        contextUsagePct: 48,
+        lastVerifyExitCode: 1,
+        lastVerifyOutputExcerpt: 'test ac_3_rotation ... FAILED (exit 1)',
+        consecutiveStalledTurns: 0,
+        statusReason: '已锁定 2/3 项 AC，正在自动进入下一轮修复剩余项…',
+      };
+      // Turn 2: context hits 78% >= 75%, triggers safe-point /handoff rotation
+      const s2: GoalStateSnapshot = {
+        contract: c1,
+        status: 'armed_running',
+        currentIteration: 2,
+        contextUsagePct: 0,
+        lastVerifyExitCode: 1,
+        lastVerifyOutputExcerpt: '上下文 78% >= 75%，安全点自动 /handoff 轮转至干净窗口',
+        consecutiveStalledTurns: 0,
+        statusReason: '上下文达 75%，已在安全点执行 /handoff 轮转并无缝续跑',
+      };
+      // Turn 3: all ACs passed + locked, Verify exit 0 -> completed + under_review
+      const c3: GoalContractDto = {
+        ...baseContract,
+        acceptanceCriteria: baseContract.acceptanceCriteria.map((ac) => ({
+          ...ac,
+          passes: true,
+          locked: true,
+          evidence: ac.evidence || '第 3 轮安全点轮转新窗口全部通过并锁定',
+        })),
+      };
+      const s3: GoalStateSnapshot = {
+        contract: c3,
+        status: 'completed',
+        currentIteration: 3,
+        contextUsagePct: 19,
+        lastVerifyExitCode: 0,
+        lastVerifyOutputExcerpt: 'test result: ok. 3 passed; 0 failed (GAS-01 Verify Gate exit 0)',
+        consecutiveStalledTurns: 0,
+        statusReason: 'Goal 2.0 全部验收标准已锁定且宿主机 Verify Gate 验证通过，等待审阅 Diff',
+      };
+      const total = baseContract.acceptanceCriteria.length;
+      const locked1 = c1.acceptanceCriteria.filter((a) => a.locked).length;
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? { ...t, status: 'under_review', goalState: s3, updatedAtMs: now + 30 }
+            : t,
+        ),
+      );
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'goal_iterated',
+            iteration: 1,
+            verify_exit_code: 1,
+            locked_ac_count: locked1,
+            total_ac_count: total,
+            rotated: false,
+            verify_output_excerpt: s1.lastVerifyOutputExcerpt,
+            goal_state: s1,
+            circuit_broken: false,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 10,
+          causalityCmdId: null,
+          event: {
+            kind: 'handoff_prepared',
+            from: targetTask.defaultTriple,
+            authoritative_verbatim: true,
+            artifact_path: '.agents/task/handoff-1.md',
+            preview_markdown: '# Goal 2.0 75% 安全点自动轮转交接包\n\n已保留全部已锁定 AC 与 Worktree 改动。',
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 15,
+          causalityCmdId: null,
+          event: {
+            kind: 'executor_switched',
+            from_session_id: 'sess-goal-win-1',
+            to_session_id: 'sess-goal-win-2',
+            to: targetTask.defaultTriple,
+            channel_id: targetTask.channelId ?? 'default',
+            lineage_count: 2,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 20,
+          causalityCmdId: null,
+          event: {
+            kind: 'goal_iterated',
+            iteration: 2,
+            verify_exit_code: 1,
+            locked_ac_count: locked1,
+            total_ac_count: total,
+            rotated: true,
+            verify_output_excerpt: s2.lastVerifyOutputExcerpt,
+            goal_state: s2,
+            circuit_broken: false,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 30,
+          causalityCmdId: null,
+          event: {
+            kind: 'goal_iterated',
+            iteration: 3,
+            verify_exit_code: 0,
+            locked_ac_count: total,
+            total_ac_count: total,
+            rotated: false,
+            verify_output_excerpt: s3.lastVerifyOutputExcerpt,
+            goal_state: s3,
+            circuit_broken: false,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 31,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_status_changed',
+            status: 'under_review',
+            reason: s3.statusReason,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS23RatchetTamperAndStall(taskId?: string, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      const existingTasks = tasksByHost.get(targetHostId) ?? [];
+      const targetTask =
+        (taskId ? existingTasks.find((t) => t.taskId === taskId) : undefined) ?? existingTasks[0];
+      if (!targetTask) return;
+      const now = Date.now();
+      const contract: GoalContractDto = {
+        objective: '验证已锁定 AC 防篡改棘轮与连续 3 轮空转自动熔断',
+        acceptanceCriteria: [
+          { id: 'ac-1', title: '前序轮次已验收锁定的核心安全约束', passes: true, evidence: '第 1 轮已通过锁定', locked: true },
+          { id: 'ac-2', title: '持续失败触发空转熔断的待修复项', passes: false, evidence: '', locked: false },
+        ],
+        verifyCommand: 'cargo test -p cc-engine --test s23_ratchet_guard',
+        maxIterations: 10,
+        autoRotateContext: true,
+        contextRotatePercent: 75,
+        completionPromise: GOAL_DEFAULT_COMPLETION_PROMISE,
+      };
+      const tamperState: GoalStateSnapshot = {
+        contract,
+        status: 'armed_running',
+        currentIteration: 2,
+        contextUsagePct: 54,
+        lastVerifyExitCode: 7,
+        lastVerifyOutputExcerpt: 'GOAL_RATCHET_VIOLATION: ac-1 篡改已被宿主机拦截并恢复',
+        consecutiveStalledTurns: 1,
+        statusReason: '检测到已锁定 AC 被尝试篡改，棘轮锁已拦截并恢复原验收项',
+      };
+      const brokenState: GoalStateSnapshot = {
+        contract,
+        status: 'circuit_broken',
+        currentIteration: 4,
+        contextUsagePct: 68,
+        lastVerifyExitCode: 7,
+        lastVerifyOutputExcerpt: 'error[E0425]: repeated exit code 7 across 3 stalled turns',
+        consecutiveStalledTurns: 3,
+        statusReason: '连续 3 轮无有效进展，Goal 2.0 已自动熔断暂停以防空烧额度',
+      };
+      tasksByHost.set(
+        targetHostId,
+        existingTasks.map((t) =>
+          t.taskId === targetTask.taskId
+            ? { ...t, status: 'paused_standby', goalState: brokenState, updatedAtMs: now + 20 }
+            : t,
+        ),
+      );
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'goal_iterated',
+            iteration: 2,
+            verify_exit_code: 7,
+            locked_ac_count: 1,
+            total_ac_count: 2,
+            rotated: false,
+            verify_output_excerpt: tamperState.lastVerifyOutputExcerpt,
+            goal_state: tamperState,
+            circuit_broken: false,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 20,
+          causalityCmdId: null,
+          event: {
+            kind: 'goal_iterated',
+            iteration: 4,
+            verify_exit_code: 7,
+            locked_ac_count: 1,
+            total_ac_count: 2,
+            rotated: false,
+            verify_output_excerpt: brokenState.lastVerifyOutputExcerpt,
+            goal_state: brokenState,
+            circuit_broken: true,
+          },
+        },
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetTask.projectId,
+          taskId: targetTask.taskId,
+          sessionId: null,
+          tsMs: now + 21,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_status_changed',
+            status: 'paused_standby',
+            reason: brokenState.statusReason,
+          },
+        },
+      ]);
     },
   };
 

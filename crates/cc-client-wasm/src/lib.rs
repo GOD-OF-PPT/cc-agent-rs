@@ -121,6 +121,28 @@ fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
     }
 }
 
+fn redact_goal_state_in_place(
+    gs: &mut cc_protocol::GoalStateSnapshot,
+    redactor: &SecretRedactor,
+) {
+    redact_in_place(&mut gs.contract.objective, redactor);
+    if let Some(cmd) = &mut gs.contract.verify_command {
+        redact_in_place(cmd, redactor);
+    }
+    redact_in_place(&mut gs.contract.completion_promise, redactor);
+    for ac in &mut gs.contract.acceptance_criteria {
+        redact_in_place(&mut ac.id, redactor);
+        redact_in_place(&mut ac.title, redactor);
+        redact_in_place(&mut ac.evidence, redactor);
+    }
+    if let Some(excerpt) = &mut gs.last_verify_output_excerpt {
+        redact_in_place(excerpt, redactor);
+    }
+    if let Some(reason) = &mut gs.status_reason {
+        redact_in_place(reason, redactor);
+    }
+}
+
 fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     redact_in_place(&mut err.summary, redactor);
     if let Some(host) = &mut err.host_id {
@@ -182,8 +204,19 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. } => {}
+        DomainEvent::GoalIterated {
+            verify_output_excerpt,
+            goal_state,
+            ..
+        } => {
+            if let Some(excerpt) = verify_output_excerpt {
+                redact_in_place(excerpt, redactor);
+            }
+            if let Some(gs) = goal_state {
+                redact_goal_state_in_place(gs, redactor);
+            }
+        }
         DomainEvent::ExternalSessionSynced {
             external_id,
             resume_command,
@@ -373,6 +406,9 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             if let Some(ext) = &mut task.external_takeover {
                 redact_in_place(&mut ext.external_id, redactor);
                 redact_in_place(&mut ext.resume_command, redactor);
+            }
+            if let Some(gs) = &mut task.goal_state {
+                redact_goal_state_in_place(gs, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

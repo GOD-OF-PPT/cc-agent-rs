@@ -1,0 +1,522 @@
+/* ==========================================================================
+   Goal Mode 2.0 Sticky 32px Ratchet HUD, Contract Overlay & Timeline Milestones
+   100% Semantic CSS Tokens (CS-04 / ui-design-spec.md §5.3)
+   ========================================================================== */
+
+.cc-goal-hud-shell {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-hud);
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-hairline);
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+.cc-goal-hud-shell--warning {
+  background: var(--status-warning-tint);
+  border-bottom-color: var(--status-warning-border);
+}
+
+.cc-goal-hud-shell--danger {
+  background: var(--status-danger-tint);
+  border-bottom-color: var(--status-danger-border);
+}
+
+.cc-goal-hud-shell--success {
+  background: var(--status-success-tint);
+  border-bottom-color: var(--status-success-border);
+}
+
+.cc-goal-hud-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  height: 32px;
+  min-height: 32px;
+  padding: 0 var(--space-3);
+  min-width: 0;
+}
+
+.cc-goal-hud-trigger {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  justify-content: flex-start;
+  text-align: left;
+  gap: var(--space-2);
+}
+
+.cc-goal-hud-trigger > span {
+  display: flex;
+  align-items: center;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-goal-hud-trigger-inner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  width: 100%;
+}
+
+.cc-goal-hud-summary-line {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-label);
+  color: var(--fg-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-goal-hud-ctx-track {
+  flex: 0 0 44px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  overflow: hidden;
+}
+
+.cc-goal-hud-ctx-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--accent-primary);
+  transform-origin: left center;
+  transition: transform 160ms ease, background-color 160ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-goal-hud-ctx-fill {
+    transition: none;
+  }
+}
+
+.cc-goal-hud-ctx-fill--warning {
+  background: var(--status-warning);
+}
+
+.cc-goal-hud-ctx-fill--danger {
+  background: var(--status-danger);
+}
+
+.cc-goal-hud-ctx-fill--success {
+  background: var(--status-success);
+}
+
+.cc-goal-hud-right-slot {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.cc-goal-hud-chevron {
+  flex: 0 0 auto;
+  color: var(--fg-secondary);
+  font-size: var(--text-caption);
+}
+
+.cc-goal-hud-phase-inline {
+  margin: 0;
+  padding: var(--space-1) var(--space-3);
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--text-label);
+  color: var(--fg-secondary);
+  background: var(--bg-subtle);
+}
+
+.cc-goal-hud-stalled-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--status-warning-border);
+  background: var(--status-warning-tint);
+  font-size: var(--text-label);
+  color: var(--fg-primary);
+  min-width: 0;
+}
+
+.cc-goal-hud-stalled-bar > span {
+  min-width: 0;
+}
+
+.cc-goal-hud-stalled-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+/* Desktop inline expanded HUD panel */
+.cc-goal-hud-panel {
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-height: 34vh;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.cc-goal-detail-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-goal-detail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.cc-goal-detail-objective {
+  margin: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-body);
+  font-weight: 500;
+  color: var(--fg-primary);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.cc-goal-meta-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-goal-path-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--space-0-5) var(--space-2);
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  color: var(--fg-secondary);
+}
+
+.cc-goal-ac-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cc-goal-ac-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  min-width: 0;
+}
+
+.cc-goal-ac-item--locked {
+  border-color: var(--status-success-border);
+  background: var(--status-success-tint);
+}
+
+.cc-goal-ac-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+
+.cc-goal-ac-title {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  color: var(--fg-primary);
+  word-break: break-word;
+}
+
+.cc-goal-ac-evidence {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  word-break: break-word;
+}
+
+.cc-goal-verify-log {
+  margin: 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-code);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  color: var(--fg-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+.cc-goal-hud-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* Goal Contract Configuration / Edit Overlay */
+.cc-goal-overlay-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cc-goal-remote-notice {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--status-warning-border);
+  background: var(--status-warning-tint);
+  font-size: var(--text-body-sm);
+  color: var(--fg-primary);
+}
+
+.cc-goal-remote-notice-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cc-goal-ac-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-goal-section-label {
+  font-size: var(--text-label);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cc-goal-ac-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-goal-ac-editor-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+
+.cc-goal-ac-editor-row--locked {
+  border-color: var(--status-success-border);
+  background: var(--status-success-tint);
+}
+
+.cc-goal-ac-editor-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cc-goal-ac-editor-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-1);
+  flex: 0 0 auto;
+  padding-top: var(--space-5);
+}
+
+.cc-goal-params-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.cc-goal-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  min-width: 0;
+}
+
+.cc-goal-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  min-width: 0;
+}
+
+.cc-goal-toggle-title {
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--fg-primary);
+}
+
+.cc-goal-toggle-desc {
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+}
+
+.cc-goal-field-error {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--status-danger);
+}
+
+.cc-goal-overlay-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+}
+
+/* Stream Timeline GoalIterated Milestone Row */
+.cc-goal-hud-collapsed-alerts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.cc-goal-iter-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  font-size: var(--text-body-sm);
+  color: var(--fg-primary);
+  min-width: 0;
+}
+
+.cc-goal-iter-card--rotated {
+  border-color: var(--accent-primary-border);
+  background: var(--accent-primary-tint);
+}
+
+.cc-goal-iter-card--broken {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-tint);
+}
+
+.cc-goal-iter-card--passed {
+  border-color: var(--status-success-border);
+  background: var(--status-success-tint);
+}
+
+.cc-goal-iter-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+}
+
+.cc-goal-iter-reason {
+  margin: 0;
+  font-size: var(--text-label);
+  color: var(--fg-secondary);
+  word-break: break-word;
+}
+
+.cc-goal-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-goal-hud-bar {
+    height: auto;
+    min-height: 44px;
+    padding: var(--space-1) var(--space-2);
+  }
+
+  .cc-goal-hud-trigger {
+    min-height: 44px;
+    height: auto;
+  }
+
+  .cc-goal-hud-ctx-track {
+    flex: 0 0 32px;
+  }
+
+  .cc-goal-params-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cc-goal-hud-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cc-goal-hud-actions > *,
+  .cc-goal-hud-actions button {
+    min-height: 48px;
+    width: 100%;
+  }
+
+  .cc-goal-overlay-footer > * {
+    min-height: 48px;
+  }
+}

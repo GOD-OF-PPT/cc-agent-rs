@@ -65,9 +65,8 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertZeroFutureStubs(page: Page) {
-  // CS-02 Zero-Stub redline for S-21:
-  // S-22 external sessions, S-23 Goal 2.0 HUD, S-25 team/supervisor, and S-30 global quota dashboard MUST NOT render.
-  const forbiddenTexts = ['Goal 2.0', '团队与监督', '全局额度大盘'];
+  // CS-02 Zero-Stub redline: S-25 team/supervisor and S-30 global quota dashboard MUST NOT render.
+  const forbiddenTexts = ['团队与监督', '全局额度大盘'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);
@@ -341,13 +340,13 @@ for (const quadrant of QUADRANTS) {
       ).toContainText('权威 /handoff 原文交接');
 
       // 5. Scenario 2 (`scenario-21-multi-hop-lineage-and-slash-handoff`):
-      //    Invoke `/handoff` from Composer `/` (confirm `/goal` absent), perform two-hop relay
+      //    Invoke `/handoff` from Composer `/` (confirm `/goal` unlocked in S-23), perform two-hop relay
       //    `Claude -> Codex -> Factory Droid`, verify monotonically non-decreasing Lineage Bridge
       //    counts (`4 -> 5`), armed Safe-Point Switchback inspection, and unsent draft preservation!
       await composer.fill('/');
       await expect(page.getByTestId('slash-popover')).toBeVisible();
       await expect(page.getByTestId('slash-option-handoff')).toBeVisible();
-      expect(await page.getByTestId('slash-popover').innerText()).not.toContain('/goal');
+      await expect(page.getByTestId('slash-option-goal')).toBeVisible();
       await page.getByTestId('slash-option-handoff').click();
       await expect(overlay).toBeVisible();
 

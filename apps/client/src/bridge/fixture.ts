@@ -56,7 +56,10 @@ export type S06ScenarioId =
   | 'scenario-20-three-tier-resolution-and-settings'
   | 'scenario-21-gas02-opus-handoff-and-switchback'
   | 'scenario-21-multi-hop-lineage-and-slash-handoff'
-  | 'scenario-21-handoff-failure-rollback';
+  | 'scenario-21-handoff-failure-rollback'
+  | 'scenario-23-gas01-offline-goal-ratchet-and-rotation'
+  | 'scenario-23-ratchet-tamper-and-stall-breaker'
+  | 'scenario-23-six-controls-and-offline-queue';
 
 export interface StreamFixtureModeOptions {
   gated?: boolean;
@@ -4113,6 +4116,49 @@ export class S06StreamScenarioEngine {
               token_out: 186,
               context_usage_pct: 21.4,
               duration_ms: 820,
+            }),
+          ]);
+          return;
+        }
+
+        if (
+          scenarioId === 'scenario-23-gas01-offline-goal-ratchet-and-rotation' ||
+          scenarioId === 'scenario-23-ratchet-tamper-and-stall-breaker' ||
+          scenarioId === 'scenario-23-six-controls-and-offline-queue'
+        ) {
+          this.turnSeq += 1;
+          const turnSeq = this.turnSeq;
+          const triple = this.hooks.getTaskTriple?.(hostId, taskId) ?? {
+            harness: 'claude',
+            modelId: 'claude-opus-5-5',
+            effort: 'high',
+          };
+          this.activeTurnSeq = null;
+          this.activeTurnHarness = triple.harness;
+          this.hooks.emitEvents(hostId, [
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_started',
+              turn_seq: turnSeq,
+              role: 'implementer',
+              triple,
+              prompt: '验证 Goal Mode 2.0 自主闭环、棘轮锁与宿主机独立 Verify Gate',
+              mentions: [],
+              asset_hashes: [],
+              missing_mentions: [],
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'message_completed',
+              full_text:
+                '当前本地宿主机已就绪（离线 / 局域网纯本地闭环模式），输入 `/goal` 或点击顶栏 `[Goal 2.0]` 即可配置自主验收契约。',
+              tps: 90.4,
+            }),
+            this.makeEnvelope(hostId, taskId, {
+              kind: 'turn_completed',
+              turn_seq: turnSeq,
+              token_in: 240,
+              token_out: 96,
+              context_usage_pct: 14.0,
+              duration_ms: 420,
             }),
           ]);
           return;

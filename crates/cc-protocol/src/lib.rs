@@ -14,7 +14,8 @@ pub use domain::{
     DiffCommentItem, DiffSide, DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail,
     EffectiveSettings, EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry,
     ExternalSessionPreview, ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
-    GoalControlAction, HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor,
+    GoalAcceptanceCriterion, GoalContractDto, GoalControlAction, GoalRunStatus, GoalStateSnapshot,
+    HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor,
     HostCapabilities, HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary,
     HostToolAuthState, HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem,
     OfflineSkipReason, OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest,
@@ -24,7 +25,7 @@ pub use domain::{
     SessionTrustRule, SlashCommandItem, SteerMode, SupervisorTrigger, SyntaxTokenKind, TaskDetail,
     TaskStatus, ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode,
     WorkspaceFileMatch, WorktreeGcCandidate, builtin_equivalence_groups,
-    builtin_project_fallback_chain, default_quota_warning_pct,
+    builtin_project_fallback_chain, default_goal_completion_promise, default_quota_warning_pct,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -221,6 +222,11 @@ mod tests {
         ExternalSessionSummary::export_all(&cfg).expect("export ExternalSessionSummary");
         ExternalTakeoverInfo::export_all(&cfg).expect("export ExternalTakeoverInfo");
         GeneratedDeviceIdentity::export_all(&cfg).expect("export GeneratedDeviceIdentity");
+        GoalAcceptanceCriterion::export_all(&cfg).expect("export GoalAcceptanceCriterion");
+        GoalContractDto::export_all(&cfg).expect("export GoalContractDto");
+        GoalControlAction::export_all(&cfg).expect("export GoalControlAction");
+        GoalRunStatus::export_all(&cfg).expect("export GoalRunStatus");
+        GoalStateSnapshot::export_all(&cfg).expect("export GoalStateSnapshot");
         HarnessChannelDescriptor::export_all(&cfg).expect("export HarnessChannelDescriptor");
         HarnessModelDescriptor::export_all(&cfg).expect("export HarnessModelDescriptor");
         HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
@@ -450,6 +456,7 @@ mod tests {
             checkpoints: None,
             safe_switchback: None,
             external_takeover: None,
+            goal_state: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -1017,5 +1024,83 @@ mod tests {
             FrameCodec::decode_named::<ClientCommand>(&c_bytes, c_comp).expect("decode cmd"),
             delta_cmd
         );
+    }
+
+    #[test]
+    fn s23_goal_mode_protocol_roundtrip_and_compat() {
+        let invalid_err = AppError::from_code(
+            ErrorCode::InvalidGoalContract,
+            Some("host-mac".into()),
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&invalid_err.code).expect("ser invalid code"),
+            "\"INVALID_GOAL_CONTRACT\""
+        );
+        assert_eq!(invalid_err.recovery.label, "定位错误字段");
+
+        let ratchet_err = AppError::from_code(
+            ErrorCode::GoalRatchetViolation,
+            Some("host-mac".into()),
+            Some(HarnessKind::Claude),
+        );
+        assert_eq!(
+            serde_json::to_string(&ratchet_err.code).expect("ser ratchet code"),
+            "\"GOAL_RATCHET_VIOLATION\""
+        );
+        assert_eq!(ratchet_err.recovery.label, "查看锁定清单");
+
+        let snap = GoalStateSnapshot {
+            contract: GoalContractDto {
+                objective: "完成夜间离线 Goal 2.0 闭环".into(),
+                acceptance_criteria: vec![GoalAcceptanceCriterion {
+                    id: "ac-1".into(),
+                    title: "cargo test 全绿".into(),
+                    passes: true,
+                    evidence: "exit 0".into(),
+                    locked: true,
+                }],
+                verify_command: Some("cargo test --workspace".into()),
+                max_iterations: 10,
+                auto_rotate_context: true,
+                context_rotate_percent: 75,
+                completion_promise: default_goal_completion_promise(),
+            },
+            status: GoalRunStatus::ArmedRunning,
+            current_iteration: 2,
+            context_usage_pct: 78.5,
+            last_verify_exit_code: Some(0),
+            last_verify_output_excerpt: Some("test result: ok".into()),
+            consecutive_stalled_turns: 0,
+            status_reason: None,
+        };
+        let ev = DomainEvent::GoalIterated {
+            iteration: 2,
+            verify_exit_code: Some(0),
+            locked_ac_count: 1,
+            total_ac_count: 1,
+            rotated: true,
+            verify_output_excerpt: Some("test result: ok".into()),
+            goal_state: Some(Box::new(snap)),
+            circuit_broken: false,
+        };
+        let (bytes, comp) = FrameCodec::encode_named(&ev).expect("encode GoalIterated");
+        let dec: DomainEvent = FrameCodec::decode_named(&bytes, comp).expect("decode GoalIterated");
+        assert_eq!(dec, ev);
+
+        // Legacy GoalIterated JSON without S-23 additive fields defaults cleanly
+        let legacy: DomainEvent = serde_json::from_str(
+            r#"{"kind":"goal_iterated","iteration":1,"verify_exit_code":null,"locked_ac_count":0,"total_ac_count":2,"rotated":false}"#,
+        )
+        .expect("decode legacy goal_iterated");
+        assert!(matches!(
+            legacy,
+            DomainEvent::GoalIterated {
+                verify_output_excerpt: None,
+                goal_state: None,
+                circuit_broken: false,
+                ..
+            }
+        ));
     }
 }

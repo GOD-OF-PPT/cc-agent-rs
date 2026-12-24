@@ -7,6 +7,7 @@ pub mod checkpoint;
 pub mod disposal;
 pub mod external_takeover;
 pub mod file_index;
+pub mod goal_engine;
 pub mod handoff;
 pub mod lease;
 pub mod offline_guard;
@@ -54,6 +55,16 @@ pub use file_index::{
     ExpandedMentions, MAX_DIR_TREE_DEPTH, MAX_DIR_TREE_ENTRIES, MAX_INLINE_FILE_BYTES,
     MAX_MENTIONS_PER_TURN, OVERSIZED_PREVIEW_LINES, WorkspaceFileIndex, expand_context_mentions,
     parse_mention_query, truncate_utf8_at_char_boundary, validate_safe_relative_path,
+};
+pub use goal_engine::{
+    GOAL_DEFAULT_STALL_THRESHOLD, GOAL_MAX_AC_COUNT, GOAL_MAX_MAX_ITERATIONS,
+    GOAL_MAX_OBJECTIVE_CHARS, GOAL_MAX_ROTATE_PERCENT, GOAL_MIN_MAX_ITERATIONS,
+    GOAL_MIN_ROTATE_PERCENT, GOAL_VERIFY_CAPTURE_CAP_BYTES, GOAL_VERIFY_DEFAULT_TIMEOUT,
+    GOAL_VERIFY_OUTPUT_MAX_BYTES, RatchetMergeOutcome, VerifyGateOutcome,
+    build_goal_continuation_prompt, count_goal_criteria, enforce_ratchet_on_client_update,
+    merge_ratchet_from_workspace_goal_file, redact_goal_contract, redact_goal_state,
+    run_host_verify_gate, tail_truncate_utf8, validate_and_sanitize_goal_contract,
+    write_workspace_goal_json,
 };
 pub use handoff::{
     HANDOFF_DELETED_SENTINEL, HANDOFF_PREVIEW_MAX_BYTES, PreparedHandoffArtifact,

@@ -88,6 +88,7 @@ export interface TaskWorkspaceHeaderProps {
     preferOfflineMailbox?: boolean;
   }) => Promise<{ queuedOffline: boolean }>;
   onOpenTerminalRelogin?: (commandText: string) => void;
+  onOpenGoalContract?: () => void;
 }
 
 export function TaskWorkspaceHeader({
@@ -124,6 +125,7 @@ export function TaskWorkspaceHeader({
   onReleaseExternalSession,
   onSyncExternalSessionDelta,
   onOpenTerminalRelogin,
+  onOpenGoalContract,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
   const [uncontrolledHandoffOpen, setUncontrolledHandoffOpen] = useState(false);
@@ -656,6 +658,18 @@ export function TaskWorkspaceHeader({
         </div>
 
         <div className="cc-task-header-actions">
+          {onOpenGoalContract ? (
+            <Button
+              variant={task.goalState && task.goalState.status !== 'stopped' ? 'secondary' : 'ghost'}
+              size="sm"
+              disabled={isTerminalTask}
+              disabledReason={isTerminalTask ? '当前任务已处于终态，不可启用或调整 Goal 2.0' : undefined}
+              onClick={onOpenGoalContract}
+              data-testid="task-header-goal-btn"
+            >
+              Goal 2.0
+            </Button>
+          ) : null}
           {!isMobile && onToggleDiffInspector ? (
             <Button
               variant={diffInspectorOpen ? 'secondary' : 'ghost'}

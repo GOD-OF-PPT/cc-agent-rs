@@ -974,11 +974,11 @@ async fn s21_multi_hop_lineage_bridge_and_daemon_restart_persistence() {
     )
     .expect("mcp");
 
-    // Verify `/handoff` is unlocked in Group 1 while `/goal` stays strictly hidden (`CS-02`)
+    // Verify `/handoff` (`S-21`) and `/goal` (`S-23`) are unlocked in Group 1 builtins
     let slash_items = list_scoped_slash_commands(&wt, HarnessKind::Codex, &cc_crypto::SecretRedactor::new());
     let slash_names: Vec<&str> = slash_items.iter().map(|s| s.name.as_str()).collect();
     assert!(slash_names.contains(&"/handoff"));
-    assert!(!slash_names.contains(&"/goal"));
+    assert!(slash_names.contains(&"/goal"));
 
     let adapter = Arc::new(ScriptedHandoffAdapter::new(Some(
         "# Hop Authoritative Handoff\nPreserve multi-hop lineage.\n".into(),

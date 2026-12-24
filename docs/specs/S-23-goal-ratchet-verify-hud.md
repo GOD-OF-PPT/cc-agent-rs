@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**闭环黄金场景 `GAS-01`**）
 - **所属里程碑**：`M3`（1/6，闭环 **`GAS-01`**）
 - **前置依赖切片**：`S-10`, `S-16`, `S-21`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`（Unattended `/goal` Auto-Sign-Off · 闭环 `GAS-01`）
 - **预计代码增量**：`~1,300 LoC`（`crates/cc-engine/src/{goal_engine.rs,stream_pump.rs,slash_catalog.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`apps/client/src/features/goal/`、`apps/client/e2e/s23-goal-ratchet-verify-hud.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/{goal_engine.rs,stream_pump.rs,slash_catalog.rs,offline_guard.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{goal,tasks,stream,composer}/`、`apps/client/e2e/s23-goal-ratchet-verify-hud.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -105,22 +105,23 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-23-gas01-offline-goal-ratchet-and-rotation`（**闭环 `GAS-01`**）：模拟停用 VPS `cc-relay` 并断外网纯本地/局域网模式，通过 `/goal` 挂载含 3 条 AC 与独立 `verify_command` 的 `GoalContract` → 第 1 轮通过 2 条 AC 自动锁定棘轮、Verify 失败自动续跑 → 第 2 轮上下文达 `78% >= 75%` 在安全点自动执行 `/handoff` 轮转新窗口并完整保留已锁 AC → 第 3 轮 Verify 退出码 `0` 且 3/3 AC 全过，自动推进至 `UnderReview`；
-- [ ] `scenario-23-ratchet-tamper-and-stall-breaker`：注入恶意/幻觉 Agent 在 `.agents/task/goal.json` 中尝试删改已锁定 AC（断言硬拦截触发 `GOAL_RATCHET_VIOLATION` 并维持原 AC 锁定不降级），随后注入连续 3 轮零文件改动与同一非零退出码（断言自动熔断进入 `CircuitBroken` 并呈现 `<ErrorBanner />` 一键恢复）；
-- [ ] `scenario-23-six-controls-and-offline-queue`：验证 `arm` / `update` / `pause` / `resume` / `verify_now` / `stop`（`Arm-to-Confirm`）全部 6 个控制原语、`200 ms` 表单预检、`isDirty` 防误关、宿主机离线排队与撤回及双端并发同步。
+- [x] `scenario-23-gas01-offline-goal-ratchet-and-rotation`（**闭环 `GAS-01`**）：模拟停用 VPS `cc-relay` 并断外网纯本地/局域网模式，通过 `/goal` 挂载含 3 条 AC 与独立 `verify_command` 的 `GoalContract` → 第 1 轮通过 2 条 AC 自动锁定棘轮、Verify 失败自动续跑 → 第 2 轮上下文达 `78% >= 75%` 在安全点自动执行 `/handoff` 轮转新窗口并完整保留已锁 AC → 第 3 轮 Verify 退出码 `0` 且 3/3 AC 全过，自动推进至 `UnderReview`；
+- [x] `scenario-23-ratchet-tamper-and-stall-breaker`：注入恶意/幻觉 Agent 在 `.agents/task/goal.json` 中尝试删改已锁定 AC（断言硬拦截触发 `GOAL_RATCHET_VIOLATION` 并维持原 AC 锁定不降级），随后注入连续 3 轮零文件改动与同一非零退出码（断言自动熔断进入 `CircuitBroken` 并呈现 `<ErrorBanner />` 一键恢复）；
+- [x] `scenario-23-six-controls-and-offline-queue`：验证 `arm` / `update` / `pause` / `resume` / `verify_now` / `stop`（`Arm-to-Confirm`）全部 6 个控制原语、`200 ms` 表单预检、`isDirty` 防误关、宿主机离线排队与撤回及双端并发同步。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace` 100% 通过（含 `GAS-01` 零外网 Goal 2.0 闭环、AC 棘轮防篡改、独立 `Verify Gate` + `CommandSafetyGuard` / `ProcessTreeGuard`、`75%` 自动 `/handoff` 轮转、连续 3 轮空转熔断与 `goal.json` 符号链接防逃逸测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、输入字号 `>= 16px`
-  - [ ] 验证 `32px` 吸顶棘轮 HUD、`/goal` 解锁、`GoalContract` 脏表单保护、`Arm-to-Confirm` 终止及 0% `S-24`–`S-28`/`M4` 未来 UI 渲染（严守 `CS-02`）
+- [x] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（`goal_engine` 4/4、`s23_goal_ratchet_verify_hud` 4/4、`s06_scenario_replay_and_stream` 4/4、`cc-protocol` 100/100，含 `GAS-01` 零外网闭环、AC 棘轮防篡改、独立 `Verify Gate` + `CommandSafetyGuard` / `ProcessTreeGuard` + 脱敏先于 8 KiB 截断、`75%` 自动 `/handoff` 轮转、连续 3 轮空转熔断与 `goal.json` 符号链接防逃逸测试）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `tsc --noEmit`（0 错误）+ `vitest`（23/23 文件、139/139 用例全绿）+ `ts-rs` 零漂移 + `cc-client-wasm` `389,021 B` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`，`e2e/s23-goal-ratchet-verify-hud.spec.ts` `4/4` 全绿）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（主操作钮 `>= 48px`）、输入字号 `>= 16px`
+  - [x] 验证 `32px` 吸顶棘轮 HUD、`/goal` 解锁、`GoalContract` 脏表单保护、`Arm-to-Confirm` 终止、折叠态与时间线 `<ErrorBanner stacked />` 及 0% `S-24`–`S-28`/`M4` 未来 UI 渲染（严守 `CS-02`）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`eb9844a`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（0 defects · R4 Conversation `7b93a8ad-263a-4f5d-8c02-1b0035d2aa13`；前序 R1 `b7f294b8` 9 缺陷、R2 `d075496d` 3 缺陷均已闭环，R3 `86e4c90e` & R4 `7b93a8ad` 连续双轮 0 缺陷通过）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（0 violations · R4 Conversation `2649e345-2a31-4885-bd3e-979c0c005a2d`；前序 R1 `f6cd9a95` 8 违规、R2 `624cc8bd` 5 违规、R3 `a46f858e` 1 违规均已清零）
+- **视觉截图抽检结论（4 象限）**：`PASS`（`@2x` 高分实检全部 8 张四象限截图 `s23-goal-contract-and-ratchet-hud-{desktop,ios}-{dark,light}.png` 与 `s23-gas01-rotation-and-circuit-breaker-{desktop,ios}-{dark,light}.png`：明暗对比清晰、HUD 32px 单行零截断、右对齐折叠箭头、`scaleX()` 合成层进度条、桌面展开面板 `<= 34vh` 不遮挡流与输入框、时间线与折叠态 `<ErrorBanner stacked />` 三要素完整、iOS Bottom Sheet 按钮 `>= 48px`、零未来切片桩 UI）
+- **自动签收说明（`/goal`）**：按用户授权的无人值守 `/goal` 流程于 `2026-12-24` 自动签收并推进 `S-24`。

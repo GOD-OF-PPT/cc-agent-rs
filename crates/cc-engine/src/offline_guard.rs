@@ -5,8 +5,8 @@ use crate::pairing::{HostPairingCoordinator, PairingError};
 use cc_crypto::{DeviceIdentity, sign_mailbox_ack_burn};
 use cc_db::{CommitOutcome, HostMutation, HostStore};
 use cc_protocol::{
-    AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, OfflineSkipReason, TaskStatus,
-    WireFrame,
+    AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, GoalControlAction,
+    OfflineSkipReason, TaskStatus, WireFrame,
 };
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -136,6 +136,26 @@ pub fn evaluate_stale_causality(
                 return CausalityVerdict::Stale {
                     reason: OfflineSkipReason::TaskTerminal,
                     restored_draft: None,
+                    task_id: Some(task_id.clone()),
+                };
+            }
+            CausalityVerdict::Fresh
+        }
+        ClientCommand::ControlGoal { task_id, action } => {
+            if let Some(&(status, _)) = world.tasks.get(task_id)
+                && matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+            {
+                let restored_draft = match action {
+                    GoalControlAction::Arm { contract_json }
+                    | GoalControlAction::Update { contract_json } => Some(contract_json.clone()),
+                    GoalControlAction::Pause
+                    | GoalControlAction::Resume
+                    | GoalControlAction::Stop
+                    | GoalControlAction::VerifyNow => None,
+                };
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::TaskTerminal,
+                    restored_draft,
                     task_id: Some(task_id.clone()),
                 };
             }

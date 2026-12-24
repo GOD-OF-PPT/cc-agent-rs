@@ -376,10 +376,11 @@ test.describe('S-12 Composer @Mentions, Scoped Slash Menu & 256 KiB Image Upload
         await expect(page.getByTestId('slash-option-new')).toBeVisible();
         await expect(page.getByTestId('slash-option-undo')).toBeVisible();
         await expect(page.getByTestId('slash-option-handoff')).toBeVisible();
+        await expect(page.getByTestId('slash-option-goal')).toBeVisible();
         await expect(page.getByTestId('slash-option-claude-compact-audit')).toBeVisible();
 
         const slashText = await slashPopover.innerText();
-        for (const forbidden of ['/goal', '/codex-patch-check']) {
+        for (const forbidden of ['/codex-patch-check']) {
           expect(slashText).not.toContain(forbidden);
         }
 

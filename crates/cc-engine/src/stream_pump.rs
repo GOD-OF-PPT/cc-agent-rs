@@ -23,6 +23,11 @@ use crate::external_takeover::{
     takeover_external_session as engine_takeover_external_session,
 };
 use crate::file_index::{MAX_MENTIONS_PER_TURN, expand_context_mentions};
+use crate::goal_engine::{
+    GOAL_DEFAULT_STALL_THRESHOLD, GOAL_VERIFY_DEFAULT_TIMEOUT, build_goal_continuation_prompt,
+    enforce_ratchet_on_client_update, merge_ratchet_from_workspace_goal_file, redact_goal_state,
+    run_host_verify_gate, validate_and_sanitize_goal_contract, write_workspace_goal_json,
+};
 use crate::handoff::{
     SessionLineageEnvelope, accumulate_lineage_bridge, build_handoff_turn_context,
     capture_dirty_worktree_blake3, capture_git_diff_stat, read_task_artifact_markdown,
@@ -33,22 +38,23 @@ use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
 };
 use cc_adapters::{
-    AdapterCancelToken, ExternalScannerConfig, ExternalSessionScanner, HarnessAdapter,
-    HostDoctorProber, MidTurnSteerSignal, TurnApprovalHandler, TurnOutcome, TurnSpec,
+    AdapterCancelToken, CommandSafetyGuard, ConstitutionalSafetyGuard, ExternalScannerConfig,
+    ExternalSessionScanner, HarnessAdapter, HostDoctorProber, MidTurnSteerSignal,
+    TurnApprovalHandler, TurnOutcome, TurnSpec,
 };
 use cc_crypto::SecretRedactor;
 use cc_db::{
-    CommitOutcome, CrossHarnessHandoffCommit, HostMutation, HostStore, NewHostEvent,
-    StoredSessionRecord, StoredTurnCheckpointRecord,
+    CommitOutcome, CrossHarnessHandoffCommit, GoalControlCommit, HostMutation, HostStore,
+    NewHostEvent, StoredSessionRecord, StoredTurnCheckpointRecord,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, ClientCommand, ClientCommandEnvelope, ContextMention,
     DiffCommentItem, DiffSide, DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope,
-    ExecutorTriple, ExternalSessionPreview, ExternalSessionSummary, HarnessKind,
-    OfflineSkipReason, PermissionLevel, QuotaHealth, RoleSlot, RollbackStrategy,
-    SafeSwitchbackState, TaskStatus,
+    ExecutorTriple, ExternalSessionPreview, ExternalSessionSummary, GoalControlAction,
+    GoalRunStatus, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel, QuotaHealth,
+    RoleSlot, RollbackStrategy, SafeSwitchbackState, TaskStatus,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -152,17 +158,30 @@ pub enum StreamCommandOutcome {
         delta_items: u32,
         event_seq: u64,
     },
+    GoalControlled {
+        task_id: String,
+        status: GoalRunStatus,
+        iteration: u32,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandoffTrigger {
     ManualCommand,
     AutoSafePointSwitchback,
+    GoalAutoContextRotation,
+}
+
+struct SteerRelaySlot {
+    live_tx: Option<mpsc::Sender<MidTurnSteerSignal>>,
+    buffered: Vec<MidTurnSteerSignal>,
+    closed: bool,
 }
 
 struct ActiveTurnHandle {
     turn_seq: u32,
-    steer_tx: mpsc::Sender<MidTurnSteerSignal>,
+    steer_slot: Arc<std::sync::Mutex<SteerRelaySlot>>,
     cancel: AdapterCancelToken,
 }
 
@@ -204,6 +223,8 @@ struct TaskPumpState {
     active: Option<ActiveTurnHandle>,
     suspended_turn: Option<SuspendedTurnState>,
     resuming_suspended: bool,
+    last_goal_worktree_blake3: Option<BTreeMap<String, String>>,
+    deferred_goal_settlement_context_pct: Option<f32>,
 }
 
 /// Minimal per-Host task event pump used in `S-06` (`M0`) and extended into `TaskSupervisorActor` in `M1`.
@@ -219,6 +240,8 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     remote_url_override: Option<String>,
     doctor_prober: Option<Arc<HostDoctorProber>>,
     external_scanner: Arc<ExternalSessionScanner>,
+    safety_guard: Arc<dyn CommandSafetyGuard>,
+    verify_gate_timeout: Duration,
     max_transient_retries: u32,
     transient_retry_base_delay: Duration,
     redactor: Arc<SecretRedactor>,
@@ -240,6 +263,8 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             remote_url_override: self.remote_url_override.clone(),
             doctor_prober: self.doctor_prober.clone(),
             external_scanner: Arc::clone(&self.external_scanner),
+            safety_guard: Arc::clone(&self.safety_guard),
+            verify_gate_timeout: self.verify_gate_timeout,
             max_transient_retries: self.max_transient_retries,
             transient_retry_base_delay: self.transient_retry_base_delay,
             redactor: Arc::clone(&self.redactor),
@@ -279,6 +304,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             remote_url_override: None,
             doctor_prober: None,
             external_scanner: Arc::new(ExternalSessionScanner::new(ExternalScannerConfig::empty())),
+            safety_guard: Arc::new(ConstitutionalSafetyGuard::new()),
+            verify_gate_timeout: GOAL_VERIFY_DEFAULT_TIMEOUT,
             max_transient_retries: 2,
             transient_retry_base_delay: Duration::from_secs(1),
             redactor: Arc::new(SecretRedactor::new()),
@@ -294,6 +321,11 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
     pub fn with_external_scanner(mut self, scanner: Arc<ExternalSessionScanner>) -> Self {
         self.external_scanner = scanner;
+        self
+    }
+
+    pub fn with_verify_gate_timeout(mut self, timeout: Duration) -> Self {
+        self.verify_gate_timeout = timeout;
         self
     }
 
@@ -673,6 +705,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     })
                 }
             }
+            ClientCommand::ControlGoal { task_id, action } => {
+                self.handle_control_goal(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    action,
+                    now_ms,
+                )
+                .await
+            }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
                 Some(self.host_id.clone()),
@@ -723,7 +765,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             from_resume,
         } = req;
         let redacted_prompt = self.redactor.redact_cow(&prompt).into_owned();
-        let (steer_tx, steer_rx) = mpsc::channel::<MidTurnSteerSignal>(16);
+        let (first_steer_tx, first_steer_rx) = mpsc::channel::<MidTurnSteerSignal>(32);
+        let steer_slot = Arc::new(std::sync::Mutex::new(SteerRelaySlot {
+            live_tx: Some(first_steer_tx),
+            buffered: Vec::new(),
+            closed: false,
+        }));
         let cancel = AdapterCancelToken::new();
 
         // Idempotent dedup MUST precede the active-turn busy check so retried deliveries
@@ -923,7 +970,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 let ext_thread = entry.external_thread_id.clone();
                 entry.active = Some(ActiveTurnHandle {
                     turn_seq: next_turn_seq,
-                    steer_tx,
+                    steer_slot: Arc::clone(&steer_slot),
                     cancel: cancel.clone(),
                 });
                 Ok((next_turn_seq, session_id, ext_thread))
@@ -1138,15 +1185,26 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
         tokio::spawn(async move {
             let write_lease_guard = write_lease;
-            let mut steer_rx = steer_rx;
-            let mut steer_open = true;
+            let mut initial_steer_rx = Some(first_steer_rx);
+            let steer_slot_for_loop = Arc::clone(&steer_slot);
             let mut ts_cursor = now_ms + 1;
             let mut attempt_spec = spec.clone();
             let mut retry_attempt = 0u32;
 
             let adapter_result = loop {
                 let (event_tx, mut event_rx) = mpsc::channel::<DomainEvent>(128);
-                let (attempt_steer_tx, attempt_steer_rx) = mpsc::channel::<MidTurnSteerSignal>(32);
+                let attempt_steer_rx = if let Some(rx) = initial_steer_rx.take() {
+                    rx
+                } else {
+                    let (next_tx, next_rx) = mpsc::channel::<MidTurnSteerSignal>(32);
+                    if let Ok(mut slot) = steer_slot_for_loop.lock() {
+                        for buffered_sig in slot.buffered.drain(..) {
+                            let _ = next_tx.try_send(buffered_sig);
+                        }
+                        slot.live_tx = Some(next_tx);
+                    }
+                    next_rx
+                };
                 let adapter_task = tokio::spawn({
                     let adapter = Arc::clone(&adapter);
                     let cancel = cancel.clone();
@@ -1159,83 +1217,64 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 });
 
                 let mut mutated_during_attempt = false;
-                loop {
-                    tokio::select! {
-                        maybe_ev = event_rx.recv() => {
-                            match maybe_ev {
-                                Some(mut domain_event) => {
-                                    if matches!(
-                                        domain_event,
-                                        DomainEvent::FileEdited { .. }
-                                            | DomainEvent::ToolCallStarted {
-                                                category: cc_protocol::ToolCategory::FileEdit
-                                                    | cc_protocol::ToolCategory::ShellExec,
-                                                ..
-                                            }
-                                    ) {
-                                        mutated_during_attempt = true;
-                                    }
-                                    redact_stream_event(&mut domain_event, &redactor);
-                                    let quota_for_switchback = match &domain_event {
-                                        DomainEvent::QuotaUpdated {
-                                            harness,
-                                            channel_id,
-                                            usage_pct,
-                                            health,
-                                            resets_at_ms,
-                                        } => Some((
-                                            *harness,
-                                            channel_id.clone(),
-                                            *usage_pct,
-                                            *health,
-                                            *resets_at_ms,
-                                        )),
-                                        _ => None,
-                                    };
-                                    ts_cursor += 1;
-                                    if let Ok(committed) = store
-                                        .append_system_events(vec![NewHostEvent {
-                                            project_id: project_id.clone(),
-                                            task_id: Some(task_id.clone()),
-                                            session_id: Some(session_id.clone()),
-                                            ts_ms: ts_cursor,
-                                            causality_cmd_id: Some(cmd_id),
-                                            event: domain_event,
-                                        }])
-                                        .await
-                                    {
-                                        for env in committed {
-                                            let _ = broadcast_tx.send(env);
-                                        }
-                                    }
-                                    if let Some((q_harness, q_channel, q_pct, q_health, q_reset)) =
-                                        quota_for_switchback
-                                    {
-                                        let _ = pump_for_switchback
-                                            .evaluate_quota_event_for_switchback(
-                                                q_harness,
-                                                &q_channel,
-                                                q_pct,
-                                                q_health,
-                                                q_reset,
-                                                ts_cursor,
-                                            )
-                                            .await;
-                                    }
-                                }
-                                None => break,
+                while let Some(mut domain_event) = event_rx.recv().await {
+                    if matches!(
+                        domain_event,
+                        DomainEvent::FileEdited { .. }
+                            | DomainEvent::ToolCallStarted {
+                                category: cc_protocol::ToolCategory::FileEdit
+                                    | cc_protocol::ToolCategory::ShellExec,
+                                ..
                             }
+                    ) {
+                        mutated_during_attempt = true;
+                    }
+                    redact_stream_event(&mut domain_event, &redactor);
+                    let quota_for_switchback = match &domain_event {
+                        DomainEvent::QuotaUpdated {
+                            harness,
+                            channel_id,
+                            usage_pct,
+                            health,
+                            resets_at_ms,
+                        } => Some((
+                            *harness,
+                            channel_id.clone(),
+                            *usage_pct,
+                            *health,
+                            *resets_at_ms,
+                        )),
+                        _ => None,
+                    };
+                    ts_cursor += 1;
+                    if let Ok(committed) = store
+                        .append_system_events(vec![NewHostEvent {
+                            project_id: project_id.clone(),
+                            task_id: Some(task_id.clone()),
+                            session_id: Some(session_id.clone()),
+                            ts_ms: ts_cursor,
+                            causality_cmd_id: Some(cmd_id),
+                            event: domain_event,
+                        }])
+                        .await
+                    {
+                        for env in committed {
+                            let _ = broadcast_tx.send(env);
                         }
-                        maybe_steer = steer_rx.recv(), if steer_open => {
-                            match maybe_steer {
-                                Some(sig) => {
-                                    let _ = attempt_steer_tx.send(sig).await;
-                                }
-                                None => {
-                                    steer_open = false;
-                                }
-                            }
-                        }
+                    }
+                    if let Some((q_harness, q_channel, q_pct, q_health, q_reset)) =
+                        quota_for_switchback
+                    {
+                        let _ = pump_for_switchback
+                            .evaluate_quota_event_for_switchback(
+                                q_harness,
+                                &q_channel,
+                                q_pct,
+                                q_health,
+                                q_reset,
+                                ts_cursor,
+                            )
+                            .await;
                     }
                 }
 
@@ -1259,7 +1298,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 };
 
                 if !should_retry_transient {
+                    if let Ok(mut slot) = steer_slot_for_loop.lock() {
+                        slot.closed = true;
+                        slot.live_tx = None;
+                        slot.buffered.clear();
+                    }
                     break outcome;
+                }
+
+                if let Ok(mut slot) = steer_slot_for_loop.lock() {
+                    slot.live_tx = None;
                 }
 
                 retry_attempt += 1;
@@ -1290,6 +1338,11 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
+                        if let Ok(mut slot) = steer_slot_for_loop.lock() {
+                            slot.closed = true;
+                            slot.live_tx = None;
+                            slot.buffered.clear();
+                        }
                         break Ok(Ok(TurnOutcome::Interrupted { duration_ms: 0 }));
                     }
                     _ = tokio::time::sleep(backoff_delay) => {}
@@ -1301,6 +1354,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             let mut final_session_status = "idle";
             let mut should_suspend_turn = false;
             let mut clear_suspended_turn = false;
+            let mut turn_completed_normally = false;
 
             let terminal_event_opt: Option<DomainEvent> = match adapter_result {
                 Ok(Ok(TurnOutcome::Completed {
@@ -1313,6 +1367,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     next_ext_thread = external_thread_id;
                     final_context_pct = context_usage_pct;
                     clear_suspended_turn = true;
+                    turn_completed_normally = true;
                     Some(DomainEvent::TurnCompleted {
                         turn_seq: next_turn_seq,
                         token_in,
@@ -1511,6 +1566,11 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 let _ = pump_for_switchback
                     .maybe_execute_pending_safe_switchback(&task_id, ts_cursor + 1)
                     .await;
+                if turn_completed_normally {
+                    let _ = pump_for_switchback
+                        .settle_goal_after_turn(&task_id, final_context_pct, ts_cursor + 2)
+                        .await;
+                }
             }
         });
 
@@ -2028,6 +2088,17 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     let _ = self
                         .maybe_execute_pending_safe_switchback(&task_id, now_ms + 1)
                         .await;
+                    let deferred_pct = {
+                        let mut guard = self.tasks.lock().await;
+                        guard
+                            .get_mut(&task_id)
+                            .and_then(|s| s.deferred_goal_settlement_context_pct.take())
+                    };
+                    if let Some(pct) = deferred_pct {
+                        let _ = self
+                            .settle_goal_after_turn(&task_id, pct, now_ms + 2)
+                            .await;
+                    }
                 }
                 Ok(StreamCommandOutcome::ApprovalResolved {
                     approval_id,
@@ -2344,10 +2415,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             guard
                 .get(task_id)
                 .and_then(|s| s.active.as_ref())
-                .map(|h| (h.turn_seq, h.steer_tx.clone()))
+                .map(|h| (h.turn_seq, Arc::clone(&h.steer_slot)))
         };
 
-        let Some((turn_seq, steer_tx)) = active else {
+        let Some((turn_seq, steer_slot)) = active else {
             return Err(AppError::from_code(
                 ErrorCode::TaskAlreadyIdle,
                 Some(self.host_id.clone()),
@@ -2356,19 +2427,75 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         };
 
         let clean = self.redactor.redact_cow(&text).into_owned();
-        steer_tx
-            .send(MidTurnSteerSignal {
-                text: clean,
-                force_preempt,
-            })
-            .await
-            .map_err(|_| {
+        let sig = MidTurnSteerSignal {
+            text: clean,
+            force_preempt,
+        };
+
+        let live_tx_opt = {
+            let mut slot = steer_slot.lock().map_err(|_| {
                 AppError::from_code(
                     ErrorCode::TaskAlreadyIdle,
                     Some(self.host_id.clone()),
                     Some(self.default_triple.harness),
                 )
             })?;
+            if slot.closed {
+                return Err(AppError::from_code(
+                    ErrorCode::TaskAlreadyIdle,
+                    Some(self.host_id.clone()),
+                    Some(self.default_triple.harness),
+                ));
+            }
+            match slot.live_tx.clone() {
+                Some(tx) => Some(tx),
+                None => {
+                    if slot.buffered.len() < 32 {
+                        slot.buffered.push(sig);
+                    }
+                    return Ok(StreamCommandOutcome::Steered { turn_seq });
+                }
+            }
+        };
+
+        if let Some(tx) = live_tx_opt
+            && let Err(mpsc::error::SendError(unsent)) = tx.send(sig).await
+        {
+            let mut slot = steer_slot.lock().map_err(|_| {
+                AppError::from_code(
+                    ErrorCode::TaskAlreadyIdle,
+                    Some(self.host_id.clone()),
+                    Some(self.default_triple.harness),
+                )
+            })?;
+            if slot.closed {
+                return Err(AppError::from_code(
+                    ErrorCode::TaskAlreadyIdle,
+                    Some(self.host_id.clone()),
+                    Some(self.default_triple.harness),
+                ));
+            }
+            let forwarded = if let Some(ref newer_tx) = slot.live_tx
+                && !newer_tx.same_channel(&tx)
+            {
+                match newer_tx.try_send(unsent) {
+                    Ok(()) => None,
+                    Err(mpsc::error::TrySendError::Closed(ret))
+                    | Err(mpsc::error::TrySendError::Full(ret)) => {
+                        slot.live_tx = None;
+                        Some(ret)
+                    }
+                }
+            } else {
+                slot.live_tx = None;
+                Some(unsent)
+            };
+            if let Some(pending_sig) = forwarded
+                && slot.buffered.len() < 32
+            {
+                slot.buffered.push(pending_sig);
+            }
+        }
 
         Ok(StreamCommandOutcome::Steered { turn_seq })
     }
@@ -3328,13 +3455,16 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     .with_summary("等待当前轮次安全暂停超时，请稍后重试热切换")
                 })?
             }
-            HandoffTrigger::AutoSafePointSwitchback => {
-                // Safe-Point Redline (`domain-spec.md` §3.3 #4): NEVER cancel an active turn!
+            HandoffTrigger::AutoSafePointSwitchback | HandoffTrigger::GoalAutoContextRotation => {
+                // Safe-Point Redline (`domain-spec.md` §3.3 #4 & `S-23` §4.2): NEVER cancel an active turn!
                 // Non-blockingly try to acquire `_write_lease`; if busy, defer cleanly to pending safe point.
                 let Some(lease) = self.leases.try_acquire_exclusive_writer(&task_id).await else {
-                    let deferred = self
-                        .mark_safe_switchback_pending_if_armed(&task_id, now_ms)
-                        .await;
+                    let deferred = if trigger == HandoffTrigger::AutoSafePointSwitchback {
+                        self.mark_safe_switchback_pending_if_armed(&task_id, now_ms)
+                            .await
+                    } else {
+                        Vec::new()
+                    };
                     return Ok((
                         StreamCommandOutcome::DuplicateIgnored { result_seq: 0 },
                         deferred,
@@ -3362,7 +3492,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             .await
             .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
 
-        if trigger == HandoffTrigger::AutoSafePointSwitchback {
+        if matches!(
+            trigger,
+            HandoffTrigger::AutoSafePointSwitchback | HandoffTrigger::GoalAutoContextRotation
+        ) {
             let busy_under_lease = {
                 let guard = self.tasks.lock().await;
                 guard
@@ -3371,9 +3504,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             };
             if busy_under_lease || !pending_after_lease.is_empty() {
                 drop(_write_lease);
-                let deferred = self
-                    .mark_safe_switchback_pending_if_armed(&task_id, now_ms)
-                    .await;
+                let deferred = if trigger == HandoffTrigger::AutoSafePointSwitchback {
+                    self.mark_safe_switchback_pending_if_armed(&task_id, now_ms)
+                        .await
+                } else {
+                    Vec::new()
+                };
                 return Ok((
                     StreamCommandOutcome::DuplicateIgnored { result_seq: 0 },
                     deferred,
@@ -3474,7 +3610,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
 
         // Dual-device race convergence (`S-20` §4.2 row 1): if sibling device already switched to
         // the exact requested target while waiting on `_write_lease`, converge as single-winner no-op.
-        if active_session.is_some()
+        // Same-harness `GoalAutoContextRotation` (`S-23` §一 #3) deliberately bypasses this guard so
+        // it opens a fresh clean context window on the same `(default_triple, channel_id)`.
+        if trigger != HandoffTrigger::GoalAutoContextRotation
+            && active_session.is_some()
             && task.default_triple == target
             && current_channel == next_channel
         {
@@ -3677,7 +3816,9 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             .map(|s| SessionLineageEnvelope::from_json_str(&s.lineage_bridge_json))
             .unwrap_or_default();
         let prev_safe_switchback = prev_lineage.safe_switchback.clone();
-        let next_safe_switchback = if enable_safe_switchback {
+        let next_safe_switchback = if trigger == HandoffTrigger::GoalAutoContextRotation {
+            prev_safe_switchback.clone()
+        } else if enable_safe_switchback {
             if let Some(prev_sb) = prev_safe_switchback.clone() {
                 let prev_ch = crate::quota_router::normalize_channel_id(
                     prev_sb.preferred_channel_id.as_deref(),
@@ -3765,6 +3906,1144 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 ))
             }
         }
+    }
+
+    async fn handle_control_goal(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        action: GoalControlAction,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        let Some(task) = self
+            .store
+            .get_task(&task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidGoalContract,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在，请刷新任务列表后重试"));
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidGoalContract,
+                Some(self.host_id.clone()),
+                Some(task.default_triple.harness),
+            )
+            .with_summary("当前任务已处于终态，无法操作 Goal 2.0 契约"));
+        }
+
+        let worktree = self.resolve_task_worktree(&task).await;
+        let active_session = self
+            .store
+            .get_active_session(&task_id, RoleSlot::Implementer)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let active_sid = active_session.as_ref().map(|s| s.session_id.clone());
+        let current_ctx_pct = active_session
+            .as_ref()
+            .map(|s| s.context_usage_pct)
+            .unwrap_or(0.0);
+
+        let mut should_launch_autonomous_turn = false;
+        let mut resume_deferred_rotation_eligible = false;
+        let mut next_task_status: Option<TaskStatus> = None;
+        let mut status_change_reason: Option<String> = None;
+        let mut next_state: GoalStateSnapshot;
+
+        match action {
+            GoalControlAction::Arm { contract_json } => {
+                let mut contract = validate_and_sanitize_goal_contract(
+                    &contract_json,
+                    self.safety_guard.as_ref(),
+                    &self.redactor,
+                    Some(&self.host_id),
+                )?;
+                if let Some(prev) = task.goal_state.as_deref() {
+                    enforce_ratchet_on_client_update(
+                        &prev.contract,
+                        &mut contract,
+                        Some(&self.host_id),
+                    )?;
+                }
+                next_state = GoalStateSnapshot {
+                    contract,
+                    status: GoalRunStatus::ArmedRunning,
+                    current_iteration: 0,
+                    context_usage_pct: current_ctx_pct,
+                    last_verify_exit_code: None,
+                    last_verify_output_excerpt: None,
+                    consecutive_stalled_turns: 0,
+                    status_reason: Some(
+                        "已启用 Goal 2.0 自主闭环，正在按棘轮契约推进首轮迭代".to_owned(),
+                    ),
+                };
+                redact_goal_state(&mut next_state, &self.redactor);
+                write_workspace_goal_json(&worktree, &next_state, Some(&self.host_id))?;
+                let baseline = capture_dirty_worktree_blake3(
+                    &self.git_bin,
+                    &worktree,
+                    Some(&self.host_id),
+                    Some(task.default_triple.harness),
+                )
+                .await
+                .ok();
+                {
+                    let mut guard = self.tasks.lock().await;
+                    let st = guard.entry(task_id.clone()).or_default();
+                    st.last_goal_worktree_blake3 = baseline;
+                    st.deferred_goal_settlement_context_pct = None;
+                }
+                should_launch_autonomous_turn = true;
+            }
+            GoalControlAction::Update { contract_json } => {
+                let Some(prev) = task.goal_state.as_deref().cloned() else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前任务尚未挂载 Goal 2.0 契约，请先启用"));
+                };
+                let mut contract = validate_and_sanitize_goal_contract(
+                    &contract_json,
+                    self.safety_guard.as_ref(),
+                    &self.redactor,
+                    Some(&self.host_id),
+                )?;
+                enforce_ratchet_on_client_update(
+                    &prev.contract,
+                    &mut contract,
+                    Some(&self.host_id),
+                )?;
+                next_state = GoalStateSnapshot {
+                    contract,
+                    status_reason: Some(
+                        "已保存 Goal 2.0 契约调整并同步 .agents/task/goal.json".to_owned(),
+                    ),
+                    ..prev
+                };
+                redact_goal_state(&mut next_state, &self.redactor);
+                write_workspace_goal_json(&worktree, &next_state, Some(&self.host_id))?;
+            }
+            GoalControlAction::Pause => {
+                let Some(mut prev) = task.goal_state.as_deref().cloned() else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前任务尚未挂载 Goal 2.0 契约"));
+                };
+                if matches!(prev.status, GoalRunStatus::Stopped | GoalRunStatus::Completed) {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前 Goal 2.0 已结束，无法执行暂停"));
+                }
+                prev.status = GoalRunStatus::Paused;
+                prev.status_reason = Some(
+                    "已暂停 Goal 2.0 自动续跑；如存在在途轮次将在本轮安全落定后停止".to_owned(),
+                );
+                redact_goal_state(&mut prev, &self.redactor);
+                write_workspace_goal_json(&worktree, &prev, Some(&self.host_id))?;
+                if !self.is_task_running(&task_id).await && task.status == TaskStatus::Running {
+                    next_task_status = Some(TaskStatus::PausedStandby);
+                    status_change_reason = prev.status_reason.clone();
+                }
+                next_state = prev;
+            }
+            GoalControlAction::Resume => {
+                let Some(mut prev) = task.goal_state.as_deref().cloned() else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前任务尚未挂载 Goal 2.0 契约"));
+                };
+                if matches!(prev.status, GoalRunStatus::Stopped | GoalRunStatus::Completed) {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前 Goal 2.0 已结束，请重新启用 Goal 2.0"));
+                }
+                if prev.current_iteration >= prev.contract.max_iterations {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("已达到最大迭代轮次上限，请先调高最大轮次后再恢复续跑"));
+                }
+                prev.status = GoalRunStatus::ArmedRunning;
+                prev.consecutive_stalled_turns = 0;
+                prev.context_usage_pct = prev.context_usage_pct.max(current_ctx_pct);
+                prev.status_reason = Some(
+                    "已恢复 Goal 2.0 自主闭环，正在续跑下一轮迭代".to_owned(),
+                );
+                redact_goal_state(&mut prev, &self.redactor);
+                write_workspace_goal_json(&worktree, &prev, Some(&self.host_id))?;
+                let baseline = capture_dirty_worktree_blake3(
+                    &self.git_bin,
+                    &worktree,
+                    Some(&self.host_id),
+                    Some(task.default_triple.harness),
+                )
+                .await
+                .ok();
+                {
+                    let mut guard = self.tasks.lock().await;
+                    let st = guard.entry(task_id.clone()).or_default();
+                    if st.last_goal_worktree_blake3.is_none() {
+                        st.last_goal_worktree_blake3 = baseline;
+                    }
+                    st.deferred_goal_settlement_context_pct = None;
+                }
+                should_launch_autonomous_turn = true;
+                resume_deferred_rotation_eligible = prev.contract.auto_rotate_context
+                    && prev.context_usage_pct >= f32::from(prev.contract.context_rotate_percent);
+                next_state = prev;
+            }
+            GoalControlAction::VerifyNow => {
+                let Some(mut prev) = task.goal_state.as_deref().cloned() else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前任务尚未挂载 Goal 2.0 契约"));
+                };
+                if self.is_task_running(&task_id).await {
+                    return Err(AppError::from_code(
+                        ErrorCode::TurnExecutionFailed,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前轮次正在执行中，请等待本轮结束后再手动运行 Verify Gate"));
+                }
+                let _write_lease = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    self.leases.acquire_exclusive_writer(&task_id),
+                )
+                .await
+                .map_err(|_| {
+                    AppError::from_code(
+                        ErrorCode::TurnExecutionFailed,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("等待工作区写租约超时，请稍后重试 Verify Gate")
+                })?;
+
+                let initial_status = prev.status;
+                let merge = merge_ratchet_from_workspace_goal_file(
+                    &prev,
+                    &worktree,
+                    &self.redactor,
+                    Some(&self.host_id),
+                )?;
+                prev.contract = merge.merged_contract;
+
+                if let Some(cmd) = prev.contract.verify_command.clone() {
+                    let outcome = run_host_verify_gate(
+                        &cmd,
+                        &worktree,
+                        self.safety_guard.as_ref(),
+                        &self.redactor,
+                        self.verify_gate_timeout,
+                        Some(&self.host_id),
+                    )
+                    .await?;
+                    prev.last_verify_exit_code = Some(outcome.exit_code);
+                    prev.last_verify_output_excerpt = if outcome.output_excerpt.is_empty() {
+                        None
+                    } else {
+                        Some(outcome.output_excerpt)
+                    };
+                } else {
+                    prev.last_verify_exit_code = Some(0);
+                    prev.last_verify_output_excerpt = None;
+                }
+
+                // Re-read authoritative task state after `run_host_verify_gate` (which may run up
+                // to 30s) so concurrent `Update`/`Pause`/`Stop` or terminal transitions are NEVER
+                // clobbered (`S-23` §4.2 row 1).
+                let Some(latest_task) = self
+                    .store
+                    .get_task(&task_id)
+                    .await
+                    .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+                else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("目标任务不存在，已取消本次 Verify Gate 写入"));
+                };
+                if matches!(latest_task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(latest_task.default_triple.harness),
+                    )
+                    .with_summary("当前任务已处于终态，无法操作 Goal 2.0 契约"));
+                }
+                let Some(latest_goal) = latest_task.goal_state.as_deref() else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(latest_task.default_triple.harness),
+                    )
+                    .with_summary("当前任务尚未挂载 Goal 2.0 契约"));
+                };
+
+                let mut reconciled_contract = latest_goal.contract.clone();
+                let verified_by_id: HashMap<&str, &cc_protocol::GoalAcceptanceCriterion> = prev
+                    .contract
+                    .acceptance_criteria
+                    .iter()
+                    .map(|ac| (ac.id.as_str(), ac))
+                    .collect();
+                for ac in &mut reconciled_contract.acceptance_criteria {
+                    if let Some(v_ac) = verified_by_id.get(ac.id.as_str()) {
+                        if v_ac.locked {
+                            ac.passes = true;
+                            ac.locked = true;
+                        }
+                        if !v_ac.evidence.is_empty() {
+                            ac.evidence = v_ac.evidence.clone();
+                        }
+                    }
+                }
+                prev.contract = reconciled_contract;
+                prev.current_iteration = prev.current_iteration.max(latest_goal.current_iteration);
+                prev.context_usage_pct = latest_goal.context_usage_pct;
+                prev.consecutive_stalled_turns = latest_goal.consecutive_stalled_turns;
+
+                let concurrently_stopped = latest_goal.status == GoalRunStatus::Stopped
+                    && initial_status != GoalRunStatus::Stopped;
+                let concurrently_paused = latest_goal.status == GoalRunStatus::Paused
+                    && initial_status != GoalRunStatus::Paused;
+                let already_stopped = latest_goal.status == GoalRunStatus::Stopped;
+
+                let all_acs_passed = !prev.contract.acceptance_criteria.is_empty()
+                    && prev.contract.acceptance_criteria.iter().all(|ac| ac.passes);
+                let verify_passed = prev.contract.verify_command.is_none()
+                    || prev.last_verify_exit_code == Some(0);
+
+                if concurrently_stopped || already_stopped {
+                    prev.status = GoalRunStatus::Stopped;
+                    prev.status_reason = latest_goal.status_reason.clone();
+                } else if concurrently_paused {
+                    prev.status = GoalRunStatus::Paused;
+                    prev.status_reason = latest_goal.status_reason.clone();
+                } else if !merge.ratchet_violated && all_acs_passed && verify_passed {
+                    prev.status = GoalRunStatus::Completed;
+                    prev.status_reason = Some(
+                        "Goal 2.0 全部验收标准已锁定且宿主机 Verify Gate 验证通过，等待审阅 Diff"
+                            .to_owned(),
+                    );
+                    next_task_status = Some(TaskStatus::UnderReview);
+                    status_change_reason = prev.status_reason.clone();
+                } else if merge.ratchet_violated {
+                    prev.status = latest_goal.status;
+                    prev.status_reason = merge.violation_detail;
+                } else if !verify_passed {
+                    prev.status = latest_goal.status;
+                    prev.status_reason = Some(format!(
+                        "宿主机 Verify Gate 验证未通过（退出码 {}）",
+                        prev.last_verify_exit_code.unwrap_or(-1)
+                    ));
+                } else {
+                    prev.status = latest_goal.status;
+                    prev.status_reason = Some("仍有未通过的验收标准，等待继续修复".to_owned());
+                }
+
+                redact_goal_state(&mut prev, &self.redactor);
+                write_workspace_goal_json(&worktree, &prev, Some(&self.host_id))?;
+                next_state = prev;
+            }
+            GoalControlAction::Stop => {
+                let Some(mut prev) = task.goal_state.as_deref().cloned() else {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidGoalContract,
+                        Some(self.host_id.clone()),
+                        Some(task.default_triple.harness),
+                    )
+                    .with_summary("当前任务尚未挂载 Goal 2.0 契约"));
+                };
+                prev.status = GoalRunStatus::Stopped;
+                prev.status_reason = Some(
+                    "已终止 Goal 2.0 自主模式，已保留全部代码改动与普通会话历史".to_owned(),
+                );
+                redact_goal_state(&mut prev, &self.redactor);
+                write_workspace_goal_json(&worktree, &prev, Some(&self.host_id))?;
+                if !self.is_task_running(&task_id).await && task.status == TaskStatus::Running {
+                    next_task_status = Some(TaskStatus::PausedStandby);
+                    status_change_reason = prev.status_reason.clone();
+                }
+                next_state = prev;
+            }
+        }
+
+        let (commit, envelopes) = self
+            .store
+            .commit_goal_control_idempotent(
+                cmd_id,
+                client_pubkey,
+                GoalControlCommit {
+                    task_id: task_id.clone(),
+                    session_id: active_sid,
+                    goal_state: next_state.clone(),
+                    next_task_status,
+                    status_change_reason,
+                    rotated: false,
+                    circuit_broken: next_state.status == GoalRunStatus::CircuitBroken,
+                    updated_at_ms: now_ms,
+                },
+            )
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        match commit {
+            CommitOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            CommitOutcome::Applied { envelope } => {
+                let event_seq = envelope.event_seq;
+                for mut env in envelopes {
+                    redact_stream_event(&mut env.event, &self.redactor);
+                    let _ = self.broadcast_tx.send(env);
+                }
+
+                if should_launch_autonomous_turn && !self.is_task_running(&task_id).await {
+                    let pending_approvals = self
+                        .store
+                        .list_pending_approvals(Some(&task_id))
+                        .await
+                        .unwrap_or_default();
+                    if pending_approvals.is_empty() {
+                        let mut launch_state = next_state.clone();
+                        let mut resume_rotated = false;
+                        // Deferred safe-point rotation (`S-23` §4.2 row 2): if `Pause` deferred a
+                        // `>= context_rotate_percent` rotation, execute `/handoff` cleanly on Resume!
+                        if resume_deferred_rotation_eligible
+                            && let Ok((StreamCommandOutcome::ExecutorSwitched { .. }, _)) = self
+                                .execute_cross_harness_handoff(
+                                    Uuid::now_v7(),
+                                    "host-goal-resume-rotate",
+                                    task_id.clone(),
+                                    task.default_triple.clone(),
+                                    task.channel_id.clone(),
+                                    false,
+                                    now_ms + 1,
+                                    HandoffTrigger::GoalAutoContextRotation,
+                                )
+                                .await
+                        {
+                            resume_rotated = true;
+                            launch_state.context_usage_pct = 0.0;
+                            launch_state.status_reason = Some(format!(
+                                "恢复续跑时上下文达 {}%，已在安全点执行 /handoff 轮转并无缝续跑",
+                                launch_state.contract.context_rotate_percent
+                            ));
+                            redact_goal_state(&mut launch_state, &self.redactor);
+                            let _ = write_workspace_goal_json(
+                                &worktree,
+                                &launch_state,
+                                Some(&self.host_id),
+                            );
+                            let rotated_sid = self
+                                .store
+                                .get_active_session(&task_id, RoleSlot::Implementer)
+                                .await
+                                .ok()
+                                .flatten()
+                                .map(|s| s.session_id);
+                            if let Ok(rot_envs) = self
+                                .store
+                                .commit_goal_settlement(GoalControlCommit {
+                                    task_id: task_id.clone(),
+                                    session_id: rotated_sid,
+                                    goal_state: launch_state.clone(),
+                                    next_task_status: None,
+                                    status_change_reason: None,
+                                    rotated: true,
+                                    circuit_broken: false,
+                                    updated_at_ms: now_ms + 2,
+                                })
+                                .await
+                            {
+                                for mut env in rot_envs {
+                                    redact_stream_event(&mut env.event, &self.redactor);
+                                    let _ = self.broadcast_tx.send(env);
+                                }
+                            }
+                        }
+
+                        let prompt = build_goal_continuation_prompt(
+                            &launch_state,
+                            false,
+                            None,
+                            resume_rotated,
+                        );
+                        let _ = Box::pin(self.dispatch_send_turn(SendTurnRequest {
+                            cmd_id: Uuid::now_v7(),
+                            client_pubkey: "host-goal-engine",
+                            task_id: task_id.clone(),
+                            prompt,
+                            mentions: Vec::new(),
+                            asset_hashes: Vec::new(),
+                            expected_last_turn_seq: None,
+                            now_ms: now_ms + 3,
+                            from_resume: false,
+                        }))
+                        .await;
+                    }
+                }
+
+                Ok(StreamCommandOutcome::GoalControlled {
+                    task_id,
+                    status: next_state.status,
+                    iteration: next_state.current_iteration,
+                    event_seq,
+                })
+            }
+        }
+    }
+
+    fn settle_goal_after_turn<'a>(
+        &'a self,
+        task_id: &'a str,
+        final_context_pct: f32,
+        now_ms: i64,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), AppError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+        let busy = {
+            let guard = self.tasks.lock().await;
+            guard
+                .get(task_id)
+                .is_some_and(|s| s.active.is_some() || s.resuming_suspended)
+        };
+        if busy {
+            return Ok(());
+        }
+
+        let Some(pre_task) = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Ok(());
+        };
+        if matches!(pre_task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Ok(());
+        }
+        let Some(pre_goal) = pre_task.goal_state.as_deref() else {
+            return Ok(());
+        };
+        if pre_goal.status != GoalRunStatus::ArmedRunning {
+            return Ok(());
+        }
+
+        // Safe-Point Redline (`S-23` §4.2 row 2): defer settlement & context rotation if any
+        // approval awaits user decision.
+        let pending_approvals = self
+            .store
+            .list_pending_approvals(Some(task_id))
+            .await
+            .unwrap_or_default();
+        if !pending_approvals.is_empty() {
+            let mut guard = self.tasks.lock().await;
+            guard
+                .entry(task_id.to_owned())
+                .or_default()
+                .deferred_goal_settlement_context_pct = Some(final_context_pct);
+            return Ok(());
+        }
+
+        let Some(write_lease) = self.leases.try_acquire_exclusive_writer(task_id).await else {
+            return Ok(());
+        };
+
+        let Some(task) = self
+            .store
+            .get_task(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        else {
+            return Ok(());
+        };
+        if matches!(task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+            return Ok(());
+        }
+        let Some(mut goal_state) = task.goal_state.as_deref().cloned() else {
+            return Ok(());
+        };
+        if goal_state.status != GoalRunStatus::ArmedRunning {
+            return Ok(());
+        }
+        let pending_under_lease = self
+            .store
+            .list_pending_approvals(Some(task_id))
+            .await
+            .unwrap_or_default();
+        if !pending_under_lease.is_empty() {
+            let mut guard = self.tasks.lock().await;
+            guard
+                .entry(task_id.to_owned())
+                .or_default()
+                .deferred_goal_settlement_context_pct = Some(final_context_pct);
+            return Ok(());
+        }
+
+        let worktree = self.resolve_task_worktree(&task).await;
+        let active_sid = self
+            .store
+            .get_active_session(task_id, RoleSlot::Implementer)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.session_id);
+
+        goal_state.current_iteration = goal_state.current_iteration.saturating_add(1);
+        goal_state.context_usage_pct = final_context_pct;
+
+        // Helper: re-read authoritative task state before committing any settlement branch so
+        // concurrent `Pause`/`Stop`/`Update` or terminal cancellation is NEVER clobbered (`S-23` §4.2).
+        let reconcile_with_latest = |latest_task: cc_protocol::TaskDetail,
+                                     computed: &GoalStateSnapshot,
+                                     intended_status: GoalRunStatus,
+                                     intended_task_status: Option<TaskStatus>,
+                                     intended_reason: Option<String>|
+         -> Option<(GoalStateSnapshot, Option<TaskStatus>, Option<String>, bool)> {
+            if matches!(latest_task.status, TaskStatus::Completed | TaskStatus::Cancelled) {
+                return None;
+            }
+            let latest_goal = latest_task.goal_state.as_deref()?;
+            // Merge monotonic locked ACs from `computed` onto latest authoritative `contract`
+            // so concurrent `Update` edits to unlocked ACs / objective / max_iterations are preserved!
+            let mut merged_contract = latest_goal.contract.clone();
+            let computed_by_id: HashMap<&str, &cc_protocol::GoalAcceptanceCriterion> = computed
+                .contract
+                .acceptance_criteria
+                .iter()
+                .map(|ac| (ac.id.as_str(), ac))
+                .collect();
+            for ac in &mut merged_contract.acceptance_criteria {
+                if let Some(c_ac) = computed_by_id.get(ac.id.as_str()) {
+                    if c_ac.locked {
+                        ac.passes = true;
+                        ac.locked = true;
+                    }
+                    if !c_ac.evidence.is_empty() {
+                        ac.evidence = c_ac.evidence.clone();
+                    }
+                }
+            }
+            let user_interrupted = matches!(
+                latest_goal.status,
+                GoalRunStatus::Paused | GoalRunStatus::Stopped
+            );
+            let final_status = if user_interrupted {
+                latest_goal.status
+            } else {
+                intended_status
+            };
+            let final_reason = if user_interrupted {
+                latest_goal.status_reason.clone()
+            } else {
+                intended_reason
+            };
+            let final_task_status = if user_interrupted {
+                None
+            } else {
+                intended_task_status
+            };
+            let mut merged_state = GoalStateSnapshot {
+                contract: merged_contract,
+                status: final_status,
+                current_iteration: computed.current_iteration,
+                context_usage_pct: computed.context_usage_pct,
+                last_verify_exit_code: computed.last_verify_exit_code,
+                last_verify_output_excerpt: computed.last_verify_output_excerpt.clone(),
+                consecutive_stalled_turns: computed.consecutive_stalled_turns,
+                status_reason: final_reason.clone(),
+            };
+            redact_goal_state(&mut merged_state, &self.redactor);
+            Some((merged_state, final_task_status, final_reason, !user_interrupted))
+        };
+
+        let merge = match merge_ratchet_from_workspace_goal_file(
+            &goal_state,
+            &worktree,
+            &self.redactor,
+            Some(&self.host_id),
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                // Symlink escape or unsafe `.agents/task/goal.json` -> fail closed into CircuitBroken
+                // while respecting any concurrent `Stopped`/terminal transition.
+                if let Ok(Some(latest_task)) = self.store.get_task(task_id).await
+                    && let Some((final_state, final_task_status, final_reason, allow_break)) =
+                        reconcile_with_latest(
+                            latest_task,
+                            &goal_state,
+                            GoalRunStatus::CircuitBroken,
+                            Some(TaskStatus::PausedStandby),
+                            Some(err.summary),
+                        )
+                    && let Ok(envelopes) = self
+                        .store
+                        .commit_goal_settlement(GoalControlCommit {
+                            task_id: task_id.to_owned(),
+                            session_id: active_sid,
+                            goal_state: final_state,
+                            next_task_status: final_task_status,
+                            status_change_reason: final_reason,
+                            rotated: false,
+                            circuit_broken: allow_break,
+                            updated_at_ms: now_ms,
+                        })
+                        .await
+                {
+                    for mut env in envelopes {
+                        redact_stream_event(&mut env.event, &self.redactor);
+                        let _ = self.broadcast_tx.send(env);
+                    }
+                }
+                return Ok(());
+            }
+        };
+        goal_state.contract = merge.merged_contract;
+
+        let prev_verify_exit_code = goal_state.last_verify_exit_code;
+        if let Some(cmd) = goal_state.contract.verify_command.clone() {
+            match run_host_verify_gate(
+                &cmd,
+                &worktree,
+                self.safety_guard.as_ref(),
+                &self.redactor,
+                self.verify_gate_timeout,
+                Some(&self.host_id),
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    goal_state.last_verify_exit_code = Some(outcome.exit_code);
+                    goal_state.last_verify_output_excerpt = if outcome.output_excerpt.is_empty() {
+                        None
+                    } else {
+                        Some(outcome.output_excerpt)
+                    };
+                }
+                Err(err) => {
+                    if let Ok(Some(latest_task)) = self.store.get_task(task_id).await
+                        && let Some((final_state, final_task_status, final_reason, allow_break)) =
+                            reconcile_with_latest(
+                                latest_task,
+                                &goal_state,
+                                GoalRunStatus::CircuitBroken,
+                                Some(TaskStatus::PausedStandby),
+                                Some(err.summary),
+                            )
+                    {
+                        let _ = write_workspace_goal_json(&worktree, &final_state, Some(&self.host_id));
+                        if let Ok(envelopes) = self
+                            .store
+                            .commit_goal_settlement(GoalControlCommit {
+                                task_id: task_id.to_owned(),
+                                session_id: active_sid,
+                                goal_state: final_state,
+                                next_task_status: final_task_status,
+                                status_change_reason: final_reason,
+                                rotated: false,
+                                circuit_broken: allow_break,
+                                updated_at_ms: now_ms,
+                            })
+                            .await
+                        {
+                            for mut env in envelopes {
+                                redact_stream_event(&mut env.event, &self.redactor);
+                                let _ = self.broadcast_tx.send(env);
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        } else {
+            goal_state.last_verify_exit_code = Some(0);
+            goal_state.last_verify_output_excerpt = None;
+        }
+
+        let current_blake3 = capture_dirty_worktree_blake3(
+            &self.git_bin,
+            &worktree,
+            Some(&self.host_id),
+            Some(task.default_triple.harness),
+        )
+        .await
+        .ok();
+        let prev_blake3 = {
+            let mut guard = self.tasks.lock().await;
+            let st = guard.entry(task_id.to_owned()).or_default();
+            std::mem::replace(&mut st.last_goal_worktree_blake3, current_blake3.clone())
+        };
+        let files_changed = match (&prev_blake3, &current_blake3) {
+            (Some(prev), Some(curr)) => prev != curr,
+            (None, Some(curr)) => !curr.is_empty(),
+            _ => false,
+        };
+
+        let all_acs_passed = !goal_state.contract.acceptance_criteria.is_empty()
+            && goal_state
+                .contract
+                .acceptance_criteria
+                .iter()
+                .all(|ac| ac.passes);
+        let verify_passed = goal_state.contract.verify_command.is_none()
+            || goal_state.last_verify_exit_code == Some(0);
+        let satisfied = !merge.ratchet_violated && all_acs_passed && verify_passed;
+
+        if satisfied || files_changed || merge.newly_locked_count > 0 {
+            goal_state.consecutive_stalled_turns = 0;
+        } else {
+            let same_failure_signature = match (prev_verify_exit_code, goal_state.last_verify_exit_code) {
+                (None, Some(_)) => true,
+                (Some(prev), Some(curr)) => prev == curr,
+                (None, None) => true,
+                _ => false,
+            };
+            if same_failure_signature {
+                goal_state.consecutive_stalled_turns =
+                    goal_state.consecutive_stalled_turns.saturating_add(1);
+            } else {
+                goal_state.consecutive_stalled_turns = 1;
+            }
+        }
+
+        // Branch A: All ACs passed + Host Verify Gate exit 0 + Zero ratchet violation -> UnderReview!
+        if satisfied {
+            let reason = Some(
+                "Goal 2.0 全部验收标准已锁定且宿主机 Verify Gate 验证通过，等待审阅 Diff"
+                    .to_owned(),
+            );
+            let mut still_all_passed_after_merge = true;
+            if let Ok(Some(latest_task)) = self.store.get_task(task_id).await
+                && let Some((final_state, final_task_status, final_reason, _)) =
+                    reconcile_with_latest(
+                        latest_task,
+                        &goal_state,
+                        GoalRunStatus::Completed,
+                        Some(TaskStatus::UnderReview),
+                        reason,
+                    )
+            {
+                let latest_all_passed = !final_state.contract.acceptance_criteria.is_empty()
+                    && final_state
+                        .contract
+                        .acceptance_criteria
+                        .iter()
+                        .all(|ac| ac.passes);
+                if latest_all_passed {
+                    let _ =
+                        write_workspace_goal_json(&worktree, &final_state, Some(&self.host_id));
+                    if let Ok(envelopes) = self
+                        .store
+                        .commit_goal_settlement(GoalControlCommit {
+                            task_id: task_id.to_owned(),
+                            session_id: active_sid,
+                            goal_state: final_state,
+                            next_task_status: final_task_status,
+                            status_change_reason: final_reason,
+                            rotated: false,
+                            circuit_broken: false,
+                            updated_at_ms: now_ms,
+                        })
+                        .await
+                    {
+                        for mut env in envelopes {
+                            redact_stream_event(&mut env.event, &self.redactor);
+                            let _ = self.broadcast_tx.send(env);
+                        }
+                    }
+                    return Ok(());
+                }
+                // A concurrent `Update` added an unpassed AC while Verify Gate ran: fall through to Branch B/C.
+                goal_state.contract = final_state.contract;
+                still_all_passed_after_merge = false;
+            }
+            if still_all_passed_after_merge {
+                return Ok(());
+            }
+        }
+
+        // Reconcile latest authoritative `contract` (e.g. concurrent `Update` raising or lowering
+        // `max_iterations` during Verify Gate) BEFORE evaluating Branch B vs Branch C (`S-23` §4.2).
+        let Some(latest_for_b) = self.store.get_task(task_id).await.ok().flatten() else {
+            return Ok(());
+        };
+        let Some((reconciled_for_b, _, _, _)) = reconcile_with_latest(
+            latest_for_b,
+            &goal_state,
+            GoalRunStatus::ArmedRunning,
+            None,
+            goal_state.status_reason.clone(),
+        ) else {
+            return Ok(());
+        };
+        goal_state.contract = reconciled_for_b.contract;
+
+        // Branch B: Stall Circuit Breaker (3 consecutive zero-progress turns) or max_iterations reached!
+        if goal_state.consecutive_stalled_turns >= GOAL_DEFAULT_STALL_THRESHOLD
+            || goal_state.current_iteration >= goal_state.contract.max_iterations
+        {
+            let reason = if goal_state.consecutive_stalled_turns >= GOAL_DEFAULT_STALL_THRESHOLD {
+                "连续 3 轮无有效进展，Goal 2.0 已自动熔断暂停以防空烧额度".to_owned()
+            } else {
+                format!(
+                    "已达到最大自主迭代轮次上限（{}/{}），Goal 2.0 已自动熔断暂停",
+                    goal_state.current_iteration, goal_state.contract.max_iterations
+                )
+            };
+            if let Ok(Some(latest_task)) = self.store.get_task(task_id).await
+                && let Some((final_state, final_task_status, final_reason, allow_break)) =
+                    reconcile_with_latest(
+                        latest_task,
+                        &goal_state,
+                        GoalRunStatus::CircuitBroken,
+                        Some(TaskStatus::PausedStandby),
+                        Some(reason),
+                    )
+            {
+                let _ = write_workspace_goal_json(&worktree, &final_state, Some(&self.host_id));
+                if let Ok(envelopes) = self
+                    .store
+                    .commit_goal_settlement(GoalControlCommit {
+                        task_id: task_id.to_owned(),
+                        session_id: active_sid,
+                        goal_state: final_state,
+                        next_task_status: final_task_status,
+                        status_change_reason: final_reason,
+                        rotated: false,
+                        circuit_broken: allow_break,
+                        updated_at_ms: now_ms,
+                    })
+                    .await
+                {
+                    for mut env in envelopes {
+                        redact_stream_event(&mut env.event, &self.redactor);
+                        let _ = self.broadcast_tx.send(env);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Branch C: Continue autonomous loop (with optional safe-point `>= context_rotate_percent` /handoff rotation).
+        let branch_c_reason = if merge.ratchet_violated {
+            merge.violation_detail.clone()
+        } else {
+            Some(format!(
+                "第 {}/{} 轮结算完成，正在自动进入下一轮修复剩余项…",
+                goal_state.current_iteration, goal_state.contract.max_iterations
+            ))
+        };
+        let Some(latest_before_write) = self.store.get_task(task_id).await.ok().flatten() else {
+            return Ok(());
+        };
+        let Some((reconciled_pre_c, _, _, pre_c_armed)) = reconcile_with_latest(
+            latest_before_write,
+            &goal_state,
+            GoalRunStatus::ArmedRunning,
+            None,
+            branch_c_reason,
+        ) else {
+            return Ok(());
+        };
+        goal_state = reconciled_pre_c;
+        let _ = write_workspace_goal_json(&worktree, &goal_state, Some(&self.host_id));
+
+        let should_rotate = pre_c_armed
+            && goal_state.contract.auto_rotate_context
+            && goal_state.context_usage_pct >= f32::from(goal_state.contract.context_rotate_percent);
+        let rotate_triple = task.default_triple.clone();
+        let rotate_channel = task.channel_id.clone();
+
+        // Drop exclusive write lease BEFORE calling `execute_cross_harness_handoff` so it can acquire cleanly.
+        drop(write_lease);
+
+        let mut rotated = false;
+        if should_rotate && !self.is_task_running(task_id).await {
+            let still_armed = self
+                .store
+                .get_task(task_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|t| t.goal_state)
+                .is_some_and(|g| g.status == GoalRunStatus::ArmedRunning);
+            let still_no_approvals = self
+                .store
+                .list_pending_approvals(Some(task_id))
+                .await
+                .unwrap_or_default()
+                .is_empty();
+            if still_armed
+                && still_no_approvals
+                && let Ok((StreamCommandOutcome::ExecutorSwitched { .. }, _)) = self
+                    .execute_cross_harness_handoff(
+                        Uuid::now_v7(),
+                        "host-goal-rotate",
+                        task_id.to_owned(),
+                        rotate_triple,
+                        rotate_channel,
+                        false,
+                        now_ms + 1,
+                        HandoffTrigger::GoalAutoContextRotation,
+                    )
+                    .await
+            {
+                rotated = true;
+                goal_state.context_usage_pct = 0.0;
+                if !merge.ratchet_violated {
+                    goal_state.status_reason = Some(format!(
+                        "上下文达 {}%，已在安全点执行 /handoff 轮转并无缝续跑",
+                        goal_state.contract.context_rotate_percent
+                    ));
+                }
+            }
+        }
+
+        let latest_sid = self
+            .store
+            .get_active_session(task_id, RoleSlot::Implementer)
+            .await
+            .ok()
+            .flatten()
+            .map(|s| s.session_id)
+            .or(active_sid);
+
+        let Some(latest_task_before_c) = self.store.get_task(task_id).await.ok().flatten() else {
+            return Ok(());
+        };
+        let Some((mut final_c_state, _, _, still_armed_after_merge)) = reconcile_with_latest(
+            latest_task_before_c,
+            &goal_state,
+            GoalRunStatus::ArmedRunning,
+            None,
+            goal_state.status_reason.clone(),
+        ) else {
+            return Ok(());
+        };
+
+        // Guard against a concurrent `Update` lowering `max_iterations` during `/handoff` rotation.
+        let max_iter_breached_during_c = still_armed_after_merge
+            && final_c_state.current_iteration >= final_c_state.contract.max_iterations;
+        let mut commit_next_task_status: Option<TaskStatus> = None;
+        let mut commit_status_reason: Option<String> = None;
+        if max_iter_breached_during_c {
+            let reason = format!(
+                "已达到最大自主迭代轮次上限（{}/{}），Goal 2.0 已自动熔断暂停",
+                final_c_state.current_iteration, final_c_state.contract.max_iterations
+            );
+            final_c_state.status = GoalRunStatus::CircuitBroken;
+            final_c_state.status_reason = Some(reason.clone());
+            commit_next_task_status = Some(TaskStatus::PausedStandby);
+            commit_status_reason = Some(reason);
+        }
+        let _ = write_workspace_goal_json(&worktree, &final_c_state, Some(&self.host_id));
+
+        if let Ok(envelopes) = self
+            .store
+            .commit_goal_settlement(GoalControlCommit {
+                task_id: task_id.to_owned(),
+                session_id: latest_sid,
+                goal_state: final_c_state.clone(),
+                next_task_status: commit_next_task_status,
+                status_change_reason: commit_status_reason,
+                rotated,
+                circuit_broken: max_iter_breached_during_c,
+                updated_at_ms: now_ms + 2,
+            })
+            .await
+        {
+            for mut env in envelopes {
+                redact_stream_event(&mut env.event, &self.redactor);
+                let _ = self.broadcast_tx.send(env);
+            }
+        }
+
+        // Re-verify still armed, below `max_iterations`, & idle before launching the next turn.
+        let ready_for_next = still_armed_after_merge
+            && !max_iter_breached_during_c
+            && final_c_state.current_iteration < final_c_state.contract.max_iterations
+            && self
+                .store
+                .get_task(task_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|t| t.goal_state)
+                .is_some_and(|g| {
+                    g.status == GoalRunStatus::ArmedRunning
+                        && g.current_iteration < g.contract.max_iterations
+                })
+            && !self.is_task_running(task_id).await
+            && self
+                .store
+                .list_pending_approvals(Some(task_id))
+                .await
+                .unwrap_or_default()
+                .is_empty();
+        if ready_for_next {
+            let prompt = build_goal_continuation_prompt(
+                &final_c_state,
+                merge.ratchet_violated,
+                merge.violation_detail.as_deref(),
+                rotated,
+            );
+            let _ = self
+                .dispatch_send_turn(SendTurnRequest {
+                    cmd_id: Uuid::now_v7(),
+                    client_pubkey: "host-goal-engine",
+                    task_id: task_id.to_owned(),
+                    prompt,
+                    mentions: Vec::new(),
+                    asset_hashes: Vec::new(),
+                    expected_last_turn_seq: None,
+                    now_ms: now_ms + 3,
+                    from_resume: false,
+                })
+                .await;
+        }
+
+        Ok(())
+        })
     }
 
     async fn handle_reset_task_session(
@@ -3929,8 +5208,19 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TurnCompleted { .. }
         | DomainEvent::ThinkingCompleted { .. }
         | DomainEvent::ToolCallCompleted { .. }
-        | DomainEvent::GoalIterated { .. }
         | DomainEvent::AssetProduced { .. } => {}
+        DomainEvent::GoalIterated {
+            verify_output_excerpt,
+            goal_state,
+            ..
+        } => {
+            if let Some(excerpt) = verify_output_excerpt {
+                redact_in_place(excerpt, redactor);
+            }
+            if let Some(state) = goal_state {
+                redact_goal_state(state, redactor);
+            }
+        }
         DomainEvent::ExternalSessionSynced {
             external_id,
             resume_command,
@@ -4114,6 +5404,9 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             if let Some(ext) = &mut task.external_takeover {
                 redact_in_place(&mut ext.external_id, redactor);
                 redact_in_place(&mut ext.resume_command, redactor);
+            }
+            if let Some(gs) = &mut task.goal_state {
+                redact_goal_state(gs, redactor);
             }
         }
         DomainEvent::TaskStatusChanged { reason, .. } => {

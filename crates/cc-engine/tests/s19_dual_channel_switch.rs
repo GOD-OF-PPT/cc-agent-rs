@@ -651,7 +651,7 @@ fn s19_droid_and_factory_slash_commands_are_strictly_isolated_to_droid() {
     assert!(!droid_names.contains(&"/claude-only"));
     assert!(!droid_names.contains(&"/agy-only"));
     assert!(droid_names.contains(&"/handoff"), "S-21 unlocks /handoff in Group 1 builtins");
-    assert!(!droid_names.contains(&"/goal"), "CS-02: /goal belongs to S-23");
+    assert!(droid_names.contains(&"/goal"), "S-23 unlocks /goal in Group 1 builtins");
 
     for other in [HarnessKind::Claude, HarnessKind::Codex, HarnessKind::Agy] {
         let cmds = list_scoped_slash_commands(&tmp, other, &redactor);
