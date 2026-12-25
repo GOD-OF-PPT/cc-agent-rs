@@ -951,6 +951,43 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                       : t,
                   ),
                 );
+              } else if (ev.event.kind === 'task_archived' && ev.taskId) {
+                const archivedAtMs = ev.event.archived
+                  ? (ev.event.archived_at_ms ?? ev.tsMs)
+                  : undefined;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? {
+                          ...t,
+                          archivedAtMs,
+                          updatedAtMs: ev.tsMs,
+                        }
+                      : t,
+                  ),
+                );
+              } else if (ev.event.kind === 'worktree_gc_executed') {
+                const cleanedSet = new Set(ev.event.cleaned_task_ids);
+                if (cleanedSet.size > 0) {
+                  const prevList = liveTasks.get(hostId) ?? [];
+                  liveTasks.set(
+                    hostId,
+                    prevList.map((t) =>
+                      cleanedSet.has(t.taskId)
+                        ? {
+                            ...t,
+                            worktreePath: null,
+                            updatedAtMs: ev.tsMs,
+                          }
+                        : t,
+                    ),
+                  );
+                  for (const cleanedId of cleanedSet) {
+                    liveTaskAssets.delete(`${hostId}:${cleanedId}`);
+                  }
+                }
               } else if (ev.event.kind === 'session_trust_updated' && ev.taskId) {
                 const nextRules = ev.event.rules;
                 const prevList = liveTasks.get(hostId) ?? [];
@@ -1760,6 +1797,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'trigger_cron_now' ||
         command.type === 'delete_cron_job' ||
         command.type === 'set_task_mute' ||
+        command.type === 'archive_task' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1890,6 +1928,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                                               : command.muted_until_ms === -1
                                                                 ? '设置任务永久静音'
                                                                 : '设置任务定时静音'
+                                                            : command.type === 'archive_task'
+                                                              ? command.archive
+                                                                ? '归档已完结任务'
+                                                                : '取消归档历史任务'
                                       : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
@@ -1929,6 +1971,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'resolve_supervisor_escalation' ||
                 command.type === 'adopt_asset' ||
                 command.type === 'set_task_mute' ||
+                command.type === 'archive_task' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||
@@ -1959,6 +2002,22 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });
             return { clientCmdId, queuedOffline: true };
           }
+        }
+      }
+
+      if (command.type === 'execute_worktree_gc') {
+        const rec = findStoredHost(hostId);
+        const prevSnap = liveSnapshots.get(hostId);
+        const isOffline =
+          !prevSnap || prevSnap.routeTier === 'offline' || prevSnap.phase === 'offline';
+        if (isOffline) {
+          throw makeAppError(
+            'RELAY_UNREACHABLE',
+            '宿主机离线，恢复在线后可执行 Worktree 实时脏检与清理',
+            'reconnect_now',
+            '立即重连',
+            rec?.summary.alias ?? hostId,
+          );
         }
       }
 
@@ -2562,8 +2621,47 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       }
       throw new Error('No external browser opener available');
     },
-    async previewWorktreeGc(): Promise<WorktreeGcCandidate[]> {
-      return [];
+    async previewWorktreeGc(hostId: string): Promise<WorktreeGcCandidate[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        return tauriInvoke<WorktreeGcCandidate[]>('cc_preview_worktree_gc', { hostId });
+      }
+      const rec = findStoredHost(hostId);
+      const snap = liveSnapshots.get(hostId);
+      if (snap && (snap.routeTier === 'offline' || snap.phase === 'offline')) {
+        throw makeAppError(
+          'RELAY_UNREACHABLE',
+          '宿主机离线，恢复在线后可执行 Worktree 实时脏检与清理',
+          'reconnect_now',
+          '立即重连',
+          rec?.summary.alias ?? hostId,
+        );
+      }
+      const tasks = liveTasks.get(hostId) ?? [];
+      const candidates: WorktreeGcCandidate[] = [];
+      for (const task of tasks) {
+        const isConcluded =
+          task.status === 'completed' ||
+          task.status === 'failed' ||
+          task.status === 'cancelled';
+        if (task.workMode !== 'worktree' || !isConcluded || !task.worktreePath?.trim()) {
+          continue;
+        }
+        const assets = liveTaskAssets.get(`${hostId}:${task.taskId}`) ?? [];
+        const assetBytes = assets.reduce((sum, a) => sum + Math.max(0, a.byteLen), 0);
+        candidates.push({
+          taskId: task.taskId,
+          branchName: task.branchName ?? 'detached',
+          worktreePath: task.worktreePath,
+          dirtyProtected: true,
+          approxBytes: assetBytes,
+          taskTitle: task.title,
+          dirtyReason: '需等待宿主机实时 Git 脏检确认后再执行清理',
+          archived: Boolean(task.archivedAtMs),
+          assetBytes,
+        });
+      }
+      return candidates;
     },
     async openPty(
       hostId: string,

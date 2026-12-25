@@ -1,4 +1,12 @@
-import { memo, useCallback, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import type {
   AppError,
   CronJobSummary,
@@ -68,6 +76,14 @@ export interface ProjectSidebarProps {
   effectiveSettings?: EffectiveSettings | null;
   isOffline?: boolean;
   onOpenQuotaSettings?: () => void;
+  onOpenGlobalQuotaDashboard?: () => void;
+  onArchiveTask?: (
+    taskId: string,
+    archive: boolean,
+    options?: { preferOfflineMailbox?: boolean },
+  ) => Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+  onRevokeOfflineArchive?: (clientCmdId: string) => Promise<void>;
+  onOpenOfflineQueue?: () => void;
   externalSessions?: readonly ExternalSessionSummary[];
   externalScanPhase?: 'idle' | 'silent' | 'inline' | 'stalled';
   externalScanError?: AppError | null;
@@ -107,6 +123,10 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   effectiveSettings = null,
   isOffline = false,
   onOpenQuotaSettings,
+  onOpenGlobalQuotaDashboard,
+  onArchiveTask,
+  onRevokeOfflineArchive,
+  onOpenOfflineQueue,
   externalSessions = [],
   externalScanPhase = 'idle',
   externalScanError = null,
@@ -118,6 +138,154 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   cronJobs = [],
   onOpenCronAutomation,
 }: ProjectSidebarProps) {
+  const [showArchived, setShowArchived] = useState(false);
+  const [pendingArchive, setPendingArchive] = useState<{
+    taskId: string;
+    archive: boolean;
+    phase: 'silent' | 'inline' | 'stalled';
+  } | null>(null);
+  const [offlineArchiveNotice, setOfflineArchiveNotice] = useState<{
+    taskId: string;
+    clientCmdId: string;
+  } | null>(null);
+  const [revokingArchiveCmdId, setRevokingArchiveCmdId] = useState<string | null>(null);
+  const [archiveError, setArchiveError] = useState<AppError | null>(null);
+
+  const archiveSeqRef = useRef(0);
+  const archiveRevokeSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+  const archiveInlineTimerRef = useRef<number | null>(null);
+  const archiveStalledTimerRef = useRef<number | null>(null);
+
+  const clearArchiveTimers = useCallback(() => {
+    if (archiveInlineTimerRef.current !== null) {
+      window.clearTimeout(archiveInlineTimerRef.current);
+      archiveInlineTimerRef.current = null;
+    }
+    if (archiveStalledTimerRef.current !== null) {
+      window.clearTimeout(archiveStalledTimerRef.current);
+      archiveStalledTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      archiveSeqRef.current += 1;
+      archiveRevokeSeqRef.current += 1;
+      clearArchiveTimers();
+    };
+  }, [clearArchiveTimers]);
+
+  useEffect(() => {
+    archiveSeqRef.current += 1;
+    archiveRevokeSeqRef.current += 1;
+    clearArchiveTimers();
+    setPendingArchive(null);
+    setOfflineArchiveNotice(null);
+    setRevokingArchiveCmdId(null);
+    setArchiveError(null);
+  }, [hostId, clearArchiveTimers]);
+
+  const executeSidebarArchive = useCallback(
+    async (taskId: string, archive: boolean, preferOfflineMailbox = false) => {
+      if (!onArchiveTask) return;
+      const seq = ++archiveSeqRef.current;
+      clearArchiveTimers();
+      setArchiveError(null);
+      setPendingArchive({ taskId, archive, phase: 'silent' });
+
+      archiveInlineTimerRef.current = window.setTimeout(() => {
+        if (!unmountedRef.current && archiveSeqRef.current === seq) {
+          setPendingArchive((prev) => (prev ? { ...prev, phase: 'inline' } : null));
+        }
+      }, 150);
+      archiveStalledTimerRef.current = window.setTimeout(() => {
+        if (!unmountedRef.current && archiveSeqRef.current === seq) {
+          setPendingArchive((prev) => (prev ? { ...prev, phase: 'stalled' } : null));
+        }
+      }, 5_000);
+
+      try {
+        const res = await onArchiveTask(taskId, archive, { preferOfflineMailbox });
+        if (unmountedRef.current || archiveSeqRef.current !== seq) return;
+        clearArchiveTimers();
+        setPendingArchive(null);
+        if (res.queuedOffline) {
+          setOfflineArchiveNotice({ taskId, clientCmdId: res.clientCmdId });
+        } else {
+          setOfflineArchiveNotice(null);
+        }
+      } catch (err) {
+        if (unmountedRef.current || archiveSeqRef.current !== seq) return;
+        clearArchiveTimers();
+        setPendingArchive(null);
+        const appErr: AppError =
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          'summary' in err &&
+          'recovery' in err
+            ? (err as AppError)
+            : {
+                code: 'INTERNAL_ERROR',
+                summary: '更新任务归档状态失败，请稍后重试',
+                hostId: hostAlias,
+                harness: null,
+                recovery: { kind: 'retry_operation', label: '关闭提示' },
+              };
+        setArchiveError(appErr);
+      }
+    },
+    [clearArchiveTimers, hostAlias, onArchiveTask],
+  );
+
+  const handleCancelStalledSidebarArchive = useCallback(() => {
+    archiveSeqRef.current += 1;
+    clearArchiveTimers();
+    setPendingArchive(null);
+  }, [clearArchiveTimers]);
+
+  const handleRevokeSidebarArchive = useCallback(async () => {
+    if (!offlineArchiveNotice || !onRevokeOfflineArchive) return;
+    const cmdId = offlineArchiveNotice.clientCmdId;
+    const seq = ++archiveRevokeSeqRef.current;
+    setRevokingArchiveCmdId(cmdId);
+    setArchiveError(null);
+    try {
+      await onRevokeOfflineArchive(cmdId);
+      if (unmountedRef.current || archiveRevokeSeqRef.current !== seq) return;
+      setOfflineArchiveNotice(null);
+    } catch (err) {
+      if (unmountedRef.current || archiveRevokeSeqRef.current !== seq) return;
+      const appErr: AppError =
+        typeof err === 'object' &&
+        err !== null &&
+        'code' in err &&
+        'summary' in err &&
+        'recovery' in err
+          ? (err as AppError)
+          : {
+              code: 'INTERNAL_ERROR',
+              summary: '撤回离线归档指令失败，请刷新离线队列确认',
+              hostId: hostAlias,
+              harness: null,
+              recovery: { kind: 'manage_offline_queue', label: '管理离线队列' },
+            };
+      setArchiveError(appErr);
+    } finally {
+      if (!unmountedRef.current && archiveRevokeSeqRef.current === seq) {
+        setRevokingArchiveCmdId(null);
+      }
+    }
+  }, [hostAlias, offlineArchiveNotice, onRevokeOfflineArchive]);
+
+  const archivedTasksCount = useMemo(
+    () => tasks.filter((t) => Boolean(t.archivedAtMs)).length,
+    [tasks],
+  );
+
   const handleTreeKeyDown = useCallback((event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
     const target = event.target as HTMLElement | null;
@@ -167,6 +335,84 @@ export const ProjectSidebar = memo(function ProjectSidebar({
             recoveryLabel={projectsError.recovery.label || '重试读取'}
             onRecover={onRetryLoadProjects}
             data-testid="projects-load-error-banner"
+          />
+        ) : null}
+
+        {pendingArchive?.phase === 'stalled' ? (
+          <div
+            className="cc-sidebar-archive-notice"
+            role="alert"
+            data-testid="sidebar-archive-stalled-banner"
+          >
+            <span>正在更新任务归档状态（已超过 5 s），可转入离线信箱或取消等待</span>
+            <div className="cc-sidebar-archive-notice-actions">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  void executeSidebarArchive(pendingArchive.taskId, pendingArchive.archive, true);
+                }}
+                data-testid="sidebar-archive-stalled-queue-offline"
+              >
+                转入离线信箱
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleCancelStalledSidebarArchive}
+                data-testid="sidebar-archive-stalled-cancel"
+              >
+                取消等待
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
+        {offlineArchiveNotice ? (
+          <div
+            className="cc-sidebar-archive-notice"
+            role="status"
+            data-testid="sidebar-archive-offline-queued-banner"
+          >
+            <span>{`${hostAlias} 当前离线，任务归档指令已加密暂存至离线信箱`}</span>
+            {onRevokeOfflineArchive ? (
+              <div className="cc-sidebar-archive-notice-actions">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={revokingArchiveCmdId === offlineArchiveNotice.clientCmdId}
+                  loadingDelayMs={150}
+                  loadingLabel="正在撤回…"
+                  disabled={revokingArchiveCmdId !== null}
+                  onClick={() => {
+                    void handleRevokeSidebarArchive();
+                  }}
+                  data-testid="sidebar-archive-offline-revoke-btn"
+                >
+                  撤回
+                </Button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {archiveError ? (
+          <ErrorBanner
+            stacked
+            summary={archiveError.summary}
+            hostLabel={archiveError.hostId ?? hostAlias}
+            recoveryLabel={
+              archiveError.code === 'MAILBOX_QUOTA_EXCEEDED'
+                ? '管理离线队列'
+                : archiveError.recovery.label || '关闭提示'
+            }
+            onRecover={() => {
+              if (archiveError.code === 'MAILBOX_QUOTA_EXCEEDED' && onOpenOfflineQueue) {
+                onOpenOfflineQueue();
+              }
+              setArchiveError(null);
+            }}
+            data-testid="sidebar-archive-error-banner"
           />
         ) : null}
 
@@ -304,7 +550,9 @@ export const ProjectSidebar = memo(function ProjectSidebar({
           >
             {projects.map((project) => {
               const isSelected = project.projectId === activeProjectId;
-              const projectTasks = tasks.filter((t) => t.projectId === project.projectId);
+              const projectTasks = tasks.filter(
+                (t) => t.projectId === project.projectId && (showArchived || !t.archivedAtMs),
+              );
               const projectPendingTasks = pendingOfflineTasks.filter(
                 (t) => t.projectId === project.projectId,
               );
@@ -411,6 +659,11 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                       <div className="cc-task-tree-list" role="list">
                         {projectTasks.map((task) => {
                           const isTaskSelected = task.taskId === activeTaskId;
+                          const isArchived = Boolean(task.archivedAtMs);
+                          const isConcluded =
+                            task.status === 'completed' ||
+                            task.status === 'failed' ||
+                            task.status === 'cancelled';
                           const statusMeta = getTaskStatusMeta(task.status);
                           const branchText = task.branchName ?? task.baseBranch ?? project.defaultBranch;
                           const activeEscalation =
@@ -483,11 +736,35 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                                       <MiddleTruncate text={branchText} />
                                     </span>
                                     <span className="cc-task-tree-mode-tag">
-                                      {task.workMode === 'worktree' ? 'Worktree' : '主目录'}
+                                      {isArchived
+                                        ? '已归档'
+                                        : task.workMode === 'worktree'
+                                          ? 'Worktree'
+                                          : '主目录'}
                                     </span>
                                   </span>
                                 </span>
                               </Button>
+                              {onArchiveTask && isConcluded ? (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="cc-task-tree-archive-btn"
+                                  loading={
+                                    pendingArchive?.taskId === task.taskId &&
+                                    pendingArchive.phase !== 'stalled'
+                                  }
+                                  loadingDelayMs={150}
+                                  loadingLabel="正在更新任务归档状态…"
+                                  disabled={pendingArchive !== null}
+                                  onClick={() => {
+                                    void executeSidebarArchive(task.taskId, !isArchived, false);
+                                  }}
+                                  data-testid={`sidebar-task-archive-btn-${task.taskId}`}
+                                >
+                                  {isArchived ? '取消归档' : '归档'}
+                                </Button>
+                              ) : null}
                             </div>
                           );
                         })}
@@ -499,6 +776,22 @@ export const ProjectSidebar = memo(function ProjectSidebar({
             })}
           </div>
         )}
+
+        {archivedTasksCount > 0 ? (
+          <div className="cc-project-archive-toggle-wrap">
+            <Button
+              variant={showArchived ? 'secondary' : 'ghost'}
+              size="sm"
+              role="switch"
+              aria-checked={showArchived}
+              className="cc-project-archive-toggle-btn cc-tabular"
+              onClick={() => setShowArchived((prev) => !prev)}
+              data-testid="sidebar-toggle-show-archived"
+            >
+              {`显示已归档（${archivedTasksCount}）`}
+            </Button>
+          </div>
+        ) : null}
 
         {onOpenCronAutomation ? (
           <div className="cc-project-cron-entry" data-testid="sidebar-cron-entry">
@@ -543,6 +836,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({
         effectiveSettings={effectiveSettings}
         isOffline={isOffline}
         onOpenQuotaSettings={onOpenQuotaSettings}
+        onOpenGlobalQuotaDashboard={onOpenGlobalQuotaDashboard}
       />
     </aside>
   );

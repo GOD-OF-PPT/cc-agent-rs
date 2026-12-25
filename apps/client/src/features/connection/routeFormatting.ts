@@ -80,6 +80,8 @@ export function formatOfflineSkipReason(reason: OfflineSkipReason): string {
       return '离线期间该本地定时任务已被其他终端删除，已安全跳过并销毁中继密文。';
     case 'task_terminal':
       return '离线期间目标任务已完结或取消，为防误操作已自动跳过该指令。';
+    case 'task_not_terminal':
+      return '离线期间目标任务仍处于执行或待批活跃态，为防误归档已自动跳过并销毁中继密文。';
     case 'turn_seq_stale':
       return '离线期间宿主机轮次已推进，为防上下文错位已安全跳过陈旧指令并销毁中继密文。';
   }

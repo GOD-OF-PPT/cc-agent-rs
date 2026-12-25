@@ -6,7 +6,7 @@ use cc_crypto::{DeviceIdentity, sign_mailbox_ack_burn};
 use cc_db::{CommitOutcome, HostMutation, HostStore};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, GoalControlAction,
-    OfflineSkipReason, TaskStatus, WireFrame,
+    OfflineSkipReason, TaskStatus, WireFrame, is_archivable_terminal_status,
 };
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -301,6 +301,19 @@ pub fn evaluate_stale_causality(
             {
                 return CausalityVerdict::Stale {
                     reason: OfflineSkipReason::TaskTerminal,
+                    restored_draft: None,
+                    task_id: Some(task_id.clone()),
+                };
+            }
+            CausalityVerdict::Fresh
+        }
+        ClientCommand::ArchiveTask { task_id, archive } => {
+            if *archive
+                && let Some(&(status, _)) = world.tasks.get(task_id)
+                && !is_archivable_terminal_status(status)
+            {
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::TaskNotTerminal,
                     restored_draft: None,
                     task_id: Some(task_id.clone()),
                 };

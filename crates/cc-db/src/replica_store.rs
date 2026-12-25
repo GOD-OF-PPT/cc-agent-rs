@@ -1318,6 +1318,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         active_plan: None,
         team_topology: None,
         muted_until_ms: None,
+        archived_at_ms: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1449,6 +1450,41 @@ fn enrich_replica_tasks_from_events(
              LIMIT 1",
         )
         .map_err(map_rusqlite_error)?;
+    let mut archive_stmt = conn
+        .prepare_cached(
+            "SELECT ts_ms, payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'task_archived'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
+    let mut gc_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND kind = 'worktree_gc_executed'
+             ORDER BY event_seq ASC",
+        )
+        .map_err(map_rusqlite_error)?;
+
+    let mut gc_cleaned_task_ids = std::collections::HashSet::<String>::new();
+    {
+        let rows = gc_stmt
+            .query_map(params![host_id], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(map_rusqlite_error)?;
+        for row in rows {
+            if let Ok(blob) = row
+                && let Ok(DomainEvent::WorktreeGcExecuted {
+                    cleaned_task_ids, ..
+                }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+            {
+                for tid in cleaned_task_ids {
+                    gc_cleaned_task_ids.insert(tid);
+                }
+            }
+        }
+    }
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1471,11 +1507,16 @@ fn enrich_replica_tasks_from_events(
                     task.active_plan = created.active_plan;
                     task.team_topology = created.team_topology;
                     task.muted_until_ms = created.muted_until_ms;
+                    task.archived_at_ms = created.archived_at_ms;
                     task.created_at_ms = created.created_at_ms;
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
             Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        if gc_cleaned_task_ids.contains(&task.task_id) {
+            task.worktree_path = None;
         }
 
         match mute_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1484,6 +1525,26 @@ fn enrich_replica_tasks_from_events(
                     rmp_serde::from_slice::<DomainEvent>(&blob)
                 {
                     task.muted_until_ms = muted_until_ms;
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        match archive_stmt.query_row(params![host_id, task.task_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        }) {
+            Ok((ev_ts_ms, blob)) => {
+                if let Ok(DomainEvent::TaskArchived {
+                    archived,
+                    archived_at_ms,
+                }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    task.archived_at_ms = if archived {
+                        archived_at_ms.or(Some(ev_ts_ms))
+                    } else {
+                        None
+                    };
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -1530,7 +1591,7 @@ fn enrich_replica_tasks_from_events(
                 if let Ok(DomainEvent::SafeSwitchbackUpdated { state }) =
                     rmp_serde::from_slice::<DomainEvent>(&blob)
                 {
-                    task.safe_switchback = state;
+                    task.safe_switchback = state.map(Box::new);
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -2596,13 +2657,32 @@ fn apply_replica_projection(
                 .map_err(map_rusqlite_error)?;
             }
         }
-        DomainEvent::TaskMuteUpdated { .. } => {
+        DomainEvent::TaskMuteUpdated { .. } | DomainEvent::TaskArchived { .. } => {
             if let Some(task_id) = env.task_id.as_deref() {
                 tx.execute(
                     "UPDATE replica_tasks
                      SET updated_at_ms = ?3
                      WHERE host_id = ?1 AND task_id = ?2",
                     params![host_id, task_id, env.ts_ms],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::WorktreeGcExecuted {
+            cleaned_task_ids, ..
+        } => {
+            for cleaned_id in cleaned_task_ids {
+                tx.execute(
+                    "DELETE FROM replica_assets
+                     WHERE host_id = ?1 AND task_id = ?2",
+                    params![host_id, cleaned_id],
+                )
+                .map_err(map_rusqlite_error)?;
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET updated_at_ms = ?3
+                     WHERE host_id = ?1 AND task_id = ?2",
+                    params![host_id, cleaned_id, env.ts_ms],
                 )
                 .map_err(map_rusqlite_error)?;
             }

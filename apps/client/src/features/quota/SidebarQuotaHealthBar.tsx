@@ -27,6 +27,7 @@ export interface QuotaDetailOverlayProps {
   effectiveSettings: EffectiveSettings | null;
   isOffline?: boolean;
   onOpenQuotaSettings?: () => void;
+  onOpenGlobalQuotaDashboard?: () => void;
 }
 
 export const QuotaDetailOverlay = memo(function QuotaDetailOverlay({
@@ -37,6 +38,7 @@ export const QuotaDetailOverlay = memo(function QuotaDetailOverlay({
   effectiveSettings,
   isOffline = false,
   onOpenQuotaSettings,
+  onOpenGlobalQuotaDashboard,
 }: QuotaDetailOverlayProps) {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const warningPct = effectiveSettings?.quotaWarningPct ?? DEFAULT_QUOTA_WARNING_PCT;
@@ -208,19 +210,34 @@ export const QuotaDetailOverlay = memo(function QuotaDetailOverlay({
           </div>
         </div>
 
-        {onOpenQuotaSettings ? (
+        {onOpenQuotaSettings || onOpenGlobalQuotaDashboard ? (
           <div className="cc-quota-detail-footer">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                onClose();
-                onOpenQuotaSettings();
-              }}
-              data-testid="quota-detail-open-settings-btn"
-            >
-              配置等价互通组与预警阈值
-            </Button>
+            {onOpenGlobalQuotaDashboard ? (
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => {
+                  onClose();
+                  onOpenGlobalQuotaDashboard();
+                }}
+                data-testid="quota-detail-open-global-dashboard-btn"
+              >
+                全局额度大盘
+              </Button>
+            ) : null}
+            {onOpenQuotaSettings ? (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  onClose();
+                  onOpenQuotaSettings();
+                }}
+                data-testid="quota-detail-open-settings-btn"
+              >
+                配置等价互通组与预警阈值
+              </Button>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -233,6 +250,7 @@ export interface SidebarQuotaHealthBarProps {
   effectiveSettings: EffectiveSettings | null;
   isOffline?: boolean;
   onOpenQuotaSettings?: () => void;
+  onOpenGlobalQuotaDashboard?: () => void;
 }
 
 function healthToBadgeTone(health: QuotaHealth): 'success' | 'warning' | 'danger' {
@@ -270,6 +288,7 @@ export const SidebarQuotaHealthBar = memo(function SidebarQuotaHealthBar({
   effectiveSettings,
   isOffline = false,
   onOpenQuotaSettings,
+  onOpenGlobalQuotaDashboard,
 }: SidebarQuotaHealthBarProps) {
   const [detailOpen, setDetailOpen] = useState(false);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -377,6 +396,7 @@ export const SidebarQuotaHealthBar = memo(function SidebarQuotaHealthBar({
         effectiveSettings={effectiveSettings}
         isOffline={isOffline}
         onOpenQuotaSettings={onOpenQuotaSettings}
+        onOpenGlobalQuotaDashboard={onOpenGlobalQuotaDashboard}
       />
     </div>
   );

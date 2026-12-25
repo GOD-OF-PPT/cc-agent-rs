@@ -70,7 +70,7 @@ async function assertZeroFutureStubs(page: Page) {
   // (S-21 `/handoff`, S-22 external sessions & S-23 Goal 2.0 shipped.)
   const forbiddenTexts = [
     '团队与监督',
-    '全局额度大盘',
+    '安全基线自检',
   ];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {

@@ -591,6 +591,19 @@ pub enum DomainEvent {
         #[serde(default)]
         muted_until_ms: Option<i64>,
     },
+    TaskArchived {
+        archived: bool,
+        #[serde(default)]
+        archived_at_ms: Option<i64>,
+    },
+    WorktreeGcExecuted {
+        #[serde(default)]
+        cleaned_task_ids: Vec<String>,
+        #[serde(default)]
+        skipped_dirty_task_ids: Vec<String>,
+        #[serde(default)]
+        freed_bytes: u64,
+    },
 }
 
 impl DomainEvent {
@@ -643,6 +656,8 @@ impl DomainEvent {
             Self::CronJobsUpdated { .. } => "cron_jobs_updated",
             Self::CronJobFired { .. } => "cron_job_fired",
             Self::TaskMuteUpdated { .. } => "task_mute_updated",
+            Self::TaskArchived { .. } => "task_archived",
+            Self::WorktreeGcExecuted { .. } => "worktree_gc_executed",
         }
     }
 

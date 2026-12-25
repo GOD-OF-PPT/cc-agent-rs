@@ -467,7 +467,8 @@ impl<R: ClientReplicaStore + Clone, T: HostTransport + Clone> MultiHostConnectio
                 .map_err(|e| e.to_app_error(Some(host.alias.clone())))?;
             for appr in approvals {
                 let task_opt = task_map.get(appr.task_id.as_str()).copied();
-                if task_opt.is_some_and(|t| is_terminal_task(t.status)) {
+                if task_opt.is_some_and(|t| is_terminal_task(t.status) || t.archived_at_ms.is_some())
+                {
                     continue;
                 }
                 let muted = task_opt
@@ -500,7 +501,7 @@ impl<R: ClientReplicaStore + Clone, T: HostTransport + Clone> MultiHostConnectio
 
             // 2–5. Task-projected escalations, DAG plans, AGENTS.md sync proposals & pending design assets
             for task in &tasks {
-                if is_terminal_task(task.status) {
+                if is_terminal_task(task.status) || task.archived_at_ms.is_some() {
                     continue;
                 }
                 let muted = is_muted_until_active(task.muted_until_ms, now_ms);

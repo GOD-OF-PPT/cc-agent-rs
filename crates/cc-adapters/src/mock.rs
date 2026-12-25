@@ -889,7 +889,9 @@ impl ScriptedMockHarness {
                 run.cron_id = self.redact(&run.cron_id);
                 run.task_id = self.redact(&run.task_id);
             }
-            DomainEvent::TaskMuteUpdated { .. } => {}
+            DomainEvent::TaskMuteUpdated { .. }
+            | DomainEvent::TaskArchived { .. }
+            | DomainEvent::WorktreeGcExecuted { .. } => {}
             DomainEvent::GoalIterated {
                 verify_output_excerpt,
                 goal_state,

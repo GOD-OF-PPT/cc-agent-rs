@@ -218,7 +218,7 @@ export function synthesizeUnifiedInboxItems(
     const approvals = input.pendingApprovalsByHost[host.hostId] ?? [];
     for (const appr of approvals) {
       const owningTask = taskById.get(appr.taskId);
-      if (owningTask && isTerminalTaskStatus(owningTask.status)) {
+      if (owningTask && (isTerminalTaskStatus(owningTask.status) || Boolean(owningTask.archivedAtMs))) {
         continue;
       }
       const muted = owningTask ? isTaskMuteActive(owningTask.mutedUntilMs, nowMs) : false;
@@ -243,7 +243,7 @@ export function synthesizeUnifiedInboxItems(
     }
 
     for (const task of tasks) {
-      if (isTerminalTaskStatus(task.status)) {
+      if (isTerminalTaskStatus(task.status) || Boolean(task.archivedAtMs)) {
         continue;
       }
       const muted = isTaskMuteActive(task.mutedUntilMs, nowMs);

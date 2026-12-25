@@ -428,17 +428,22 @@
   bottom: 0;
   z-index: var(--z-hud);
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-2);
-  padding: var(--space-1) var(--space-3) calc(var(--space-1) + env(safe-area-inset-bottom, 0px));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2) calc(var(--space-1) + env(safe-area-inset-bottom, 0px));
   min-height: calc(56px + env(safe-area-inset-bottom, 0px));
   background-color: var(--bg-elevated);
   border-top: 1px solid var(--border-hairline);
 }
 
 .cc-mobile-root-tab {
-  min-height: 48px;
+  min-height: 44px;
+  min-width: 44px;
   width: 100%;
+  padding: 0 var(--space-1);
+  font-size: var(--text-caption);
+  white-space: nowrap;
+  overflow: hidden;
 }
 
 .cc-mobile-root-tab--active {
@@ -449,7 +454,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
+  white-space: nowrap;
 }
 
 .cc-topbar-inbox-btn-inner {

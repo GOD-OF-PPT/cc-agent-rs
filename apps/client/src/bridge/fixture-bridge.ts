@@ -323,6 +323,18 @@ export interface PairingFixtureController {
   runScenarioS29DualHostPoolZeroSplitBrain(opts?: { win11Offline?: boolean }): void;
   runScenarioS29UnifiedInboxCrossHostDecisionAndJump(): void;
   runScenarioS29TaskMuteAndDndSuppression(hostId?: string): void;
+  // S-30 Cross-Host 7-Column Global Kanban, Global Quota Dashboard, ArchiveTask & Dirty-Protected Worktree GC (`M4 2/4`)
+  setWorktreeGcScanLatencyMs(ms: number): void;
+  setWorktreeGcExecuteLatencyMs(ms: number): void;
+  setArchiveTaskLatencyMs(ms: number): void;
+  setFailNextWorktreeGcScan(code: AppError['code'] | null): void;
+  setFailNextWorktreeGcCommand(code: AppError['code'] | null): void;
+  setFailNextArchiveCommand(code: AppError['code'] | null): void;
+  markWorktreeDirtyToctou(hostId: string, taskId: string, reason?: string): void;
+  seedManyKanbanTasks(count: number, status?: TaskDetail['status'], hostId?: string): void;
+  runScenarioS30GlobalKanban7ColumnsAndQuotaOverview(opts?: { win11Offline?: boolean }): void;
+  runScenarioS30ArchiveTaskAndReversibleFilter(): void;
+  runScenarioS30WorktreeGcDirtyProtectionAndToctou(): void;
 }
 
 interface PendingPairingState {
@@ -808,6 +820,14 @@ export function createFixtureBridge(): ClientBridge {
   let inboxDecisionLatencyMs = 30;
   let failNextInboxCommand: AppError['code'] | null = null;
   let inboxSeqCounter = 1;
+  const worktreeGcCandidatesByHost = new Map<string, WorktreeGcCandidate[]>();
+  const toctouDirtyByScope = new Map<string, string>();
+  let worktreeGcScanLatencyMs = 20;
+  let worktreeGcExecuteLatencyMs = 25;
+  let archiveTaskLatencyMs = 25;
+  let failNextWorktreeGcScan: AppError['code'] | null = null;
+  let failNextWorktreeGcCommand: AppError['code'] | null = null;
+  let failNextArchiveCommand: AppError['code'] | null = null;
 
   const buildStudioDesignSvgUrl = (
     title: string,
@@ -1087,7 +1107,30 @@ export function createFixtureBridge(): ClientBridge {
       const updatedTasks = hostTasks.map((t) => {
         let next = t;
         for (const ev of events) {
+          if (ev.event.kind === 'worktree_gc_executed') {
+            if (ev.event.cleaned_task_ids.includes(next.taskId)) {
+              next = {
+                ...next,
+                worktreePath: null,
+                updatedAtMs: ev.tsMs,
+              };
+              taskAssetsByScope.delete(`${hostId}:${next.taskId}`);
+              mutated = true;
+            }
+            continue;
+          }
           if (ev.taskId !== next.taskId) continue;
+          if (ev.event.kind === 'task_archived') {
+            next = {
+              ...next,
+              archivedAtMs: ev.event.archived
+                ? (ev.event.archived_at_ms ?? ev.tsMs)
+                : undefined,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+            continue;
+          }
           if (next.status === 'completed' || next.status === 'cancelled') continue;
           if (ev.event.kind === 'goal_iterated' && ev.event.goal_state) {
             next = {
@@ -6049,6 +6092,253 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'archive_task') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOfflineNow = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+        if (isOfflineNow || options?.preferOfflineMailbox) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          if (currentUsed + 512 > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱容量已达 8 MiB 上限，请先清理部分离线指令后再试',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const summaryLabel = command.archive ? '归档已完结任务' : '取消归档历史任务';
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel,
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: isOfflineNow ? 'offline' : snap.phase,
+              routeTier: isOfflineNow ? 'offline' : snap.routeTier,
+              rttUs: isOfflineNow ? null : snap.rttUs,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 512,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(archiveTaskLatencyMs);
+        if (failNextArchiveCommand) {
+          const code = failNextArchiveCommand;
+          failNextArchiveCommand = null;
+          throw makeError(
+            code,
+            code === 'TASK_NOT_TERMINAL_FOR_ARCHIVE'
+              ? '任务尚未完结，请先完成或取消后再归档与清理'
+              : '更新任务归档状态失败，请重试',
+            'retry_operation',
+            code === 'TASK_NOT_TERMINAL_FOR_ARCHIVE' ? '跳转任务会话' : '重试操作',
+            hostAlias,
+          );
+        }
+
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const target = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!target) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '目标任务不存在或已被移除，请刷新任务列表',
+            'retry_operation',
+            '刷新状态',
+            hostAlias,
+          );
+        }
+        const isConcluded =
+          target.status === 'completed' ||
+          target.status === 'failed' ||
+          target.status === 'cancelled';
+        if ((command.archive || !target.archivedAtMs) && !isConcluded) {
+          throw makeError(
+            'TASK_NOT_TERMINAL_FOR_ARCHIVE',
+            '任务尚未完结，请先完成或取消后再归档与清理',
+            'retry_operation',
+            '跳转任务会话',
+            hostAlias,
+          );
+        }
+        const now = Date.now();
+        const nextArchivedAtMs = command.archive ? (target.archivedAtMs ?? now) : null;
+        const clientCmdId = nextCmdId();
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) =>
+            t.taskId === target.taskId
+              ? { ...t, archivedAtMs: nextArchivedAtMs ?? undefined, updatedAtMs: now }
+              : t,
+          ),
+        );
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: target.taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_archived',
+              archived: command.archive,
+              archived_at_ms: nextArchivedAtMs,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'execute_worktree_gc') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOfflineNow = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+        if (isOfflineNow) {
+          throw makeError(
+            'RELAY_UNREACHABLE',
+            '宿主机离线，恢复在线后可执行 Worktree 实时脏检与清理',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          );
+        }
+        await delay(worktreeGcExecuteLatencyMs);
+        if (failNextWorktreeGcCommand) {
+          const code = failNextWorktreeGcCommand;
+          failNextWorktreeGcCommand = null;
+          throw makeError(
+            code,
+            code === 'WORKTREE_DIRTY_PROTECTED'
+              ? '该 Worktree 含未合并或未推送改动，已默认保护防止代码丢失'
+              : '执行 Worktree 空间回收失败，请检查文件锁占用后重新扫描',
+            'retry_operation',
+            '重新扫描',
+            hostAlias,
+          );
+        }
+
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const uniqueIds = Array.from(new Set(command.task_ids.filter((id) => id.trim().length > 0)));
+        if (uniqueIds.length === 0) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '请至少选择一个待回收的历史 Worktree 任务',
+            'retry_operation',
+            '重新扫描',
+            hostAlias,
+          );
+        }
+        for (const tid of uniqueIds) {
+          const t = existingTasks.find((row) => row.taskId === tid);
+          if (
+            t &&
+            t.status !== 'completed' &&
+            t.status !== 'failed' &&
+            t.status !== 'cancelled'
+          ) {
+            throw makeError(
+              'TASK_NOT_TERMINAL_FOR_ARCHIVE',
+              '任务尚未完结，请先完成或取消后再归档与清理',
+              'retry_operation',
+              '跳转任务会话',
+              hostAlias,
+            );
+          }
+        }
+
+        const currentCandidates = worktreeGcCandidatesByHost.get(hostId) ?? [];
+        const candById = new Map(currentCandidates.map((c) => [c.taskId, c]));
+        const cleanedTaskIds: string[] = [];
+        const skippedDirtyTaskIds: string[] = [];
+        let freedBytes = 0;
+
+        for (const tid of uniqueIds) {
+          const cand = candById.get(tid);
+          const toctouReason = toctouDirtyByScope.get(`${hostId}:${tid}`);
+          const isDirtyLive = Boolean(cand?.dirtyProtected) || Boolean(toctouReason);
+          if (isDirtyLive && !command.force_dirty) {
+            if (cand && toctouReason) {
+              candById.set(tid, {
+                ...cand,
+                dirtyProtected: true,
+                dirtyReason: toctouReason,
+              });
+            }
+            skippedDirtyTaskIds.push(tid);
+            continue;
+          }
+          if (cand) {
+            freedBytes += cand.approxBytes;
+            candById.delete(tid);
+          }
+          toctouDirtyByScope.delete(`${hostId}:${tid}`);
+          cleanedTaskIds.push(tid);
+        }
+
+        worktreeGcCandidatesByHost.set(hostId, Array.from(candById.values()));
+
+        if (cleanedTaskIds.length === 0 && skippedDirtyTaskIds.length > 0) {
+          throw makeError(
+            'WORKTREE_DIRTY_PROTECTED',
+            '该 Worktree 含未合并或未推送改动，已默认保护防止代码丢失',
+            'retry_operation',
+            '重新扫描',
+            hostAlias,
+          );
+        }
+
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+        const cleanedSet = new Set(cleanedTaskIds);
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) =>
+            cleanedSet.has(t.taskId)
+              ? { ...t, worktreePath: null, updatedAtMs: now }
+              : t,
+          ),
+        );
+        for (const cid of cleanedTaskIds) {
+          taskAssetsByScope.delete(`${hostId}:${cid}`);
+        }
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'worktree_gc_executed',
+              cleaned_task_ids: cleanedTaskIds,
+              skipped_dirty_task_ids: skippedDirtyTaskIds,
+              freed_bytes: freedBytes,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
       if (
         command.type === 'resolve_approval' &&
         (fixtureOwnedApprovalIds.has(command.approval_id) ||
@@ -6749,8 +7039,49 @@ export function createFixtureBridge(): ClientBridge {
       streamEngine.openExternalUrl(url);
     },
 
-    async previewWorktreeGc(): Promise<WorktreeGcCandidate[]> {
-      return [];
+    async previewWorktreeGc(hostId: string): Promise<WorktreeGcCandidate[]> {
+      const snap = snapshotsByHost.get(hostId);
+      const hostAlias = snap?.hostAlias ?? hostId;
+      if (snap && (snap.routeTier === 'offline' || snap.phase === 'offline')) {
+        throw makeError(
+          'RELAY_UNREACHABLE',
+          '宿主机离线，恢复在线后可执行 Worktree 实时脏检与清理',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        );
+      }
+      await delay(worktreeGcScanLatencyMs);
+      if (failNextWorktreeGcScan) {
+        const code = failNextWorktreeGcScan;
+        failNextWorktreeGcScan = null;
+        throw makeError(
+          code,
+          '扫描历史 Worktree 脏状态失败，请重试扫描',
+          'retry_operation',
+          '重试扫描',
+          hostAlias,
+        );
+      }
+      const list = worktreeGcCandidatesByHost.get(hostId) ?? [];
+      const tasks = tasksByHost.get(hostId) ?? [];
+      const taskById = new Map(tasks.map((t) => [t.taskId, t]));
+      return list
+        .map((c) => {
+          const task = taskById.get(c.taskId);
+          const toctouReason = toctouDirtyByScope.get(`${hostId}:${c.taskId}`);
+          return {
+            ...c,
+            dirtyProtected: c.dirtyProtected || Boolean(toctouReason),
+            dirtyReason: toctouReason ?? c.dirtyReason,
+            archived: task ? Boolean(task.archivedAtMs) : c.archived,
+          };
+        })
+        .sort((a, b) => {
+          if (a.dirtyProtected !== b.dirtyProtected) return a.dirtyProtected ? 1 : -1;
+          if (b.approxBytes !== a.approxBytes) return b.approxBytes - a.approxBytes;
+          return a.taskId.localeCompare(b.taskId);
+        });
     },
 
     async openPty(
@@ -6931,6 +7262,14 @@ export function createFixtureBridge(): ClientBridge {
       inboxDecisionLatencyMs = 30;
       failNextInboxCommand = null;
       inboxSeqCounter = 1;
+      worktreeGcCandidatesByHost.clear();
+      toctouDirtyByScope.clear();
+      worktreeGcScanLatencyMs = 20;
+      worktreeGcExecuteLatencyMs = 25;
+      archiveTaskLatencyMs = 25;
+      failNextWorktreeGcScan = null;
+      failNextWorktreeGcCommand = null;
+      failNextArchiveCommand = null;
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
       harnessAuthOverrideByHost.clear();
@@ -10100,6 +10439,497 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    setWorktreeGcScanLatencyMs(ms: number) {
+      worktreeGcScanLatencyMs = Math.max(0, ms);
+    },
+
+    setWorktreeGcExecuteLatencyMs(ms: number) {
+      worktreeGcExecuteLatencyMs = Math.max(0, ms);
+    },
+
+    setArchiveTaskLatencyMs(ms: number) {
+      archiveTaskLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextWorktreeGcScan(code: AppError['code'] | null) {
+      failNextWorktreeGcScan = code;
+    },
+
+    setFailNextWorktreeGcCommand(code: AppError['code'] | null) {
+      failNextWorktreeGcCommand = code;
+    },
+
+    setFailNextArchiveCommand(code: AppError['code'] | null) {
+      failNextArchiveCommand = code;
+    },
+
+    markWorktreeDirtyToctou(hostId: string, taskId: string, reason?: string) {
+      toctouDirtyByScope.set(
+        `${hostId}:${taskId}`,
+        reason ?? '外部 IDE 刚写入未提交代码改动（TOCTOU 实时脏检拦截）',
+      );
+    },
+
+    seedManyKanbanTasks(count: number, status: TaskDetail['status'] = 'completed', hostId?: string) {
+      const targetHostId = hostId ?? DEFAULT_HOST_ID;
+      const now = Date.now();
+      const existing = tasksByHost.get(targetHostId) ?? [];
+      const firstProj = (projectsByHost.get(targetHostId) ?? [])[0]?.projectId ?? 'proj-s30-mac-01';
+      const extra: TaskDetail[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const tid = `task-s30-bulk-${status}-${String(i + 1).padStart(3, '0')}`;
+        extra.push({
+          hostId: targetHostId,
+          taskId: tid,
+          projectId: firstProj,
+          title: `批量虚拟化压测任务 #${i + 1}`,
+          workMode: 'worktree',
+          branchName: `cc/bulk-${i + 1}`,
+          baseBranch: 'main',
+          worktreePath: `/Users/gordon/.cc-agent-rs/worktrees/${firstProj}/${tid}`,
+          status,
+          lastTurnSeq: 2,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - (i + 10) * 60_000,
+          updatedAtMs: now - (i + 1) * 30_000,
+        });
+      }
+      tasksByHost.set(targetHostId, [...existing, ...extra]);
+      for (const task of extra) {
+        emitEventBatch(targetHostId, [
+          {
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: task.projectId,
+            taskId: task.taskId,
+            sessionId: null,
+            tsMs: task.updatedAtMs,
+            causalityCmdId: null,
+            event: { kind: 'task_created', task },
+          },
+        ]);
+      }
+    },
+
+    runScenarioS30GlobalKanban7ColumnsAndQuotaOverview(opts?: { win11Offline?: boolean }) {
+      controller.runScenarioS29DualHostPoolZeroSplitBrain({
+        win11Offline: Boolean(opts?.win11Offline),
+      });
+      const now = Date.now();
+      const macProjId = 'proj-s29-mac';
+      const winProjId = 'proj-s29-win11';
+
+      const macTasks: TaskDetail[] = [
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s30-mac-queued',
+          projectId: macProjId,
+          title: '排队构建 SQLite FTS5 Trigram 索引基准',
+          workMode: 'worktree',
+          branchName: 'cc/fts5-bench-01',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-queued',
+          status: 'queued',
+          lastTurnSeq: 0,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 900_000,
+          updatedAtMs: now - 600_000,
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s30-mac-planning',
+          projectId: macProjId,
+          title: '规划 7 列全局看板与多主机缓存聚合架构',
+          workMode: 'worktree',
+          branchName: 'cc/kanban-plan-02',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-planning',
+          status: 'planning',
+          lastTurnSeq: 1,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'claude', modelId: 'claude-opus-5-5', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 720_000,
+          updatedAtMs: now - 300_000,
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s30-mac-running',
+          projectId: macProjId,
+          title: 'MacBook 实现 Worktree 脏保护实时扫描器',
+          workMode: 'worktree',
+          branchName: 'cc/worktree-gc-03',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-running',
+          status: 'running',
+          lastTurnSeq: 3,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 540_000,
+          updatedAtMs: now - 30_000,
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s30-mac-review',
+          projectId: macProjId,
+          title: '审阅多宿主机全局额度大盘 SVG 进度条实现',
+          workMode: 'worktree',
+          branchName: 'cc/global-quota-04',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-review',
+          status: 'under_review',
+          lastTurnSeq: 4,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'agy', modelId: 'claude-opus-4-6', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 480_000,
+          updatedAtMs: now - 90_000,
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s30-mac-done',
+          projectId: macProjId,
+          title: '交付 S-29 统一待办收件箱与静音通知控制',
+          workMode: 'worktree',
+          branchName: 'cc/s29-inbox-05',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-done',
+          status: 'completed',
+          lastTurnSeq: 6,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 3_600_000,
+          updatedAtMs: now - 1_200_000,
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s30-mac-archived',
+          projectId: macProjId,
+          title: '已归档历史任务 · S-28 本地定时自动化回归',
+          workMode: 'worktree',
+          branchName: 'cc/s28-cron-archived',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-archived',
+          status: 'completed',
+          lastTurnSeq: 5,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'droid', modelId: 'claude-opus-5-5', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'merge',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          archivedAtMs: now - 7_200_000,
+          createdAtMs: now - 14_400_000,
+          updatedAtMs: now - 7_200_000,
+        },
+      ];
+
+      const winTasks: TaskDetail[] = [
+        {
+          hostId: WIN11_HOST_ID,
+          taskId: 'task-s30-win-approval',
+          projectId: winProjId,
+          title: 'Win11 CUDA 算子构建需审批执行命令',
+          workMode: 'worktree',
+          branchName: 'cc/win-cuda-approval',
+          baseBranch: 'main',
+          worktreePath: 'C:/Users/gordon/.cc-agent-rs/worktrees/proj-s29-win/task-s30-win-approval',
+          status: 'awaiting_approval',
+          lastTurnSeq: 2,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'codex', modelId: 'gpt-6.2-sol', effort: 'xhigh' },
+          channelId: 'sub-b',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 1,
+          sessionTrustRules: [],
+          createdAtMs: now - 660_000,
+          updatedAtMs: now - 120_000,
+        },
+        {
+          hostId: WIN11_HOST_ID,
+          taskId: 'task-s30-win-paused',
+          projectId: winProjId,
+          title: 'Win11 挂起待命 · 等待大文件依赖同步',
+          workMode: 'worktree',
+          branchName: 'cc/win-paused-06',
+          baseBranch: 'main',
+          worktreePath: 'C:/Users/gordon/.cc-agent-rs/worktrees/proj-s29-win/task-s30-win-paused',
+          status: 'paused_standby',
+          lastTurnSeq: 2,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'droid', modelId: 'claude-opus-5-5', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'keep_worktree',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 1_500_000,
+          updatedAtMs: now - 420_000,
+        },
+        {
+          hostId: WIN11_HOST_ID,
+          taskId: 'task-s30-win-failed',
+          projectId: winProjId,
+          title: 'Win11 异常终态 · 驱动版本不兼容构建失败',
+          workMode: 'worktree',
+          branchName: 'cc/win-failed-07',
+          baseBranch: 'main',
+          worktreePath: 'C:/Users/gordon/.cc-agent-rs/worktrees/proj-s29-win/task-s30-win-failed',
+          status: 'failed',
+          lastTurnSeq: 1,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'medium' },
+          channelId: 'default',
+          disposalPolicy: 'keep_worktree',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 2_400_000,
+          updatedAtMs: now - 900_000,
+        },
+        {
+          hostId: WIN11_HOST_ID,
+          taskId: 'task-s30-win-cancelled',
+          projectId: winProjId,
+          title: 'Win11 已取消实验分支 · 旧版编译脚本',
+          workMode: 'worktree',
+          branchName: 'cc/win-cancelled-08',
+          baseBranch: 'main',
+          worktreePath: 'C:/Users/gordon/.cc-agent-rs/worktrees/proj-s29-win/task-s30-win-cancelled',
+          status: 'cancelled',
+          lastTurnSeq: 1,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'agy', modelId: 'claude-opus-4-6', effort: 'low' },
+          channelId: 'default',
+          disposalPolicy: 'keep_worktree',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 5_400_000,
+          updatedAtMs: now - 1_800_000,
+        },
+      ];
+
+      tasksByHost.set(DEFAULT_HOST_ID, macTasks);
+      tasksByHost.set(WIN11_HOST_ID, winTasks);
+
+      const macQuotas: QuotaSnapshotDto[] = [
+        {
+          harness: 'claude',
+          channelId: 'default',
+          usagePct: 86,
+          resetsAtMs: now + 3_900_000,
+          health: 'warning',
+          updatedAtMs: now - 15_000,
+        },
+        {
+          harness: 'droid',
+          channelId: 'default',
+          usagePct: 42,
+          resetsAtMs: now + 10_800_000,
+          health: 'healthy',
+          updatedAtMs: now - 20_000,
+        },
+        {
+          harness: 'agy',
+          channelId: 'default',
+          usagePct: 100,
+          resetsAtMs: now + 2_100_000,
+          health: 'exhausted',
+          updatedAtMs: now - 10_000,
+        },
+      ];
+      const winQuotas: QuotaSnapshotDto[] = [
+        {
+          harness: 'codex',
+          channelId: 'default',
+          usagePct: 54,
+          resetsAtMs: now + 5_400_000,
+          health: 'healthy',
+          updatedAtMs: now - 180_000,
+        },
+        {
+          harness: 'codex',
+          channelId: 'sub-b',
+          usagePct: 84,
+          resetsAtMs: now + 1_800_000,
+          health: 'warning',
+          updatedAtMs: now - 180_000,
+        },
+      ];
+      quotasByHost.set(DEFAULT_HOST_ID, macQuotas);
+      quotasByHost.set(WIN11_HOST_ID, winQuotas);
+
+      emitEventBatch(
+        DEFAULT_HOST_ID,
+        [
+          ...macTasks.map((task) => ({
+            hostId: DEFAULT_HOST_ID,
+            eventSeq: ++doctorEventSeq,
+            projectId: task.projectId,
+            taskId: task.taskId,
+            sessionId: null,
+            tsMs: task.updatedAtMs,
+            causalityCmdId: null,
+            event: { kind: 'task_created' as const, task },
+          })),
+          ...macQuotas.map((q) => ({
+            hostId: DEFAULT_HOST_ID,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: q.updatedAtMs,
+            causalityCmdId: null,
+            event: {
+              kind: 'quota_updated' as const,
+              harness: q.harness,
+              channel_id: q.channelId,
+              usage_pct: q.usagePct,
+              resets_at_ms: q.resetsAtMs,
+              health: q.health,
+            },
+          })),
+        ],
+      );
+      emitEventBatch(
+        WIN11_HOST_ID,
+        [
+          ...winTasks.map((task) => ({
+            hostId: WIN11_HOST_ID,
+            eventSeq: ++doctorEventSeq,
+            projectId: task.projectId,
+            taskId: task.taskId,
+            sessionId: null,
+            tsMs: task.updatedAtMs,
+            causalityCmdId: null,
+            event: { kind: 'task_created' as const, task },
+          })),
+          ...winQuotas.map((q) => ({
+            hostId: WIN11_HOST_ID,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: q.updatedAtMs,
+            causalityCmdId: null,
+            event: {
+              kind: 'quota_updated' as const,
+              harness: q.harness,
+              channel_id: q.channelId,
+              usage_pct: q.usagePct,
+              resets_at_ms: q.resetsAtMs,
+              health: q.health,
+            },
+          })),
+        ],
+      );
+    },
+
+    runScenarioS30ArchiveTaskAndReversibleFilter() {
+      controller.runScenarioS30GlobalKanban7ColumnsAndQuotaOverview({ win11Offline: false });
+    },
+
+    runScenarioS30WorktreeGcDirtyProtectionAndToctou() {
+      controller.runScenarioS30GlobalKanban7ColumnsAndQuotaOverview({ win11Offline: false });
+      toctouDirtyByScope.clear();
+      const macCandidates: WorktreeGcCandidate[] = [
+        {
+          taskId: 'task-s30-mac-done',
+          branchName: 'cc/s29-inbox-05',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-done',
+          dirtyProtected: false,
+          approxBytes: 188_743_680,
+          taskTitle: '交付 S-29 统一待办收件箱与静音通知控制',
+          dirtyReason: null,
+          archived: false,
+          assetBytes: 26_214_400,
+        },
+        {
+          taskId: 'task-s30-mac-archived',
+          branchName: 'cc/s28-cron-archived',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-archived',
+          dirtyProtected: false,
+          approxBytes: 138_936_320,
+          taskTitle: '已归档历史任务 · S-28 本地定时自动化回归',
+          dirtyReason: null,
+          archived: true,
+          assetBytes: 14_680_064,
+        },
+        {
+          taskId: 'task-s30-mac-dirty-uncommitted',
+          branchName: 'cc/s30-wip-uncommitted',
+          worktreePath:
+            '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-dirty-uncommitted',
+          dirtyProtected: true,
+          approxBytes: 96_468_992,
+          taskTitle: '未提交草稿分支 · 实验性样式微调',
+          dirtyReason: '含 3 项未提交的本地代码改动或未追踪文件',
+          archived: false,
+          assetBytes: 4_194_304,
+        },
+        {
+          taskId: 'task-s30-mac-dirty-unpushed',
+          branchName: 'cc/s30-wip-unpushed',
+          worktreePath:
+            '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s30-mac-dirty-unpushed',
+          dirtyProtected: true,
+          approxBytes: 74_448_896,
+          taskTitle: '未推送提交分支 · 本地性能分析补丁',
+          dirtyReason: '含 2 个未合并/未推送的本地提交',
+          archived: true,
+          assetBytes: 2_097_152,
+        },
+      ];
+      const winCandidates: WorktreeGcCandidate[] = [
+        {
+          taskId: 'task-s30-win-cancelled',
+          branchName: 'cc/win-cancelled-08',
+          worktreePath: 'C:/Users/gordon/.cc-agent-rs/worktrees/proj-s29-win/task-s30-win-cancelled',
+          dirtyProtected: false,
+          approxBytes: 64_000_000,
+          taskTitle: 'Win11 已取消实验分支 · 旧版编译脚本',
+          dirtyReason: null,
+          archived: false,
+          assetBytes: 0,
+        },
+        {
+          taskId: 'task-s30-win-failed',
+          branchName: 'cc/win-failed-07',
+          worktreePath: 'C:/Users/gordon/.cc-agent-rs/worktrees/proj-s29-win/task-s30-win-failed',
+          dirtyProtected: true,
+          approxBytes: 112_000_000,
+          taskTitle: 'Win11 异常终态 · 驱动版本不兼容构建失败',
+          dirtyReason: '含 1 个未合并/未推送的本地提交',
+          archived: false,
+          assetBytes: 8_388_608,
+        },
+      ];
+      worktreeGcCandidatesByHost.set(DEFAULT_HOST_ID, macCandidates);
+      worktreeGcCandidatesByHost.set(WIN11_HOST_ID, winCandidates);
     },
   };
 

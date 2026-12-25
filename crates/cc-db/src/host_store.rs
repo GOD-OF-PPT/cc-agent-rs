@@ -12,7 +12,7 @@ use cc_protocol::{
     RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, SubtaskDispatchSummary,
     SupervisorEscalationDto, SupervisorStatusSnapshot, SupervisorTrigger, TaskAssetSummary,
     TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto, TurnCheckpointSummary,
-    WorkMode, builtin_equivalence_groups, builtin_team_templates,
+    WorkMode, builtin_equivalence_groups, builtin_team_templates, is_archivable_terminal_status,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::collections::BTreeMap;
@@ -281,6 +281,32 @@ pub enum SetTaskMuteOutcome {
     },
     TaskNotFound,
     TaskTerminal,
+}
+
+/// Structured outcome for `HostStore::set_task_archived_idempotent` (`S-30` §一 #2).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetTaskArchivedOutcome {
+    Applied {
+        envelope: Box<EventEnvelope>,
+        archived: bool,
+        archived_at_ms: Option<i64>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    TaskNotFound,
+    TaskNotTerminal,
+}
+
+/// Structured outcome for `HostStore::record_worktree_gc_executed_idempotent` (`S-30` §一 #3).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordWorktreeGcOutcome {
+    Applied {
+        envelope: Box<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
 }
 
 /// Durable private Git tree checkpoint record stored in existing `turn_checkpoints` (`S-16`, zero migration).
@@ -1306,6 +1332,29 @@ pub trait HostStore: Send + Sync + 'static {
         muted_until_ms: Option<i64>,
         ts_ms: i64,
     ) -> impl Future<Output = Result<SetTaskMuteOutcome, DbError>> + Send;
+
+    /// Idempotently archives or unarchives a concluded (`Completed | Failed | Cancelled`) task
+    /// via `tasks.archived_at_ms` without ever deleting `event_log` rows (`S-30` §一 #2).
+    fn set_task_archived_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        archive: bool,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<SetTaskArchivedOutcome, DbError>> + Send;
+
+    /// Atomically clears `tasks.worktree_path`, deletes cleaned `turn_checkpoints` / `task_assets`
+    /// rows (NEVER `event_log`), writes `cmd_dedup_log`, and appends `DomainEvent::WorktreeGcExecuted` (`S-30`).
+    fn record_worktree_gc_executed_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cleaned_task_ids: Vec<String>,
+        skipped_dirty_task_ids: Vec<String>,
+        freed_bytes: u64,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<RecordWorktreeGcOutcome, DbError>> + Send;
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
@@ -1537,6 +1586,23 @@ enum WriterCommand {
         ts_ms: i64,
         reply: oneshot::Sender<Result<SetTaskMuteOutcome, DbError>>,
     },
+    SetTaskArchivedIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        task_id: String,
+        archive: bool,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<SetTaskArchivedOutcome, DbError>>,
+    },
+    RecordWorktreeGcExecutedIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        cleaned_task_ids: Vec<String>,
+        skipped_dirty_task_ids: Vec<String>,
+        freed_bytes: u64,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<RecordWorktreeGcOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1691,6 +1757,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<SetTaskMuteOutcome, DbError>>,
         result: Result<SetTaskMuteOutcome, DbError>,
     },
+    SetTaskArchivedIdempotent {
+        reply: oneshot::Sender<Result<SetTaskArchivedOutcome, DbError>>,
+        result: Result<SetTaskArchivedOutcome, DbError>,
+    },
+    RecordWorktreeGcExecutedIdempotent {
+        reply: oneshot::Sender<Result<RecordWorktreeGcOutcome, DbError>>,
+        result: Result<RecordWorktreeGcOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1802,6 +1876,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::SetTaskMuteIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::SetTaskArchivedIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::RecordWorktreeGcExecutedIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -2055,6 +2135,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::SetTaskMuteIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::SetTaskArchivedIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::RecordWorktreeGcExecutedIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -2782,7 +2876,7 @@ impl HostStore for SqliteHostStore {
             if let Some(pid) = project_filter {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms, archived_at_ms
                      FROM tasks
                      WHERE project_id = ?1
                      ORDER BY created_at_ms DESC, task_id DESC",
@@ -2797,7 +2891,7 @@ impl HostStore for SqliteHostStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms, archived_at_ms
                      FROM tasks
                      ORDER BY created_at_ms DESC, task_id DESC",
                     )
@@ -2828,7 +2922,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms, archived_at_ms
                  FROM tasks
                  WHERE task_id = ?1",
                 )
@@ -2859,7 +2953,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms, archived_at_ms
                  FROM tasks
                  WHERE project_id = ?1
                    AND work_mode = 'main_dir'
@@ -4188,6 +4282,50 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn set_task_archived_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        archive: bool,
+        ts_ms: i64,
+    ) -> Result<SetTaskArchivedOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::SetTaskArchivedIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            task_id: task_id.to_owned(),
+            archive,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn record_worktree_gc_executed_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        cleaned_task_ids: Vec<String>,
+        skipped_dirty_task_ids: Vec<String>,
+        freed_bytes: u64,
+        ts_ms: i64,
+    ) -> Result<RecordWorktreeGcOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::RecordWorktreeGcExecutedIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            cleaned_task_ids,
+            skipped_dirty_task_ids,
+            freed_bytes,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -4481,7 +4619,8 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
     let active_lineage_json: Option<String> = row.get(17)?;
     let safe_switchback = active_lineage_json
         .as_deref()
-        .and_then(parse_safe_switchback_from_lineage);
+        .and_then(parse_safe_switchback_from_lineage)
+        .map(Box::new);
     let external_takeover = active_lineage_json
         .as_deref()
         .and_then(parse_external_takeover_meta_from_lineage)
@@ -4495,6 +4634,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         .map(Box::new);
     let team_template_json: Option<String> = row.get(19)?;
     let muted_until_ms: Option<i64> = row.get(20)?;
+    let archived_at_ms: Option<i64> = row.get(21)?;
     let orch = parse_orchestration_state(team_template_json.as_deref());
     let active_plan = orch.active_plan.clone().map(Box::new);
     let team_topology = orch.to_topology_snapshot().map(Box::new);
@@ -4522,6 +4662,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         active_plan,
         team_topology,
         muted_until_ms,
+        archived_at_ms,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -5310,6 +5451,53 @@ fn execute_live_write_batch(
                     appended_any = true;
                 }
                 pending_replies.push(PendingReply::SetTaskMuteIdempotent { reply, result });
+            }
+            WriterCommand::SetTaskArchivedIdempotent {
+                cmd_id,
+                client_pubkey,
+                task_id,
+                archive,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_set_task_archived_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &task_id,
+                    archive,
+                    ts_ms,
+                );
+                if matches!(result, Ok(SetTaskArchivedOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::SetTaskArchivedIdempotent { reply, result });
+            }
+            WriterCommand::RecordWorktreeGcExecutedIdempotent {
+                cmd_id,
+                client_pubkey,
+                cleaned_task_ids,
+                skipped_dirty_task_ids,
+                freed_bytes,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_record_worktree_gc_executed_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    cleaned_task_ids,
+                    skipped_dirty_task_ids,
+                    freed_bytes,
+                    ts_ms,
+                );
+                if matches!(result, Ok(RecordWorktreeGcOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::RecordWorktreeGcExecutedIdempotent { reply, result });
             }
             _ => {}
         }
@@ -10439,6 +10627,169 @@ fn execute_set_task_mute_idempotent_tx(
     })
 }
 
+fn execute_set_task_archived_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    task_id: &str,
+    archive: bool,
+    ts_ms: i64,
+) -> Result<SetTaskArchivedOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![&cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(SetTaskArchivedOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let (project_id, status_s, existing_archived_at_ms): (String, String, Option<i64>) =
+        match tx.query_row(
+            "SELECT project_id, status, archived_at_ms FROM tasks WHERE task_id = ?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        ) {
+            Ok(row) => row,
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                return Ok(SetTaskArchivedOutcome::TaskNotFound);
+            }
+            Err(e) => return Err(map_rusqlite_error(e)),
+        };
+
+    let status = parse_task_status(&status_s);
+    if (archive || existing_archived_at_ms.is_none()) && !is_archivable_terminal_status(status) {
+        return Ok(SetTaskArchivedOutcome::TaskNotTerminal);
+    }
+
+    let new_archived_at_ms = if archive {
+        Some(existing_archived_at_ms.unwrap_or(ts_ms))
+    } else {
+        None
+    };
+
+    // Never execute `DELETE FROM event_log` (`S-30` Non-Goals / `CS-10`).
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    sp.execute(
+        "UPDATE tasks SET archived_at_ms = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+        params![task_id, new_archived_at_ms, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let envelope = insert_event_row(
+        &sp,
+        host_id,
+        Some(project_id),
+        Some(task_id.to_owned()),
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::TaskArchived {
+            archived: archive,
+            archived_at_ms: new_archived_at_ms,
+        },
+    )?;
+
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(SetTaskArchivedOutcome::Applied {
+        envelope: Box::new(envelope),
+        archived: archive,
+        archived_at_ms: new_archived_at_ms,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_record_worktree_gc_executed_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    cleaned_task_ids: Vec<String>,
+    skipped_dirty_task_ids: Vec<String>,
+    freed_bytes: u64,
+    ts_ms: i64,
+) -> Result<RecordWorktreeGcOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![&cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(RecordWorktreeGcOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    // Never delete from `tasks` or `event_log`; only clear reclaimed `worktree_path`,
+    // `turn_checkpoints`, and `task_assets` metadata (`S-30` §一 #3 / `FD-4` §4.1).
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    for tid in &cleaned_task_ids {
+        sp.execute(
+            "UPDATE tasks SET worktree_path = NULL, updated_at_ms = ?2 WHERE task_id = ?1",
+            params![tid, ts_ms],
+        )
+        .map_err(map_rusqlite_error)?;
+        sp.execute(
+            "DELETE FROM turn_checkpoints WHERE task_id = ?1",
+            params![tid],
+        )
+        .map_err(map_rusqlite_error)?;
+        sp.execute("DELETE FROM task_assets WHERE task_id = ?1", params![tid])
+            .map_err(map_rusqlite_error)?;
+    }
+
+    let envelope = insert_event_row(
+        &sp,
+        host_id,
+        None,
+        None,
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::WorktreeGcExecuted {
+            cleaned_task_ids,
+            skipped_dirty_task_ids,
+            freed_bytes,
+        },
+    )?;
+
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(RecordWorktreeGcOutcome::Applied {
+        envelope: Box::new(envelope),
+    })
+}
+
 fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
     match cmd {
         WriterCommand::CommitIdempotent { reply, .. } => {
@@ -10541,6 +10892,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::SetTaskMuteIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::SetTaskArchivedIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::RecordWorktreeGcExecutedIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

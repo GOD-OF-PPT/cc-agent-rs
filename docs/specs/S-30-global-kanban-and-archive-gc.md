@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单）
 - **所属里程碑**：`M4`（2/4，闭环 **跨机 7 列看板、全局额度大盘与脏 Worktree 0 误删 GC**）
 - **前置依赖切片**：`S-09`, `S-16`, `S-20`, `S-29`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`
 - **预计代码增量**：`~1,300 LoC`（`crates/cc-engine/src/worktree_gc.rs`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/stream_pump.rs`、`apps/client/src/features/kanban/`、`apps/client/src/features/gc/`、`apps/client/e2e/s30-global-kanban-and-archive-gc.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/{worktree_gc.rs,stream_pump.rs,offline_guard.rs,lib.rs}`、`crates/cc-adapters/src/{claude.rs,mock.rs}`、`crates/cc-client-wasm/src/lib.rs`、`apps/client/src/bridge/`、`apps/client/src/features/{kanban,gc,pairing,projects,connection}/`、`apps/client/e2e/s30-global-kanban-and-archive-gc.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -103,22 +103,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-30-global-kanban-7-columns-and-quota-overview`：双宿主机（`MacBook-Pro` + `Win11-Workstation`）覆盖全部 7 列状态与多通道额度，验证 `< 2 ms` 缓存切换、多维筛选、`< 16 ms` 点击卡片跨机跳转会话及全局额度大盘倒计时；
-- [ ] `scenario-30-archive-task-and-reversible-filter`：终态任务归档与取消归档，断言活跃任务不可归档、历史 `event_log` 条数 `0` 减少；
-- [ ] `scenario-30-worktree-gc-dirty-protection-and-toctou`：构造 2 个干净已合并 Worktree + 1 个未提交脏 Worktree + 1 个未推送提交分支 Worktree → 断言批量 `[一键回收安全项]` 仅回收 2 个干净目录并修剪 `refs/cc-agent/checkpoints/`、2 个脏目录 100% 完好留存（含 TOCTOU 二次脏检）；随后对单条脏目录经 3 秒 `Arm-to-Confirm` 强制清理成功并汇报释放字节数。
+- [x] `scenario-30-global-kanban-7-columns-and-quota-overview`：双宿主机（`MacBook-Pro` + `Win11-Workstation`）覆盖全部 7 列状态与多通道额度，验证 `< 2 ms` 缓存切换、多维筛选、`< 16 ms` 点击卡片跨机跳转会话及全局额度大盘倒计时；
+- [x] `scenario-30-archive-task-and-reversible-filter`：终态任务归档与取消归档，断言活跃任务不可归档、历史 `event_log` 条数 `0` 减少；
+- [x] `scenario-30-worktree-gc-dirty-protection-and-toctou`：构造 2 个干净已合并 Worktree + 1 个未提交脏 Worktree + 1 个未推送提交分支 Worktree → 断言批量 `[一键回收安全项]` 仅回收 2 个干净目录并修剪 `refs/cc-agent/checkpoints/`、2 个脏目录 100% 完好留存（含 TOCTOU 二次脏检）；随后对单条脏目录经 3 秒 `Arm-to-Confirm` 强制清理成功并汇报释放字节数。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含真实临时 Git 仓库 Worktree 脏检、TOCTOU 防护、私有检查点引用修剪与 `ArchiveTask` 垂直测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（主钮 `>= 48px`）、输入字号 `>= 16px`
-  - [ ] Zero-Stub 断言：`S-31`–`S-34` 未来 UI（`⌘K` 面板、托盘悬浮窗、`str0m`、`Face ID`、`安全基线自检`、`导入 v1`）**0% 渲染**
+- [x] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含真实临时 Git 仓库 Worktree 脏检、TOCTOU 防护、私有检查点引用修剪与 `ArchiveTask` 垂直测试）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（主钮 `>= 48px`）、输入字号 `>= 16px`
+  - [x] Zero-Stub 断言：`S-31`–`S-34` 未来 UI（`⌘K` 面板、托盘悬浮窗、`str0m`、`Face ID`、`安全基线自检`、`导入 v1`）**0% 渲染**
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`227e043`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（R2 独立复审 `0` 缺陷：R1 3 项问题——`WorktreeGcOverlay` 跨主机状态隔离与防回弹、`ProjectSidebar` 归档三段包络/错误显式呈报与离线撤回、看板跳转切回工程流及离线不可达提示——均已 100% 修复并覆盖单测；真实 Git 仓库垂直测试验证 `ArchiveTask` 零删 `event_log`、脏 Worktree 零误删与 TOCTOU 防护）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（R2 独立复审 `0` 违规：`cargo clippy -D warnings` 0 告警、`check-ui-standards.mjs` 0 违规、零内联 `style={{}}`、零硬编码间距/色值、`(pointer: coarse)` 触控热区完整、`.cc-tabular` 全覆盖、WASM `gzip -9 = 387,829 B < 409,600 B`、`ZERO_BANNED_CRATES_PASS`、`ZERO_PROD_LEAK_PASS`）
+- **视觉截图抽检结论（4 象限）**：`PASS`（12 张 `@2x` 四象限高分辨率实机截图全部抽检通过：7 列看板、全局额度大盘、脏保护 Worktree GC 面板在 Desktop `1440×900` 与 iOS `390×844` Dark/Light 均 0 裁切、0 溢流、0 未来占位 UI；已自动签收 `Auto /goal`）

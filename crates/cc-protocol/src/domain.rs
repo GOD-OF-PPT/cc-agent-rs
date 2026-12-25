@@ -229,6 +229,7 @@ pub enum OfflineSkipReason {
     EscalationAlreadyResolved,
     CronJobNotFound,
     TaskTerminal,
+    TaskNotTerminal,
     TurnSeqStale,
 }
 
@@ -1094,7 +1095,7 @@ pub struct TaskDetail {
     pub checkpoints: Option<Vec<TurnCheckpointSummary>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub safe_switchback: Option<SafeSwitchbackState>,
+    pub safe_switchback: Option<Box<SafeSwitchbackState>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub external_takeover: Option<Box<ExternalTakeoverInfo>>,
@@ -1110,6 +1111,9 @@ pub struct TaskDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub muted_until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub archived_at_ms: Option<i64>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1235,7 +1239,7 @@ pub struct WorkspaceFileMatch {
     pub score: u32,
 }
 
-/// Worktree garbage-collection candidate preview (`FD-7` §7.2).
+/// Worktree garbage-collection candidate preview (`FD-7` §7.2 / `S-30` §五).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(rename_all = "camelCase")]
@@ -1245,6 +1249,14 @@ pub struct WorktreeGcCandidate {
     pub worktree_path: String,
     pub dirty_protected: bool,
     pub approx_bytes: u64,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    #[serde(default)]
+    pub dirty_reason: Option<String>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub asset_bytes: u64,
 }
 
 /// Newly generated Ed25519 + X25519 device identity exported across the WASM/TS boundary (`CS-09`).
@@ -1657,6 +1669,15 @@ pub const fn is_muted_until_active(muted_until_ms: Option<i64>, now_ms: i64) -> 
         Some(until) if until > now_ms => true,
         _ => false,
     }
+}
+
+/// Evaluates whether a task status is eligible for reversible archiving (`ArchiveTask`)
+/// and historical Worktree garbage collection (`S-30` §一 #2 & §三: `Completed | Failed | Cancelled`).
+pub const fn is_archivable_terminal_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Completed | TaskStatus::Failed | TaskStatus::Cancelled
+    )
 }
 
 /// Read-only client-synthesized cross-host pending item (`S-29` §五 / `DG-3`).

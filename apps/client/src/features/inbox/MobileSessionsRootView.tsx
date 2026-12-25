@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type {
   HostConnectionSnapshot,
   HostSummary,
@@ -52,9 +52,19 @@ export function MobileSessionsRootView({
     return map;
   }, [projects]);
 
-  const sortedTasks = useMemo(
-    () => [...tasks].sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+  const [showArchived, setShowArchived] = useState(false);
+
+  const archivedCount = useMemo(
+    () => tasks.filter((t) => Boolean(t.archivedAtMs)).length,
     [tasks],
+  );
+
+  const sortedTasks = useMemo(
+    () =>
+      [...tasks]
+        .filter((t) => showArchived || !t.archivedAtMs)
+        .sort((a, b) => b.updatedAtMs - a.updatedAtMs),
+    [tasks, showArchived],
   );
 
   const createTargetProjectId = activeProjectId ?? projects[0]?.projectId ?? null;
@@ -86,6 +96,19 @@ export function MobileSessionsRootView({
             </Badge>
           </div>
           <div className="cc-mobile-sessions-actions">
+            {archivedCount > 0 ? (
+              <Button
+                variant={showArchived ? 'secondary' : 'ghost'}
+                size="md"
+                role="switch"
+                aria-checked={showArchived}
+                className="cc-tabular"
+                onClick={() => setShowArchived((prev) => !prev)}
+                data-testid="mobile-sessions-toggle-show-archived"
+              >
+                {`已归档 (${archivedCount})`}
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               size="md"

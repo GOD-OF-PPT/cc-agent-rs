@@ -82,7 +82,9 @@ import {
 } from '../diff';
 import { TerminalPane, type TerminalPrefillCommand } from '../terminal';
 import { ExternalSessionPreviewOverlay } from '../external-sessions';
-import { normalizeChannelId } from '../quota';
+import { GlobalQuotaDashboard, normalizeChannelId } from '../quota';
+import { GlobalKanbanView } from '../kanban';
+import { WorktreeGcOverlay, type WorktreeGcExecutionSummary } from '../gc';
 import { TeamTopologyPanel } from '../team';
 import { DesignGalleryPanel } from '../design';
 import {
@@ -280,6 +282,13 @@ export function PairingWorkspaceView() {
   const [inboxLoadError, setInboxLoadError] = useState<AppError | null>(null);
   const [mobileRootTab, setMobileRootTab] = useState<MobileRootTab>('sessions');
   const [mobileTaskDetailOpen, setMobileTaskDetailOpen] = useState(false);
+  const [desktopMainView, setDesktopMainView] = useState<'stream' | 'kanban'>('stream');
+  const [globalQuotaOpen, setGlobalQuotaOpen] = useState(false);
+  const [worktreeGcOpen, setWorktreeGcOpen] = useState(false);
+  const [worktreeGcHostId, setWorktreeGcHostId] = useState<string | null>(null);
+  const [lastGcSummaryByHost, setLastGcSummaryByHost] = useState<
+    Record<string, WorktreeGcExecutionSummary | null>
+  >({});
   const [restoredGoalDraftJson, setRestoredGoalDraftJson] = useState<string | null>(null);
   const [activeStreamRunning, setActiveStreamRunning] = useState(false);
   const [autoSubmitTurnInjection, setAutoSubmitTurnInjection] =
@@ -595,21 +604,30 @@ export function PairingWorkspaceView() {
       const snapVerBefore = liveSnapshotVerRef.current[hostId] ?? 0;
       const queueVerBefore = liveQueueVerRef.current[hostId] ?? 0;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
+      const quotasVerBefore = liveQuotasVerRef.current[hostId] ?? 0;
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
       const approvalsVerBefore = liveApprovalsVerRef.current[hostId] ?? 0;
       const run = async () => {
-        const [nextSnap, nextQueue, nextSettings, nextProjects, nextTasks, nextApprovals] =
-          await Promise.all([
-            bridge.getConnectionSnapshot(hostId).catch(() => null),
-            bridge.listOfflineQueue(hostId).catch(() => null),
-            bridge.getEffectiveSettings(hostId).catch(() => null),
-            strict ? bridge.listProjects(hostId) : bridge.listProjects(hostId).catch(() => null),
-            strict ? bridge.listTasks(hostId) : bridge.listTasks(hostId).catch(() => null),
-            strict
-              ? bridge.listPendingApprovals(hostId)
-              : bridge.listPendingApprovals(hostId).catch(() => null),
-          ]);
+        const [
+          nextSnap,
+          nextQueue,
+          nextSettings,
+          nextQuotas,
+          nextProjects,
+          nextTasks,
+          nextApprovals,
+        ] = await Promise.all([
+          bridge.getConnectionSnapshot(hostId).catch(() => null),
+          bridge.listOfflineQueue(hostId).catch(() => null),
+          bridge.getEffectiveSettings(hostId).catch(() => null),
+          bridge.listQuotas(hostId).catch(() => null),
+          strict ? bridge.listProjects(hostId) : bridge.listProjects(hostId).catch(() => null),
+          strict ? bridge.listTasks(hostId) : bridge.listTasks(hostId).catch(() => null),
+          strict
+            ? bridge.listPendingApprovals(hostId)
+            : bridge.listPendingApprovals(hostId).catch(() => null),
+        ]);
         if (!canCommit()) return;
         if (nextSnap && (liveSnapshotVerRef.current[hostId] ?? 0) === snapVerBefore) {
           setSnapshotsByHost((prev) => ({ ...prev, [hostId]: nextSnap }));
@@ -620,6 +638,9 @@ export function PairingWorkspaceView() {
         }
         if (nextSettings && (liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
           setSettingsByHost((prev) => ({ ...prev, [hostId]: nextSettings }));
+        }
+        if (nextQuotas && (liveQuotasVerRef.current[hostId] ?? 0) === quotasVerBefore) {
+          setQuotasByHost((prev) => ({ ...prev, [hostId]: nextQuotas }));
         }
         if (nextProjects && (liveProjectsVerRef.current[hostId] ?? 0) === projectsVerBefore) {
           setProjectsByHost((prev) => ({ ...prev, [hostId]: nextProjects }));
@@ -1749,6 +1770,71 @@ export function PairingWorkspaceView() {
               ),
             };
           });
+        } else if (env.event.kind === 'task_archived' && env.taskId) {
+          const archivedAtMs = env.event.archived
+            ? (env.event.archived_at_ms ?? env.tsMs)
+            : undefined;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      archivedAtMs,
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
+            };
+          });
+        } else if (env.event.kind === 'worktree_gc_executed') {
+          const cleanedIds = env.event.cleaned_task_ids;
+          const skippedIds = env.event.skipped_dirty_task_ids;
+          const freedBytes = env.event.freed_bytes;
+          setLastGcSummaryByHost((prev) => ({
+            ...prev,
+            [env.hostId]: {
+              cleanedCount: cleanedIds.length,
+              skippedDirtyCount: skippedIds.length,
+              freedBytes,
+            },
+          }));
+          if (cleanedIds.length > 0) {
+            const cleanedSet = new Set(cleanedIds);
+            liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+            setTasksByHost((prev) => {
+              const list = prev[env.hostId] ?? [];
+              if (!list.some((t) => cleanedSet.has(t.taskId))) return prev;
+              return {
+                ...prev,
+                [env.hostId]: list.map((t) =>
+                  cleanedSet.has(t.taskId)
+                    ? {
+                        ...t,
+                        worktreePath: null,
+                        updatedAtMs: env.tsMs,
+                      }
+                    : t,
+                ),
+              };
+            });
+            setTaskAssetsByScope((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              for (const cid of cleanedIds) {
+                const scopeKey = `${env.hostId}:${cid}`;
+                if (Object.prototype.hasOwnProperty.call(next, scopeKey)) {
+                  delete next[scopeKey];
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
         } else if (env.event.kind === 'session_trust_updated' && env.taskId) {
           const nextRules = env.event.rules;
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
@@ -3292,6 +3378,7 @@ export function PairingWorkspaceView() {
         }
       }
       setInboxOverlayOpen(false);
+      setDesktopMainView('stream');
       setMobileProjectsOpen(false);
       setMobileRootTab('sessions');
       setMobileTaskDetailOpen(true);
@@ -3339,6 +3426,152 @@ export function PairingWorkspaceView() {
     void handleRefreshUnifiedInbox();
   }, [handleRefreshUnifiedInbox]);
 
+  const handleArchiveTask = useCallback(
+    async (
+      hostId: string,
+      taskId: string,
+      archive: boolean,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> => {
+      const res = await bridge.sendCommand(
+        hostId,
+        {
+          type: 'archive_task',
+          task_id: taskId,
+          archive,
+        },
+        options,
+      );
+      if (res.queuedOffline) {
+        const nextQueue = await bridge.listOfflineQueue(hostId).catch(() => null);
+        if (nextQueue) {
+          liveQueueVerRef.current[hostId] = (liveQueueVerRef.current[hostId] ?? 0) + 1;
+          setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
+          reconcilePendingOfflineTasks(hostId, nextQueue);
+        }
+      }
+      return res;
+    },
+    [bridge, reconcilePendingOfflineTasks],
+  );
+
+  const handleSidebarArchiveTask = useCallback(
+    async (
+      taskId: string,
+      archive: boolean,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) {
+        throw {
+          code: 'PAIRING_HOST_UNREACHABLE',
+          summary: '当前未选定宿主机，无法更新任务归档状态',
+          hostId: null,
+          harness: null,
+          recovery: { kind: 'retry_operation', label: '关闭提示' },
+        } satisfies AppError;
+      }
+      return handleArchiveTask(hostId, taskId, archive, options);
+    },
+    [handleArchiveTask],
+  );
+
+  const handleSidebarRevokeOfflineArchive = useCallback(
+    async (clientCmdId: string): Promise<void> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return;
+      await handleRevokeOfflineItemForHost(hostId, clientCmdId);
+    },
+    [handleRevokeOfflineItemForHost],
+  );
+
+  const handleJumpFromKanban = useCallback(
+    (hostId: string, projectId: string, taskId: string): boolean => {
+      return handleJumpToInboxTask(hostId, projectId, taskId);
+    },
+    [handleJumpToInboxTask],
+  );
+
+  const refreshAllHostQuotasInBackground = useCallback(() => {
+    for (const h of hostsRef.current) {
+      const hid = h.hostId;
+      const verBefore = liveQuotasVerRef.current[hid] ?? 0;
+      void bridge
+        .listQuotas(hid)
+        .then((list) => {
+          if (unmountedRef.current) return;
+          if ((liveQuotasVerRef.current[hid] ?? 0) === verBefore) {
+            setQuotasByHost((prev) => ({ ...prev, [hid]: list }));
+          }
+        })
+        .catch(() => {
+          // Preserve cached quotas when a host is offline or transient error occurs
+        });
+    }
+  }, [bridge]);
+
+  const handleOpenGlobalQuotaDashboard = useCallback(() => {
+    refreshAllHostQuotasInBackground();
+    if (isMobileRef.current) {
+      setMobileProjectsOpen(false);
+      setMobileTaskDetailOpen(false);
+      setMobileRootTab('quota');
+    } else {
+      setGlobalQuotaOpen(true);
+    }
+  }, [refreshAllHostQuotasInBackground]);
+
+  const handleOpenHostSettingsForHost = useCallback(
+    (hostId: string) => {
+      setGlobalQuotaOpen(false);
+      if (selectedHostIdRef.current !== hostId) {
+        void handleSelectHost(hostId);
+      }
+      setSettingsInitialTab('settings');
+      setSettingsFocusSection(null);
+      setSettingsOpen(true);
+      refreshDoctorForHost(hostId);
+      refreshSettingsForHost(hostId);
+      void refreshTeamTemplatesForHost(hostId);
+    },
+    [
+      handleSelectHost,
+      refreshDoctorForHost,
+      refreshSettingsForHost,
+      refreshTeamTemplatesForHost,
+    ],
+  );
+
+  const handleClearGcSummary = useCallback((hostId: string) => {
+    setLastGcSummaryByHost((prev) => {
+      if (!prev[hostId]) return prev;
+      return { ...prev, [hostId]: null };
+    });
+  }, []);
+
+  const handleOpenWorktreeGc = useCallback((hostId?: string) => {
+    const resolvedHostId =
+      hostId ?? selectedHostIdRef.current ?? hostsRef.current[0]?.hostId ?? null;
+    setLastGcSummaryByHost({});
+    setWorktreeGcHostId(resolvedHostId);
+    setWorktreeGcOpen(true);
+  }, []);
+
+  const handlePreviewWorktreeGc = useCallback(
+    (hostId: string) => bridge.previewWorktreeGc(hostId),
+    [bridge],
+  );
+
+  const handleExecuteWorktreeGc = useCallback(
+    (hostId: string, taskIds: string[], forceDirty: boolean) =>
+      bridge.sendCommand(hostId, {
+        type: 'execute_worktree_gc',
+        task_ids: taskIds,
+        force_dirty: forceDirty,
+      }),
+    [bridge],
+  );
+
   const projectSidebarNode = activeHost ? (
     <ProjectSidebar
       hostId={activeHost.hostId}
@@ -3369,6 +3602,10 @@ export function PairingWorkspaceView() {
         activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
       }
       onOpenQuotaSettings={handleOpenQuotaSettings}
+      onOpenGlobalQuotaDashboard={handleOpenGlobalQuotaDashboard}
+      onArchiveTask={handleSidebarArchiveTask}
+      onRevokeOfflineArchive={handleSidebarRevokeOfflineArchive}
+      onOpenOfflineQueue={handleOpenOfflineQueueModal}
       externalSessions={activeExternalSessions}
       externalScanPhase={externalScanPhase}
       externalScanError={externalScanError}
@@ -4371,6 +4608,35 @@ export function PairingWorkspaceView() {
           </div>
 
           <div className="cc-pairing-topbar-actions">
+            {!isMobile ? (
+              <div
+                className="cc-topbar-view-switch"
+                role="tablist"
+                aria-label="主工作区视图切换"
+                data-testid="topbar-main-view-switch"
+              >
+                <Button
+                  variant={desktopMainView === 'stream' ? 'primary' : 'ghost'}
+                  size="sm"
+                  role="tab"
+                  aria-selected={desktopMainView === 'stream'}
+                  onClick={() => setDesktopMainView('stream')}
+                  data-testid="topbar-view-stream-btn"
+                >
+                  会话流
+                </Button>
+                <Button
+                  variant={desktopMainView === 'kanban' ? 'primary' : 'ghost'}
+                  size="sm"
+                  role="tab"
+                  aria-selected={desktopMainView === 'kanban'}
+                  onClick={() => setDesktopMainView('kanban')}
+                  data-testid="topbar-view-kanban-btn"
+                >
+                  全局看板
+                </Button>
+              </div>
+            ) : null}
             <Button
               variant={
                 (isMobile ? mobileRootTab === 'inbox' : inboxOverlayOpen) ? 'primary' : 'secondary'
@@ -4488,6 +4754,42 @@ export function PairingWorkspaceView() {
                   isMobile
                 />
               </div>
+            ) : mobileRootTab === 'kanban' ? (
+              <div className="cc-mobile-full-tab-col" data-testid="mobile-kanban-root-view">
+                <GlobalKanbanView
+                  hosts={hosts}
+                  snapshotsByHost={snapshotsByHost}
+                  projectsByHost={projectsByHost}
+                  tasksByHost={tasksByHost}
+                  offlineQueueByHost={queueByHost}
+                  isMobile
+                  onJumpToTask={handleJumpFromKanban}
+                  onArchiveTask={handleArchiveTask}
+                  onRevokeOfflineCommand={handleRevokeOfflineItemForHost}
+                  onOpenGlobalQuotaDashboard={handleOpenGlobalQuotaDashboard}
+                  onOpenWorktreeGc={handleOpenWorktreeGc}
+                  onOpenOfflineQueue={(hostId) => {
+                    if (selectedHostIdRef.current !== hostId) {
+                      void handleSelectHost(hostId);
+                    }
+                    setMailboxOpen(true);
+                  }}
+                />
+              </div>
+            ) : mobileRootTab === 'quota' ? (
+              <div className="cc-mobile-full-tab-col" data-testid="mobile-quota-root-view">
+                <GlobalQuotaDashboard
+                  open
+                  mode="embedded"
+                  onClose={() => setMobileRootTab('sessions')}
+                  hosts={hosts}
+                  snapshotsByHost={snapshotsByHost}
+                  quotasByHost={quotasByHost}
+                  settingsByHost={settingsByHost}
+                  onOpenHostSettings={handleOpenHostSettingsForHost}
+                  onOpenWorktreeGc={handleOpenWorktreeGc}
+                />
+              </div>
             ) : activeTask && !mobileTaskDetailOpen ? (
               <MobileSessionsRootView
                 hosts={hosts}
@@ -4510,6 +4812,26 @@ export function PairingWorkspaceView() {
             ) : (
               streamWorkspaceColumn
             )
+          ) : desktopMainView === 'kanban' ? (
+            <GlobalKanbanView
+              hosts={hosts}
+              snapshotsByHost={snapshotsByHost}
+              projectsByHost={projectsByHost}
+              tasksByHost={tasksByHost}
+              offlineQueueByHost={queueByHost}
+              isMobile={false}
+              onJumpToTask={handleJumpFromKanban}
+              onArchiveTask={handleArchiveTask}
+              onRevokeOfflineCommand={handleRevokeOfflineItemForHost}
+              onOpenGlobalQuotaDashboard={handleOpenGlobalQuotaDashboard}
+              onOpenWorktreeGc={handleOpenWorktreeGc}
+              onOpenOfflineQueue={(hostId) => {
+                if (selectedHostIdRef.current !== hostId) {
+                  void handleSelectHost(hostId);
+                }
+                setMailboxOpen(true);
+              }}
+            />
           ) : (
             <SplitPane
               storageKey="cc-agent-left-sidebar-w"
@@ -4568,7 +4890,9 @@ export function PairingWorkspaceView() {
 
       <QuietContactFooter />
 
-      {isMobile && activeHost && (mobileRootTab === 'inbox' || !activeTask || !mobileTaskDetailOpen) ? (
+      {isMobile &&
+      activeHost &&
+      (mobileRootTab !== 'sessions' || !activeTask || !mobileTaskDetailOpen) ? (
         <MobileRootTabBar
           activeTab={mobileRootTab}
           unmutedInboxCount={totalUnmutedInboxCount}
@@ -4577,6 +4901,8 @@ export function PairingWorkspaceView() {
             setMobileRootTab(tab);
             if (tab === 'inbox') {
               void handleRefreshUnifiedInbox();
+            } else if (tab === 'quota') {
+              refreshAllHostQuotasInBackground();
             }
           }}
         />
@@ -4888,6 +5214,33 @@ export function PairingWorkspaceView() {
           setSettingsOpen(false);
           setMailboxOpen(true);
         }}
+        onOpenWorktreeGc={() => {
+          handleOpenWorktreeGc(activeHost?.hostId);
+        }}
+      />
+
+      <GlobalQuotaDashboard
+        open={globalQuotaOpen && !isMobile && Boolean(activeHost)}
+        mode="modal"
+        onClose={() => setGlobalQuotaOpen(false)}
+        hosts={hosts}
+        snapshotsByHost={snapshotsByHost}
+        quotasByHost={quotasByHost}
+        settingsByHost={settingsByHost}
+        onOpenHostSettings={handleOpenHostSettingsForHost}
+        onOpenWorktreeGc={handleOpenWorktreeGc}
+      />
+
+      <WorktreeGcOverlay
+        open={worktreeGcOpen && Boolean(activeHost)}
+        onClose={() => setWorktreeGcOpen(false)}
+        hosts={hosts}
+        initialHostId={worktreeGcHostId ?? activeHost?.hostId ?? null}
+        snapshotsByHost={snapshotsByHost}
+        lastExecutionSummaryByHost={lastGcSummaryByHost}
+        onClearExecutionSummary={handleClearGcSummary}
+        onPreviewWorktreeGc={handlePreviewWorktreeGc}
+        onExecuteWorktreeGc={handleExecuteWorktreeGc}
       />
 
       <CronAutomationOverlay

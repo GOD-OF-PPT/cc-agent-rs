@@ -1,4 +1,8 @@
 export {
+  GlobalQuotaDashboard,
+  type GlobalQuotaDashboardProps,
+} from './GlobalQuotaDashboard';
+export {
   QuotaDetailOverlay,
   SidebarQuotaHealthBar,
   type QuotaDetailOverlayProps,

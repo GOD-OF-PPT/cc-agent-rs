@@ -27,6 +27,7 @@ pub mod task_manager;
 pub mod team_orchestrator;
 pub mod workspace_inspector;
 pub mod worktree;
+pub mod worktree_gc;
 
 pub use approval_manager::{
     ApprovalManager, ApprovalResolveOutcome, DEFAULT_APPROVAL_HIBERNATION_TIMEOUT,
@@ -170,6 +171,11 @@ pub use workspace_inspector::{
 pub use worktree::{
     create_isolated_worktree, derive_task_branch_name, ensure_agents_task_layout,
     remove_isolated_worktree,
+};
+pub use worktree_gc::{
+    WorktreeDirtyInspection, WorktreeGcExecutionOutcome, compute_worktree_disk_usage,
+    execute_worktree_gc_on_host, inspect_worktree_dirty_state, is_safe_worktree_gc_path,
+    preview_worktree_gc_candidates,
 };
 
 use cc_adapters::SUPPORTED_HARNESSES;

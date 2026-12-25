@@ -72,6 +72,7 @@ export interface HostDoctorSettingsOverlayProps {
     options?: { preferOfflineMailbox?: boolean },
   ) => Promise<{ queuedOffline: boolean; effectiveSettings?: EffectiveSettings }>;
   onOpenOfflineQueue: () => void;
+  onOpenWorktreeGc?: () => void;
   /** Optional S-25 Team Templates management props (optional for backward compatibility with older unit tests). */
   teamTemplates?: readonly TeamTemplateDto[];
   teamTemplatesLoading?: boolean;
@@ -265,6 +266,7 @@ export function HostDoctorSettingsOverlay({
   onRetryLoadSettings,
   onSaveHostSettings,
   onOpenOfflineQueue,
+  onOpenWorktreeGc,
   teamTemplates = [],
   teamTemplatesLoading = false,
   teamTemplatesError = null,
@@ -1930,6 +1932,31 @@ export function HostDoctorSettingsOverlay({
                       })}
                     </div>
                   </div>
+
+                  {onOpenWorktreeGc ? (
+                    <div
+                      className="cc-settings-group"
+                      data-testid="settings-worktree-gc-section"
+                    >
+                      <span className="cc-settings-group-label">归档与空间治理</span>
+                      <p className="cc-settings-helper">
+                        实时扫描已完结任务的历史 Worktree 目录、大附件与私有检查点引用；含未提交/未推送改动的脏目录默认受保护排除。
+                      </p>
+                      <div className="cc-settings-banner-actions">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => {
+                            onClose();
+                            onOpenWorktreeGc();
+                          }}
+                          data-testid="settings-open-worktree-gc-btn"
+                        >
+                          打开归档与空间治理
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
 
                   {savePhase === 'stalled' ? (
                     <div

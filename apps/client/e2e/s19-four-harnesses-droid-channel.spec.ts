@@ -68,7 +68,7 @@ async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline: S-22 external sessions and S-23 Goal 2.0 HUD MUST NOT render.
   const forbiddenTexts = [
     '团队与监督',
-    '全局看板',
+    '全局检索',
     '审批待办',
   ];
   const bodyText = await page.locator('body').innerText();

@@ -791,6 +791,7 @@ mod tests {
             active_plan: None,
             team_topology: None,
             muted_until_ms: None,
+            archived_at_ms: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         };
@@ -894,6 +895,7 @@ mod tests {
             active_plan: None,
             team_topology: None,
             muted_until_ms: None,
+            archived_at_ms: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         };

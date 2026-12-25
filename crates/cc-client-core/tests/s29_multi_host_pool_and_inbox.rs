@@ -76,6 +76,7 @@ fn sample_task(
         active_plan: None,
         team_topology: None,
         muted_until_ms: None,
+        archived_at_ms: None,
         created_at_ms: ts_ms,
         updated_at_ms: ts_ms,
     }
@@ -676,6 +677,84 @@ async fn s29_unified_inbox_synthesizes_all_5_kinds_with_urgency_sort_remote_dism
         .expect("unmuted inbox");
     assert_eq!(inbox_unmuted.len(), 2);
     assert!(inbox_unmuted.iter().all(|i| !i.muted));
+
+    // S-30: Archiving a concluded task (`Failed` with pending approval) excludes it from active Unified Inbox.
+    mac_tx
+        .push_host_event(EventEnvelope {
+            host_id: "host-mac".into(),
+            event_seq: 7,
+            project_id: Some("proj-mac".into()),
+            task_id: Some("task-mac-failed".into()),
+            session_id: None,
+            ts_ms: now_ms + 160,
+            causality_cmd_id: None,
+            event: DomainEvent::TaskCreated {
+                task: sample_task(
+                    "host-mac",
+                    "proj-mac",
+                    "task-mac-failed",
+                    "异常终态待归档任务",
+                    TaskStatus::Failed,
+                    now_ms + 160,
+                ),
+            },
+        })
+        .await;
+    mac_tx
+        .push_host_event(EventEnvelope {
+            host_id: "host-mac".into(),
+            event_seq: 8,
+            project_id: Some("proj-mac".into()),
+            task_id: Some("task-mac-failed".into()),
+            session_id: Some("sess-mac-failed".into()),
+            ts_ms: now_ms + 165,
+            causality_cmd_id: None,
+            event: DomainEvent::ApprovalRequested {
+                approval_id: "appr-mac-failed-01".into(),
+                risk: RiskLevel::Medium,
+                tool_name: "Bash".into(),
+                input_json: r#"{"command":"cargo check"}"#.into(),
+                supports_updated_input: false,
+                session_trust_prefix: None,
+                hibernated: false,
+            },
+        })
+        .await;
+    wait_until_cursor(&replica, "host-mac", 8).await;
+    assert_eq!(
+        pool.list_unified_inbox(Some("host-mac"), now_ms + 170)
+            .await
+            .expect("before archive")
+            .len(),
+        3
+    );
+
+    mac_tx
+        .push_host_event(EventEnvelope {
+            host_id: "host-mac".into(),
+            event_seq: 9,
+            project_id: Some("proj-mac".into()),
+            task_id: Some("task-mac-failed".into()),
+            session_id: None,
+            ts_ms: now_ms + 175,
+            causality_cmd_id: None,
+            event: DomainEvent::TaskArchived {
+                archived: true,
+                archived_at_ms: Some(now_ms + 175),
+            },
+        })
+        .await;
+    wait_until_cursor(&replica, "host-mac", 9).await;
+    let inbox_after_archive = pool
+        .list_unified_inbox(Some("host-mac"), now_ms + 180)
+        .await
+        .expect("after archive");
+    assert_eq!(inbox_after_archive.len(), 2);
+    assert!(
+        !inbox_after_archive
+            .iter()
+            .any(|i| i.task_id == "task-mac-failed")
+    );
 
     pool.shutdown().await;
 }

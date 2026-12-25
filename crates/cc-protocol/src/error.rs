@@ -60,6 +60,8 @@ pub enum ErrorCode {
     AgentsMdBaselineConflict,
     InvalidCronSchedule,
     CronJobNotFound,
+    TaskNotTerminalForArchive,
+    WorktreeDirtyProtected,
     InternalError,
 }
 
@@ -364,6 +366,16 @@ impl AppError {
                 "目标定时任务已不存在或已被其他设备删除",
                 "refresh_cron_jobs",
                 "刷新定时列表",
+            ),
+            ErrorCode::TaskNotTerminalForArchive => (
+                "任务尚未完结，请先完成或取消后再归档与清理",
+                "jump_to_task",
+                "跳转任务会话",
+            ),
+            ErrorCode::WorktreeDirtyProtected => (
+                "该 Worktree 含未合并或未推送改动，已默认保护防止代码丢失",
+                "rescan_worktree_gc",
+                "重新扫描",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

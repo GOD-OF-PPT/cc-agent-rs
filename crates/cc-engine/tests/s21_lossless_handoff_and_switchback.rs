@@ -1131,7 +1131,7 @@ async fn s21_multi_hop_lineage_bridge_and_daemon_restart_persistence() {
         SessionLineageEnvelope::from_json_str(&active_sess_before_cancel.lineage_bridge_json);
     let stale_pending_sb = cc_protocol::SafeSwitchbackState {
         pending_safe_point: true,
-        ..persisted_sb.clone()
+        ..(*persisted_sb).clone()
     };
     stale_lineage.safe_switchback = Some(stale_pending_sb.clone());
     let stale_lineage_json = stale_lineage.to_json_string().expect("serialize stale");

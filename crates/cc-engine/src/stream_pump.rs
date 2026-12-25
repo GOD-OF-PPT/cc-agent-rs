@@ -71,6 +71,9 @@ use crate::team_orchestrator::{
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
 };
+use crate::worktree_gc::{
+    WorktreeGcExecutionOutcome, execute_worktree_gc_on_host, preview_worktree_gc_candidates,
+};
 use cc_adapters::{
     AdapterCancelToken, CommandSafetyGuard, ConstitutionalSafetyGuard, DesignImageGenerator,
     DesignImageRequest, ExternalScannerConfig, ExternalSessionScanner, HarnessAdapter,
@@ -83,8 +86,8 @@ use cc_db::{
     DesignAssetCommitOutcome, GoalControlCommit, HostMutation, HostStore, NewHostEvent,
     PlanDecisionCommit, PlanDecisionOutcome, RecordCronFiredCommit, RecordCronFiredOutcome,
     ResolveSupervisorEscalationCommit, ResolveSupervisorEscalationOutcome, SetCronEnabledOutcome,
-    SetTaskMuteOutcome, StoredSessionRecord, StoredTurnCheckpointRecord, SupervisorPatrolCommit,
-    TeamTopologyCommit, UpsertCronJobOutcome,
+    SetTaskArchivedOutcome, SetTaskMuteOutcome, StoredSessionRecord, StoredTurnCheckpointRecord,
+    SupervisorPatrolCommit, TeamTopologyCommit, UpsertCronJobOutcome,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, AssetState, ClientCommand, ClientCommandEnvelope, ContextMention,
@@ -96,7 +99,7 @@ use cc_protocol::{
     PlanStepStatus, QuotaHealth, QuotaSnapshotDto, RoleSessionRuntimeSummary, RoleSlot,
     RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary, SupervisorEscalationDto,
     SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, TaskAssetSummary, TaskDetail,
-    TaskStatus, TeamTemplateDto, WorkMode, builtin_team_templates,
+    TaskStatus, TeamTemplateDto, WorkMode, WorktreeGcCandidate, builtin_team_templates,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
@@ -284,6 +287,18 @@ pub enum StreamCommandOutcome {
         muted_until_ms: Option<i64>,
         event_seq: u64,
     },
+    TaskArchived {
+        task_id: String,
+        archived: bool,
+        archived_at_ms: Option<i64>,
+        event_seq: u64,
+    },
+    WorktreeGcExecuted {
+        cleaned_task_ids: Vec<String>,
+        skipped_dirty_task_ids: Vec<String>,
+        freed_bytes: u64,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,6 +433,7 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     team_runtime: Arc<Mutex<HashMap<String, TeamTaskRuntimeState>>>,
     agents_md_decision_lock: Arc<Mutex<()>>,
     cron_dispatch_lock: Arc<Mutex<()>>,
+    worktree_gc_lock: Arc<Mutex<()>>,
     queued_cron_prompts: Arc<Mutex<VecDeque<(String, String, String)>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -452,6 +468,7 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             team_runtime: Arc::clone(&self.team_runtime),
             agents_md_decision_lock: Arc::clone(&self.agents_md_decision_lock),
             cron_dispatch_lock: Arc::clone(&self.cron_dispatch_lock),
+            worktree_gc_lock: Arc::clone(&self.worktree_gc_lock),
             queued_cron_prompts: Arc::clone(&self.queued_cron_prompts),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
@@ -504,6 +521,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             team_runtime: Arc::new(Mutex::new(HashMap::new())),
             agents_md_decision_lock: Arc::new(Mutex::new(())),
             cron_dispatch_lock: Arc::new(Mutex::new(())),
+            worktree_gc_lock: Arc::new(Mutex::new(())),
             queued_cron_prompts: Arc::new(Mutex::new(VecDeque::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -1623,6 +1641,29 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     &env.client_pubkey_hex,
                     task_id,
                     muted_until_ms,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::ArchiveTask { task_id, archive } => {
+                self.handle_archive_task(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    archive,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::ExecuteWorktreeGc {
+                task_ids,
+                force_dirty,
+            } => {
+                self.handle_execute_worktree_gc(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_ids,
+                    force_dirty,
                     now_ms,
                 )
                 .await
@@ -10237,6 +10278,137 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         }
     }
 
+    /// Scans concluded (`Completed | Failed | Cancelled`) isolated worktrees for `S-30` GC preview.
+    pub async fn preview_worktree_gc(&self) -> Result<Vec<WorktreeGcCandidate>, AppError> {
+        preview_worktree_gc_candidates(&self.git_bin, self.store.as_ref(), &self.redactor, &self.host_id)
+            .await
+    }
+
+    async fn handle_archive_task(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        archive: bool,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        if archive {
+            let guard = self.tasks.lock().await;
+            if guard.get(&task_id).and_then(|s| s.active.as_ref()).is_some() {
+                return Err(AppError::from_code(
+                    ErrorCode::TaskNotTerminalForArchive,
+                    Some(self.host_id.clone()),
+                    None,
+                ));
+            }
+        }
+
+        match self
+            .store
+            .set_task_archived_idempotent(cmd_id, client_pubkey, &task_id, archive, now_ms)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            SetTaskArchivedOutcome::Applied {
+                mut envelope,
+                archived,
+                archived_at_ms,
+            } => {
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::TaskArchived {
+                    task_id,
+                    archived,
+                    archived_at_ms,
+                    event_seq,
+                })
+            }
+            SetTaskArchivedOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            SetTaskArchivedOutcome::TaskNotFound => Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在或已被移除，请刷新任务列表")),
+            SetTaskArchivedOutcome::TaskNotTerminal => Err(AppError::from_code(
+                ErrorCode::TaskNotTerminalForArchive,
+                Some(self.host_id.clone()),
+                None,
+            )),
+        }
+    }
+
+    async fn handle_execute_worktree_gc(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_ids: Vec<String>,
+        force_dirty: bool,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        let _gc_guard = self.worktree_gc_lock.lock().await;
+
+        // Guard against any in-memory active turn before touching disk (`S-30` Non-Goals).
+        {
+            let guard = self.tasks.lock().await;
+            for tid in &task_ids {
+                if guard.get(tid).and_then(|s| s.active.as_ref()).is_some() {
+                    return Err(AppError::from_code(
+                        ErrorCode::TaskNotTerminalForArchive,
+                        Some(self.host_id.clone()),
+                        None,
+                    ));
+                }
+            }
+        }
+
+        match execute_worktree_gc_on_host(
+            &self.git_bin,
+            self.store.as_ref(),
+            &self.redactor,
+            &self.host_id,
+            cmd_id,
+            client_pubkey,
+            task_ids,
+            force_dirty,
+            now_ms,
+        )
+        .await?
+        {
+            WorktreeGcExecutionOutcome::Executed {
+                cleaned_task_ids,
+                skipped_dirty_task_ids,
+                freed_bytes,
+                mut envelope,
+            } => {
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::WorktreeGcExecuted {
+                    cleaned_task_ids,
+                    skipped_dirty_task_ids,
+                    freed_bytes,
+                    event_seq,
+                })
+            }
+            WorktreeGcExecutionOutcome::DuplicateIgnored { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_cron_job_fire(
         &self,
@@ -10718,7 +10890,9 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(&mut run.cron_id, redactor);
             redact_in_place(&mut run.task_id, redactor);
         }
-        DomainEvent::TaskMuteUpdated { .. } => {}
+        DomainEvent::TaskMuteUpdated { .. }
+        | DomainEvent::TaskArchived { .. }
+        | DomainEvent::WorktreeGcExecuted { .. } => {}
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

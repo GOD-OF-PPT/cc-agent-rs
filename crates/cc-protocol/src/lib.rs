@@ -33,7 +33,8 @@ pub use domain::{
     ToolCategory, TurnCheckpointSummary, TurnErrorCategory, UnifiedInboxItem, UnifiedInboxKind,
     WorkMode, WorkspaceFileMatch, WorktreeGcCandidate, builtin_equivalence_groups,
     builtin_project_fallback_chain, builtin_team_templates, default_goal_completion_promise,
-    default_quota_warning_pct, is_muted_until_active, urgency_rank_for_inbox_kind,
+    default_quota_warning_pct, is_archivable_terminal_status, is_muted_until_active,
+    urgency_rank_for_inbox_kind,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -493,6 +494,7 @@ mod tests {
             active_plan: None,
             team_topology: None,
             muted_until_ms: None,
+            archived_at_ms: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -1768,5 +1770,80 @@ mod tests {
                 muted_until_ms: None
             }
         );
+    }
+
+    #[test]
+    fn s30_archive_and_worktree_gc_protocol_roundtrip_and_compat() {
+        assert!(is_archivable_terminal_status(TaskStatus::Completed));
+        assert!(is_archivable_terminal_status(TaskStatus::Failed));
+        assert!(is_archivable_terminal_status(TaskStatus::Cancelled));
+        assert!(!is_archivable_terminal_status(TaskStatus::Running));
+        assert!(!is_archivable_terminal_status(TaskStatus::AwaitingApproval));
+
+        let err_not_term = AppError::from_code(
+            ErrorCode::TaskNotTerminalForArchive,
+            Some("host-mac".into()),
+            None,
+        );
+        assert_eq!(err_not_term.code, ErrorCode::TaskNotTerminalForArchive);
+        assert!(err_not_term.summary.contains("任务尚未完结"));
+
+        let err_dirty = AppError::from_code(
+            ErrorCode::WorktreeDirtyProtected,
+            Some("host-win".into()),
+            None,
+        );
+        assert_eq!(err_dirty.code, ErrorCode::WorktreeDirtyProtected);
+        assert!(err_dirty.summary.contains("未合并或未推送改动"));
+
+        let cand = WorktreeGcCandidate {
+            task_id: "task-s30-01".into(),
+            branch_name: "cc/s30-gc-test".into(),
+            worktree_path: "/tmp/wt/task-s30-01".into(),
+            dirty_protected: true,
+            approx_bytes: 128_000_000,
+            task_title: Some("脏目录保护验证".into()),
+            dirty_reason: Some("存在未提交的工作区文件改动".into()),
+            archived: true,
+            asset_bytes: 14_000_000,
+        };
+        let (c_bytes, c_comp) = FrameCodec::encode_named(&cand).expect("encode candidate");
+        let c_dec: WorktreeGcCandidate =
+            FrameCodec::decode_named(&c_bytes, c_comp).expect("decode candidate");
+        assert_eq!(c_dec, cand);
+
+        // Legacy v2.0 minimal WorktreeGcCandidate JSON without S-30 optional fields still decodes cleanly
+        let legacy_cand: WorktreeGcCandidate = serde_json::from_str(
+            r#"{"taskId":"t1","branchName":"cc/t1","worktreePath":"/tmp/t1","dirtyProtected":false,"approxBytes":4096}"#,
+        )
+        .expect("decode legacy candidate");
+        assert_eq!(legacy_cand.task_title, None);
+        assert_eq!(legacy_cand.dirty_reason, None);
+        assert!(!legacy_cand.archived);
+        assert_eq!(legacy_cand.asset_bytes, 0);
+
+        for ev in [
+            DomainEvent::TaskArchived {
+                archived: true,
+                archived_at_ms: Some(1_760_000_500_000),
+            },
+            DomainEvent::TaskArchived {
+                archived: false,
+                archived_at_ms: None,
+            },
+            DomainEvent::WorktreeGcExecuted {
+                cleaned_task_ids: vec!["t-clean-1".into(), "t-clean-2".into()],
+                skipped_dirty_task_ids: vec!["t-dirty-1".into()],
+                freed_bytes: 312_400_000,
+            },
+        ] {
+            let (e_bytes, e_comp) = FrameCodec::encode_named(&ev).expect("encode s30 ev");
+            let e_dec: DomainEvent = FrameCodec::decode_named(&e_bytes, e_comp).expect("decode ev");
+            assert_eq!(e_dec, ev);
+        }
+
+        let skip_reason_json =
+            serde_json::to_string(&OfflineSkipReason::TaskNotTerminal).expect("ser skip");
+        assert_eq!(skip_reason_json, "\"task_not_terminal\"");
     }
 }

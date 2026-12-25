@@ -350,7 +350,7 @@ describe('S-29 MultiHostSwitcher & MobileRootTabBar', () => {
     expect(onPairNewHost).toHaveBeenCalledTimes(1);
   });
 
-  it('MobileRootTabBar exposes ONLY 收件箱 + 会话 with zero S-30..S-34 stubs', () => {
+  it('MobileRootTabBar exposes all 4 closed-loop M4 tabs (收件箱 + 会话 + 看板与主机 + 额度与设置) with zero S-31..S-34 stubs', () => {
     const onSelectTab = vi.fn();
     render(
       <ThemeProvider>
@@ -358,12 +358,12 @@ describe('S-29 MultiHostSwitcher & MobileRootTabBar', () => {
       </ThemeProvider>,
     );
 
-    expect(screen.getAllByRole('tab')).toHaveLength(2);
+    expect(screen.getAllByRole('tab')).toHaveLength(4);
     expect(screen.getByTestId('mobile-root-tab-inbox-badge').textContent).toBe('4');
     const text = document.body.textContent ?? '';
-    expect(text).not.toContain('全局看板');
-    expect(text).not.toContain('全局额度大盘');
-    expect(text).not.toContain('归档与清理');
+    expect(text).not.toContain('全局检索');
+    expect(text).not.toContain('Face ID');
+    expect(text).not.toContain('导入 v1');
 
     fireEvent.click(screen.getByTestId('mobile-root-tab-inbox'));
     expect(onSelectTab).toHaveBeenCalledWith('inbox');

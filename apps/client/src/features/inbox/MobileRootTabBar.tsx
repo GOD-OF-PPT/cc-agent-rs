@@ -1,7 +1,7 @@
 import { Badge, Button } from '../../design-system';
 import './Inbox.css';
 
-export type MobileRootTab = 'inbox' | 'sessions';
+export type MobileRootTab = 'inbox' | 'sessions' | 'kanban' | 'quota';
 
 export interface MobileRootTabBarProps {
   activeTab: MobileRootTab;
@@ -10,9 +10,9 @@ export interface MobileRootTabBarProps {
 }
 
 /**
- * iOS PWA bottom thumb navigation bar (`56px + env(safe-area-inset-bottom)`, `S-29` §4.1).
- * Strictly exposes ONLY closed-loop `S-29` root destinations: ① `收件箱` and ② `会话`
- * (Zero-Stub `CS-02`: 0 `S-30` Kanban/Quota tabs).
+ * iOS PWA bottom thumb navigation bar (`56px + env(safe-area-inset-bottom)`, `S-30` §4.1).
+ * Unlocks all 4 closed-loop `M4` root destinations:
+ * ① `收件箱` | ② `会话` | ③ `看板与主机` | ④ `额度与设置` (`>= 44×44px` targets on `390px`).
  */
 export function MobileRootTabBar({
   activeTab,
@@ -55,6 +55,34 @@ export function MobileRootTabBar({
       >
         <span className="cc-mobile-root-tab-inner">
           <span>会话</span>
+        </span>
+      </Button>
+      <Button
+        variant={activeTab === 'kanban' ? 'secondary' : 'ghost'}
+        size="md"
+        role="tab"
+        aria-selected={activeTab === 'kanban'}
+        aria-label="看板与主机"
+        className={`cc-mobile-root-tab${activeTab === 'kanban' ? ' cc-mobile-root-tab--active' : ''}`}
+        onClick={() => onSelectTab('kanban')}
+        data-testid="mobile-root-tab-kanban"
+      >
+        <span className="cc-mobile-root-tab-inner">
+          <span>看板与主机</span>
+        </span>
+      </Button>
+      <Button
+        variant={activeTab === 'quota' ? 'secondary' : 'ghost'}
+        size="md"
+        role="tab"
+        aria-selected={activeTab === 'quota'}
+        aria-label="额度与设置"
+        className={`cc-mobile-root-tab${activeTab === 'quota' ? ' cc-mobile-root-tab--active' : ''}`}
+        onClick={() => onSelectTab('quota')}
+        data-testid="mobile-root-tab-quota"
+      >
+        <span className="cc-mobile-root-tab-inner">
+          <span>额度与设置</span>
         </span>
       </Button>
     </nav>
