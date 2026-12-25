@@ -38,6 +38,12 @@ import {
   writeTeamTemplateDraftStorage,
 } from '../team';
 import {
+  BiometricLockSettingsSection,
+  readBiometricLockConfig,
+  writeBiometricLockConfig,
+  type BiometricLockConfig,
+} from '../security';
+import {
   buildHostSettingsPatch,
   effectiveSettingsToForm,
   getFirstDirtySettingKey,
@@ -73,6 +79,10 @@ export interface HostDoctorSettingsOverlayProps {
   ) => Promise<{ queuedOffline: boolean; effectiveSettings?: EffectiveSettings }>;
   onOpenOfflineQueue: () => void;
   onOpenWorktreeGc?: () => void;
+  /** Optional S-32 Client-Local biometric lock settings wiring (falls back to localStorage if omitted). */
+  biometricConfig?: BiometricLockConfig;
+  onChangeBiometricConfig?: (next: BiometricLockConfig) => void;
+  onTriggerBiometricLockNow?: () => void;
   /** Optional S-25 Team Templates management props (optional for backward compatibility with older unit tests). */
   teamTemplates?: readonly TeamTemplateDto[];
   teamTemplatesLoading?: boolean;
@@ -267,6 +277,9 @@ export function HostDoctorSettingsOverlay({
   onSaveHostSettings,
   onOpenOfflineQueue,
   onOpenWorktreeGc,
+  biometricConfig: externalBiometricConfig,
+  onChangeBiometricConfig,
+  onTriggerBiometricLockNow,
   teamTemplates = [],
   teamTemplatesLoading = false,
   teamTemplatesError = null,
@@ -290,6 +303,21 @@ export function HostDoctorSettingsOverlay({
     Boolean(host?.hostId && readTeamTemplateDraftStorage(host.hostId)),
   );
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
+  const [localBiometricConfig, setLocalBiometricConfig] = useState<BiometricLockConfig>(
+    readBiometricLockConfig,
+  );
+  const effectiveBiometricConfig = externalBiometricConfig ?? localBiometricConfig;
+  const handleChangeBiometricConfig = useCallback(
+    (next: BiometricLockConfig) => {
+      if (onChangeBiometricConfig) {
+        onChangeBiometricConfig(next);
+      } else {
+        writeBiometricLockConfig(next);
+        setLocalBiometricConfig(next);
+      }
+    },
+    [onChangeBiometricConfig],
+  );
   const settingsRootRef = useRef<HTMLDivElement | null>(null);
 
   // Per-hostId dirty draft retention (`S-07` §4.1, `HV-03`)
@@ -1204,6 +1232,18 @@ export function HostDoctorSettingsOverlay({
                   </div>
                 </div>
 
+                {snapshot &&
+                !snapshot.capabilities.supportsStr0mLan &&
+                snapshot.phase !== 'incompatible_major' ? (
+                  <div
+                    className="cc-doctor-phase-bar cc-doctor-phase-bar--stalled"
+                    role="status"
+                    data-testid="doctor-str0m-upgrade-hint"
+                  >
+                    <span>当前宿主机版本暂不支持 str0m 局域网直连，请升级 cc-daemon</span>
+                  </div>
+                ) : null}
+
                 <div className="cc-doctor-table" data-testid="doctor-tool-list">
                   {tools.map((item) => {
                     const isReady =
@@ -1399,6 +1439,16 @@ export function HostDoctorSettingsOverlay({
                   </div>
                 </div>
               ) : null}
+              {/* S-32 Client-Local Biometric / Face ID Lock Gate (zero Host SSoT isDirty side effect) */}
+              <BiometricLockSettingsSection
+                config={effectiveBiometricConfig}
+                isOffline={isOffline}
+                onChangeConfig={handleChangeBiometricConfig}
+                onLockNow={() => {
+                  onClose();
+                  onTriggerBiometricLockNow?.();
+                }}
+              />
             </section>
 
             {/* Section 2: Host SSoT Global Settings */}

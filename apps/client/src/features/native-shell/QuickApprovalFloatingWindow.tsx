@@ -18,6 +18,15 @@ import {
 } from '../../design-system';
 import { UpgradeGuideOverlay } from '../connection';
 import {
+  AppBiometricLockScreen,
+  broadcastBiometricLockedState,
+  clearLocalDeviceCacheForReset,
+  readBiometricLockConfig,
+  readBiometricLockedState,
+  subscribeBiometricCrossWindowSync,
+  type BiometricLockConfig,
+} from '../security';
+import {
   createSafeBroadcastChannel,
   filterQuickApprovalQueue,
   NATIVE_SHELL_BROADCAST_CHANNEL,
@@ -660,9 +669,16 @@ export function QuickApprovalStandaloneWindow({
   >({});
   const [hidden, setHidden] = useState(false);
   const [upgradeGuideHostId, setUpgradeGuideHostId] = useState<string | null>(null);
+  const [biometricConfig, setBiometricConfig] = useState<BiometricLockConfig>(
+    readBiometricLockConfig,
+  );
+  const [appLocked, setAppLocked] = useState<boolean>(readBiometricLockedState);
+  const hiddenSinceRef = useRef<number | null>(null);
 
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  const vaultResetEpochRef = useRef(0);
+  const handlingLocalVaultResetRef = useRef(false);
   const lastSyncedTrayRef = useRef<ReturnType<typeof synthesizeNativeTrayBadgeState> | null>(null);
 
   const refreshAll = useCallback(
@@ -738,6 +754,54 @@ export function QuickApprovalStandaloneWindow({
     };
   }, [bridge, refreshAll]);
 
+  // S-32: Keep QuickApprovalStandaloneWindow shielded whenever Client-Local biometric lock activates
+  useEffect(() => {
+    const unsubSync = subscribeBiometricCrossWindowSync((update) => {
+      if (update.config) {
+        setBiometricConfig(update.config);
+        if (!update.config.enabled) setAppLocked(false);
+      }
+      if (typeof update.locked === 'boolean') {
+        setAppLocked(update.locked);
+      }
+      if (update.vaultReset) {
+        if (handlingLocalVaultResetRef.current) return;
+        refreshSeqRef.current += 1;
+        vaultResetEpochRef.current += 1;
+        lastSyncedTrayRef.current = null;
+        setAppLocked(false);
+        setHosts([]);
+        setSnapshotsByHost({});
+        setInboxItems([]);
+        setPendingApprovalsByHost({});
+        setUpgradeGuideHostId(null);
+        void bridge.resetLocalDeviceCache?.()?.catch(() => {});
+      }
+    });
+    const onVisibilityChange = () => {
+      const cfg = readBiometricLockConfig();
+      if (!cfg.enabled || !cfg.credentialId) return;
+      if (document.visibilityState === 'hidden') {
+        hiddenSinceRef.current = Date.now();
+        if (cfg.timeoutSec === 0) {
+          setAppLocked(true);
+          broadcastBiometricLockedState(true);
+        }
+      } else if (hiddenSinceRef.current !== null) {
+        if (Date.now() - hiddenSinceRef.current >= cfg.timeoutSec * 1000) {
+          setAppLocked(true);
+          broadcastBiometricLockedState(true);
+        }
+        hiddenSinceRef.current = null;
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      unsubSync();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [bridge]);
+
   const handleSubmitApproval = useCallback(
     async (
       hostId: string,
@@ -745,6 +809,7 @@ export function QuickApprovalStandaloneWindow({
       decision: 'allow_once' | 'deny',
       options?: { preferOfflineMailbox?: boolean },
     ) => {
+      const resetEpochAtStart = vaultResetEpochRef.current;
       const res = await bridge.sendCommand(
         hostId,
         {
@@ -756,6 +821,9 @@ export function QuickApprovalStandaloneWindow({
         },
         options,
       );
+      if (!mountedRef.current || vaultResetEpochRef.current !== resetEpochAtStart) {
+        return res;
+      }
       postNativeShellBroadcast({
         type: 'approval_mutated',
         senderId: NATIVE_SHELL_WINDOW_ID,
@@ -770,10 +838,14 @@ export function QuickApprovalStandaloneWindow({
 
   const handleRevokeOffline = useCallback(
     async (hostId: string, clientCmdId: string) => {
+      const resetEpochAtStart = vaultResetEpochRef.current;
       await bridge.sendCommand(hostId, {
         type: 'revoke_offline_command',
         target_cmd_id: clientCmdId,
       });
+      if (!mountedRef.current || vaultResetEpochRef.current !== resetEpochAtStart) {
+        return;
+      }
       postNativeShellBroadcast({
         type: 'approval_mutated',
         senderId: NATIVE_SHELL_WINDOW_ID,
@@ -788,6 +860,50 @@ export function QuickApprovalStandaloneWindow({
     setHidden(true);
     onDismissWindow?.();
   }, [onDismissWindow]);
+
+  if (appLocked && biometricConfig.enabled && biometricConfig.credentialId) {
+    const anyOnline = hosts.some((h) => {
+      const s = snapshotsByHost[h.hostId];
+      return s ? s.routeTier !== 'offline' && s.phase !== 'offline' : h.online;
+    });
+    return (
+      <AppBiometricLockScreen
+        credentialId={biometricConfig.credentialId}
+        authenticatorLabel={biometricConfig.authenticatorLabel}
+        isOffline={hosts.length > 0 && !anyOnline}
+        backgroundUpdateCount={filterQuickApprovalQueue(inboxItems).length}
+        onUnlocked={() => {
+          setAppLocked(false);
+          broadcastBiometricLockedState(false);
+        }}
+        onResetLocalVault={() => {
+          void (async () => {
+            handlingLocalVaultResetRef.current = true;
+            try {
+              refreshSeqRef.current += 1;
+              vaultResetEpochRef.current += 1;
+              lastSyncedTrayRef.current = null;
+              setAppLocked(false);
+              setHosts([]);
+              setSnapshotsByHost({});
+              setInboxItems([]);
+              setPendingApprovalsByHost({});
+              setUpgradeGuideHostId(null);
+              clearLocalDeviceCacheForReset();
+              try {
+                await bridge.resetLocalDeviceCache?.();
+              } catch {
+                // Best-effort bridge cache wipe
+              }
+              setBiometricConfig(readBiometricLockConfig());
+            } finally {
+              handlingLocalVaultResetRef.current = false;
+            }
+          })();
+        }}
+      />
+    );
+  }
 
   return (
     <main

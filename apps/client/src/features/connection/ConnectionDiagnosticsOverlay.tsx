@@ -5,6 +5,7 @@ import {
   badgeToneForConnection,
   describeHostCapabilities,
   formatQuotaRatioMiB,
+  formatRelayOffloadSummary,
   formatRouteTierLabel,
   formatRttUs,
   hasMinorVersionLag,
@@ -18,8 +19,11 @@ export interface ConnectionDiagnosticsOverlayProps {
   activeHost: HostSummary | null;
   snapshot: HostConnectionSnapshot | null;
   reconnecting: boolean;
+  probingLan?: boolean;
+  lanProbeFeedback?: string | null;
   onSelectHost: (hostId: string) => void;
   onReconnectNow: () => void;
+  onProbeLanDirect?: () => void;
   onOpenOfflineQueue: () => void;
   onPairNewDevice: () => void;
 }
@@ -32,16 +36,22 @@ export function ConnectionDiagnosticsOverlay({
   activeHost,
   snapshot,
   reconnecting,
+  probingLan = false,
+  lanProbeFeedback = null,
   onSelectHost,
   onReconnectNow,
+  onProbeLanDirect,
   onOpenOfflineQueue,
   onPairNewDevice,
 }: ConnectionDiagnosticsOverlayProps) {
-  const tierLabel = snapshot ? formatRouteTierLabel(snapshot.routeTier) : '离线';
+  const tierLabel = snapshot
+    ? formatRouteTierLabel(snapshot.routeTier, snapshot.lanTransportKind)
+    : '离线';
   const rttLabel = snapshot ? formatRttUs(snapshot.rttUs) : null;
   const tone = snapshot ? badgeToneForConnection(snapshot.phase, snapshot.routeTier) : 'neutral';
   const minorLag = snapshot ? hasMinorVersionLag(snapshot) : false;
   const capabilities = snapshot ? describeHostCapabilities(snapshot.capabilities) : [];
+  const offload = snapshot ? formatRelayOffloadSummary(snapshot) : null;
 
   const canReconnect =
     snapshot !== null &&
@@ -55,6 +65,20 @@ export function ConnectionDiagnosticsOverlay({
       ? '主协议版本不兼容，请先升级宿主机或客户端'
       : !canReconnect
         ? '当前已处于直连通道，无需手动重连'
+        : undefined;
+
+  const canProbeLan =
+    snapshot !== null &&
+    snapshot.capabilities.supportsStr0mLan &&
+    snapshot.phase !== 'offline' &&
+    snapshot.phase !== 'incompatible_major' &&
+    snapshot.routeTier !== 'offline';
+
+  const probeLanDisabledReason =
+    snapshot?.phase === 'incompatible_major'
+      ? '主协议版本不兼容，请先升级宿主机或客户端'
+      : snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline'
+        ? '宿主机离线，暂无法探测局域网直连'
         : undefined;
 
   return (
@@ -71,7 +95,9 @@ export function ConnectionDiagnosticsOverlay({
         {snapshot ? (
           <>
             <div className="cc-conn-diag-grid">
-              <div className="cc-conn-diag-metric">
+              <div
+                className={`cc-conn-diag-metric${offload?.isStr0mDirect ? ' cc-conn-diag-metric--wide' : ''}`}
+              >
                 <span className="cc-conn-diag-label">当前路由层级</span>
                 <span className="cc-conn-diag-value" data-testid="diag-route-tier">
                   <Badge tone={tone} dot numeric>
@@ -100,7 +126,45 @@ export function ConnectionDiagnosticsOverlay({
                   {`v${snapshot.clientProtocolMajor}.${snapshot.clientProtocolMinor} ⇄ v${snapshot.capabilities.protocolMajor}.${snapshot.capabilities.protocolMinor}`}
                 </span>
               </div>
+              {offload && (offload.isStr0mDirect || (snapshot.relayBytesOffloaded ?? 0) > 0) ? (
+                <div
+                  className={`cc-conn-diag-metric${!offload.isStr0mDirect ? ' cc-conn-diag-metric--wide' : ''}`}
+                >
+                  <span className="cc-conn-diag-label">本会话已节省中继流量</span>
+                  <span className="cc-conn-diag-value cc-tabular" data-testid="diag-relay-offloaded">
+                    {offload.isStr0mDirect
+                      ? `${offload.savedPctLabel} · ${offload.offloadedBytesLabel}`
+                      : `已直连卸载 ${offload.offloadedBytesLabel}`}
+                  </span>
+                </div>
+              ) : null}
             </div>
+
+            {offload?.isStr0mDirect ? (
+              <div
+                className="cc-conn-diag-notice cc-conn-diag-notice--success"
+                role="status"
+                data-testid="diag-str0m-active-banner"
+              >
+                局域网直连已生效（str0m WebRTC），当前实时数据流不经 VPS 中继
+              </div>
+            ) : snapshot.routeTier === 'tier3_relay_wss' ? (
+              <div
+                className="cc-conn-diag-notice"
+                role="status"
+                data-testid="diag-relay-mode-notice"
+              >
+                {lanProbeFeedback ?? '当前经中继通道加密连接'}
+              </div>
+            ) : lanProbeFeedback ? (
+              <div
+                className="cc-conn-diag-notice"
+                role="status"
+                data-testid="diag-lan-probe-feedback"
+              >
+                {lanProbeFeedback}
+              </div>
+            ) : null}
 
             {!snapshot.relayReachable &&
             (snapshot.routeTier === 'tier0_ipc' || snapshot.routeTier === 'tier1_lan_quic') ? (
@@ -115,6 +179,15 @@ export function ConnectionDiagnosticsOverlay({
                 data-testid="diag-minor-skew-notice"
               >
                 {`宿主机版本较旧（v${snapshot.capabilities.protocolMajor}.${snapshot.capabilities.protocolMinor}），部分新能力待升级后启用`}
+              </div>
+            ) : null}
+
+            {!snapshot.capabilities.supportsStr0mLan && snapshot.phase !== 'incompatible_major' ? (
+              <div
+                className="cc-conn-diag-notice cc-conn-diag-notice--warning"
+                data-testid="diag-str0m-legacy-notice"
+              >
+                当前宿主机版本暂不支持 str0m 局域网直连，请升级 cc-daemon
               </div>
             ) : null}
 
@@ -144,6 +217,21 @@ export function ConnectionDiagnosticsOverlay({
               >
                 立即重连
               </Button>
+              {snapshot.capabilities.supportsStr0mLan && onProbeLanDirect ? (
+                <Button
+                  variant="secondary"
+                  size="md"
+                  loading={probingLan}
+                  loadingDelayMs={150}
+                  loadingLabel="正在后台探测局域网 str0m 直连通道…"
+                  disabled={!canProbeLan || probingLan}
+                  disabledReason={probeLanDisabledReason}
+                  onClick={onProbeLanDirect}
+                  data-testid="diag-probe-lan-btn"
+                >
+                  重新探测局域网直连
+                </Button>
+              ) : null}
               <Button
                 variant="secondary"
                 size="md"

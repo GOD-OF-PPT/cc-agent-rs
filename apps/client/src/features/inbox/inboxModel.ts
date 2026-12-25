@@ -144,13 +144,17 @@ export function formatHostOsBadge(osKind: string): string {
   return osKind || 'Host';
 }
 
-export function formatRouteTierCompact(routeTier: string | null | undefined, online: boolean): string {
+export function formatRouteTierCompact(
+  routeTier: string | null | undefined,
+  online: boolean,
+  lanTransportKind?: string,
+): string {
   if (!online || !routeTier || routeTier === 'offline') return '离线';
   switch (routeTier) {
     case 'tier0_ipc':
       return 'IPC';
     case 'tier1_lan_quic':
-      return 'LAN';
+      return lanTransportKind === 'str0m_webrtc' ? '局域网直连 (str0m)' : 'LAN';
     case 'tier2_p2p_quic':
       return 'P2P';
     case 'tier3_relay_wss':

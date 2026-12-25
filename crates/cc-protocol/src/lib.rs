@@ -43,7 +43,7 @@ pub use frame::{
     AEAD_NONCE_LEN, AEAD_TAG_LEN, ASSET_CHUNK_BYTES, AssetChunkAssembler, AssetChunkFrame,
     COMPRESS_THRESHOLD_BYTES, FLAG_SEALED_OFFLINE, FLAG_ZSTD_COMPRESSED, FrameCodec,
     MAX_ASSET_BYTES, MAX_DECOMPRESSED_PAYLOAD_LEN, MAX_FRAME_CIPHERTEXT_LEN, ProtocolError,
-    PtyControlFrame, ROUTING_HEADER_LEN, RoutingHeader, StreamKind, WIRE_MAGIC,
+    PtyControlFrame, ROUTING_HEADER_LEN, RoutingHeader, RtcSignalFrame, StreamKind, WIRE_MAGIC,
     WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR, WireFrame, chunk_asset_bytes,
 };
 pub use relay::{
@@ -272,6 +272,7 @@ mod tests {
         ProjectPathPreflight::export_all(&cfg).expect("export ProjectPathPreflight");
         ProjectSummary::export_all(&cfg).expect("export ProjectSummary");
         PtyControlFrame::export_all(&cfg).expect("export PtyControlFrame");
+        RtcSignalFrame::export_all(&cfg).expect("export RtcSignalFrame");
         QuotaSnapshotDto::export_all(&cfg).expect("export QuotaSnapshotDto");
         QuotaUsageSnapshot::export_all(&cfg).expect("export QuotaUsageSnapshot");
         RoleSessionRuntimeSummary::export_all(&cfg).expect("export RoleSessionRuntimeSummary");
@@ -1884,5 +1885,83 @@ mod tests {
         let t_dec: NativeTrayBadgeState =
             FrameCodec::decode_named(&t_bytes, t_comp).expect("decode tray");
         assert_eq!(t_dec, tray);
+    }
+
+    #[test]
+    fn s32_rtc_signal_frame_snapshot_compat_and_webauthn_errors() {
+        // 1. Legacy v2.0 HostConnectionSnapshot JSON without S-32 optional fields decodes cleanly
+        let legacy_snap: HostConnectionSnapshot = serde_json::from_str(
+            r#"{
+                "hostId":"host-mac",
+                "hostAlias":"MacBook-Pro-M4",
+                "phase":"ready",
+                "routeTier":"tier3_relay_wss",
+                "rttUs":42000,
+                "clientProtocolMajor":2,
+                "clientProtocolMinor":0,
+                "capabilities":{
+                    "protocolMajor":2,
+                    "protocolMinor":0,
+                    "supportsTurnRollback":true,
+                    "supportsRemoteClone":true,
+                    "supportsRmcpTeam":true,
+                    "supportsStr0mLan":true
+                },
+                "relayReachable":true,
+                "offlineQueuedCount":0,
+                "offlineUsedBytes":0,
+                "offlineQuotaBytes":8388608,
+                "lastEventSeq":120,
+                "statusError":null
+            }"#,
+        )
+        .expect("decode legacy HostConnectionSnapshot");
+        assert_eq!(legacy_snap.lan_transport_kind, None);
+        assert_eq!(legacy_snap.relay_bytes_offloaded, 0);
+
+        // 2. Enriched S-32 HostConnectionSnapshot round-trips cleanly
+        let mut s32_snap = legacy_snap.clone();
+        s32_snap.route_tier = RouteTier::Tier1LanQuic;
+        s32_snap.lan_transport_kind = Some("str0m_webrtc".into());
+        s32_snap.relay_bytes_offloaded = 1_048_576;
+        let (s_bytes, s_comp) = FrameCodec::encode_named(&s32_snap).expect("encode snap");
+        let s_dec: HostConnectionSnapshot =
+            FrameCodec::decode_named(&s_bytes, s_comp).expect("decode snap");
+        assert_eq!(s_dec, s32_snap);
+
+        // 3. RtcSignalFrame variants bound to StreamKind::Rtc (5) round-trip via named MessagePack
+        assert_eq!(StreamKind::Rtc as u8, 5);
+        for frame in [
+            RtcSignalFrame::WebRtcLanOffer {
+                sdp: "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\n".into(),
+                nonce_hex: "0102030405060708".into(),
+            },
+            RtcSignalFrame::WebRtcLanAnswer {
+                sdp: "v=0\r\no=- 2 2 IN IP4 127.0.0.1\r\n".into(),
+                accepted: true,
+            },
+            RtcSignalFrame::LanPing {
+                sent_at_us: 1_234_567,
+            },
+            RtcSignalFrame::LanPong {
+                sent_at_us: 1_234_567,
+            },
+        ] {
+            let (f_bytes, f_comp) = FrameCodec::encode_named(&frame).expect("encode rtc signal");
+            let f_dec: RtcSignalFrame =
+                FrameCodec::decode_named(&f_bytes, f_comp).expect("decode rtc signal");
+            assert_eq!(f_dec, frame);
+        }
+
+        // 4. WebAuthn structured AppError mappings (`S-32` §五)
+        let unsup = AppError::from_code(ErrorCode::WebauthnUnsupported, None, None);
+        assert_eq!(unsup.code, ErrorCode::WebauthnUnsupported);
+        assert!(unsup.summary.contains("Face ID"));
+        assert_eq!(unsup.recovery.label, "关闭此提示");
+
+        let failed = AppError::from_code(ErrorCode::WebauthnVerificationFailed, None, None);
+        assert_eq!(failed.code, ErrorCode::WebauthnVerificationFailed);
+        assert!(failed.summary.contains("生物识别验证未通过"));
+        assert_eq!(failed.recovery.label, "重试生物识别解锁");
     }
 }

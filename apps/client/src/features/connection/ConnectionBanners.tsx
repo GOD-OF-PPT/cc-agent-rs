@@ -58,6 +58,8 @@ export function HostConnectionPill({ host, snapshot, onClick }: HostConnectionPi
 
   const tier = snapshot?.routeTier ?? (host.online ? 'tier0_ipc' : 'offline');
   const phase = snapshot?.phase ?? (host.online ? 'ready' : 'offline');
+  const lanKind = snapshot?.lanTransportKind;
+  const isStr0mDirect = tier === 'tier1_lan_quic' && lanKind === 'str0m_webrtc';
   const tone = badgeToneForConnection(phase, tier);
   const rttText = snapshot ? formatRttUs(snapshot.rttUs) : null;
 
@@ -68,10 +70,18 @@ export function HostConnectionPill({ host, snapshot, onClick }: HostConnectionPi
     labelText = mobile ? `${host.alias} · 版本不兼容` : `${host.alias} · 主版本不兼容`;
   } else if (tier === 'offline') {
     labelText = `${host.alias} · 离线`;
+  } else if (isStr0mDirect) {
+    if (mobile) {
+      labelText = rttText ? `局域网直连 · ${rttText}` : '局域网直连';
+    } else {
+      labelText = rttText
+        ? `${host.alias} · 局域网直连 (str0m · ${rttText})`
+        : `${host.alias} · 局域网直连 (str0m)`;
+    }
   } else if (mobile) {
-    labelText = `${host.alias} · ${formatCompactRouteTierLabel(tier)}`;
+    labelText = `${host.alias} · ${formatCompactRouteTierLabel(tier, lanKind)}`;
   } else {
-    const tierLabel = formatRouteTierLabel(tier);
+    const tierLabel = formatRouteTierLabel(tier, lanKind);
     labelText = rttText ? `${host.alias} · ${tierLabel} · ${rttText}` : `${host.alias} · ${tierLabel}`;
   }
 

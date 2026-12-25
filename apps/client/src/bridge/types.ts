@@ -48,6 +48,7 @@ import type {
   RoleSlot,
   RoleSlotBinding,
   RouteTier,
+  RtcSignalFrame,
   SafeSwitchbackState,
   SearchHit,
   SlashCommandItem,
@@ -99,6 +100,7 @@ export type {
   RoleSlot,
   RoleSlotBinding,
   RouteTier,
+  RtcSignalFrame,
   SafeSwitchbackState,
   SearchHit,
   SubtaskDispatchSummary,
@@ -196,9 +198,13 @@ export interface ClientBridge {
   listAuthorizedClients(hostId: string): Promise<AuthorizedClientSummary[]>;
   subscribePairingEvents(onEvent: (event: PairingHostEvent) => void): () => void;
 
-  /** Four-tier connection telemetry, manual re-probe & Sealed Offline Mailbox queue (`S-05`). */
+  /** Four-tier connection telemetry, manual re-probe & Sealed Offline Mailbox queue (`S-05` & `S-32`). */
   getConnectionSnapshot(hostId: string): Promise<HostConnectionSnapshot>;
   reconnectHostNow(hostId: string): Promise<HostConnectionSnapshot>;
+  /** Background Make-Before-Break LAN direct probe (`1,500 ms` hard budget, `S-32` §三/§五). */
+  probeLanDirect?(hostId: string): Promise<HostConnectionSnapshot>;
+  /** Zero-dead-end local vault & host cache wipe for biometric lock recovery (`S-32` §三). */
+  resetLocalDeviceCache?(): Promise<void>;
   listOfflineQueue(hostId: string): Promise<OfflineQueueItem[]>;
   subscribeConnectionEvents(onEvent: (event: ConnectionHostEvent) => void): () => void;
 

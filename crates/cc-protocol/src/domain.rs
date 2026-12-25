@@ -1344,6 +1344,10 @@ pub enum ConnectionPhase {
     IncompatibleMajor,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Live connection, RTT, capability negotiation, and Sealed Offline Mailbox snapshot (`S-05` §2 & §3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -1369,6 +1373,13 @@ pub struct HostConnectionSnapshot {
     pub last_event_seq: u64,
     #[serde(default)]
     pub status_error: Option<AppError>,
+    /// Active LAN direct transport kind when on `Tier1LanQuic` (`"str0m_webrtc"` | `"iroh_quic"`, `S-32` §五).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub lan_transport_kind: Option<String>,
+    /// Total wire bytes offloaded over LAN direct transport without touching VPS Relay (`S-32` §五).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub relay_bytes_offloaded: u64,
 }
 
 /// Local client-side metadata for an encrypted command queued in `Sealed Offline Mailbox` (`S-05` §2).

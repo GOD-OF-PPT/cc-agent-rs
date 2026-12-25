@@ -152,6 +152,10 @@
   min-width: 0;
 }
 
+.cc-conn-diag-metric--wide {
+  grid-column: 1 / -1;
+}
+
 .cc-conn-diag-label {
   font-size: var(--text-caption);
   color: var(--fg-muted);
@@ -173,6 +177,12 @@
   background: var(--bg-elevated);
   font-size: var(--text-label);
   color: var(--fg-secondary);
+}
+
+.cc-conn-diag-notice--success {
+  border-color: var(--status-success-border);
+  background: var(--status-success-tint);
+  color: var(--fg-primary);
 }
 
 .cc-conn-diag-notice--warning {

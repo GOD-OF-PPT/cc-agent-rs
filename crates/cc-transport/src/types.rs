@@ -41,6 +41,8 @@ pub struct RouteState {
     pub offline_quota_bytes: u64,
     pub last_event_seq: u64,
     pub status_error: Option<AppError>,
+    pub lan_transport_kind: Option<String>,
+    pub relay_bytes_offloaded: u64,
 }
 
 impl RouteState {
@@ -59,7 +61,7 @@ impl RouteState {
                 supports_turn_rollback: true,
                 supports_remote_clone: true,
                 supports_rmcp_team: true,
-                supports_str0m_lan: false,
+                supports_str0m_lan: true,
             },
             relay_reachable: false,
             offline_queued_count: 0,
@@ -67,6 +69,8 @@ impl RouteState {
             offline_quota_bytes: RELAY_MAILBOX_QUOTA_BYTES,
             last_event_seq: 0,
             status_error: None,
+            lan_transport_kind: None,
+            relay_bytes_offloaded: 0,
         }
     }
 
@@ -86,6 +90,8 @@ impl RouteState {
             offline_quota_bytes: self.offline_quota_bytes,
             last_event_seq: self.last_event_seq,
             status_error: self.status_error.clone(),
+            lan_transport_kind: self.lan_transport_kind.clone(),
+            relay_bytes_offloaded: self.relay_bytes_offloaded,
         }
     }
 }

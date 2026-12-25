@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**`M4` 里程碑收官总签收节点**）
 - **所属里程碑**：`M4`（4/4，闭环 **`SR-03` 局域网零 VPS 流量与 `M4` 里程碑收官**）
 - **前置依赖切片**：`S-02`, `S-04`, `S-05`, `S-29`, `S-30`, `S-31`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`（Auto `/goal` 自动签收 · `M4` 4/4 里程碑正式收官）
 - **预计代码增量**：`~1,100 LoC`（`crates/cc-transport/src/webrtc_lan.rs`、`crates/cc-client-core/src/connection.rs`、`apps/client/src/features/security/`、`apps/client/src/bridge/webrtc-lan.ts`、`apps/client/e2e/s32-ios-str0m-lan-webauthn.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,frame.rs,error.rs}`、`crates/cc-transport/Cargo.toml`、`crates/cc-transport/src/{webrtc_lan.rs,router.rs,types.rs,lib.rs}`、`crates/cc-client-core/src/connection.rs`、`apps/client/src/bridge/`、`apps/client/src/features/{security,connection,settings,pairing}/`、`apps/client/e2e/s32-ios-str0m-lan-webauthn.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -98,22 +98,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-32-str0m-lan-direct-upgrade-and-5g-fallback`：模拟 iOS PWA 先经 Tier-3 WSS 建连 → 同 Wi-Fi 自动完成 `str0m` WebRTC DataChannel 局域网升级（断言顶栏切为 `局域网直连 (str0m)` 且 VPS 流量增量 `== 0`）→ 模拟切 5G 断开 UDP，断言 `< 2 s` 无感回落 Tier-3 WSS 且 `event_seq` 连续 0 丢包；
-- [ ] `scenario-32-webauthn-faceid-lock-and-draft-preservation`：在设置中心启用本机 WebAuthn / Face ID 锁屏 → 输入 Composer 未提交草稿 → 触发立即锁定 → 断言敏感工作台 DOM 已遮蔽且全局快捷键 `⌘K` 被拦截 → 模拟生物识别失败展示 `<ErrorBanner />` → 模拟验证成功瞬时解锁并 100% 保留未提交草稿 → 验证 `Arm-to-Confirm` 兜底重置路径；
-- [ ] `scenario-32-m4-milestone-exit-audit`（**`M4` 4/4 里程碑出口总检**）：校验多主机连接池、统一收件箱、单任务静音、7 列全局看板、全局额度大盘、归档与脏保护 Worktree GC、`⌘/Ctrl+K` FTS5 检索、桌面 Vibrancy/悬浮审批窗及 `str0m` + Face ID 全部闭环，且 `M5` 未来入口（`安全基线自检`、`导入 v1 项目`、`7 天影子压测`）**0% 渲染**（严守 `CS-02`）。
+- [x] `scenario-32-str0m-lan-direct-upgrade-and-5g-fallback`：模拟 iOS PWA 先经 Tier-3 WSS 建连 → 同 Wi-Fi 自动完成 `str0m` WebRTC DataChannel 局域网升级（断言顶栏切为 `局域网直连 (str0m)` 且 VPS 流量增量 `== 0`）→ 模拟切 5G 断开 UDP，断言 `< 2 s` 无感回落 Tier-3 WSS 且 `event_seq` 连续 0 丢包；
+- [x] `scenario-32-webauthn-faceid-lock-and-draft-preservation`：在设置中心启用本机 WebAuthn / Face ID 锁屏 → 输入 Composer 未提交草稿 → 触发立即锁定 → 断言敏感工作台 DOM 已遮蔽且全局快捷键 `⌘K` 被拦截 → 模拟生物识别失败展示 `<ErrorBanner />` → 模拟验证成功瞬时解锁并 100% 保留未提交草稿 → 验证 `Arm-to-Confirm` 兜底重置路径；
+- [x] `scenario-32-m4-milestone-exit-audit`（**`M4` 4/4 里程碑出口总检**）：校验多主机连接池、统一收件箱、单任务静音、7 列全局看板、全局额度大盘、归档与脏保护 Worktree GC、`⌘/Ctrl+K` FTS5 检索、桌面 Vibrancy/悬浮审批窗及 `str0m` + Face ID 全部闭环，且 `M5` 未来入口（`安全基线自检`、`导入 v1 项目`、`7 天影子压测`）**0% 渲染**（严守 `CS-02`）。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `cc-transport` 真实纯 Rust `str0m 0.26.0` 本地双端 UDP 回环 ICE/DTLS/SCTP DataChannel E2EE 帧收发与断连回落测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（解锁主钮 `>= 48px`）、输入字号 `>= 16px`
-  - [ ] **`M4` 里程碑出口总检**：`S-29`–`S-32` 全部功能 100% 闭环且 `M5` 未显露入口 0% 渲染
+- [x] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `cc-transport` 真实纯 Rust `str0m 0.26.0` 本地双端 UDP 回环 ICE/DTLS/SCTP DataChannel E2EE 帧收发、全双工 `StreamKind::Pty`、1-bit 篡改拦截、单预算 `1,500 ms` 探针与 `< 2 s` 断连回落测试）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 = 394,483 B < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（解锁主钮 `>= 48px`）、输入字号 `>= 16px`
+  - [x] **`M4` 里程碑出口总检**：`S-29`–`S-32` 全部功能 100% 闭环且 `M5` 未显露入口 0% 渲染
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`d2f224e`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round 10，`0` defects；验证纯 Rust 零 `cmake` `str0m 0.26.0` UDP ICE-lite/DTLS/SCTP + 双层 L0 AEAD + 全双工 `StreamKind::Pty` + `1,500 ms` 单预算 + `< 2 s` 静默回落 WSS + `SR-03` 零 VPS 流量 + Client-Local WebAuthn / Face ID 锁屏零明文遮蔽 + 跨窗同步 + 完备本地缓存清空与竞态防复活）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round 10，`0` violations；验证 `check-ui-standards.mjs` 0 违规、Vitest `33/33` 文件 `214/214` 测试全绿、WASM `394,483 B < 409,600 B`、`ZERO_BANNED_CRATES_PASS`、`ZERO_PROD_LEAK_PASS`、移动端 `>= 48px` 解锁热区与 0 未捕获 Promise 拒绝）
+- **视觉截图抽检结论（4 象限）**：`PASS`（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light` 共 12 张 `@2x` 截图经高清实视审验：`str0m` 直连胶囊与连接详情浮层排版完整无截断、本机安全设置区 `Client-Local` 标识清晰、锁屏界面高对比零业务明文泄露且 `M5` 未来 UI 0% 渲染）

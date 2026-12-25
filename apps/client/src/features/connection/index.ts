@@ -17,6 +17,7 @@ export {
   formatCompactRouteTierLabel,
   formatOfflineSkipReason,
   formatQuotaRatioMiB,
+  formatRelayOffloadSummary,
   formatRouteTierLabel,
   formatRttUs,
   hasMinorVersionLag,

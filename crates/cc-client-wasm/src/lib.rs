@@ -14,8 +14,8 @@ use cc_crypto::{
 };
 use cc_protocol::{
     AppError, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope, FrameCodec,
-    GeneratedDeviceIdentity, ProtocolError, PtyControlFrame, RelayPacket, StreamKind,
-    WIRE_PROTOCOL_MAJOR, WireFrame,
+    GeneratedDeviceIdentity, ProtocolError, PtyControlFrame, RelayPacket, RtcSignalFrame,
+    StreamKind, WIRE_PROTOCOL_MAJOR, WireFrame,
 };
 use std::sync::OnceLock;
 use wasm_bindgen::prelude::*;
@@ -833,6 +833,96 @@ impl WasmSessionCipher {
         rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame { raw_wire_frame })
             .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
     }
+
+    /// Pure-Rust core sealing a raw L0 `WireFrame` (`StreamKind::Rtc = 5`, `RtcSignalFrame::LanPing`)
+    /// for double-layer AEAD verification & keepalive over browser `RTCDataChannel` (`S-32`).
+    pub fn seal_rtc_lan_ping_frame_bytes(
+        &mut self,
+        target_ed25519_hex: &str,
+        seq_or_req_id: u64,
+        sent_at_us: u64,
+    ) -> Result<Vec<u8>, AppError> {
+        let target_ed: [u8; 32] =
+            decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
+        let ping = RtcSignalFrame::LanPing { sent_at_us };
+        let (payload, compressed) =
+            FrameCodec::encode_named(&ping).map_err(|e| e.to_app_error(None))?;
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&target_ed[..16]);
+        let wf = self
+            .inner
+            .seal_frame(StreamKind::Rtc, prefix, seq_or_req_id, &payload, compressed)
+            .map_err(|e| e.to_app_error(None))?;
+        wf.encode_wire().map_err(|e| e.to_app_error(None))
+    }
+
+    /// Pure-Rust core sealing a raw L0 `WireFrame` (`StreamKind::Pty = 3`) for direct LAN DataChannel.
+    pub fn seal_pty_lan_wire_frame_bytes(
+        &mut self,
+        target_ed25519_hex: &str,
+        seq_or_req_id: u64,
+        pty_frame_json: &str,
+    ) -> Result<Vec<u8>, AppError> {
+        let target_ed: [u8; 32] =
+            decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
+        let pty_frame: PtyControlFrame = serde_json::from_str(pty_frame_json)
+            .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
+        let (payload, compressed) =
+            FrameCodec::encode_named(&pty_frame).map_err(|e| e.to_app_error(None))?;
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&target_ed[..16]);
+        let wf = self
+            .inner
+            .seal_frame(StreamKind::Pty, prefix, seq_or_req_id, &payload, compressed)
+            .map_err(|e| e.to_app_error(None))?;
+        wf.encode_wire().map_err(|e| e.to_app_error(None))
+    }
+
+    /// Pure-Rust core decrypting an incoming raw L0 `WireFrame` directly from `RTCDataChannel`
+    /// (`cc-e2ee-v2`), authenticating 36B AAD + ChaCha20-Poly1305 & redacting events/PTY (`S-32`).
+    pub fn open_lan_wire_frame_json(&mut self, wire_bytes: &[u8]) -> Result<String, AppError> {
+        let frame = WireFrame::decode_wire(wire_bytes).map_err(|e| e.to_app_error(None))?;
+        if frame.header.is_sealed_offline() {
+            return Ok("{\"kind\":\"ignored\"}".to_owned());
+        }
+        match frame.header.stream_kind {
+            StreamKind::Event => {
+                let ev_json = self.open_event_frame_json(wire_bytes)?;
+                Ok(format!("{{\"kind\":\"event\",\"event\":{ev_json}}}"))
+            }
+            StreamKind::Pty => {
+                let plaintext = self
+                    .inner
+                    .open_frame(&frame)
+                    .map_err(|e| e.to_app_error(None))?;
+                let mut pty: PtyControlFrame =
+                    FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
+                        .map_err(|e| e.to_app_error(None))?;
+                if let PtyControlFrame::SpawnFailed { ref mut error, .. } = pty {
+                    redact_in_place(&mut error.summary, shared_redactor());
+                }
+                let pty_json = serde_json::to_string(&pty)
+                    .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
+                Ok(format!("{{\"kind\":\"pty\",\"pty\":{pty_json}}}"))
+            }
+            StreamKind::Rtc => {
+                let plaintext = self
+                    .inner
+                    .open_frame(&frame)
+                    .map_err(|e| e.to_app_error(None))?;
+                let rtc_frame: RtcSignalFrame =
+                    FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
+                        .map_err(|e| e.to_app_error(None))?;
+                match rtc_frame {
+                    RtcSignalFrame::LanPong { sent_at_us } => {
+                        Ok(format!("{{\"kind\":\"lan_pong\",\"sentAtUs\":{sent_at_us}}}"))
+                    }
+                    _ => Ok("{\"kind\":\"ignored\"}".to_owned()),
+                }
+            }
+            _ => Ok("{\"kind\":\"ignored\"}".to_owned()),
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -893,6 +983,51 @@ impl WasmSessionCipher {
             1
         };
         self.seal_pty_relay_packet_bytes(target_ed25519_hex, seq, pty_frame_json)
+            .map_err(app_error_js)
+    }
+
+    /// Seals an outbound `RtcSignalFrame::LanPing` (`StreamKind::Rtc = 5`) as a raw L0 AEAD `WireFrame`
+    /// for browser `RTCDataChannel` verification & keepalive (`S-32`).
+    pub fn seal_rtc_lan_ping_frame(
+        &mut self,
+        target_ed25519_hex: &str,
+        seq_or_req_id: f64,
+        sent_at_us: f64,
+    ) -> Result<Vec<u8>, JsValue> {
+        let seq = if seq_or_req_id.is_finite() && seq_or_req_id >= 0.0 {
+            seq_or_req_id as u64
+        } else {
+            1
+        };
+        let ts = if sent_at_us.is_finite() && sent_at_us >= 0.0 {
+            sent_at_us as u64
+        } else {
+            0
+        };
+        self.seal_rtc_lan_ping_frame_bytes(target_ed25519_hex, seq, ts)
+            .map_err(app_error_js)
+    }
+
+    /// Seals an outbound `PtyControlFrame` (`StreamKind::Pty = 3`) as a raw L0 AEAD `WireFrame`
+    /// for zero-VPS direct `RTCDataChannel` delivery (`S-32`).
+    pub fn seal_pty_lan_wire_frame(
+        &mut self,
+        target_ed25519_hex: &str,
+        seq_or_req_id: f64,
+        pty_frame_json: &str,
+    ) -> Result<Vec<u8>, JsValue> {
+        let seq = if seq_or_req_id.is_finite() && seq_or_req_id >= 0.0 {
+            seq_or_req_id as u64
+        } else {
+            1
+        };
+        self.seal_pty_lan_wire_frame_bytes(target_ed25519_hex, seq, pty_frame_json)
+            .map_err(app_error_js)
+    }
+
+    /// Decrypts & authenticates a raw L0 `WireFrame` arriving directly over `RTCDataChannel` (`S-32`).
+    pub fn open_lan_wire_frame(&mut self, wire_bytes: &[u8]) -> Result<String, JsValue> {
+        self.open_lan_wire_frame_json(wire_bytes)
             .map_err(app_error_js)
     }
 }
@@ -1411,5 +1546,59 @@ mod tests {
         assert_eq!(parsed_pty["kind"], "pty");
         assert_eq!(parsed_pty["pty"]["kind"], "output");
         assert_eq!(parsed_pty["pty"]["shared_client_count"], 2);
+    }
+
+    #[test]
+    fn wasm_session_cipher_roundtrips_direct_lan_rtc_ping_pong_and_rejects_tamper() {
+        let host = DeviceIdentity::from_seeds([0x41; 32], [0x42; 32]);
+        let client = DeviceIdentity::from_seeds([0x51; 32], [0x52; 32]);
+        let shared = host
+            .diffie_hellman(&client.x25519_pubkey_bytes())
+            .expect("ecdh");
+        let key = derive_session_key(&shared, &[0x33; 32]).expect("key");
+        let prefix = host.target_key_prefix();
+
+        let mut host_cipher = SessionCipher::from_raw_key(key, SessionRole::Host);
+        let mut wasm_client = WasmSessionCipher {
+            inner: SessionCipher::from_raw_key(key, SessionRole::Client),
+        };
+
+        let ping_wire = wasm_client
+            .seal_rtc_lan_ping_frame_bytes(&host.ed25519_pubkey_hex(), 7, 1_760_000_001)
+            .expect("seal lan ping");
+        let wf = WireFrame::decode_wire(&ping_wire).expect("decode ping wire");
+        assert_eq!(wf.header.stream_kind, StreamKind::Rtc);
+        let pt = host_cipher.open_frame(&wf).expect("host open ping");
+        let ping_frame: RtcSignalFrame =
+            FrameCodec::decode_named(&pt, wf.header.is_compressed()).expect("decode ping");
+        assert_eq!(
+            ping_frame,
+            RtcSignalFrame::LanPing {
+                sent_at_us: 1_760_000_001
+            }
+        );
+
+        // Host replies with AEAD LanPong over DataChannel
+        let pong = RtcSignalFrame::LanPong {
+            sent_at_us: 1_760_000_001,
+        };
+        let (pp, pc) = FrameCodec::encode_named(&pong).expect("encode pong");
+        let pwf = host_cipher
+            .seal_frame(StreamKind::Rtc, prefix, 7, &pp, pc)
+            .expect("seal pong");
+        let mut pong_wire = pwf.encode_wire().expect("encode pong wire");
+
+        // 1-bit tamper MUST fail AEAD open
+        let last = pong_wire.len() - 1;
+        pong_wire[last] ^= 0x01;
+        assert!(wasm_client.open_lan_wire_frame_json(&pong_wire).is_err());
+        pong_wire[last] ^= 0x01;
+
+        let opened = wasm_client
+            .open_lan_wire_frame_json(&pong_wire)
+            .expect("open valid pong");
+        let parsed: serde_json::Value = serde_json::from_str(&opened).expect("json");
+        assert_eq!(parsed["kind"], "lan_pong");
+        assert_eq!(parsed["sentAtUs"], 1_760_000_001);
     }
 }

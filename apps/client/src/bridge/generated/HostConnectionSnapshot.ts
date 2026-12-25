@@ -11,4 +11,12 @@ export type HostConnectionSnapshot = { hostId: string, hostAlias: string, phase:
 /**
  * Measured round-trip latency in microseconds (`100` -> `0.1 ms`, `18_000` -> `18 ms`).
  */
-rttUs: number | null, clientProtocolMajor: number, clientProtocolMinor: number, capabilities: HostCapabilities, relayReachable: boolean, offlineQueuedCount: number, offlineUsedBytes: number, offlineQuotaBytes: number, lastEventSeq: number, statusError: AppError | null, };
+rttUs: number | null, clientProtocolMajor: number, clientProtocolMinor: number, capabilities: HostCapabilities, relayReachable: boolean, offlineQueuedCount: number, offlineUsedBytes: number, offlineQuotaBytes: number, lastEventSeq: number, statusError: AppError | null, 
+/**
+ * Active LAN direct transport kind when on `Tier1LanQuic` (`"str0m_webrtc"` | `"iroh_quic"`, `S-32` §五).
+ */
+lanTransportKind?: string, 
+/**
+ * Total wire bytes offloaded over LAN direct transport without touching VPS Relay (`S-32` §五).
+ */
+relayBytesOffloaded?: number, };

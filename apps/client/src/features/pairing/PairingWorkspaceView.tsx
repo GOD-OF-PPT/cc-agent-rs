@@ -116,6 +116,17 @@ import {
   synthesizeUnifiedInboxItems,
   type MobileRootTab,
 } from '../inbox';
+import {
+  AppBiometricLockScreen,
+  broadcastBiometricLockedState,
+  clearLocalDeviceCacheForReset,
+  readBiometricLockConfig,
+  readBiometricLockedState,
+  subscribeBiometricCrossWindowSync,
+  writeBiometricLockConfig,
+  type BiometricLockConfig,
+} from '../security';
+import { WEBRTC_LAN_PROBE_BUDGET_MS } from '../../bridge/webrtc-lan';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -184,6 +195,8 @@ export function PairingWorkspaceView() {
   const [snapshotsByHost, setSnapshotsByHost] = useState<Record<string, HostConnectionSnapshot>>(
     {},
   );
+  const snapshotsByHostRef = useRef(snapshotsByHost);
+  snapshotsByHostRef.current = snapshotsByHost;
   const [queueByHost, setQueueByHost] = useState<Record<string, OfflineQueueItem[]>>({});
   const [doctorByHost, setDoctorByHost] = useState<Record<string, HostDoctorReport>>({});
   const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
@@ -318,6 +331,18 @@ export function PairingWorkspaceView() {
     useState<AutoSubmitTurnInjection | null>(null);
   const autoSubmitSeqRef = useRef(0);
   const [reconnecting, setReconnecting] = useState(false);
+  const [probingLan, setProbingLan] = useState(false);
+  const [lanProbeFeedback, setLanProbeFeedback] = useState<string | null>(null);
+  const lanProbeSeqRef = useRef(0);
+  const lanProbeTimerRef = useRef<number | null>(null);
+  const [biometricConfig, setBiometricConfig] = useState<BiometricLockConfig>(
+    readBiometricLockConfig,
+  );
+  const [isAppLocked, setIsAppLocked] = useState<boolean>(readBiometricLockedState);
+  const isAppLockedRef = useRef(isAppLocked);
+  isAppLockedRef.current = isAppLocked;
+  const [lockedBackgroundUpdates, setLockedBackgroundUpdates] = useState(0);
+  const hiddenSinceRef = useRef<number | null>(null);
   const [revokingPubkeys, setRevokingPubkeys] = useState<ReadonlySet<string>>(() => new Set());
   const [revokingOfflineIds, setRevokingOfflineIds] = useState<ReadonlySet<string>>(
     () => new Set(),
@@ -340,6 +365,9 @@ export function PairingWorkspaceView() {
   const selectedHostIdRef = useRef<string | null>(null);
   const activeTaskIdRef = useRef<string | null>(null);
   const hostLoadSeqRef = useRef(0);
+  const workspaceResetEpochRef = useRef(0);
+  const reconnectSeqRef = useRef(0);
+  const handlingLocalVaultResetRef = useRef(false);
   const inboxRefreshSeqRef = useRef(0);
   const bridgeInboxSeqRef = useRef(0);
   const unknownHostRefreshSeqRef = useRef(0);
@@ -829,7 +857,12 @@ export function PairingWorkspaceView() {
             if (cur && nextTasks.some((t) => t.taskId === cur)) return prev;
             return { ...prev, [hostId]: nextTasks[0]?.taskId ?? null };
           });
-          void hydrateHostTaskAssets(hostId, nextTasks, false);
+          void hydrateHostTaskAssets(
+            hostId,
+            nextTasks,
+            false,
+            () => hostLoadSeqRef.current === seq,
+          );
         }
       } finally {
         if (hostLoadSeqRef.current === seq) {
@@ -858,9 +891,16 @@ export function PairingWorkspaceView() {
         setSelectedHostId(targetId);
         if (targetId) {
           await loadHostDetails(targetId, seq);
+          if (hostLoadSeqRef.current !== seq) return;
           const siblings = nextHosts.filter((h) => h.hostId !== targetId);
           if (siblings.length > 0) {
-            void Promise.all(siblings.map((h) => hydrateBackgroundHostSummary(h.hostId)));
+            void Promise.all(
+              siblings.map((h) =>
+                hydrateBackgroundHostSummary(h.hostId, {
+                  shouldCommit: () => hostLoadSeqRef.current === seq,
+                }),
+              ),
+            );
           }
           void refreshBridgeUnifiedInbox();
         } else {
@@ -895,6 +935,7 @@ export function PairingWorkspaceView() {
         // Invalidate any stale in-flight initial listHosts() so it cannot clobber newly paired hosts
         hostLoadSeqRef.current += 1;
         const confirmedHost = event.host;
+        const resetEpochAtPair = workspaceResetEpochRef.current;
         setRevokedNotice(null);
         setHosts((prev) => [
           confirmedHost,
@@ -906,7 +947,10 @@ export function PairingWorkspaceView() {
         } else {
           void bridge
             .listAuthorizedClients(confirmedHost.hostId)
-            .then(setClients)
+            .then((nextClients) => {
+              if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
+              setClients(nextClients);
+            })
             .catch(() => {});
         }
         const snapVerBefore = liveSnapshotVerRef.current[confirmedHost.hostId] ?? 0;
@@ -920,6 +964,7 @@ export function PairingWorkspaceView() {
         void bridge
           .getConnectionSnapshot(confirmedHost.hostId)
           .then((snap) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveSnapshotVerRef.current[confirmedHost.hostId] ?? 0) === snapVerBefore) {
               setSnapshotsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: snap }));
             }
@@ -928,6 +973,7 @@ export function PairingWorkspaceView() {
         void bridge
           .listOfflineQueue(confirmedHost.hostId)
           .then((items) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveQueueVerRef.current[confirmedHost.hostId] ?? 0) === queueVerBefore) {
               setQueueByHost((prev) => ({ ...prev, [confirmedHost.hostId]: items }));
               reconcilePendingOfflineTasks(confirmedHost.hostId, items);
@@ -937,6 +983,7 @@ export function PairingWorkspaceView() {
         void bridge
           .getHostDoctor(confirmedHost.hostId)
           .then((report) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveDoctorVerRef.current[confirmedHost.hostId] ?? 0) === doctorVerBefore) {
               setDoctorByHost((prev) => ({ ...prev, [confirmedHost.hostId]: report }));
             }
@@ -945,6 +992,7 @@ export function PairingWorkspaceView() {
         void bridge
           .getEffectiveSettings(confirmedHost.hostId)
           .then((settings) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveSettingsVerRef.current[confirmedHost.hostId] ?? 0) === settingsVerBefore) {
               setSettingsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: settings }));
             }
@@ -953,6 +1001,7 @@ export function PairingWorkspaceView() {
         void bridge
           .listQuotas(confirmedHost.hostId)
           .then((quotas) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveQuotasVerRef.current[confirmedHost.hostId] ?? 0) === quotasVerBefore) {
               setQuotasByHost((prev) => ({ ...prev, [confirmedHost.hostId]: quotas }));
             }
@@ -961,6 +1010,7 @@ export function PairingWorkspaceView() {
         void bridge
           .listTeamTemplates(confirmedHost.hostId)
           .then((templates) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if (
               (liveTeamTemplatesVerRef.current[confirmedHost.hostId] ?? 0) ===
               teamTemplatesVerBefore
@@ -975,6 +1025,7 @@ export function PairingWorkspaceView() {
         void bridge
           .listProjects(confirmedHost.hostId)
           .then((projects) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveProjectsVerRef.current[confirmedHost.hostId] ?? 0) === projectsVerBefore) {
               setProjectsByHost((prev) => ({ ...prev, [confirmedHost.hostId]: projects }));
               setActiveProjectIdByHost((prev) => ({
@@ -987,6 +1038,7 @@ export function PairingWorkspaceView() {
         void bridge
           .listTasks(confirmedHost.hostId)
           .then((tasks) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveTasksVerRef.current[confirmedHost.hostId] ?? 0) === tasksVerBefore) {
               setTasksByHost((prev) => ({ ...prev, [confirmedHost.hostId]: tasks }));
               setActiveTaskIdByHost((prev) => ({
@@ -999,6 +1051,7 @@ export function PairingWorkspaceView() {
         void bridge
           .listExternalSessions(confirmedHost.hostId)
           .then((sessions) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             setExternalSessionsByHost((prev) => ({
               ...prev,
               [confirmedHost.hostId]: sessions,
@@ -1032,6 +1085,24 @@ export function PairingWorkspaceView() {
     return bridge.subscribeConnectionEvents((event) => {
       if (event.type === 'snapshot_updated') {
         const snap = event.snapshot;
+        const prevSnap = snapshotsByHostRef.current[snap.hostId];
+        const wasStr0mDirect =
+          prevSnap?.routeTier === 'tier1_lan_quic' &&
+          prevSnap?.lanTransportKind === 'str0m_webrtc';
+        const isNowStr0mDirect =
+          snap.routeTier === 'tier1_lan_quic' && snap.lanTransportKind === 'str0m_webrtc';
+        if (snap.hostId === selectedHostIdRef.current) {
+          if (isNowStr0mDirect) {
+            setLanProbeFeedback(null);
+          } else if (
+            wasStr0mDirect &&
+            snap.routeTier === 'tier3_relay_wss' &&
+            snap.phase === 'ready' &&
+            !snap.statusError
+          ) {
+            setLanProbeFeedback('已无缝切回加密中继通道，事件序号连续无丢包');
+          }
+        }
         liveSnapshotVerRef.current[snap.hostId] =
           (liveSnapshotVerRef.current[snap.hostId] ?? 0) + 1;
         setSnapshotsByHost((prev) => ({ ...prev, [snap.hostId]: snap }));
@@ -1073,7 +1144,9 @@ export function PairingWorkspaceView() {
             .then((freshHosts) => {
               if (unknownHostRefreshSeqRef.current !== unknownSeq) return;
               setHosts(freshHosts);
-              void hydrateBackgroundHostSummary(snap.hostId);
+              void hydrateBackgroundHostSummary(snap.hostId, {
+                shouldCommit: () => unknownHostRefreshSeqRef.current === unknownSeq,
+              });
               void refreshBridgeUnifiedInbox();
             })
             .catch(() => {});
@@ -1088,9 +1161,11 @@ export function PairingWorkspaceView() {
         setSkippedNotice(event.notice);
         if (event.notice.reason === 'cron_job_not_found') {
           const skipHostId = event.notice.hostId;
+          const resetEpochAtSkip = workspaceResetEpochRef.current;
           void bridge
             .listCronJobs(skipHostId)
             .then((fresh) => {
+              if (workspaceResetEpochRef.current !== resetEpochAtSkip) return;
               liveCronJobsVerRef.current[skipHostId] =
                 (liveCronJobsVerRef.current[skipHostId] ?? 0) + 1;
               setCronJobsByHost((prev) => ({
@@ -1106,6 +1181,9 @@ export function PairingWorkspaceView() {
 
   useEffect(() => {
     return bridge.subscribeEvents('*', (batch) => {
+      if (isAppLockedRef.current && batch.length > 0) {
+        setLockedBackgroundUpdates((prev) => prev + batch.length);
+      }
       for (const env of batch) {
         if (env.event.kind === 'host_doctor_updated') {
           const { tools_json, service_active, discovered_models, channels } = env.event;
@@ -1998,6 +2076,7 @@ export function PairingWorkspaceView() {
 
   const refreshDoctorForHost = useCallback(
     (hostId: string) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
       setDoctorError(null);
       if (!doctorByHostRef.current[hostId]) {
@@ -2006,12 +2085,18 @@ export function PairingWorkspaceView() {
       void bridge
         .getHostDoctor(hostId)
         .then((report) => {
+          if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
           if ((liveDoctorVerRef.current[hostId] ?? 0) === doctorVerBefore) {
             setDoctorByHost((prev) => ({ ...prev, [hostId]: report }));
           }
         })
         .catch((err: unknown) => {
-          if (selectedHostIdRef.current !== hostId) return;
+          if (
+            workspaceResetEpochRef.current !== resetEpochAtStart ||
+            selectedHostIdRef.current !== hostId
+          ) {
+            return;
+          }
           setDoctorError(
             isStructuredAppError(err)
               ? err
@@ -2025,7 +2110,10 @@ export function PairingWorkspaceView() {
           );
         })
         .finally(() => {
-          if (selectedHostIdRef.current === hostId) {
+          if (
+            workspaceResetEpochRef.current === resetEpochAtStart &&
+            selectedHostIdRef.current === hostId
+          ) {
             setDoctorLoading(false);
           }
         });
@@ -2035,6 +2123,7 @@ export function PairingWorkspaceView() {
 
   const refreshSettingsForHost = useCallback(
     (hostId: string) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
       setSettingsLoadError(null);
       if (!settingsByHostRef.current[hostId]) {
@@ -2043,12 +2132,18 @@ export function PairingWorkspaceView() {
       void bridge
         .getEffectiveSettings(hostId)
         .then((settings) => {
+          if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
           if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
             setSettingsByHost((prev) => ({ ...prev, [hostId]: settings }));
           }
         })
         .catch((err: unknown) => {
-          if (selectedHostIdRef.current !== hostId) return;
+          if (
+            workspaceResetEpochRef.current !== resetEpochAtStart ||
+            selectedHostIdRef.current !== hostId
+          ) {
+            return;
+          }
           setSettingsLoadError(
             isStructuredAppError(err)
               ? err
@@ -2062,7 +2157,10 @@ export function PairingWorkspaceView() {
           );
         })
         .finally(() => {
-          if (selectedHostIdRef.current === hostId) {
+          if (
+            workspaceResetEpochRef.current === resetEpochAtStart &&
+            selectedHostIdRef.current === hostId
+          ) {
             setSettingsLoading(false);
           }
         });
@@ -2072,6 +2170,7 @@ export function PairingWorkspaceView() {
 
   const refreshProjectsForHost = useCallback(
     (hostId: string) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       setProjectsError(null);
       if ((projectsByHostRef.current[hostId] ?? []).length === 0) {
@@ -2080,6 +2179,7 @@ export function PairingWorkspaceView() {
       void bridge
         .listProjects(hostId)
         .then((nextProjects) => {
+          if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
           if ((liveProjectsVerRef.current[hostId] ?? 0) === projectsVerBefore) {
             setProjectsByHost((prev) => ({ ...prev, [hostId]: nextProjects }));
             setActiveProjectIdByHost((prev) => {
@@ -2090,7 +2190,12 @@ export function PairingWorkspaceView() {
           }
         })
         .catch((err: unknown) => {
-          if (selectedHostIdRef.current !== hostId) return;
+          if (
+            workspaceResetEpochRef.current !== resetEpochAtStart ||
+            selectedHostIdRef.current !== hostId
+          ) {
+            return;
+          }
           setProjectsError(
             isStructuredAppError(err)
               ? err
@@ -2104,7 +2209,10 @@ export function PairingWorkspaceView() {
           );
         })
         .finally(() => {
-          if (selectedHostIdRef.current === hostId) {
+          if (
+            workspaceResetEpochRef.current === resetEpochAtStart &&
+            selectedHostIdRef.current === hostId
+          ) {
             setProjectsLoading(false);
           }
         });
@@ -2169,6 +2277,7 @@ export function PairingWorkspaceView() {
 
   const refreshTeamTemplatesForHost = useCallback(
     async (hostId: string) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const verBefore = liveTeamTemplatesVerRef.current[hostId] ?? 0;
       if (selectedHostIdRef.current === hostId) {
         setTeamTemplatesError(null);
@@ -2178,11 +2287,15 @@ export function PairingWorkspaceView() {
       }
       try {
         const list = await bridge.listTeamTemplates(hostId);
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         if ((liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBefore) {
           setTeamTemplatesByHost((prev) => ({ ...prev, [hostId]: list }));
         }
       } catch (err: unknown) {
-        if (selectedHostIdRef.current === hostId) {
+        if (
+          workspaceResetEpochRef.current === resetEpochAtStart &&
+          selectedHostIdRef.current === hostId
+        ) {
           setTeamTemplatesError(
             isStructuredAppError(err)
               ? err
@@ -2196,7 +2309,10 @@ export function PairingWorkspaceView() {
           );
         }
       } finally {
-        if (selectedHostIdRef.current === hostId) {
+        if (
+          workspaceResetEpochRef.current === resetEpochAtStart &&
+          selectedHostIdRef.current === hostId
+        ) {
           setTeamTemplatesLoading(false);
         }
       }
@@ -2221,10 +2337,12 @@ export function PairingWorkspaceView() {
 
   const refreshEffectiveSettingsForProject = useCallback(
     (hostId: string, projectId: string) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
       void bridge
         .getEffectiveSettings(hostId, projectId)
         .then((settings) => {
+          if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
           if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
             setSettingsByHost((prev) => ({ ...prev, [hostId]: settings }));
           }
@@ -2249,6 +2367,7 @@ export function PairingWorkspaceView() {
         return;
       }
       if (
+        isAppLockedRef.current ||
         globalComposingRef.current ||
         event.isComposing ||
         event.keyCode === 229 ||
@@ -2315,14 +2434,25 @@ export function PairingWorkspaceView() {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       const hostId = selectedHostIdRef.current;
       if (!hostId) return;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       void bridge
         .reconnectHostNow(hostId)
         .then(async (nextSnap) => {
-          if (selectedHostIdRef.current !== hostId) return;
+          if (
+            workspaceResetEpochRef.current !== resetEpochAtStart ||
+            selectedHostIdRef.current !== hostId
+          ) {
+            return;
+          }
           liveSnapshotVerRef.current[hostId] = (liveSnapshotVerRef.current[hostId] ?? 0) + 1;
           setSnapshotsByHost((prev) => ({ ...prev, [hostId]: nextSnap }));
           const nextQueue = await bridge.listOfflineQueue(hostId);
-          if (selectedHostIdRef.current !== hostId) return;
+          if (
+            workspaceResetEpochRef.current !== resetEpochAtStart ||
+            selectedHostIdRef.current !== hostId
+          ) {
+            return;
+          }
           liveQueueVerRef.current[hostId] = (liveQueueVerRef.current[hostId] ?? 0) + 1;
           setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
         })
@@ -2347,9 +2477,190 @@ export function PairingWorkspaceView() {
     };
   }, [bridge]);
 
+  // S-32 Client-Local WebAuthn / Face ID auto-lock on background timeout & cross-window sync
+  const cancelPendingLanProbe = useCallback(() => {
+    lanProbeSeqRef.current += 1;
+    if (lanProbeTimerRef.current !== null) {
+      window.clearTimeout(lanProbeTimerRef.current);
+      lanProbeTimerRef.current = null;
+    }
+    setProbingLan(false);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      lanProbeSeqRef.current += 1;
+      if (lanProbeTimerRef.current !== null) {
+        window.clearTimeout(lanProbeTimerRef.current);
+        lanProbeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const clearWorkspaceLocalState = useCallback(() => {
+    workspaceResetEpochRef.current += 1;
+    reconnectSeqRef.current += 1;
+    hostLoadSeqRef.current += 1;
+    inboxRefreshSeqRef.current += 1;
+    bridgeInboxSeqRef.current += 1;
+    unknownHostRefreshSeqRef.current += 1;
+    externalScanSeqRef.current += 1;
+    selectedHostIdRef.current = null;
+    activeProjectIdRef.current = null;
+    activeTaskIdRef.current = null;
+    hostsRef.current = [];
+    snapshotsByHostRef.current = {};
+    doctorByHostRef.current = {};
+    settingsByHostRef.current = {};
+    teamTemplatesByHostRef.current = {};
+    projectsByHostRef.current = {};
+    tasksByHostRef.current = {};
+    streamCachesByHostRef.current.clear();
+    queuedGoalDraftByCmdIdRef.current.clear();
+    pendingCopiedDraftRef.current = null;
+    pendingCloneDirByUrlRef.current = {};
+    cancelPendingLanProbe();
+    setReconnecting(false);
+    setProbingLan(false);
+    setLanProbeFeedback(null);
+    setConnectionActionError(null);
+    setRevokeError(null);
+    setRevokingPubkeys(new Set());
+    setRevokingOfflineIds(new Set());
+    setFailedRevokeClient(null);
+    setLoadError(null);
+    setConsumedNotice(null);
+    setSkippedNotice(null);
+    setRevokedNotice(null);
+    setCarriedDraftText(null);
+    setRestoredDraftInjection(null);
+    setRestoredGoalDraftJson(null);
+    setAutoSubmitTurnInjection(null);
+    setPtyPrefillCommand(null);
+    setPendingEventAnchor(null);
+    setFocusedDiffTarget(null);
+    setActiveDiffEditorDirty(false);
+    setWorkspaceDiffRevByScope({});
+    setPtyActivatedByScope({});
+    setPtyRunningByScope({});
+    setMobileTaskDetailOpen(false);
+    setTaskAssetsLoadingByScope({});
+    setTaskAssetsErrorByScope({});
+    setDoctorLoading(false);
+    setSettingsLoading(false);
+    setProjectsLoading(false);
+    setTeamTemplatesLoading(false);
+    setCronJobsLoading(false);
+    setDoctorError(null);
+    setSettingsLoadError(null);
+    setProjectsError(null);
+    setTeamTemplatesError(null);
+    setCancelTaskError(null);
+    setCancellingTaskId(null);
+    setWorktreeGcHostId(null);
+    setExternalScanPhase('idle');
+    setExternalScanError(null);
+    setInboxLoading(false);
+    setInboxLoadError(null);
+    setBiometricConfig(readBiometricLockConfig());
+    setIsAppLocked(false);
+    setLockedBackgroundUpdates(0);
+    setHosts([]);
+    setSelectedHostId(null);
+    setClients([]);
+    setSnapshotsByHost({});
+    setQueueByHost({});
+    setDoctorByHost({});
+    setSettingsByHost({});
+    setQuotasByHost({});
+    setTeamTemplatesByHost({});
+    setProjectsByHost({});
+    setTasksByHost({});
+    setExternalSessionsByHost({});
+    setPendingOfflineTasksByHost({});
+    setActiveProjectIdByHost({});
+    setActiveTaskIdByHost({});
+    setCloneJobsByHost({});
+    setTaskAssetsByScope({});
+    setLiveDiffCommentsByScope({});
+    setDiffFilesCountByScope({});
+    setDiffDraftCountByScope({});
+    setCronJobsByHost({});
+    setPendingApprovalsByHost({});
+    setBridgeInboxItems([]);
+    setLastGcSummaryByHost({});
+    setWizardOpen(false);
+    setDevicesOpen(false);
+    setSettingsOpen(false);
+    setHostPopoverOpen(false);
+    setMailboxOpen(false);
+    setUpgradeGuideOpen(false);
+    setDisposalOpen(false);
+    setHandoffOverlayOpen(false);
+    setGoalOverlayOpen(false);
+    setCronOverlayOpen(false);
+    setInboxOverlayOpen(false);
+    setGlobalQuotaOpen(false);
+    setWorktreeGcOpen(false);
+    setCommandPaletteOpen(false);
+    setQuickApprovalOpen(false);
+    setMobileProjectsOpen(false);
+    setAddProjectOpen(false);
+    setSettingsProjectId(null);
+    setCreateTaskProjectId(null);
+    setPreviewExternalSession(null);
+    setNarrowInspectorDrawerOpen(false);
+  }, [cancelPendingLanProbe]);
+
+  useEffect(() => {
+    const unsubSync = subscribeBiometricCrossWindowSync((update) => {
+      if (update.config) {
+        setBiometricConfig(update.config);
+        if (!update.config.enabled) {
+          setIsAppLocked(false);
+          setLockedBackgroundUpdates(0);
+        }
+      }
+      if (typeof update.locked === 'boolean') {
+        setIsAppLocked(update.locked);
+        if (!update.locked) setLockedBackgroundUpdates(0);
+      }
+      if (update.vaultReset) {
+        if (handlingLocalVaultResetRef.current) return;
+        clearWorkspaceLocalState();
+        void bridge.resetLocalDeviceCache?.()?.catch(() => {});
+      }
+    });
+    const onVisibilityAutoLock = () => {
+      const cfg = readBiometricLockConfig();
+      if (!cfg.enabled || !cfg.credentialId) return;
+      if (document.visibilityState === 'hidden') {
+        hiddenSinceRef.current = Date.now();
+        if (cfg.timeoutSec === 0) {
+          setIsAppLocked(true);
+          broadcastBiometricLockedState(true);
+        }
+      } else if (hiddenSinceRef.current !== null) {
+        const elapsedMs = Date.now() - hiddenSinceRef.current;
+        hiddenSinceRef.current = null;
+        if (elapsedMs >= cfg.timeoutSec * 1000) {
+          setIsAppLocked(true);
+          broadcastBiometricLockedState(true);
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityAutoLock);
+    return () => {
+      unsubSync();
+      document.removeEventListener('visibilitychange', onVisibilityAutoLock);
+    };
+  }, [bridge, clearWorkspaceLocalState]);
+
   const handleSelectHost = useCallback(
     async (hostId: string) => {
       const seq = ++hostLoadSeqRef.current;
+      cancelPendingLanProbe();
+      setLanProbeFeedback(null);
       setSelectedHostId(hostId);
       setHostPopoverOpen(false);
       setRevokeError(null);
@@ -2373,21 +2684,35 @@ export function PairingWorkspaceView() {
         );
       }
     },
-    [loadHostDetails],
+    [cancelPendingLanProbe, loadHostDetails],
   );
 
   const handleReconnectNow = useCallback(async () => {
     if (!activeHost) return;
     const targetHostId = activeHost.hostId;
     const targetHostAlias = activeHost.alias;
+    const resetEpochAtStart = workspaceResetEpochRef.current;
+    const seq = ++reconnectSeqRef.current;
     setConnectionActionError(null);
     setReconnecting(true);
     try {
       const nextSnap = await bridge.reconnectHostNow(targetHostId);
+      if (
+        workspaceResetEpochRef.current !== resetEpochAtStart ||
+        reconnectSeqRef.current !== seq
+      ) {
+        return;
+      }
       liveSnapshotVerRef.current[targetHostId] =
         (liveSnapshotVerRef.current[targetHostId] ?? 0) + 1;
       setSnapshotsByHost((prev) => ({ ...prev, [targetHostId]: nextSnap }));
     } catch (err) {
+      if (
+        workspaceResetEpochRef.current !== resetEpochAtStart ||
+        reconnectSeqRef.current !== seq
+      ) {
+        return;
+      }
       if (selectedHostIdRef.current === targetHostId) {
         setConnectionActionError(
           isStructuredAppError(err)
@@ -2402,15 +2727,110 @@ export function PairingWorkspaceView() {
         );
       }
     } finally {
-      setReconnecting(false);
+      if (
+        workspaceResetEpochRef.current === resetEpochAtStart &&
+        reconnectSeqRef.current === seq
+      ) {
+        setReconnecting(false);
+      }
     }
   }, [activeHost, bridge]);
+
+  const handleProbeLanDirect = useCallback(async () => {
+    if (!activeHost || !bridge.probeLanDirect) return;
+    const targetHostId = activeHost.hostId;
+    const seq = ++lanProbeSeqRef.current;
+    if (lanProbeTimerRef.current !== null) {
+      window.clearTimeout(lanProbeTimerRef.current);
+      lanProbeTimerRef.current = null;
+    }
+    setLanProbeFeedback(null);
+    setProbingLan(true);
+
+    let localTimerId: number | null = null;
+    try {
+      const budgetPromise = new Promise<'timeout'>((resolve) => {
+        localTimerId = window.setTimeout(() => {
+          if (lanProbeTimerRef.current === localTimerId) {
+            lanProbeTimerRef.current = null;
+          }
+          resolve('timeout');
+        }, WEBRTC_LAN_PROBE_BUDGET_MS);
+        lanProbeTimerRef.current = localTimerId;
+      });
+      const result = await Promise.race([bridge.probeLanDirect(targetHostId), budgetPromise]);
+      if (lanProbeSeqRef.current !== seq) return;
+      if (result === 'timeout') {
+        setLanProbeFeedback('局域网 UDP 暂不可达（1.5 s 探测预算），已静默维持加密中继通道');
+        return;
+      }
+      liveSnapshotVerRef.current[targetHostId] =
+        (liveSnapshotVerRef.current[targetHostId] ?? 0) + 1;
+      setSnapshotsByHost((prev) => ({ ...prev, [targetHostId]: result }));
+      if (result.routeTier === 'tier1_lan_quic' && result.lanTransportKind === 'str0m_webrtc') {
+        setLanProbeFeedback(null);
+      } else {
+        setLanProbeFeedback('局域网直连暂不可达，已静默维持加密中继通道');
+      }
+    } catch {
+      if (lanProbeSeqRef.current === seq) {
+        setLanProbeFeedback('局域网直连暂不可达，已静默维持加密中继通道');
+      }
+    } finally {
+      if (localTimerId !== null) {
+        window.clearTimeout(localTimerId);
+        if (lanProbeTimerRef.current === localTimerId) {
+          lanProbeTimerRef.current = null;
+        }
+      }
+      if (lanProbeSeqRef.current === seq) {
+        setProbingLan(false);
+      }
+    }
+  }, [activeHost, bridge]);
+
+  const handleChangeBiometricConfig = useCallback((next: BiometricLockConfig) => {
+    writeBiometricLockConfig(next);
+    setBiometricConfig(next);
+    if (!next.enabled) {
+      setIsAppLocked(false);
+      setLockedBackgroundUpdates(0);
+      broadcastBiometricLockedState(false);
+    }
+  }, []);
+
+  const handleLockAppNow = useCallback(() => {
+    if (!biometricConfig.enabled || !biometricConfig.credentialId) return;
+    setCommandPaletteOpen(false);
+    setQuickApprovalOpen(false);
+    setHostPopoverOpen(false);
+    setIsAppLocked(true);
+    broadcastBiometricLockedState(true);
+  }, [biometricConfig.credentialId, biometricConfig.enabled]);
+
+  const handleResetLocalVault = useCallback(async () => {
+    handlingLocalVaultResetRef.current = true;
+    try {
+      workspaceResetEpochRef.current += 1;
+      clearLocalDeviceCacheForReset();
+      clearWorkspaceLocalState();
+      try {
+        await bridge.resetLocalDeviceCache?.();
+      } catch {
+        // Best-effort bridge cache wipe
+      }
+      clearWorkspaceLocalState();
+    } finally {
+      handlingLocalVaultResetRef.current = false;
+    }
+  }, [bridge, clearWorkspaceLocalState]);
 
   const handleRevokeOfflineItem = useCallback(
     async (clientCmdId: string): Promise<InlineOfflineRevokeOutcome> => {
       if (!activeHost) return 'failed';
       const targetHostId = activeHost.hostId;
       const targetHostAlias = activeHost.alias;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       setConnectionActionError(null);
       setRevokingOfflineIds((prev) => {
         const next = new Set(prev);
@@ -2424,6 +2844,9 @@ export function PairingWorkspaceView() {
             type: 'revoke_offline_command',
             target_cmd_id: clientCmdId,
           });
+          if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+            return 'failed';
+          }
           outcome = 'removed';
           const savedGoalDraft = queuedGoalDraftByCmdIdRef.current.get(clientCmdId);
           if (savedGoalDraft) {
@@ -2452,6 +2875,9 @@ export function PairingWorkspaceView() {
             }
           }
         } catch (err) {
+          if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+            return 'failed';
+          }
           if (isStructuredAppError(err) && err.code === 'OFFLINE_CMD_ALREADY_CONSUMED') {
             // Graceful non-error transition per S-05 §3 & §4.2 (event_seq synced by bridge & refreshed below)
             setConsumedNotice('宿主机已上线接收执行');
@@ -2481,6 +2907,9 @@ export function PairingWorkspaceView() {
           }
         }
 
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+          return outcome;
+        }
         try {
           const snapVerBefore = liveSnapshotVerRef.current[targetHostId] ?? 0;
           const queueVerBefore = liveQueueVerRef.current[targetHostId] ?? 0;
@@ -2488,7 +2917,10 @@ export function PairingWorkspaceView() {
             bridge.getConnectionSnapshot(targetHostId),
             bridge.listOfflineQueue(targetHostId),
           ]);
-          if (selectedHostIdRef.current === targetHostId) {
+          if (
+            workspaceResetEpochRef.current === resetEpochAtStart &&
+            selectedHostIdRef.current === targetHostId
+          ) {
             if ((liveSnapshotVerRef.current[targetHostId] ?? 0) === snapVerBefore) {
               setSnapshotsByHost((prev) => ({ ...prev, [targetHostId]: nextSnap }));
             }
@@ -2502,11 +2934,13 @@ export function PairingWorkspaceView() {
         }
         return outcome;
       } finally {
-        setRevokingOfflineIds((prev) => {
-          const next = new Set(prev);
-          next.delete(clientCmdId);
-          return next;
-        });
+        if (workspaceResetEpochRef.current === resetEpochAtStart) {
+          setRevokingOfflineIds((prev) => {
+            const next = new Set(prev);
+            next.delete(clientCmdId);
+            return next;
+          });
+        }
       }
     },
     [activeHost, bridge, refreshHostState],
@@ -2534,6 +2968,7 @@ export function PairingWorkspaceView() {
       if (!activeHost || client.isCurrentDevice) return;
       const targetHostId = activeHost.hostId;
       const targetHostAlias = activeHost.alias;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       setRevokeError(null);
       setFailedRevokeClient(null);
       setRevokingPubkeys((prev) => {
@@ -2546,15 +2981,21 @@ export function PairingWorkspaceView() {
           type: 'revoke_authorized_client',
           client_pubkey_hex: client.clientPubkeyHex,
         });
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         const nextHosts = await bridge.listHosts();
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         setHosts(nextHosts);
         if (selectedHostIdRef.current === targetHostId) {
           const nextClients = await bridge.listAuthorizedClients(targetHostId);
-          if (selectedHostIdRef.current === targetHostId) {
+          if (
+            workspaceResetEpochRef.current === resetEpochAtStart &&
+            selectedHostIdRef.current === targetHostId
+          ) {
             setClients(nextClients);
           }
         }
       } catch (err) {
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         const mapped: AppError = isStructuredAppError(err)
           ? err
           : {
@@ -2577,11 +3018,13 @@ export function PairingWorkspaceView() {
           setFailedRevokeClient(client);
         }
       } finally {
-        setRevokingPubkeys((prev) => {
-          const next = new Set(prev);
-          next.delete(client.clientPubkeyHex);
-          return next;
-        });
+        if (workspaceResetEpochRef.current === resetEpochAtStart) {
+          setRevokingPubkeys((prev) => {
+            const next = new Set(prev);
+            next.delete(client.clientPubkeyHex);
+            return next;
+          });
+        }
       }
     },
     [activeHost, bridge, refreshHostState],
@@ -2590,12 +3033,17 @@ export function PairingWorkspaceView() {
   const handleRunHostDoctor = useCallback(async () => {
     const hostId = selectedHostIdRef.current;
     if (!hostId) return;
+    const resetEpochAtStart = workspaceResetEpochRef.current;
     setDoctorError(null);
     await bridge.sendCommand(hostId, { type: 'run_host_doctor' });
+    if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
     const verBeforeFetch = (liveDoctorVerRef.current[hostId] ?? 0) + 1;
     liveDoctorVerRef.current[hostId] = verBeforeFetch;
     const latest = await bridge.getHostDoctor(hostId);
-    if ((liveDoctorVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+    if (
+      workspaceResetEpochRef.current === resetEpochAtStart &&
+      (liveDoctorVerRef.current[hostId] ?? 0) === verBeforeFetch
+    ) {
       setDoctorByHost((prev) => ({ ...prev, [hostId]: latest }));
     }
   }, [bridge]);
@@ -2607,16 +3055,23 @@ export function PairingWorkspaceView() {
     ): Promise<{ queuedOffline: boolean; effectiveSettings?: EffectiveSettings }> => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return { queuedOffline: false };
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const res = await bridge.sendCommand(
         hostId,
         { type: 'update_host_settings', patch_json: patchJson },
         options,
       );
       if (!res.queuedOffline) {
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+          return { queuedOffline: false };
+        }
         const verBeforeFetch = (liveSettingsVerRef.current[hostId] ?? 0) + 1;
         liveSettingsVerRef.current[hostId] = verBeforeFetch;
         const latest = await bridge.getEffectiveSettings(hostId);
-        if ((liveSettingsVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+        if (
+          workspaceResetEpochRef.current === resetEpochAtStart &&
+          (liveSettingsVerRef.current[hostId] ?? 0) === verBeforeFetch
+        ) {
           setSettingsByHost((prev) => ({ ...prev, [hostId]: latest }));
         }
         return { queuedOffline: false, effectiveSettings: latest };
@@ -2661,6 +3116,7 @@ export function PairingWorkspaceView() {
     ): Promise<{ queuedOffline: boolean }> => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return { queuedOffline: false };
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const res = await bridge.sendCommand(
         hostId,
         {
@@ -2672,7 +3128,7 @@ export function PairingWorkspaceView() {
         },
         options,
       );
-      if (!res.queuedOffline) {
+      if (!res.queuedOffline && workspaceResetEpochRef.current === resetEpochAtStart) {
         refreshProjectsForHost(hostId);
       }
       return { queuedOffline: res.queuedOffline };
@@ -2684,12 +3140,14 @@ export function PairingWorkspaceView() {
     async (repoUrl: string, targetDirName: string | null) => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       pendingCloneDirByUrlRef.current[repoUrl] = targetDirName;
       await bridge.sendCommand(hostId, {
         type: 'clone_project',
         repo_url: repoUrl,
         target_dir_name: targetDirName,
       });
+      if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
       if (isMobileRef.current) {
         setMobileProjectsOpen(true);
       } else if (sidebarCollapsed) {
@@ -2708,6 +3166,7 @@ export function PairingWorkspaceView() {
     async (cloneJobId: string) => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       setCloneJobsByHost((prev) => ({
         ...prev,
         [hostId]: (prev[hostId] ?? []).map((j) =>
@@ -2735,6 +3194,7 @@ export function PairingWorkspaceView() {
           stallPromise,
         ]);
       } catch (err) {
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         const mapped: AppError = isStructuredAppError(err)
           ? err
           : {
@@ -2767,6 +3227,7 @@ export function PairingWorkspaceView() {
     ): Promise<{ queuedOffline: boolean; project?: ProjectSummary }> => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return { queuedOffline: false };
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const res = await bridge.sendCommand(
         hostId,
         {
@@ -2780,10 +3241,16 @@ export function PairingWorkspaceView() {
         options,
       );
       if (!res.queuedOffline) {
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+          return { queuedOffline: false };
+        }
         const verBeforeFetch = (liveProjectsVerRef.current[hostId] ?? 0) + 1;
         liveProjectsVerRef.current[hostId] = verBeforeFetch;
         const latestList = await bridge.listProjects(hostId);
-        if ((liveProjectsVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+        if (
+          workspaceResetEpochRef.current === resetEpochAtStart &&
+          (liveProjectsVerRef.current[hostId] ?? 0) === verBeforeFetch
+        ) {
           setProjectsByHost((prev) => ({ ...prev, [hostId]: latestList }));
         }
         return {
@@ -2848,6 +3315,7 @@ export function PairingWorkspaceView() {
     ): Promise<{ queuedOffline: boolean }> => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return { queuedOffline: false };
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const draftToCarry = carriedDraftText;
       if (draftToCarry && draftToCarry.trim().length > 0) {
         pendingCopiedDraftRef.current = { projectId: payload.projectId, text: draftToCarry };
@@ -2870,6 +3338,10 @@ export function PairingWorkspaceView() {
           },
           options,
         );
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+          pendingCopiedDraftRef.current = null;
+          return { queuedOffline: false };
+        }
         if (res.queuedOffline) {
           pendingCopiedDraftRef.current = null;
           setCarriedDraftText(null);
@@ -2903,6 +3375,7 @@ export function PairingWorkspaceView() {
     async (taskId: string) => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const hostAlias = activeHost?.alias ?? hostId;
       setCancellingTaskId(taskId);
       setCancelTaskError((prev) =>
@@ -2914,7 +3387,12 @@ export function PairingWorkspaceView() {
           task_id: taskId,
         });
       } catch (err) {
-        if (selectedHostIdRef.current !== hostId) return;
+        if (
+          workspaceResetEpochRef.current !== resetEpochAtStart ||
+          selectedHostIdRef.current !== hostId
+        ) {
+          return;
+        }
         const mapped: AppError = isStructuredAppError(err)
           ? err
           : {
@@ -2926,7 +3404,9 @@ export function PairingWorkspaceView() {
             };
         setCancelTaskError({ hostId, taskId, error: mapped });
       } finally {
-        setCancellingTaskId((prev) => (prev === taskId ? null : prev));
+        if (workspaceResetEpochRef.current === resetEpochAtStart) {
+          setCancellingTaskId((prev) => (prev === taskId ? null : prev));
+        }
       }
     },
     [bridge, activeHost?.alias],
@@ -2983,6 +3463,8 @@ export function PairingWorkspaceView() {
   const handleRecoverRevokeError = useCallback(() => {
     const retryTarget = failedRevokeClient;
     setRevokeError(null);
+    setRevokingPubkeys(new Set());
+    setRevokingOfflineIds(new Set());
     setFailedRevokeClient(null);
     if (retryTarget) {
       void handleRevokeDevice(retryTarget);
@@ -3177,6 +3659,7 @@ export function PairingWorkspaceView() {
           setCancelTaskError(null);
         }
       }
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
       void Promise.all([
@@ -3184,7 +3667,12 @@ export function PairingWorkspaceView() {
         bridge.listProjects(hostId).catch(() => null),
         bridge.listTasks(hostId).catch(() => null),
       ]).then(([sessions, latestProjects, latestTasks]) => {
-        if (selectedHostIdRef.current !== hostId) return;
+        if (
+          workspaceResetEpochRef.current !== resetEpochAtStart ||
+          selectedHostIdRef.current !== hostId
+        ) {
+          return;
+        }
         if (sessions !== null) {
           setExternalSessionsByHost((prev) => ({ ...prev, [hostId]: sessions }));
         }
@@ -3272,10 +3760,12 @@ export function PairingWorkspaceView() {
     async (projectId?: string) => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const verBefore = liveCronJobsVerRef.current[hostId] ?? 0;
       setCronJobsLoading(true);
       try {
         const list = await bridge.listCronJobs(hostId, projectId);
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         if ((liveCronJobsVerRef.current[hostId] ?? 0) === verBefore) {
           setCronJobsByHost((prev) => {
             if (!projectId) {
@@ -3294,7 +3784,9 @@ export function PairingWorkspaceView() {
           });
         }
       } finally {
-        setCronJobsLoading(false);
+        if (workspaceResetEpochRef.current === resetEpochAtStart) {
+          setCronJobsLoading(false);
+        }
       }
     },
     [bridge],
@@ -3400,12 +3892,14 @@ export function PairingWorkspaceView() {
 
   const handleRevokeOfflineItemForHost = useCallback(
     async (hostId: string, clientCmdId: string) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       await bridge.sendCommand(hostId, {
         type: 'revoke_offline_command',
         target_cmd_id: clientCmdId,
       });
+      if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
       const nextQueue = await bridge.listOfflineQueue(hostId).catch(() => null);
-      if (nextQueue) {
+      if (nextQueue && workspaceResetEpochRef.current === resetEpochAtStart) {
         liveQueueVerRef.current[hostId] = (liveQueueVerRef.current[hostId] ?? 0) + 1;
         setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
         reconcilePendingOfflineTasks(hostId, nextQueue);
@@ -3480,6 +3974,7 @@ export function PairingWorkspaceView() {
       archive: boolean,
       options?: { preferOfflineMailbox?: boolean },
     ): Promise<{ clientCmdId: string; queuedOffline: boolean }> => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const res = await bridge.sendCommand(
         hostId,
         {
@@ -3489,9 +3984,9 @@ export function PairingWorkspaceView() {
         },
         options,
       );
-      if (res.queuedOffline) {
+      if (res.queuedOffline && workspaceResetEpochRef.current === resetEpochAtStart) {
         const nextQueue = await bridge.listOfflineQueue(hostId).catch(() => null);
-        if (nextQueue) {
+        if (nextQueue && workspaceResetEpochRef.current === resetEpochAtStart) {
           liveQueueVerRef.current[hostId] = (liveQueueVerRef.current[hostId] ?? 0) + 1;
           setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
           reconcilePendingOfflineTasks(hostId, nextQueue);
@@ -3540,13 +4035,14 @@ export function PairingWorkspaceView() {
   );
 
   const refreshAllHostQuotasInBackground = useCallback(() => {
+    const resetEpochAtStart = workspaceResetEpochRef.current;
     for (const h of hostsRef.current) {
       const hid = h.hostId;
       const verBefore = liveQuotasVerRef.current[hid] ?? 0;
       void bridge
         .listQuotas(hid)
         .then((list) => {
-          if (unmountedRef.current) return;
+          if (unmountedRef.current || workspaceResetEpochRef.current !== resetEpochAtStart) return;
           if ((liveQuotasVerRef.current[hid] ?? 0) === verBefore) {
             setQuotasByHost((prev) => ({ ...prev, [hid]: list }));
           }
@@ -3674,6 +4170,7 @@ export function PairingWorkspaceView() {
       decision: 'allow_once' | 'deny',
       options?: { preferOfflineMailbox?: boolean },
     ) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const res = await bridge.sendCommand(
         hostId,
         {
@@ -3685,14 +4182,16 @@ export function PairingWorkspaceView() {
         },
         options,
       );
+      if (workspaceResetEpochRef.current !== resetEpochAtStart) return res;
       if (res.queuedOffline) {
         const nextQueue = await bridge.listOfflineQueue(hostId).catch(() => null);
-        if (nextQueue) {
+        if (nextQueue && workspaceResetEpochRef.current === resetEpochAtStart) {
           liveQueueVerRef.current[hostId] = (liveQueueVerRef.current[hostId] ?? 0) + 1;
           setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
           reconcilePendingOfflineTasks(hostId, nextQueue);
         }
       }
+      if (workspaceResetEpochRef.current !== resetEpochAtStart) return res;
       postNativeShellBroadcast({
         type: 'approval_mutated',
         senderId: NATIVE_SHELL_WINDOW_ID,
@@ -3918,16 +4417,19 @@ export function PairingWorkspaceView() {
 
   const refreshTaskAssets = useCallback(
     async (hostId: string, taskId: string) => {
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const scope = `${hostId}:${taskId}`;
       const verBefore = liveTaskAssetsVerRef.current[scope] ?? 0;
       setTaskAssetsLoadingByScope((prev) => ({ ...prev, [scope]: true }));
       setTaskAssetsErrorByScope((prev) => ({ ...prev, [scope]: null }));
       try {
         const list = await bridge.listTaskAssets(hostId, taskId);
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         if ((liveTaskAssetsVerRef.current[scope] ?? 0) === verBefore) {
           setTaskAssetsByScope((prev) => ({ ...prev, [scope]: list }));
         }
       } catch (err: unknown) {
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
         setTaskAssetsErrorByScope((prev) => ({
           ...prev,
           [scope]: isStructuredAppError(err)
@@ -3941,7 +4443,9 @@ export function PairingWorkspaceView() {
               },
         }));
       } finally {
-        setTaskAssetsLoadingByScope((prev) => ({ ...prev, [scope]: false }));
+        if (workspaceResetEpochRef.current === resetEpochAtStart) {
+          setTaskAssetsLoadingByScope((prev) => ({ ...prev, [scope]: false }));
+        }
       }
     },
     [bridge],
@@ -3959,6 +4463,7 @@ export function PairingWorkspaceView() {
     ): Promise<{ queuedOffline: boolean; templates?: TeamTemplateDto[] }> => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return { queuedOffline: false };
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const ack = await bridge.sendCommand(
         hostId,
         {
@@ -3968,11 +4473,17 @@ export function PairingWorkspaceView() {
         options,
       );
       if (!ack.queuedOffline) {
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+          return { queuedOffline: false };
+        }
         const verBeforeFetch = (liveTeamTemplatesVerRef.current[hostId] ?? 0) + 1;
         liveTeamTemplatesVerRef.current[hostId] = verBeforeFetch;
         const latest = await bridge.listTeamTemplates(hostId).catch(() => null);
         if (latest) {
-          if ((liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+          if (
+            workspaceResetEpochRef.current === resetEpochAtStart &&
+            (liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBeforeFetch
+          ) {
             setTeamTemplatesByHost((prev) => ({ ...prev, [hostId]: latest }));
             if (selectedHostIdRef.current === hostId) {
               setTeamTemplatesError(null);
@@ -3993,6 +4504,7 @@ export function PairingWorkspaceView() {
     ): Promise<{ queuedOffline: boolean; templates?: TeamTemplateDto[] }> => {
       const hostId = selectedHostIdRef.current;
       if (!hostId) return { queuedOffline: false };
+      const resetEpochAtStart = workspaceResetEpochRef.current;
       const ack = await bridge.sendCommand(
         hostId,
         {
@@ -4002,11 +4514,17 @@ export function PairingWorkspaceView() {
         options,
       );
       if (!ack.queuedOffline) {
+        if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+          return { queuedOffline: false };
+        }
         const verBeforeFetch = (liveTeamTemplatesVerRef.current[hostId] ?? 0) + 1;
         liveTeamTemplatesVerRef.current[hostId] = verBeforeFetch;
         const latest = await bridge.listTeamTemplates(hostId).catch(() => null);
         if (latest) {
-          if ((liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBeforeFetch) {
+          if (
+            workspaceResetEpochRef.current === resetEpochAtStart &&
+            (liveTeamTemplatesVerRef.current[hostId] ?? 0) === verBeforeFetch
+          ) {
             setTeamTemplatesByHost((prev) => ({ ...prev, [hostId]: latest }));
             if (selectedHostIdRef.current === hostId) {
               setTeamTemplatesError(null);
@@ -4788,6 +5306,29 @@ export function PairingWorkspaceView() {
     centerTaskColumn
   );
 
+  // S-32 Privacy Shield: unmount ALL sensitive workspace/overlay DOM while locked;
+  // background useEffect event/connection subscriptions stay active for continuous catch-up
+  if (isAppLocked && biometricConfig.enabled && biometricConfig.credentialId) {
+    const lockedOffline =
+      activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline';
+    return (
+      <AppBiometricLockScreen
+        credentialId={biometricConfig.credentialId}
+        authenticatorLabel={biometricConfig.authenticatorLabel}
+        isOffline={Boolean(lockedOffline)}
+        backgroundUpdateCount={lockedBackgroundUpdates}
+        onUnlocked={() => {
+          setIsAppLocked(false);
+          setLockedBackgroundUpdates(0);
+          broadcastBiometricLockedState(false);
+        }}
+        onResetLocalVault={() => {
+          void handleResetLocalVault();
+        }}
+      />
+    );
+  }
+
   return (
     <div
       className={`cc-pairing-shell${activeHost ? ' cc-pairing-shell--ready' : ''}`}
@@ -4974,6 +5515,16 @@ export function PairingWorkspaceView() {
                 ) : null}
               </span>
             </Button>
+            {biometricConfig.enabled && biometricConfig.credentialId ? (
+              <Button
+                variant="secondary"
+                size="md"
+                onClick={handleLockAppNow}
+                data-testid="topbar-lock-now-btn"
+              >
+                锁定
+              </Button>
+            ) : null}
             <Button
               variant="secondary"
               size="md"
@@ -5375,6 +5926,7 @@ export function PairingWorkspaceView() {
           restoredDraftJson={restoredGoalDraftJson}
           onConsumeRestoredDraft={() => setRestoredGoalDraftJson(null)}
           onSubmitAction={async (action, opts) => {
+            const resetEpochAtStart = workspaceResetEpochRef.current;
             const res = await bridge.sendCommand(
               activeHost.hostId,
               {
@@ -5385,6 +5937,7 @@ export function PairingWorkspaceView() {
               opts,
             );
             if (
+              workspaceResetEpochRef.current === resetEpochAtStart &&
               res.queuedOffline &&
               (action.action === 'arm' || action.action === 'update')
             ) {
@@ -5461,12 +6014,22 @@ export function PairingWorkspaceView() {
         activeHost={activeHost}
         snapshot={activeSnapshot}
         reconnecting={reconnecting}
+        probingLan={probingLan}
+        lanProbeFeedback={lanProbeFeedback}
         onSelectHost={(hostId) => {
+          setLanProbeFeedback(null);
           void handleSelectHost(hostId);
         }}
         onReconnectNow={() => {
           void handleReconnectNow();
         }}
+        onProbeLanDirect={
+          bridge.probeLanDirect
+            ? () => {
+                void handleProbeLanDirect();
+              }
+            : undefined
+        }
         onOpenOfflineQueue={() => setMailboxOpen(true)}
         onPairNewDevice={() => setWizardOpen(true)}
       />
@@ -5534,6 +6097,9 @@ export function PairingWorkspaceView() {
         onOpenWorktreeGc={() => {
           handleOpenWorktreeGc(activeHost?.hostId);
         }}
+        biometricConfig={biometricConfig}
+        onChangeBiometricConfig={handleChangeBiometricConfig}
+        onTriggerBiometricLockNow={handleLockAppNow}
       />
 
       <GlobalQuotaDashboard

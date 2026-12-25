@@ -20,9 +20,8 @@ pub enum OfflineRevokeUiOutcome {
     },
 }
 
-/// Evaluates `HostCapabilities` minor-version lag so UI can hide unsupported future entries
-/// cleanly (`FD-6` §6.3 & `S-05` §2 row 7). Note: `S-32` `supports_str0m_lan` is intentionally
-/// omitted until `S-32` (`S-05` Zero-Stub L17).
+/// Evaluates `HostCapabilities` minor-version lag so UI can hide unsupported entries cleanly
+/// (`FD-6` §6.3, `S-05` §2 row 7, & `S-32` §五 unlocking `supports_str0m_lan`).
 pub fn list_pending_upgrade_capabilities(caps: &HostCapabilities) -> Vec<&'static str> {
     let mut pending = Vec::new();
     if !caps.supports_turn_rollback {
@@ -33,6 +32,9 @@ pub fn list_pending_upgrade_capabilities(caps: &HostCapabilities) -> Vec<&'stati
     }
     if !caps.supports_rmcp_team {
         pending.push("本地 rmcp 5 角色团队编排");
+    }
+    if !caps.supports_str0m_lan {
+        pending.push("str0m WebRTC 局域网直连");
     }
     pending
 }

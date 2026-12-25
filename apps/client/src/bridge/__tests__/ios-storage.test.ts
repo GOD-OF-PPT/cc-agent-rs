@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { EventEnvelope } from '../generated';
-import type { AsyncStorageBackend } from '../wasm-worker/idb-backend';
+import { MemoryAsyncStorageBackend, type AsyncStorageBackend } from '../wasm-worker/idb-backend';
 import {
   ASSET_BLOBS_MAX_BYTES,
   HOT_PROJECTION_MAX_BYTES,
@@ -103,6 +103,7 @@ describe('S-02 iOS PWA 3-Table Storage & 48 MiB LRU Quota (FD-1)', () => {
         }
       },
       async deleteRecord() {},
+      async clearAll() {},
     };
 
     const storage = new IosThreeTableStorage(flakyBackend);
@@ -131,6 +132,7 @@ describe('S-02 iOS PWA 3-Table Storage & 48 MiB LRU Quota (FD-1)', () => {
         throw err;
       },
       async deleteRecord() {},
+      async clearAll() {},
     };
     const fullStorage = new IosThreeTableStorage(alwaysFullBackend);
     try {
@@ -183,5 +185,22 @@ describe('S-02 iOS PWA 3-Table Storage & 48 MiB LRU Quota (FD-1)', () => {
     expect(stats.blobBytes).toBeLessThanOrEqual(ASSET_BLOBS_MAX_BYTES);
     expect(storage.getAssetBlob(adoptedHash, 99_999)?.byteLength).toBe(2 * 1024 * 1024);
     expect(storage.getAssetBlob('cold-0', 99_999)).toBeUndefined();
+  });
+
+  it('S-32: drops in-flight insertHotEvent and insertAssetBlob writes when clearAll() runs concurrently', async () => {
+    const backend = new MemoryAsyncStorageBackend();
+    const storage = new IosThreeTableStorage(backend);
+    const pEvent = storage.insertHotEvent(makeEvent('host-mac', 'task-race', 42), 1_000, 128);
+    const pBlob = storage.insertAssetBlob('b3-race-01', new Uint8Array([1, 2, 3, 4]), 1_000);
+    await storage.clearAll();
+    await Promise.all([pEvent, pBlob]);
+
+    expect(storage.listHotEvents()).toEqual([]);
+    expect(storage.getAssetBlob('b3-race-01', 2_000)).toBeUndefined();
+    expect(storage.stats().hotEvents).toBe(0);
+    expect(storage.stats().blobCount).toBe(0);
+    expect(backend.tables.hot_projection.size).toBe(0);
+    expect(backend.tables.asset_blobs.size).toBe(0);
+    expect(backend.tables.pinned_vault.size).toBe(0);
   });
 });

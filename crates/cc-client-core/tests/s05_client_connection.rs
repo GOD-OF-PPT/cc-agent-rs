@@ -87,17 +87,26 @@ async fn desktop_connection_controller_handles_skew_offline_revoke_race_catchup_
     assert_eq!(notices.len(), 1);
     assert_eq!(notices[0].restored_draft.as_deref(), Some("原离线草稿内容"));
 
-    // 3. Minor skew capability inspection (S-32 str0m hidden!) vs Major mismatch write block
+    // 3. Minor skew capability inspection (S-32 unlocked supports_str0m_lan!) vs Major mismatch write block
     let old_minor_caps = HostCapabilities {
         protocol_major: 2,
         protocol_minor: 0,
         supports_turn_rollback: false,
         supports_remote_clone: true,
         supports_rmcp_team: true,
-        supports_str0m_lan: false,
+        supports_str0m_lan: true,
     };
     let pending = list_pending_upgrade_capabilities(&old_minor_caps);
     assert_eq!(pending, vec!["Turn 单轮快照回滚"]);
+
+    let legacy_no_str0m = HostCapabilities {
+        supports_str0m_lan: false,
+        ..old_minor_caps
+    };
+    assert_eq!(
+        list_pending_upgrade_capabilities(&legacy_no_str0m),
+        vec!["Turn 单轮快照回滚", "str0m WebRTC 局域网直连"]
+    );
 
     transport.set_capabilities(
         HostCapabilities {

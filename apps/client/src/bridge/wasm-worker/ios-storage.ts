@@ -74,6 +74,7 @@ export class IosThreeTableStorage {
   private hotEventCount = 0;
   private hotBytes = 0;
   private blobBytes = 0;
+  private clearEpoch = 0;
   private persistenceResult: boolean | null = null;
 
   constructor(backend?: AsyncStorageBackend) {
@@ -228,6 +229,7 @@ export class IosThreeTableStorage {
     accessedAtMs: number,
     approxBytes?: number,
   ): Promise<void> {
+    const epochAtStart = this.clearEpoch;
     const scopeKey = IosThreeTableStorage.taskScope(
       event.hostId,
       event.taskId ?? `__host__:${event.hostId}`,
@@ -241,6 +243,9 @@ export class IosThreeTableStorage {
     const bytes = approxBytes ?? JSON.stringify(event).length;
     // Proactive incremental LRU eviction BEFORE writing to backend so bounded backends avoid emergency wipes
     await this.enforceQuotasWithHeadroom(bytes, 1, 0);
+    if (this.clearEpoch !== epochAtStart) {
+      return;
+    }
 
     await this.writeWithEmergencyRetry(
       'hot_projection',
@@ -266,27 +271,43 @@ export class IosThreeTableStorage {
         this.hotEventCount += 1;
         this.hotBytes += bytes;
       },
+      epochAtStart,
     );
-    await this.enforceQuotas();
+    if (this.clearEpoch === epochAtStart) {
+      await this.enforceQuotas();
+    }
   }
 
   async insertAssetBlob(blake3Hex: string, bytes: Uint8Array, accessedAtMs: number): Promise<void> {
+    const epochAtStart = this.clearEpoch;
     const existingBefore = this.assetBlobs.get(blake3Hex);
     const deltaBytes = existingBefore
       ? Math.max(0, bytes.byteLength - existingBefore.bytes.byteLength)
       : bytes.byteLength;
     await this.enforceQuotasWithHeadroom(0, 0, deltaBytes);
+    if (this.clearEpoch !== epochAtStart) {
+      return;
+    }
 
-    await this.writeWithEmergencyRetry('asset_blobs', blake3Hex, bytes, bytes.byteLength, () => {
-      // Look up live entry inside commitMemory so eviction during headroom/emergency cleanup never double-subtracts.
-      const prev = this.assetBlobs.get(blake3Hex);
-      if (prev) {
-        this.blobBytes = Math.max(0, this.blobBytes - prev.bytes.byteLength);
-      }
-      this.assetBlobs.set(blake3Hex, { blake3Hex, lastAccessedMs: accessedAtMs, bytes });
-      this.blobBytes += bytes.byteLength;
-    });
-    await this.enforceQuotas();
+    await this.writeWithEmergencyRetry(
+      'asset_blobs',
+      blake3Hex,
+      bytes,
+      bytes.byteLength,
+      () => {
+        // Look up live entry inside commitMemory so eviction during headroom/emergency cleanup never double-subtracts.
+        const prev = this.assetBlobs.get(blake3Hex);
+        if (prev) {
+          this.blobBytes = Math.max(0, this.blobBytes - prev.bytes.byteLength);
+        }
+        this.assetBlobs.set(blake3Hex, { blake3Hex, lastAccessedMs: accessedAtMs, bytes });
+        this.blobBytes += bytes.byteLength;
+      },
+      epochAtStart,
+    );
+    if (this.clearEpoch === epochAtStart) {
+      await this.enforceQuotas();
+    }
   }
 
   getTaskEvents(hostId: string, taskId: string): EventEnvelope[] {
@@ -367,22 +388,64 @@ export class IosThreeTableStorage {
     return freed;
   }
 
+  /**
+   * Complete local vault wipe invoked on `清除本机缓存并重新配对` (`S-32` §三): synchronously
+   * clears every in-memory table (`pinned_vault`, `hot_projection`, `asset_blobs`) and counters
+   * before wiping the persistent IndexedDB stores so wiped plaintext cannot remain searchable.
+   */
+  async clearAll(): Promise<void> {
+    this.clearEpoch += 1;
+    this.pinnedKv.clear();
+    this.pinnedDrafts.clear();
+    this.offlineMailbox.clear();
+    this.projectTaskSummaries.clear();
+    this.pendingDecisions.clear();
+    this.quotaSnapshots.clear();
+    this.hotTasks.clear();
+    this.assetBlobs.clear();
+    this.pinnedAdoptedBlobs.clear();
+    this.activeTaskScope = null;
+    this.hotEventCount = 0;
+    this.hotBytes = 0;
+    this.blobBytes = 0;
+    await this.backend.clearAll();
+  }
+
   private async writeWithEmergencyRetry(
     table: StorageTableName,
     key: string,
     payload: unknown,
     bytes: number,
     commitMemory: () => void,
+    expectedClearEpoch: number = this.clearEpoch,
   ): Promise<void> {
+    const epochAtStart = expectedClearEpoch;
+    if (this.clearEpoch !== epochAtStart) {
+      return;
+    }
     try {
       await this.backend.writeRecord(table, key, payload, bytes);
+      if (this.clearEpoch !== epochAtStart) {
+        await this.backend.deleteRecord(table, key).catch(() => {});
+        return;
+      }
       commitMemory();
     } catch (err) {
+      if (this.clearEpoch !== epochAtStart) {
+        return;
+      }
       if (isQuotaExceeded(err)) {
         const freed = await this.emergencyEvictColdCaches();
+        if (this.clearEpoch !== epochAtStart) {
+          return;
+        }
         if (freed) {
           try {
             await this.backend.writeRecord(table, key, payload, bytes);
+            if (this.clearEpoch !== epochAtStart) {
+              await this.backend.deleteRecord(table, key).catch(() => {});
+              return;
+            }
             commitMemory();
             return;
           } catch (retryErr) {

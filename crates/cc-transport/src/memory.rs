@@ -46,9 +46,19 @@ impl InMemoryTransport {
             s.phase = phase;
             s.route_tier = tier;
             s.rtt_us = rtt_us;
+            if tier != RouteTier::Tier1LanQuic {
+                s.lan_transport_kind = None;
+            }
             if phase == ConnectionPhase::Ready {
                 s.status_error = None;
             }
+        });
+    }
+
+    pub fn set_lan_transport(&self, kind: Option<String>, offloaded_bytes: u64) {
+        self.route_tx.send_modify(|s| {
+            s.lan_transport_kind = kind;
+            s.relay_bytes_offloaded = offloaded_bytes;
         });
     }
 

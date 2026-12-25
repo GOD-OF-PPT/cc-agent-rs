@@ -68,7 +68,7 @@ async function assertM2MilestoneExitZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline:
   // S-25 Team & Supervisor, S-27 Design Artifacts, S-28 Cron,
   // and M4 Multi-Host Kanban / Global Quota Dashboard MUST be 0% rendered!
-  const forbiddenTexts = ['团队与监督', '安全基线自检', '导入 v1', 'Face ID'];
+  const forbiddenTexts = ['团队与监督', '安全基线自检', '导入 v1'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

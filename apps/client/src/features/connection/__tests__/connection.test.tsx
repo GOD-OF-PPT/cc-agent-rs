@@ -28,15 +28,18 @@ function getController(): PairingFixtureController {
 }
 
 describe('S-05 Four-Tier Connection Pill, Offline Mailbox Race & Skipped Draft Recovery', () => {
-  it('formats sub-ms RTT, route tiers, MiB quota ratios, minor skew, and hides S-32 str0m capability', () => {
+  it('formats sub-ms RTT, route tiers, MiB quota ratios, minor skew, and unlocked S-32 str0m capability', () => {
     expect(formatRouteTierLabel('tier0_ipc')).toBe('本机 IPC');
     expect(formatRouteTierLabel('tier1_lan_quic')).toBe('局域网 QUIC');
+    expect(formatRouteTierLabel('tier1_lan_quic', 'str0m_webrtc')).toBe('局域网直连 (str0m)');
     expect(formatRouteTierLabel('tier2_p2p_quic')).toBe('P2P 直连');
     expect(formatRouteTierLabel('tier3_relay_wss')).toBe('中继加密');
     expect(formatRouteTierLabel('offline')).toBe('离线');
     expect(formatCompactRouteTierLabel('tier0_ipc')).toBe('IPC');
+    expect(formatCompactRouteTierLabel('tier1_lan_quic', 'str0m_webrtc')).toBe('局域网直连');
 
     expect(formatRttUs(100)).toBe('0.1 ms');
+    expect(formatRttUs(1_400)).toBe('1.4 ms');
     expect(formatRttUs(18_000)).toBe('18 ms');
     expect(formatRttUs(46_000)).toBe('46 ms');
     expect(formatRttUs(null)).toBeNull();
@@ -54,8 +57,8 @@ describe('S-05 Four-Tier Connection Pill, Offline Mailbox Race & Skipped Draft R
       supportsStr0mLan: false,
     };
     const displayedCaps = describeHostCapabilities(caps);
-    expect(displayedCaps).toHaveLength(3);
-    expect(displayedCaps.some((c) => c.label.includes('WebRTC'))).toBe(false);
+    expect(displayedCaps).toHaveLength(4);
+    expect(displayedCaps.some((c) => c.label.includes('str0m WebRTC'))).toBe(true);
 
     expect(
       hasMinorVersionLag({

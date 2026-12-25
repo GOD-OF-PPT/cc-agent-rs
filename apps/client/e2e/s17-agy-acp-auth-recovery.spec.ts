@@ -98,7 +98,7 @@ async function assertZeroOverflow(page: Page) {
 async function assertZeroM2FutureStubs(page: Page) {
   // CS-02 Zero-Stub redline for M1 completion (`S-17` §19):
   // Zero Codex/Droid options, zero quota bar, zero /handoff switcher, zero Goal 2.0 HUD.
-  const forbiddenTexts = ['团队与监督', '审批待办', '额度条', 'opus-5.5', '一键热切', '安全基线自检', '导入 v1', 'Face ID'];
+  const forbiddenTexts = ['团队与监督', '审批待办', '额度条', 'opus-5.5', '一键热切', '安全基线自检', '导入 v1'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

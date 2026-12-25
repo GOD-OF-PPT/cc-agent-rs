@@ -260,6 +260,7 @@ impl FourTierTransportRouter {
         next.phase = ConnectionPhase::Offline;
         next.route_tier = RouteTier::Offline;
         next.rtt_us = None;
+        next.lan_transport_kind = None;
         next.relay_reachable = relay_reachable;
         next.status_error = if relay_reachable {
             None
@@ -286,6 +287,11 @@ impl FourTierTransportRouter {
         next.rtt_us = Some(rtt_us);
         next.capabilities = capabilities;
         next.relay_reachable = relay_reachable;
+        next.lan_transport_kind = if tier == RouteTier::Tier1LanQuic {
+            Some("iroh_quic".to_owned())
+        } else {
+            None
+        };
         next.status_error = None;
         self.route_tx.send_replace(next.clone());
         next

@@ -136,6 +136,13 @@ export type S05MailboxScenarioStep =
 
 export type S05SkewScenarioStep = 'skipped_with_draft' | 'major_mismatch' | 'minor_skew';
 
+export type S32LanTransitionStep =
+  | 'wss_initial'
+  | 'str0m_lan_direct'
+  | 'fallback_5g_wss'
+  | 'ap_isolated_timeout'
+  | 'legacy_no_str0m';
+
 export interface PairingFixtureController {
   // S-04 pairing & revocation controls
   confirmHostSas(): void;
@@ -354,6 +361,13 @@ export interface PairingFixtureController {
   runScenarioS31CmdkFts5100kUnder10msAndJump(): void;
   runScenarioS31IosOfflinePartialSearch(): void;
   runScenarioS31DesktopVibrancyTrayAndQuickApproval(): void;
+  // S-32 iOS LAN str0m WebRTC Direct Upgrade & Client-Local WebAuthn / Face ID Lock (`M4 4/4`)
+  setLanProbeLatencyMs(ms: number): void;
+  setLanDirectAvailable(available: boolean): void;
+  transitionS32LanState(step: S32LanTransitionStep): void;
+  runScenarioS32Str0mLanDirectUpgradeAnd5gFallback(): void;
+  runScenarioS32WebauthnFaceIdLockAndDraftPreservation(): void;
+  runScenarioS32M4MilestoneExitAudit(): void;
 }
 
 interface PendingPairingState {
@@ -744,7 +758,7 @@ function makeHealthySnapshot(
       supportsTurnRollback: true,
       supportsRemoteClone: true,
       supportsRmcpTeam: true,
-      supportsStr0mLan: false,
+      supportsStr0mLan: true,
     },
     relayReachable: true,
     offlineQueuedCount: 0,
@@ -813,6 +827,9 @@ export function createFixtureBridge(): ClientBridge {
   let slowDelayMs = 5_600;
   let reconnectLatencyMs = 40;
   let revokeLatencyMs = 40;
+  let lanProbeLatencyMs = 80;
+  let lanDirectAvailable = true;
+  let fixtureResetEpoch = 0;
   let doctorCheckLatencyMs = 40;
   let settingsSaveLatencyMs = 40;
   let taskCreateLatencyMs = 40;
@@ -2235,6 +2252,7 @@ export function createFixtureBridge(): ClientBridge {
     },
 
     async reconnectHostNow(hostId: string): Promise<HostConnectionSnapshot> {
+      const epochBefore = fixtureResetEpoch;
       const prev =
         snapshotsByHost.get(hostId) ??
         makeHealthySnapshot(hostId, hosts.find((h) => h.hostId === hostId)?.alias ?? hostId);
@@ -2244,6 +2262,15 @@ export function createFixtureBridge(): ClientBridge {
 
       putSnapshot({ ...prev, phase: 'reconnecting' });
       await delay(reconnectLatencyMs);
+      if (fixtureResetEpoch !== epochBefore || !hosts.some((h) => h.hostId === hostId)) {
+        return {
+          ...prev,
+          phase: 'offline',
+          routeTier: 'offline',
+          rttUs: null,
+          statusError: null,
+        };
+      }
 
       const nextTier: RouteTier =
         prev.routeTier === 'offline'
@@ -2263,6 +2290,69 @@ export function createFixtureBridge(): ClientBridge {
       };
       putSnapshot(restored);
       return { ...restored };
+    },
+
+    async probeLanDirect(hostId: string): Promise<HostConnectionSnapshot> {
+      const epochBefore = fixtureResetEpoch;
+      const prev =
+        snapshotsByHost.get(hostId) ??
+        makeHealthySnapshot(hostId, hosts.find((h) => h.hostId === hostId)?.alias ?? hostId);
+      if (
+        prev.phase === 'offline' ||
+        prev.phase === 'incompatible_major' ||
+        !prev.capabilities.supportsStr0mLan
+      ) {
+        return { ...prev };
+      }
+      await delay(lanProbeLatencyMs);
+      if (fixtureResetEpoch !== epochBefore || !hosts.some((h) => h.hostId === hostId)) {
+        return {
+          ...prev,
+          phase: 'offline',
+          routeTier: 'offline',
+          rttUs: null,
+          statusError: null,
+        };
+      }
+      const latest = snapshotsByHost.get(hostId) ?? prev;
+      if (!lanDirectAvailable) {
+        // Make-Before-Break: keep active WSS intact without error banner
+        return { ...latest };
+      }
+      const upgraded: HostConnectionSnapshot = {
+        ...latest,
+        phase: 'ready',
+        routeTier: 'tier1_lan_quic',
+        lanTransportKind: 'str0m_webrtc',
+        rttUs: 1_400,
+        relayBytesOffloaded: (latest.relayBytesOffloaded ?? 0) + 49_152,
+        statusError: null,
+      };
+      putSnapshot(upgraded);
+      return { ...upgraded };
+    },
+
+    async resetLocalDeviceCache(): Promise<void> {
+      fixtureResetEpoch += 1;
+      hosts = [];
+      clientsByHost.clear();
+      snapshotsByHost.clear();
+      queueByHost.clear();
+      doctorByHost.clear();
+      settingsByHost.clear();
+      projectsByHost.clear();
+      tasksByHost.clear();
+      quotasByHost.clear();
+      teamTemplatesByHost.clear();
+      bufferedEventsByHost.clear();
+      taskAssetsByScope.clear();
+      cronJobsByHost.clear();
+      pendingApprovalsByHost.clear();
+      fixtureOwnedApprovalIds.clear();
+      worktreeGcCandidatesByHost.clear();
+      searchableEventsByHost.clear();
+      hotOnlyCutoffSeqByHost.clear();
+      lastTrayBadgeState = null;
     },
 
     async listOfflineQueue(hostId: string): Promise<OfflineQueueItem[]> {
@@ -11439,6 +11529,261 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    setLanProbeLatencyMs(ms: number) {
+      lanProbeLatencyMs = Math.max(0, ms);
+    },
+
+    setLanDirectAvailable(available: boolean) {
+      lanDirectAvailable = available;
+    },
+
+    transitionS32LanState(step: S32LanTransitionStep) {
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      const prev =
+        snapshotsByHost.get(DEFAULT_HOST_ID) ??
+        makeHealthySnapshot(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'tier3_relay_wss', 46_000);
+      const macProjId = (projectsByHost.get(DEFAULT_HOST_ID) ?? [])[0]?.projectId ?? 'proj-s32-mac';
+      const macTaskId = (tasksByHost.get(DEFAULT_HOST_ID) ?? [])[0]?.taskId ?? 'task-s32-mac-01';
+      const now = Date.now();
+
+      if (step === 'wss_initial') {
+        lanDirectAvailable = true;
+        putSnapshot({
+          ...prev,
+          phase: 'ready',
+          routeTier: 'tier3_relay_wss',
+          lanTransportKind: undefined,
+          relayBytesOffloaded: 0,
+          rttUs: 46_000,
+          capabilities: { ...prev.capabilities, supportsStr0mLan: true },
+          relayReachable: true,
+          statusError: null,
+        });
+      } else if (step === 'str0m_lan_direct') {
+        lanDirectAvailable = true;
+        const nextSeq = Math.max(prev.lastEventSeq, doctorEventSeq) + 1;
+        doctorEventSeq = nextSeq;
+        putSnapshot({
+          ...prev,
+          phase: 'ready',
+          routeTier: 'tier1_lan_quic',
+          lanTransportKind: 'str0m_webrtc',
+          rttUs: 1_400,
+          relayBytesOffloaded: Math.max(49_152, (prev.relayBytesOffloaded ?? 0) + 49_152),
+          capabilities: { ...prev.capabilities, supportsStr0mLan: true },
+          relayReachable: true,
+          lastEventSeq: nextSeq,
+          statusError: null,
+        });
+        emitEventBatch(DEFAULT_HOST_ID, [
+          {
+            hostId: DEFAULT_HOST_ID,
+            eventSeq: nextSeq,
+            projectId: macProjId,
+            taskId: macTaskId,
+            sessionId: 'sess-s32-lan',
+            tsMs: now,
+            causalityCmdId: null,
+            event: {
+              kind: 'message_completed',
+              full_text:
+                '局域网直连（str0m WebRTC DataChannel）已建立，实时流式事件与审批直走家庭 Wi-Fi，公网 VPS 中继流量为 0 B。',
+              tps: 92.4,
+            },
+          },
+        ]);
+      } else if (step === 'fallback_5g_wss') {
+        lanDirectAvailable = false;
+        const seq1 = Math.max(prev.lastEventSeq, doctorEventSeq) + 1;
+        const seq2 = seq1 + 1;
+        doctorEventSeq = seq2;
+        putSnapshot({
+          ...prev,
+          phase: 'ready',
+          routeTier: 'tier3_relay_wss',
+          lanTransportKind: undefined,
+          rttUs: 44_000,
+          relayBytesOffloaded: prev.relayBytesOffloaded ?? 49_152,
+          capabilities: { ...prev.capabilities, supportsStr0mLan: true },
+          relayReachable: true,
+          lastEventSeq: seq2,
+          statusError: null,
+        });
+        emitEventBatch(DEFAULT_HOST_ID, [
+          {
+            hostId: DEFAULT_HOST_ID,
+            eventSeq: seq1,
+            projectId: macProjId,
+            taskId: macTaskId,
+            sessionId: 'sess-s32-lan',
+            tsMs: now,
+            causalityCmdId: null,
+            event: {
+              kind: 'message_completed',
+              full_text:
+                '已无缝切回加密中继通道（5G 蜂窝网络），按 since_seq 连续追平事件序号，零丢包、零红框中断。',
+              tps: 78.0,
+            },
+          },
+          {
+            hostId: DEFAULT_HOST_ID,
+            eventSeq: seq2,
+            projectId: macProjId,
+            taskId: macTaskId,
+            sessionId: 'sess-s32-lan',
+            tsMs: now + 50,
+            causalityCmdId: null,
+            event: {
+              kind: 'turn_completed',
+              turn_seq: 2,
+              token_in: 810,
+              token_out: 188,
+              context_usage_pct: 14,
+              duration_ms: 420,
+            },
+          },
+        ]);
+      } else if (step === 'ap_isolated_timeout') {
+        lanDirectAvailable = false;
+        lanProbeLatencyMs = 1_650;
+        putSnapshot({
+          ...prev,
+          phase: 'ready',
+          routeTier: 'tier3_relay_wss',
+          lanTransportKind: undefined,
+          rttUs: 46_000,
+          capabilities: { ...prev.capabilities, supportsStr0mLan: true },
+          relayReachable: true,
+          statusError: null,
+        });
+      } else if (step === 'legacy_no_str0m') {
+        lanDirectAvailable = false;
+        putSnapshot({
+          ...prev,
+          phase: 'ready',
+          routeTier: 'tier3_relay_wss',
+          lanTransportKind: undefined,
+          relayBytesOffloaded: 0,
+          rttUs: 46_000,
+          capabilities: { ...prev.capabilities, supportsStr0mLan: false },
+          relayReachable: true,
+          statusError: null,
+        });
+      }
+    },
+
+    runScenarioS32Str0mLanDirectUpgradeAnd5gFallback() {
+      lanProbeLatencyMs = 60;
+      lanDirectAvailable = true;
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+      hosts = hosts.filter((h) => h.hostId === DEFAULT_HOST_ID);
+      const now = Date.now();
+      const proj: ProjectSummary = {
+        projectId: 'proj-s32-mac',
+        name: 'cc-agent-rs',
+        repoPath: '/Users/gordon/githome/cc-agent-rs',
+        githubRepo: 'GOD-OF-PPT/cc-agent-rs',
+        defaultBranch: 'main',
+        safeCommands: ['cargo test', 'npm run typecheck'],
+        deployCommand: null,
+        maxConcurrent: 2,
+        fallbackChain: [],
+        createdAtMs: now - 3_600_000,
+      };
+      const task: TaskDetail = {
+        hostId: DEFAULT_HOST_ID,
+        taskId: 'task-s32-mac-01',
+        projectId: proj.projectId,
+        title: 'iOS str0m 局域网零中继直连与 Face ID 门禁验证',
+        workMode: 'worktree',
+        branchName: 'cc/s32-str0m-lan',
+        baseBranch: 'main',
+        worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s32-mac/task-s32-mac-01',
+        status: 'running',
+        lastTurnSeq: 1,
+        permissionLevel: 'supervised',
+        defaultTriple: { harness: 'claude', modelId: 'claude-opus-5-5', effort: 'high' },
+        channelId: 'default',
+        disposalPolicy: 'create_pr',
+        pendingApprovalCount: 0,
+        sessionTrustRules: [],
+        createdAtMs: now - 600_000,
+        updatedAtMs: now - 5_000,
+      };
+      projectsByHost.set(DEFAULT_HOST_ID, [proj]);
+      tasksByHost.set(DEFAULT_HOST_ID, [task]);
+      const activeHostSummary = hosts.find((h) => h.hostId === DEFAULT_HOST_ID);
+      if (activeHostSummary) {
+        emitPairingEvent({
+          type: 'sas_confirmed',
+          host: { ...activeHostSummary },
+          authorizedClients: (clientsByHost.get(DEFAULT_HOST_ID) ?? []).map((c) => ({ ...c })),
+        });
+      }
+      controller.transitionS32LanState('wss_initial');
+      emitEventBatch(DEFAULT_HOST_ID, [
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: proj.projectId,
+          taskId: null,
+          sessionId: null,
+          tsMs: now - 50_000,
+          causalityCmdId: null,
+          event: { kind: 'project_registered', project: proj },
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: proj.projectId,
+          taskId: task.taskId,
+          sessionId: null,
+          tsMs: now - 40_000,
+          causalityCmdId: null,
+          event: { kind: 'task_created', task },
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: proj.projectId,
+          taskId: task.taskId,
+          sessionId: 'sess-s32-lan',
+          tsMs: now - 10_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'turn_started',
+            turn_seq: 1,
+            role: 'implementer',
+            triple: { harness: 'claude', modelId: 'claude-opus-5-5', effort: 'high' },
+            prompt: '请完成局域网 str0m WebRTC DataChannel 双层 E2EE 直连升级与 5G 回落验证',
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          },
+        },
+      ]);
+    },
+
+    runScenarioS32WebauthnFaceIdLockAndDraftPreservation() {
+      controller.runScenarioS32Str0mLanDirectUpgradeAnd5gFallback();
+      controller.transitionS32LanState('str0m_lan_direct');
+    },
+
+    runScenarioS32M4MilestoneExitAudit() {
+      controller.runScenarioS31DesktopVibrancyTrayAndQuickApproval();
+      const macSnap = snapshotsByHost.get(DEFAULT_HOST_ID);
+      if (macSnap) {
+        putSnapshot({
+          ...macSnap,
+          routeTier: 'tier1_lan_quic',
+          lanTransportKind: 'str0m_webrtc',
+          rttUs: 1_400,
+          relayBytesOffloaded: 98_304,
+          capabilities: { ...macSnap.capabilities, supportsStr0mLan: true },
+        });
+      }
     },
   };
 

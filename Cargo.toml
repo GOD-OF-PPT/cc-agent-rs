@@ -63,7 +63,14 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = "0.1"
 tokio-tungstenite = "0.26"
-str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+# Pure-Rust zero-cmake str0m WebRTC stack (dimpl without `rcgen` avoids upstream dimpl->aws-lc-rs->cmake chain)
+str0m = { version = "0.26.0", default-features = false }
+dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "ring"] }
+aes = "0.9"
+ctr = "0.10"
+hmac = "0.13"
+sha1 = "0.11"
 redb = "5.0.1"
 # Pure-Rust RFC 8291/8292 VAPID stack (replaces web-push 0.11 which transitively pulls ece -> openssl-sys, banned by CS-10 / deny.toml)
 aes-gcm = "0.11.1"

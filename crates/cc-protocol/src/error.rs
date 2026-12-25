@@ -62,6 +62,8 @@ pub enum ErrorCode {
     CronJobNotFound,
     TaskNotTerminalForArchive,
     WorktreeDirtyProtected,
+    WebauthnUnsupported,
+    WebauthnVerificationFailed,
     InternalError,
 }
 
@@ -376,6 +378,16 @@ impl AppError {
                 "该 Worktree 含未合并或未推送改动，已默认保护防止代码丢失",
                 "rescan_worktree_gc",
                 "重新扫描",
+            ),
+            ErrorCode::WebauthnUnsupported => (
+                "当前浏览器环境不支持本机 Face ID / 生物识别锁屏",
+                "dismiss_notice",
+                "关闭此提示",
+            ),
+            ErrorCode::WebauthnVerificationFailed => (
+                "生物识别验证未通过，请重新验证以解锁工作台",
+                "retry_biometric_unlock",
+                "重试生物识别解锁",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

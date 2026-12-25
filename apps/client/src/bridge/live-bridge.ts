@@ -21,6 +21,11 @@ import {
   trayBadgeEquals,
 } from '../features/native-shell/nativeShellModel';
 import { IosThreeTableStorage } from './wasm-worker/ios-storage';
+import {
+  probeBrowserWebRtcLanDirect,
+  WEBRTC_LAN_PROBE_BUDGET_MS,
+  type BrowserWebRtcLanSession,
+} from './webrtc-lan';
 import type {
   AppError,
   AuthorizedClientSummary,
@@ -49,6 +54,7 @@ import type {
   ProjectSummary,
   PtyControlFrame,
   QuotaSnapshotDto,
+  RtcSignalFrame,
   SearchHit,
   SlashCommandItem,
   TaskAssetSummary,
@@ -87,6 +93,17 @@ export interface PwaWasmSessionCipherHandle {
     seqOrReqId: number,
     ptyFrameJson: string,
   ): Uint8Array;
+  seal_rtc_lan_ping_frame?(
+    targetEd25519Hex: string,
+    seqOrReqId: number,
+    sentAtUs: number,
+  ): Uint8Array;
+  seal_pty_lan_wire_frame?(
+    targetEd25519Hex: string,
+    seqOrReqId: number,
+    ptyFrameJson: string,
+  ): Uint8Array;
+  open_lan_wire_frame?(wireBytes: Uint8Array): string;
 }
 
 export interface PwaWasmCryptoRuntime {
@@ -102,6 +119,7 @@ export interface PwaWasmCryptoRuntime {
   decode_relay_revoke_ack_json(packetBytes: Uint8Array): string;
   compute_blake3_hex?(bytes: Uint8Array): string;
   search_host_events?(hostId: string, query: string, limit: number): Promise<SearchHit[]>;
+  exchange_rtc_signal?(hostId: string, offer: RtcSignalFrame): Promise<RtcSignalFrame>;
 }
 
 export interface StoredLiveHostRecord {
@@ -118,6 +136,7 @@ type DecodedRelayStreamPacket =
   | { kind: 'subscribe_client_ack'; hostOnline: boolean; replayedFrames: number }
   | { kind: 'event'; event: EventEnvelope }
   | { kind: 'pty'; pty: PtyControlFrame }
+  | { kind: 'lan_pong'; sentAtUs: number }
   | {
       kind: 'mailbox_revoke_ack';
       cmdId: string;
@@ -250,15 +269,22 @@ function buildSnapshot(
     lastEventSeq: number;
     usedBytesOverride?: number;
     statusError: AppError | null;
+    lanTransportKind?: string;
+    relayBytesOffloaded?: number;
   },
 ): HostConnectionSnapshot {
   const usedBytes =
     opts.usedBytesOverride ?? queue.reduce((acc, item) => acc + item.byteLen, 0);
+  const routeTier = !opts.online
+    ? 'offline'
+    : opts.lanTransportKind === 'str0m_webrtc' || opts.lanTransportKind === 'iroh_quic'
+      ? 'tier1_lan_quic'
+      : 'tier3_relay_wss';
   return {
     hostId,
     hostAlias,
     phase: opts.online ? 'ready' : 'offline',
-    routeTier: opts.online ? 'tier3_relay_wss' : 'offline',
+    routeTier,
     rttUs: opts.rttUs,
     clientProtocolMajor: 2,
     clientProtocolMinor: 0,
@@ -268,7 +294,7 @@ function buildSnapshot(
       supportsTurnRollback: true,
       supportsRemoteClone: true,
       supportsRmcpTeam: true,
-      supportsStr0mLan: false,
+      supportsStr0mLan: true,
     },
     relayReachable: opts.relayReachable,
     offlineQueuedCount: queue.length,
@@ -276,6 +302,8 @@ function buildSnapshot(
     offlineQuotaBytes: MAILBOX_QUOTA_BYTES,
     lastEventSeq: opts.lastEventSeq,
     statusError: opts.statusError,
+    lanTransportKind: opts.lanTransportKind,
+    relayBytesOffloaded: opts.relayBytesOffloaded,
   };
 }
 
@@ -417,9 +445,15 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
   const eventSubscribers = new Map<string, Set<(events: EventEnvelope[]) => void>>();
   const activeSockets = new Map<string, WebSocket>();
+  const activeHandshakes = new Map<string, { timerId: number; abort: () => void }>();
+  const activeLanSessions = new Map<string, BrowserWebRtcLanSession>();
+  const activeLanCiphers = new Map<string, PwaWasmSessionCipherHandle>();
+  const inflightLanProbes = new Map<string, Promise<HostConnectionSnapshot>>();
   const activeCiphers = new Map<string, PwaWasmSessionCipherHandle>();
   const ptyFrameListeners = new Map<string, Set<(frame: PtyControlFrame) => void>>();
   let ptyOutboundSeq = 0;
+  let lanPingSeq = 0;
+  let resetEpoch = 0;
   const mobilePwaClientId = `mobile-pwa-${
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
       ? crypto.randomUUID().slice(0, 8)
@@ -581,7 +615,25 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     }
   }
 
+  function addOffloadedLanBytes(hostId: string, deltaBytes: number): void {
+    if (deltaBytes <= 0) return;
+    const prev = liveSnapshots.get(hostId);
+    if (!prev) return;
+    const nextSnap: HostConnectionSnapshot = {
+      ...prev,
+      relayBytesOffloaded: (prev.relayBytesOffloaded ?? 0) + deltaBytes,
+    };
+    liveSnapshots.set(hostId, nextSnap);
+    emitConnectionEvent({ type: 'snapshot_updated', snapshot: nextSnap });
+  }
+
   function closeHostSocket(hostId: string): void {
+    const prevHandshake = activeHandshakes.get(hostId);
+    if (prevHandshake !== undefined) {
+      window.clearTimeout(prevHandshake.timerId);
+      activeHandshakes.delete(hostId);
+      prevHandshake.abort();
+    }
     const prev = activeSockets.get(hostId);
     activeCiphers.delete(hostId);
     if (!prev) return;
@@ -590,6 +642,617 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       prev.close();
     } catch {
       // Ignore close errors
+    }
+  }
+
+  function handleDecodedStreamPayload(
+    hostId: string,
+    hostAlias: string,
+    sinceSeq: number,
+    decoded: DecodedRelayStreamPacket,
+  ): void {
+    if (decoded.kind === 'pty') {
+      const ptyTaskId = 'task_id' in decoded.pty ? decoded.pty.task_id : null;
+      if (ptyTaskId) {
+        const listeners = ptyFrameListeners.get(`${hostId}:${ptyTaskId}`);
+        if (listeners) {
+          for (const listener of listeners) {
+            listener(decoded.pty);
+          }
+        }
+      }
+      return;
+    }
+
+    if (decoded.kind === 'event') {
+      const ev = decoded.event;
+      void iosAssetStorage.insertHotEvent(ev, Date.now()).catch(() => {
+        // Non-fatal hot_projection cache write failure (e.g. Safari private mode / quota)
+      });
+      const prevSnap = liveSnapshots.get(hostId);
+      const nextSeq = Math.max(ev.eventSeq, prevSnap?.lastEventSeq ?? sinceSeq);
+      persistHostCursor(hostId, nextSeq);
+      if (prevSnap) {
+        const updatedSnap: HostConnectionSnapshot = {
+          ...prevSnap,
+          lastEventSeq: nextSeq,
+        };
+        liveSnapshots.set(hostId, updatedSnap);
+        emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });
+      }
+      if (ev.event.kind === 'host_doctor_updated') {
+        liveDoctorReports.set(hostId, {
+          hostId,
+          serviceActive: ev.event.service_active,
+          toolsJson: ev.event.tools_json,
+          checkedAtMs: ev.tsMs,
+          discoveredModels: ev.event.discovered_models ?? [],
+          channels: ev.event.channels ?? [],
+        });
+      } else if (ev.event.kind === 'host_settings_updated') {
+        liveEffectiveSettings.set(hostId, ev.event.settings);
+      } else if (ev.event.kind === 'quota_updated') {
+        upsertLiveQuota(hostId, {
+          harness: ev.event.harness,
+          channelId: ev.event.channel_id || 'default',
+          usagePct: ev.event.usage_pct,
+          health: ev.event.health,
+          resetsAtMs: ev.event.resets_at_ms ?? null,
+          updatedAtMs: ev.tsMs,
+        });
+      } else if (
+        ev.event.kind === 'project_registered' ||
+        ev.event.kind === 'project_updated'
+      ) {
+        const updated = ev.event.project;
+        const prevList = liveProjects.get(hostId) ?? [];
+        const idx = prevList.findIndex((p) => p.projectId === updated.projectId);
+        const nextList =
+          idx >= 0
+            ? prevList.map((p, i) => (i === idx ? updated : p))
+            : [...prevList, updated];
+        liveProjects.set(hostId, nextList);
+      } else if (ev.event.kind === 'task_created') {
+        const created = ev.event.task;
+        const prevList = liveTasks.get(hostId) ?? [];
+        const exists = prevList.some((t) => t.taskId === created.taskId);
+        const nextList = exists
+          ? prevList.map((t) => (t.taskId === created.taskId ? created : t))
+          : [created, ...prevList];
+        liveTasks.set(hostId, nextList);
+      } else if (ev.event.kind === 'executor_switched' && ev.taskId) {
+        const nextTriple = ev.event.to;
+        const nextChannel = ev.event.channel_id;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? {
+                  ...t,
+                  defaultTriple: nextTriple,
+                  channelId: nextChannel ?? t.channelId ?? 'default',
+                  updatedAtMs: ev.tsMs,
+                }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'task_status_changed' && ev.taskId) {
+        const nextStatus = ev.event.status;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? { ...t, status: nextStatus, updatedAtMs: ev.tsMs }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'turn_started' && ev.taskId) {
+        const turnSeq = ev.event.turn_seq;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            if (t.status === 'completed' || t.status === 'cancelled') return t;
+            return {
+              ...t,
+              status: 'running',
+              lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'turn_completed' && ev.taskId) {
+        const turnSeq = ev.event.turn_seq;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            if (t.status === 'completed' || t.status === 'cancelled') return t;
+            return {
+              ...t,
+              status: t.status === 'running' ? 'paused_standby' : t.status,
+              lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'turn_failed' && ev.taskId) {
+        const turnSeq = ev.event.turn_seq;
+        const nextFailedStatus =
+          ev.event.category === 'auth_expired' ||
+          ev.event.category === 'boot_timeout' ||
+          ev.event.category === 'rate_limit_exhausted'
+            ? ('paused_standby' as const)
+            : ('failed' as const);
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            if (t.status === 'completed' || t.status === 'cancelled') return t;
+            return {
+              ...t,
+              status: nextFailedStatus,
+              lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'approval_requested' && ev.taskId) {
+        const apprEv = ev.event;
+        const prevApprovals = livePendingApprovals.get(hostId) ?? [];
+        const nextSummary: PendingApprovalSummary = {
+          approvalId: apprEv.approval_id,
+          taskId: ev.taskId,
+          sessionId: ev.sessionId ?? '',
+          risk: apprEv.risk,
+          toolName: apprEv.tool_name,
+          inputJson: apprEv.input_json,
+          supportsUpdatedInput: apprEv.supports_updated_input,
+          sessionTrustPrefix: apprEv.session_trust_prefix ?? null,
+          hibernated: apprEv.hibernated ?? false,
+          createdAtMs: ev.tsMs,
+        };
+        livePendingApprovals.set(hostId, [
+          ...prevApprovals.filter((a) => a.approvalId !== apprEv.approval_id),
+          nextSummary,
+        ]);
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            if (t.status === 'completed' || t.status === 'cancelled') return t;
+            return {
+              ...t,
+              status: 'awaiting_approval',
+              pendingApprovalCount: (t.pendingApprovalCount ?? 0) + 1,
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'approval_hibernated') {
+        const hibId = ev.event.approval_id;
+        const prevApprovals = livePendingApprovals.get(hostId) ?? [];
+        livePendingApprovals.set(
+          hostId,
+          prevApprovals.map((a) =>
+            a.approvalId === hibId ? { ...a, hibernated: true } : a,
+          ),
+        );
+      } else if (ev.event.kind === 'approval_resolved' && ev.taskId) {
+        const resolvedId = ev.event.approval_id;
+        const prevApprovals = livePendingApprovals.get(hostId) ?? [];
+        livePendingApprovals.set(
+          hostId,
+          prevApprovals.filter((a) => a.approvalId !== resolvedId),
+        );
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            const nextPending = Math.max(0, (t.pendingApprovalCount ?? 1) - 1);
+            return {
+              ...t,
+              status:
+                nextPending === 0 && t.status === 'awaiting_approval'
+                  ? 'running'
+                  : t.status,
+              pendingApprovalCount: nextPending,
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'task_mute_updated' && ev.taskId) {
+        const mutedUntilMs = ev.event.muted_until_ms;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? {
+                  ...t,
+                  mutedUntilMs: mutedUntilMs ?? undefined,
+                  updatedAtMs: ev.tsMs,
+                }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'task_archived' && ev.taskId) {
+        const archivedAtMs = ev.event.archived
+          ? (ev.event.archived_at_ms ?? ev.tsMs)
+          : undefined;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? {
+                  ...t,
+                  archivedAtMs,
+                  updatedAtMs: ev.tsMs,
+                }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'worktree_gc_executed') {
+        const cleanedSet = new Set(ev.event.cleaned_task_ids);
+        if (cleanedSet.size > 0) {
+          const prevList = liveTasks.get(hostId) ?? [];
+          liveTasks.set(
+            hostId,
+            prevList.map((t) =>
+              cleanedSet.has(t.taskId)
+                ? {
+                    ...t,
+                    worktreePath: null,
+                    updatedAtMs: ev.tsMs,
+                  }
+                : t,
+            ),
+          );
+          for (const cleanedId of cleanedSet) {
+            liveTaskAssets.delete(`${hostId}:${cleanedId}`);
+          }
+        }
+      } else if (ev.event.kind === 'session_trust_updated' && ev.taskId) {
+        const nextRules = ev.event.rules;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? { ...t, sessionTrustRules: nextRules, updatedAtMs: ev.tsMs }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'external_session_synced' && ev.taskId) {
+        const extEv = ev.event;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? {
+                  ...t,
+                  externalTakeover: {
+                    externalId: extEv.external_id,
+                    harness: extEv.harness,
+                    released: extEv.released,
+                    resumeCommand:
+                      extEv.resume_command ?? t.externalTakeover?.resumeCommand ?? '',
+                    syncedCursorBytes: t.externalTakeover?.syncedCursorBytes ?? 0,
+                  },
+                  updatedAtMs: ev.tsMs,
+                }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'goal_iterated' && ev.taskId && ev.event.goal_state) {
+        const nextGoalState = ev.event.goal_state;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? { ...t, goalState: nextGoalState, updatedAtMs: ev.tsMs }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'plan_submitted' && ev.taskId) {
+        const planEv = ev.event;
+        let parsedPlan = planEv.plan;
+        if (!parsedPlan) {
+          try {
+            const steps = JSON.parse(planEv.steps_json);
+            if (Array.isArray(steps)) {
+              parsedPlan = {
+                planId: planEv.plan_id,
+                taskId: ev.taskId,
+                summary: planEv.summary ?? null,
+                steps,
+                status: 'pending_approval',
+                feedback: null,
+                decidedBy: null,
+                createdAtMs: ev.tsMs,
+                decidedAtMs: null,
+              };
+            }
+          } catch {
+            parsedPlan = undefined;
+          }
+        }
+        if (parsedPlan) {
+          const nextPlan = parsedPlan;
+          const prevList = liveTasks.get(hostId) ?? [];
+          liveTasks.set(
+            hostId,
+            prevList.map((t) => {
+              if (t.taskId !== ev.taskId) return t;
+              const isTerminal = t.status === 'completed' || t.status === 'cancelled';
+              return {
+                ...t,
+                status: isTerminal ? t.status : ('awaiting_approval' as const),
+                activePlan: nextPlan,
+                updatedAtMs: ev.tsMs,
+              };
+            }),
+          );
+        }
+      } else if (ev.event.kind === 'plan_decided' && ev.taskId) {
+        const decidedEv = ev.event;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            const prevPlan = t.activePlan;
+            const nextPlan =
+              prevPlan && prevPlan.planId === decidedEv.plan_id
+                ? {
+                    ...prevPlan,
+                    status: decidedEv.approved
+                      ? ('approved' as const)
+                      : ('revision_requested' as const),
+                    feedback: decidedEv.feedback ?? prevPlan.feedback,
+                    decidedBy: decidedEv.decided_by ?? prevPlan.decidedBy,
+                    decidedAtMs: ev.tsMs,
+                  }
+                : prevPlan;
+            const nextStatus =
+              t.status === 'awaiting_approval' && (t.pendingApprovalCount ?? 0) === 0
+                ? decidedEv.approved
+                  ? ('running' as const)
+                  : ('planning' as const)
+                : t.status;
+            return {
+              ...t,
+              status: nextStatus,
+              activePlan: nextPlan,
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'team_templates_updated') {
+        liveTeamTemplates.set(hostId, ev.event.templates);
+        writeStoredTeamTemplates(hostId, ev.event.templates);
+      } else if (ev.event.kind === 'team_topology_updated' && ev.taskId) {
+        const nextTopology = ev.event.topology;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) =>
+            t.taskId === ev.taskId
+              ? { ...t, teamTopology: nextTopology, updatedAtMs: ev.tsMs }
+              : t,
+          ),
+        );
+      } else if (ev.event.kind === 'agents_md_sync_proposed' && ev.taskId) {
+        const proposed = ev.event.proposal;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
+              templateId: 'builtin-flagship-5-role',
+              templateName: '旗舰 5 角色团队',
+              roles: [],
+              subtasks: [],
+              agentsMdProposals: [],
+            };
+            const rest = baseTopology.agentsMdProposals.filter(
+              (p) => p.proposalId !== proposed.proposalId,
+            );
+            return {
+              ...t,
+              teamTopology: {
+                ...baseTopology,
+                agentsMdProposals: [...rest, proposed],
+              },
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'agents_md_sync_decided' && ev.taskId) {
+        const decidedEv = ev.event;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId || !t.teamTopology) return t;
+            return {
+              ...t,
+              teamTopology: {
+                ...t.teamTopology,
+                agentsMdProposals: t.teamTopology.agentsMdProposals.map((p) =>
+                  p.proposalId === decidedEv.proposal_id
+                    ? {
+                        ...p,
+                        status: decidedEv.approved
+                          ? ('approved' as const)
+                          : ('revision_requested' as const),
+                        decidedBy: decidedEv.decided_by ?? p.decidedBy,
+                      }
+                    : p,
+                ),
+              },
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'supervisor_noted' && ev.taskId) {
+        const notedEv = ev.event;
+        const prevList = liveTasks.get(hostId) ?? [];
+        liveTasks.set(
+          hostId,
+          prevList.map((t) => {
+            if (t.taskId !== ev.taskId) return t;
+            const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
+              templateId: 'builtin-flagship-5-role',
+              templateName: '旗舰 5 角色团队',
+              roles: [],
+              subtasks: [],
+              agentsMdProposals: [],
+            };
+            const prevSup = baseTopology.supervisor ?? {
+              activeFlight: false,
+              zeroResidentProcess: true,
+              lastInspectedEventSeq: ev.eventSeq,
+              lastWakeupAtMs: ev.tsMs,
+              nextPeriodicCheckAtMs: null,
+              stallDeadlineAtMs: null,
+              sharedQuotaThrottled: false,
+              coalescedPendingTriggers: 0,
+              activeEscalation: null,
+              recentNotes: [],
+            };
+            const noteId = `sn-seq-${ev.eventSeq}`;
+            const nextNotes = prevSup.recentNotes.some((n) => n.noteId === noteId)
+              ? prevSup.recentNotes
+              : [
+                  ...prevSup.recentNotes,
+                  {
+                    noteId,
+                    trigger: notedEv.trigger,
+                    summary: notedEv.note,
+                    escalated: notedEv.escalated,
+                    createdAtMs: ev.tsMs,
+                  },
+                ].slice(-200);
+            return {
+              ...t,
+              teamTopology: {
+                ...baseTopology,
+                supervisor: {
+                  ...prevSup,
+                  lastInspectedEventSeq: Math.max(
+                    prevSup.lastInspectedEventSeq,
+                    ev.eventSeq,
+                  ),
+                  lastWakeupAtMs: ev.tsMs,
+                  activeEscalation:
+                    notedEv.escalated && notedEv.escalation
+                      ? notedEv.escalation
+                      : prevSup.activeEscalation,
+                  recentNotes: nextNotes,
+                },
+              },
+              updatedAtMs: ev.tsMs,
+            };
+          }),
+        );
+      } else if (ev.event.kind === 'asset_produced' && ev.taskId) {
+        const assetEv = ev.event;
+        const scopeKey = `${hostId}:${ev.taskId}`;
+        const prevAssets = liveTaskAssets.get(scopeKey) ?? [];
+        const ext =
+          assetEv.mime === 'image/jpeg'
+            ? 'jpg'
+            : assetEv.mime === 'image/webp'
+              ? 'webp'
+              : 'png';
+        const relPath =
+          assetEv.rel_path && assetEv.rel_path.trim().length > 0
+            ? assetEv.rel_path
+            : `.agents/task/assets/${assetEv.blake3_hex}.${ext}`;
+        const isLocalRefRole =
+          typeof assetEv.role === 'object' &&
+          assetEv.role !== null &&
+          'custom' in assetEv.role &&
+          assetEv.role.custom === 'local_reference';
+        // Only `ready` `/input-` rows are plain Composer uploads; any `pending`/`adopted`/`rejected`
+        // `AssetProduced` record (including promoted `/input-` assets) is a `design_mockup`.
+        const kind =
+          assetEv.state === 'ready' && relPath.includes('/input-') && !isLocalRefRole
+            ? 'user_input_image'
+            : 'design_mockup';
+        const prevMatch = prevAssets.find((a) => a.blake3Hex === assetEv.blake3_hex);
+        const nextSummary: TaskAssetSummary = {
+          taskId: ev.taskId,
+          blake3Hex: assetEv.blake3_hex,
+          kind,
+          mime: assetEv.mime,
+          relPath,
+          byteLen: assetEv.byte_len || prevMatch?.byteLen || 0,
+          width: assetEv.width || prevMatch?.width || 0,
+          height: assetEv.height || prevMatch?.height || 0,
+          role: assetEv.role,
+          state: assetEv.state,
+          prompt: assetEv.prompt ?? prevMatch?.prompt ?? null,
+          createdAtMs: prevMatch?.createdAtMs ?? ev.tsMs,
+        };
+        const nextList = [
+          nextSummary,
+          ...prevAssets.filter((a) => a.blake3Hex !== assetEv.blake3_hex),
+        ].sort((a, b) => b.createdAtMs - a.createdAtMs);
+        liveTaskAssets.set(scopeKey, nextList);
+        syncIosAdoptedPins(hostId, ev.taskId, nextList, false);
+      } else if (ev.event.kind === 'cron_jobs_updated') {
+        const sorted = sortCronJobsForDisplay(ev.event.jobs);
+        liveCronJobs.set(hostId, sorted);
+        writeStoredCronJobs(hostId, sorted);
+      } else if (ev.event.kind === 'cron_job_fired') {
+        const fired = ev.event;
+        const prevJobs = liveCronJobs.get(hostId) ?? readStoredCronJobs(hostId);
+        const nextJobs = prevJobs.map((j) => {
+          if (j.cronId !== fired.cron_id) return j;
+          if (j.payload.recentRuns.some((r) => r.runId === fired.run.runId)) return j;
+          const nextCount = j.runCount + 1;
+          const hitMax = j.maxRuns !== null && nextCount >= j.maxRuns;
+          return {
+            ...j,
+            runCount: nextCount,
+            enabled: hitMax ? false : j.enabled,
+            nextFireAtMs: hitMax ? null : j.nextFireAtMs,
+            lastFiredAtMs: fired.run.firedAtMs,
+            payload: {
+              ...j.payload,
+              recentRuns: [fired.run, ...j.payload.recentRuns].slice(0, CRON_MAX_RECENT_RUNS),
+            },
+          };
+        });
+        liveCronJobs.set(hostId, nextJobs);
+        writeStoredCronJobs(hostId, nextJobs);
+      } else if (ev.event.kind === 'offline_command_skipped') {
+        emitConnectionEvent({
+          type: 'offline_command_skipped',
+          notice: {
+            hostId,
+            hostAlias,
+            clientCmdId: ev.event.client_cmd_id,
+            reason: ev.event.reason,
+            restoredDraft: ev.event.restored_draft,
+            tsMs: ev.tsMs,
+          },
+        });
+      }
+      dispatchEventBatch(hostId, [ev]);
     }
   }
 
@@ -605,6 +1268,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     const hostAlias = rec.summary.alias;
     const queue = readStoredQueue(hostId);
     const wasm = resolveWasmRuntime(injectedWasm);
+    const connEpoch = resetEpoch;
 
     if (
       typeof WebSocket === 'undefined' ||
@@ -613,19 +1277,32 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       !rec.sessionKeyHex ||
       !wasm
     ) {
-      const offlineSnap = buildSnapshot(hostId, hostAlias, queue, {
-        online: false,
-        relayReachable: false,
-        rttUs: null,
-        lastEventSeq: rec.lastEventSeq,
-        statusError: makeAppError(
-          'RELAY_UNREACHABLE',
-          '无法连接零知识中继节点，离线信箱暂不可达，同机与局域网直连不受影响',
-          'reconnect_now',
-          '立即重连',
-          hostAlias,
-        ),
-      });
+      const openLan = activeLanSessions.get(hostId);
+      const prevSnap = liveSnapshots.get(hostId);
+      const offlineSnap = openLan?.isOpen()
+        ? buildSnapshot(hostId, hostAlias, queue, {
+            online: true,
+            relayReachable: false,
+            rttUs: prevSnap?.rttUs ?? openLan.rttUs,
+            lastEventSeq: Math.max(rec.lastEventSeq, prevSnap?.lastEventSeq ?? 0),
+            statusError: null,
+            lanTransportKind: 'str0m_webrtc',
+            relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
+          })
+        : buildSnapshot(hostId, hostAlias, queue, {
+            online: false,
+            relayReachable: false,
+            rttUs: null,
+            lastEventSeq: rec.lastEventSeq,
+            statusError: makeAppError(
+              'RELAY_UNREACHABLE',
+              '无法连接零知识中继节点，离线信箱暂不可达，同机与局域网直连不受影响',
+              'reconnect_now',
+              '立即重连',
+              hostAlias,
+            ),
+            relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
+          });
       liveSnapshots.set(hostId, offlineSnap);
       emitConnectionEvent({ type: 'snapshot_updated', snapshot: offlineSnap });
       return Promise.resolve(offlineSnap);
@@ -654,37 +1331,82 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
 
     return new Promise<HostConnectionSnapshot>((resolve) => {
       let handshakeSettled = false;
+      let handshakeEntry: { timerId: number; abort: () => void } | null = null;
+      const clearTimer = () => {
+        if (handshakeEntry !== null) {
+          window.clearTimeout(handshakeEntry.timerId);
+          if (activeHandshakes.get(hostId) === handshakeEntry) {
+            activeHandshakes.delete(hostId);
+          }
+          handshakeEntry = null;
+        }
+      };
       const settleHandshake = (snap: HostConnectionSnapshot) => {
         if (handshakeSettled) return;
         handshakeSettled = true;
-        window.clearTimeout(handshakeTimer);
+        clearTimer();
         resolve(snap);
+      };
+      const abortHandshake = () => {
+        settleHandshake(
+          buildSnapshot(hostId, hostAlias, [], {
+            online: false,
+            relayReachable: false,
+            rttUs: null,
+            lastEventSeq: 0,
+            statusError: null,
+          }),
+        );
       };
 
       const failOffline = () => {
+        clearTimer();
+        if (connEpoch !== resetEpoch) {
+          abortHandshake();
+          return;
+        }
         const currentRec = findStoredHost(hostId) ?? rec;
         const currentQueue = readStoredQueue(hostId);
-        const snap = buildSnapshot(hostId, hostAlias, currentQueue, {
-          online: false,
-          relayReachable: false,
-          rttUs: null,
-          lastEventSeq: currentRec.lastEventSeq,
-          statusError: makeAppError(
-            'RELAY_UNREACHABLE',
-            '无法连接零知识中继节点，离线信箱暂不可达，同机与局域网直连不受影响',
-            'reconnect_now',
-            '立即重连',
-            hostAlias,
-          ),
-        });
+        const openLan = activeLanSessions.get(hostId);
+        const prevSnap = liveSnapshots.get(hostId);
+        const snap = openLan?.isOpen()
+          ? buildSnapshot(hostId, hostAlias, currentQueue, {
+              online: true,
+              relayReachable: false,
+              rttUs: prevSnap?.rttUs ?? openLan.rttUs,
+              lastEventSeq: Math.max(currentRec.lastEventSeq, prevSnap?.lastEventSeq ?? 0),
+              statusError: null,
+              lanTransportKind: 'str0m_webrtc',
+              relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
+            })
+          : buildSnapshot(hostId, hostAlias, currentQueue, {
+              online: false,
+              relayReachable: false,
+              rttUs: null,
+              lastEventSeq: currentRec.lastEventSeq,
+              statusError: makeAppError(
+                'RELAY_UNREACHABLE',
+                '无法连接零知识中继节点，离线信箱暂不可达，同机与局域网直连不受影响',
+                'reconnect_now',
+                '立即重连',
+                hostAlias,
+              ),
+              relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
+            });
         liveSnapshots.set(hostId, snap);
         emitConnectionEvent({ type: 'snapshot_updated', snapshot: snap });
         settleHandshake(snap);
       };
 
-      const handshakeTimer = window.setTimeout(() => {
+      const timerId = window.setTimeout(() => {
+        if (connEpoch !== resetEpoch) {
+          abortHandshake();
+          return;
+        }
         failOffline();
       }, 2500);
+      handshakeEntry = { timerId, abort: abortHandshake };
+      activeHandshakes.set(hostId, handshakeEntry);
 
       try {
         const ws = new WebSocket(wsUrl);
@@ -693,18 +1415,36 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         activeCiphers.set(hostId, cipher);
 
         ws.onopen = () => {
+          if (connEpoch !== resetEpoch || activeSockets.get(hostId) !== ws) {
+            try {
+              ws.close();
+            } catch {
+              // Ignore close errors
+            }
+            return;
+          }
           try {
             const subPacket = wasm.encode_relay_subscribe_client(hostEd25519PubHex, sinceSeq);
             ws.send(subPacket);
           } catch {
-            closeHostSocket(hostId);
+            if (activeSockets.get(hostId) === ws) {
+              activeSockets.delete(hostId);
+              activeCiphers.delete(hostId);
+            }
+            ws.onclose = null;
+            ws.onerror = null;
+            try {
+              ws.close();
+            } catch {
+              // Ignore close errors
+            }
             failOffline();
           }
         };
 
         ws.onmessage = (evt) => {
           void messageDataToBytes(evt.data).then((bytes) => {
-            if (!bytes) return;
+            if (!bytes || connEpoch !== resetEpoch || activeSockets.get(hostId) !== ws) return;
             let decoded: DecodedRelayStreamPacket;
             try {
               decoded = JSON.parse(
@@ -719,645 +1459,69 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               const rttUs = Math.max(100, Math.round((t1 - t0) * 1000));
               const currentRec = findStoredHost(hostId) ?? rec;
               const currentQueue = readStoredQueue(hostId);
-              const snap = buildSnapshot(hostId, hostAlias, currentQueue, {
-                online: decoded.hostOnline,
-                relayReachable: true,
-                rttUs: decoded.hostOnline ? rttUs : null,
-                lastEventSeq: Math.max(
-                  currentRec.lastEventSeq,
-                  liveSnapshots.get(hostId)?.lastEventSeq ?? 0,
-                ),
-                statusError: null,
-              });
+              const openLan = activeLanSessions.get(hostId);
+              const prevSnap = liveSnapshots.get(hostId);
+              const snap = openLan?.isOpen()
+                ? buildSnapshot(hostId, hostAlias, currentQueue, {
+                    online: true,
+                    relayReachable: true,
+                    rttUs: prevSnap?.rttUs ?? openLan.rttUs,
+                    lastEventSeq: Math.max(currentRec.lastEventSeq, prevSnap?.lastEventSeq ?? 0),
+                    statusError: null,
+                    lanTransportKind: 'str0m_webrtc',
+                    relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
+                  })
+                : buildSnapshot(hostId, hostAlias, currentQueue, {
+                    online: decoded.hostOnline,
+                    relayReachable: true,
+                    rttUs: decoded.hostOnline ? rttUs : null,
+                    lastEventSeq: Math.max(
+                      currentRec.lastEventSeq,
+                      liveSnapshots.get(hostId)?.lastEventSeq ?? 0,
+                    ),
+                    statusError: null,
+                    relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
+                  });
               liveSnapshots.set(hostId, snap);
               emitConnectionEvent({ type: 'snapshot_updated', snapshot: snap });
               settleHandshake(snap);
               return;
             }
 
-            if (decoded.kind === 'pty') {
-              const ptyTaskId = 'task_id' in decoded.pty ? decoded.pty.task_id : null;
-              if (ptyTaskId) {
-                const listeners = ptyFrameListeners.get(`${hostId}:${ptyTaskId}`);
-                if (listeners) {
-                  for (const listener of listeners) {
-                    listener(decoded.pty);
-                  }
-                }
-              }
-              return;
-            }
-
-            if (decoded.kind === 'event') {
-              const ev = decoded.event;
-              void iosAssetStorage.insertHotEvent(ev, Date.now()).catch(() => {
-                // Non-fatal hot_projection cache write failure (e.g. Safari private mode / quota)
-              });
-              const prevSnap = liveSnapshots.get(hostId);
-              const nextSeq = Math.max(ev.eventSeq, prevSnap?.lastEventSeq ?? sinceSeq);
-              persistHostCursor(hostId, nextSeq);
-              if (prevSnap) {
-                const updatedSnap: HostConnectionSnapshot = {
-                  ...prevSnap,
-                  lastEventSeq: nextSeq,
-                };
-                liveSnapshots.set(hostId, updatedSnap);
-                emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });
-              }
-              if (ev.event.kind === 'host_doctor_updated') {
-                liveDoctorReports.set(hostId, {
-                  hostId,
-                  serviceActive: ev.event.service_active,
-                  toolsJson: ev.event.tools_json,
-                  checkedAtMs: ev.tsMs,
-                  discoveredModels: ev.event.discovered_models ?? [],
-                  channels: ev.event.channels ?? [],
-                });
-              } else if (ev.event.kind === 'host_settings_updated') {
-                liveEffectiveSettings.set(hostId, ev.event.settings);
-              } else if (ev.event.kind === 'quota_updated') {
-                upsertLiveQuota(hostId, {
-                  harness: ev.event.harness,
-                  channelId: ev.event.channel_id || 'default',
-                  usagePct: ev.event.usage_pct,
-                  health: ev.event.health,
-                  resetsAtMs: ev.event.resets_at_ms ?? null,
-                  updatedAtMs: ev.tsMs,
-                });
-              } else if (
-                ev.event.kind === 'project_registered' ||
-                ev.event.kind === 'project_updated'
-              ) {
-                const updated = ev.event.project;
-                const prevList = liveProjects.get(hostId) ?? [];
-                const idx = prevList.findIndex((p) => p.projectId === updated.projectId);
-                const nextList =
-                  idx >= 0
-                    ? prevList.map((p, i) => (i === idx ? updated : p))
-                    : [...prevList, updated];
-                liveProjects.set(hostId, nextList);
-              } else if (ev.event.kind === 'task_created') {
-                const created = ev.event.task;
-                const prevList = liveTasks.get(hostId) ?? [];
-                const exists = prevList.some((t) => t.taskId === created.taskId);
-                const nextList = exists
-                  ? prevList.map((t) => (t.taskId === created.taskId ? created : t))
-                  : [created, ...prevList];
-                liveTasks.set(hostId, nextList);
-              } else if (ev.event.kind === 'executor_switched' && ev.taskId) {
-                const nextTriple = ev.event.to;
-                const nextChannel = ev.event.channel_id;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? {
-                          ...t,
-                          defaultTriple: nextTriple,
-                          channelId: nextChannel ?? t.channelId ?? 'default',
-                          updatedAtMs: ev.tsMs,
-                        }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'task_status_changed' && ev.taskId) {
-                const nextStatus = ev.event.status;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? { ...t, status: nextStatus, updatedAtMs: ev.tsMs }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'turn_started' && ev.taskId) {
-                const turnSeq = ev.event.turn_seq;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    if (t.status === 'completed' || t.status === 'cancelled') return t;
-                    return {
-                      ...t,
-                      status: 'running',
-                      lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'turn_completed' && ev.taskId) {
-                const turnSeq = ev.event.turn_seq;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    if (t.status === 'completed' || t.status === 'cancelled') return t;
-                    return {
-                      ...t,
-                      status: t.status === 'running' ? 'paused_standby' : t.status,
-                      lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'turn_failed' && ev.taskId) {
-                const turnSeq = ev.event.turn_seq;
-                const nextFailedStatus =
-                  ev.event.category === 'auth_expired' ||
-                  ev.event.category === 'boot_timeout' ||
-                  ev.event.category === 'rate_limit_exhausted'
-                    ? ('paused_standby' as const)
-                    : ('failed' as const);
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    if (t.status === 'completed' || t.status === 'cancelled') return t;
-                    return {
-                      ...t,
-                      status: nextFailedStatus,
-                      lastTurnSeq: Math.max(t.lastTurnSeq, turnSeq),
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'approval_requested' && ev.taskId) {
-                const apprEv = ev.event;
-                const prevApprovals = livePendingApprovals.get(hostId) ?? [];
-                const nextSummary: PendingApprovalSummary = {
-                  approvalId: apprEv.approval_id,
-                  taskId: ev.taskId,
-                  sessionId: ev.sessionId ?? '',
-                  risk: apprEv.risk,
-                  toolName: apprEv.tool_name,
-                  inputJson: apprEv.input_json,
-                  supportsUpdatedInput: apprEv.supports_updated_input,
-                  sessionTrustPrefix: apprEv.session_trust_prefix ?? null,
-                  hibernated: apprEv.hibernated ?? false,
-                  createdAtMs: ev.tsMs,
-                };
-                livePendingApprovals.set(hostId, [
-                  ...prevApprovals.filter((a) => a.approvalId !== apprEv.approval_id),
-                  nextSummary,
-                ]);
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    if (t.status === 'completed' || t.status === 'cancelled') return t;
-                    return {
-                      ...t,
-                      status: 'awaiting_approval',
-                      pendingApprovalCount: (t.pendingApprovalCount ?? 0) + 1,
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'approval_hibernated') {
-                const hibId = ev.event.approval_id;
-                const prevApprovals = livePendingApprovals.get(hostId) ?? [];
-                livePendingApprovals.set(
-                  hostId,
-                  prevApprovals.map((a) =>
-                    a.approvalId === hibId ? { ...a, hibernated: true } : a,
-                  ),
-                );
-              } else if (ev.event.kind === 'approval_resolved' && ev.taskId) {
-                const resolvedId = ev.event.approval_id;
-                const prevApprovals = livePendingApprovals.get(hostId) ?? [];
-                livePendingApprovals.set(
-                  hostId,
-                  prevApprovals.filter((a) => a.approvalId !== resolvedId),
-                );
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    const nextPending = Math.max(0, (t.pendingApprovalCount ?? 1) - 1);
-                    return {
-                      ...t,
-                      status:
-                        nextPending === 0 && t.status === 'awaiting_approval'
-                          ? 'running'
-                          : t.status,
-                      pendingApprovalCount: nextPending,
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'task_mute_updated' && ev.taskId) {
-                const mutedUntilMs = ev.event.muted_until_ms;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? {
-                          ...t,
-                          mutedUntilMs: mutedUntilMs ?? undefined,
-                          updatedAtMs: ev.tsMs,
-                        }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'task_archived' && ev.taskId) {
-                const archivedAtMs = ev.event.archived
-                  ? (ev.event.archived_at_ms ?? ev.tsMs)
-                  : undefined;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? {
-                          ...t,
-                          archivedAtMs,
-                          updatedAtMs: ev.tsMs,
-                        }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'worktree_gc_executed') {
-                const cleanedSet = new Set(ev.event.cleaned_task_ids);
-                if (cleanedSet.size > 0) {
-                  const prevList = liveTasks.get(hostId) ?? [];
-                  liveTasks.set(
-                    hostId,
-                    prevList.map((t) =>
-                      cleanedSet.has(t.taskId)
-                        ? {
-                            ...t,
-                            worktreePath: null,
-                            updatedAtMs: ev.tsMs,
-                          }
-                        : t,
-                    ),
-                  );
-                  for (const cleanedId of cleanedSet) {
-                    liveTaskAssets.delete(`${hostId}:${cleanedId}`);
-                  }
-                }
-              } else if (ev.event.kind === 'session_trust_updated' && ev.taskId) {
-                const nextRules = ev.event.rules;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? { ...t, sessionTrustRules: nextRules, updatedAtMs: ev.tsMs }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'external_session_synced' && ev.taskId) {
-                const extEv = ev.event;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? {
-                          ...t,
-                          externalTakeover: {
-                            externalId: extEv.external_id,
-                            harness: extEv.harness,
-                            released: extEv.released,
-                            resumeCommand:
-                              extEv.resume_command ?? t.externalTakeover?.resumeCommand ?? '',
-                            syncedCursorBytes: t.externalTakeover?.syncedCursorBytes ?? 0,
-                          },
-                          updatedAtMs: ev.tsMs,
-                        }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'goal_iterated' && ev.taskId && ev.event.goal_state) {
-                const nextGoalState = ev.event.goal_state;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? { ...t, goalState: nextGoalState, updatedAtMs: ev.tsMs }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'plan_submitted' && ev.taskId) {
-                const planEv = ev.event;
-                let parsedPlan = planEv.plan;
-                if (!parsedPlan) {
-                  try {
-                    const steps = JSON.parse(planEv.steps_json);
-                    if (Array.isArray(steps)) {
-                      parsedPlan = {
-                        planId: planEv.plan_id,
-                        taskId: ev.taskId,
-                        summary: planEv.summary ?? null,
-                        steps,
-                        status: 'pending_approval',
-                        feedback: null,
-                        decidedBy: null,
-                        createdAtMs: ev.tsMs,
-                        decidedAtMs: null,
-                      };
-                    }
-                  } catch {
-                    parsedPlan = undefined;
-                  }
-                }
-                if (parsedPlan) {
-                  const nextPlan = parsedPlan;
-                  const prevList = liveTasks.get(hostId) ?? [];
-                  liveTasks.set(
-                    hostId,
-                    prevList.map((t) => {
-                      if (t.taskId !== ev.taskId) return t;
-                      const isTerminal = t.status === 'completed' || t.status === 'cancelled';
-                      return {
-                        ...t,
-                        status: isTerminal ? t.status : ('awaiting_approval' as const),
-                        activePlan: nextPlan,
-                        updatedAtMs: ev.tsMs,
-                      };
-                    }),
-                  );
-                }
-              } else if (ev.event.kind === 'plan_decided' && ev.taskId) {
-                const decidedEv = ev.event;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    const prevPlan = t.activePlan;
-                    const nextPlan =
-                      prevPlan && prevPlan.planId === decidedEv.plan_id
-                        ? {
-                            ...prevPlan,
-                            status: decidedEv.approved
-                              ? ('approved' as const)
-                              : ('revision_requested' as const),
-                            feedback: decidedEv.feedback ?? prevPlan.feedback,
-                            decidedBy: decidedEv.decided_by ?? prevPlan.decidedBy,
-                            decidedAtMs: ev.tsMs,
-                          }
-                        : prevPlan;
-                    const nextStatus =
-                      t.status === 'awaiting_approval' && (t.pendingApprovalCount ?? 0) === 0
-                        ? decidedEv.approved
-                          ? ('running' as const)
-                          : ('planning' as const)
-                        : t.status;
-                    return {
-                      ...t,
-                      status: nextStatus,
-                      activePlan: nextPlan,
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'team_templates_updated') {
-                liveTeamTemplates.set(hostId, ev.event.templates);
-                writeStoredTeamTemplates(hostId, ev.event.templates);
-              } else if (ev.event.kind === 'team_topology_updated' && ev.taskId) {
-                const nextTopology = ev.event.topology;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) =>
-                    t.taskId === ev.taskId
-                      ? { ...t, teamTopology: nextTopology, updatedAtMs: ev.tsMs }
-                      : t,
-                  ),
-                );
-              } else if (ev.event.kind === 'agents_md_sync_proposed' && ev.taskId) {
-                const proposed = ev.event.proposal;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
-                      templateId: 'builtin-flagship-5-role',
-                      templateName: '旗舰 5 角色团队',
-                      roles: [],
-                      subtasks: [],
-                      agentsMdProposals: [],
-                    };
-                    const rest = baseTopology.agentsMdProposals.filter(
-                      (p) => p.proposalId !== proposed.proposalId,
-                    );
-                    return {
-                      ...t,
-                      teamTopology: {
-                        ...baseTopology,
-                        agentsMdProposals: [...rest, proposed],
-                      },
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'agents_md_sync_decided' && ev.taskId) {
-                const decidedEv = ev.event;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId || !t.teamTopology) return t;
-                    return {
-                      ...t,
-                      teamTopology: {
-                        ...t.teamTopology,
-                        agentsMdProposals: t.teamTopology.agentsMdProposals.map((p) =>
-                          p.proposalId === decidedEv.proposal_id
-                            ? {
-                                ...p,
-                                status: decidedEv.approved
-                                  ? ('approved' as const)
-                                  : ('revision_requested' as const),
-                                decidedBy: decidedEv.decided_by ?? p.decidedBy,
-                              }
-                            : p,
-                        ),
-                      },
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'supervisor_noted' && ev.taskId) {
-                const notedEv = ev.event;
-                const prevList = liveTasks.get(hostId) ?? [];
-                liveTasks.set(
-                  hostId,
-                  prevList.map((t) => {
-                    if (t.taskId !== ev.taskId) return t;
-                    const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
-                      templateId: 'builtin-flagship-5-role',
-                      templateName: '旗舰 5 角色团队',
-                      roles: [],
-                      subtasks: [],
-                      agentsMdProposals: [],
-                    };
-                    const prevSup = baseTopology.supervisor ?? {
-                      activeFlight: false,
-                      zeroResidentProcess: true,
-                      lastInspectedEventSeq: ev.eventSeq,
-                      lastWakeupAtMs: ev.tsMs,
-                      nextPeriodicCheckAtMs: null,
-                      stallDeadlineAtMs: null,
-                      sharedQuotaThrottled: false,
-                      coalescedPendingTriggers: 0,
-                      activeEscalation: null,
-                      recentNotes: [],
-                    };
-                    const noteId = `sn-seq-${ev.eventSeq}`;
-                    const nextNotes = prevSup.recentNotes.some((n) => n.noteId === noteId)
-                      ? prevSup.recentNotes
-                      : [
-                          ...prevSup.recentNotes,
-                          {
-                            noteId,
-                            trigger: notedEv.trigger,
-                            summary: notedEv.note,
-                            escalated: notedEv.escalated,
-                            createdAtMs: ev.tsMs,
-                          },
-                        ].slice(-200);
-                    return {
-                      ...t,
-                      teamTopology: {
-                        ...baseTopology,
-                        supervisor: {
-                          ...prevSup,
-                          lastInspectedEventSeq: Math.max(
-                            prevSup.lastInspectedEventSeq,
-                            ev.eventSeq,
-                          ),
-                          lastWakeupAtMs: ev.tsMs,
-                          activeEscalation:
-                            notedEv.escalated && notedEv.escalation
-                              ? notedEv.escalation
-                              : prevSup.activeEscalation,
-                          recentNotes: nextNotes,
-                        },
-                      },
-                      updatedAtMs: ev.tsMs,
-                    };
-                  }),
-                );
-              } else if (ev.event.kind === 'asset_produced' && ev.taskId) {
-                const assetEv = ev.event;
-                const scopeKey = `${hostId}:${ev.taskId}`;
-                const prevAssets = liveTaskAssets.get(scopeKey) ?? [];
-                const ext =
-                  assetEv.mime === 'image/jpeg'
-                    ? 'jpg'
-                    : assetEv.mime === 'image/webp'
-                      ? 'webp'
-                      : 'png';
-                const relPath =
-                  assetEv.rel_path && assetEv.rel_path.trim().length > 0
-                    ? assetEv.rel_path
-                    : `.agents/task/assets/${assetEv.blake3_hex}.${ext}`;
-                const isLocalRefRole =
-                  typeof assetEv.role === 'object' &&
-                  assetEv.role !== null &&
-                  'custom' in assetEv.role &&
-                  assetEv.role.custom === 'local_reference';
-                // Only `ready` `/input-` rows are plain Composer uploads; any `pending`/`adopted`/`rejected`
-                // `AssetProduced` record (including promoted `/input-` assets) is a `design_mockup`.
-                const kind =
-                  assetEv.state === 'ready' && relPath.includes('/input-') && !isLocalRefRole
-                    ? 'user_input_image'
-                    : 'design_mockup';
-                const prevMatch = prevAssets.find((a) => a.blake3Hex === assetEv.blake3_hex);
-                const nextSummary: TaskAssetSummary = {
-                  taskId: ev.taskId,
-                  blake3Hex: assetEv.blake3_hex,
-                  kind,
-                  mime: assetEv.mime,
-                  relPath,
-                  byteLen: assetEv.byte_len || prevMatch?.byteLen || 0,
-                  width: assetEv.width || prevMatch?.width || 0,
-                  height: assetEv.height || prevMatch?.height || 0,
-                  role: assetEv.role,
-                  state: assetEv.state,
-                  prompt: assetEv.prompt ?? prevMatch?.prompt ?? null,
-                  createdAtMs: prevMatch?.createdAtMs ?? ev.tsMs,
-                };
-                const nextList = [
-                  nextSummary,
-                  ...prevAssets.filter((a) => a.blake3Hex !== assetEv.blake3_hex),
-                ].sort((a, b) => b.createdAtMs - a.createdAtMs);
-                liveTaskAssets.set(scopeKey, nextList);
-                syncIosAdoptedPins(hostId, ev.taskId, nextList, false);
-              } else if (ev.event.kind === 'cron_jobs_updated') {
-                const sorted = sortCronJobsForDisplay(ev.event.jobs);
-                liveCronJobs.set(hostId, sorted);
-                writeStoredCronJobs(hostId, sorted);
-              } else if (ev.event.kind === 'cron_job_fired') {
-                const fired = ev.event;
-                const prevJobs = liveCronJobs.get(hostId) ?? readStoredCronJobs(hostId);
-                const nextJobs = prevJobs.map((j) => {
-                  if (j.cronId !== fired.cron_id) return j;
-                  if (j.payload.recentRuns.some((r) => r.runId === fired.run.runId)) return j;
-                  const nextCount = j.runCount + 1;
-                  const hitMax = j.maxRuns !== null && nextCount >= j.maxRuns;
-                  return {
-                    ...j,
-                    runCount: nextCount,
-                    enabled: hitMax ? false : j.enabled,
-                    nextFireAtMs: hitMax ? null : j.nextFireAtMs,
-                    lastFiredAtMs: fired.run.firedAtMs,
-                    payload: {
-                      ...j.payload,
-                      recentRuns: [fired.run, ...j.payload.recentRuns].slice(0, CRON_MAX_RECENT_RUNS),
-                    },
-                  };
-                });
-                liveCronJobs.set(hostId, nextJobs);
-                writeStoredCronJobs(hostId, nextJobs);
-              } else if (ev.event.kind === 'offline_command_skipped') {
-                emitConnectionEvent({
-                  type: 'offline_command_skipped',
-                  notice: {
-                    hostId,
-                    hostAlias,
-                    clientCmdId: ev.event.client_cmd_id,
-                    reason: ev.event.reason,
-                    restoredDraft: ev.event.restored_draft,
-                    tsMs: ev.tsMs,
-                  },
-                });
-              }
-              dispatchEventBatch(hostId, [ev]);
-            }
+            handleDecodedStreamPayload(hostId, hostAlias, sinceSeq, decoded);
           });
         };
 
         ws.onerror = () => {
-          if (activeSockets.get(hostId) === ws) {
-            activeSockets.delete(hostId);
-            activeCiphers.delete(hostId);
+          if (connEpoch !== resetEpoch) {
+            abortHandshake();
+            return;
           }
-          failOffline();
-        };
-
-        ws.onclose = () => {
           if (activeSockets.get(hostId) === ws) {
             activeSockets.delete(hostId);
             activeCiphers.delete(hostId);
             failOffline();
+          } else {
+            abortHandshake();
+          }
+        };
+
+        ws.onclose = () => {
+          if (connEpoch !== resetEpoch) {
+            abortHandshake();
+            return;
+          }
+          if (activeSockets.get(hostId) === ws) {
+            activeSockets.delete(hostId);
+            activeCiphers.delete(hostId);
+            failOffline();
+          } else {
+            abortHandshake();
           }
         };
       } catch {
-        closeHostSocket(hostId);
+        activeSockets.delete(hostId);
+        activeCiphers.delete(hostId);
         failOffline();
       }
     });
@@ -1607,6 +1771,255 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       }
       return connectBrowserRelayStream(rec, { forceReconnect: true });
     },
+    async probeLanDirect(hostId: string): Promise<HostConnectionSnapshot> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        try {
+          const snap = await invoke<HostConnectionSnapshot>('cc_probe_lan_direct', { hostId });
+          emitConnectionEvent({ type: 'snapshot_updated', snapshot: snap });
+          return snap;
+        } catch {
+          return invoke<HostConnectionSnapshot>('cc_get_connection_snapshot', { hostId });
+        }
+      }
+
+      const existingInflight = inflightLanProbes.get(hostId);
+      if (existingInflight) {
+        return existingInflight;
+      }
+
+      const existing = liveSnapshots.get(hostId);
+      const rec = findStoredHost(hostId);
+      if (
+        !existing ||
+        existing.phase === 'offline' ||
+        existing.phase === 'incompatible_major' ||
+        !existing.capabilities.supportsStr0mLan
+      ) {
+        return (
+          existing ??
+          buildSnapshot(hostId, rec?.summary.alias ?? hostId, readStoredQueue(hostId), {
+            online: false,
+            relayReachable: false,
+            rttUs: null,
+            lastEventSeq: rec?.lastEventSeq ?? 0,
+            statusError: null,
+          })
+        );
+      }
+
+      const wasm = resolveWasmRuntime(injectedWasm);
+      if (!wasm?.exchange_rtc_signal || !rec?.hostEd25519PubHex || !rec.sessionKeyHex) {
+        return existing;
+      }
+
+      const prevLan = activeLanSessions.get(hostId);
+      if (prevLan?.isOpen()) {
+        return existing;
+      }
+
+      // Dedicated per-LAN-session AEAD cipher (independent from WSS cipher anti-replay window,
+      // matching Host `Str0mLanHostServer` which starts each LAN session at counter = 0!)
+      const lanCipher = wasm.createSessionCipher(rec.sessionKeyHex);
+      if (!lanCipher.seal_rtc_lan_ping_frame || !lanCipher.open_lan_wire_frame) {
+        // Never promote to Tier-1 LAN without verified double-layer L0 AEAD LanPing/LanPong support
+        return existing;
+      }
+
+      const targetEdHex = rec.hostEd25519PubHex;
+      const hostAlias = rec.summary.alias;
+      const probeEpoch = resetEpoch;
+      let probeOffloadedBytes = 0;
+      let lanPromoted = false;
+
+      const probeTask: Promise<HostConnectionSnapshot> = (async (): Promise<HostConnectionSnapshot> => {
+        const session = await probeBrowserWebRtcLanDirect({
+          exchangeSignal: (offer) => wasm.exchange_rtc_signal!(hostId, offer),
+          probeBudgetMs: WEBRTC_LAN_PROBE_BUDGET_MS,
+          verifyAndKeepalive: {
+            buildPingFrame: () => {
+              lanPingSeq += 1;
+              const wire = lanCipher.seal_rtc_lan_ping_frame!(
+                targetEdHex,
+                lanPingSeq,
+                Math.round(Date.now() * 1000),
+              );
+              if (lanPromoted && probeEpoch === resetEpoch) {
+                addOffloadedLanBytes(hostId, wire.byteLength);
+              } else {
+                probeOffloadedBytes += wire.byteLength;
+              }
+              return wire;
+            },
+            classifyFrame: (wireBytes: Uint8Array): 'pong' | 'consumed' | 'forward' => {
+              if (probeEpoch !== resetEpoch) return 'consumed';
+              try {
+                const decoded = JSON.parse(
+                  lanCipher.open_lan_wire_frame!(wireBytes),
+                ) as DecodedRelayStreamPacket;
+                if (decoded.kind === 'lan_pong') {
+                  if (lanPromoted) {
+                    addOffloadedLanBytes(hostId, wireBytes.byteLength);
+                  } else {
+                    probeOffloadedBytes += wireBytes.byteLength;
+                  }
+                  return 'pong';
+                }
+                // Single-pass decrypt & dispatch for Event / PTY frames (zero double-open / double-count!)
+                if (decoded.kind === 'event' || decoded.kind === 'pty') {
+                  if (lanPromoted) {
+                    addOffloadedLanBytes(hostId, wireBytes.byteLength);
+                  } else {
+                    probeOffloadedBytes += wireBytes.byteLength;
+                  }
+                  const sinceSeq = liveSnapshots.get(hostId)?.lastEventSeq ?? rec.lastEventSeq;
+                  handleDecodedStreamPayload(hostId, hostAlias, sinceSeq, decoded);
+                }
+              } catch {
+                // Tampered or replay-violating AEAD frame rejected strictly once
+              }
+              return 'consumed';
+            },
+          },
+          onDisconnected: () => {
+            if (probeEpoch !== resetEpoch) return;
+            activeLanSessions.delete(hostId);
+            activeLanCiphers.delete(hostId);
+            const cur = liveSnapshots.get(hostId);
+            if (cur && cur.lanTransportKind === 'str0m_webrtc') {
+              const fallbackSnap: HostConnectionSnapshot = {
+                ...cur,
+                phase: 'ready',
+                routeTier: 'tier3_relay_wss',
+                lanTransportKind: undefined,
+                statusError: null,
+              };
+              liveSnapshots.set(hostId, fallbackSnap);
+              emitConnectionEvent({ type: 'snapshot_updated', snapshot: fallbackSnap });
+            }
+            const latestRec = findStoredHost(hostId);
+            if (latestRec) {
+              void connectBrowserRelayStream(latestRec, { forceReconnect: true });
+            }
+          },
+        });
+
+        // Guard against vault reset occurring while LAN probe was in flight (zero resurrection!)
+        if (probeEpoch !== resetEpoch) {
+          session?.close();
+          return buildSnapshot(hostId, hostAlias, [], {
+            online: false,
+            relayReachable: false,
+            rttUs: null,
+            lastEventSeq: 0,
+            statusError: null,
+          });
+        }
+
+        if (!session) {
+          // Make-Before-Break: probe failed or timed out inside 1,500 ms -> keep active WSS silently
+          return liveSnapshots.get(hostId) ?? existing;
+        }
+
+        const superseded = activeLanSessions.get(hostId);
+        if (superseded && superseded !== session) {
+          superseded.close();
+        }
+        activeLanSessions.set(hostId, session);
+        activeLanCiphers.set(hostId, lanCipher);
+        lanPromoted = true;
+
+        const latestSnap = liveSnapshots.get(hostId) ?? existing;
+        const promoted: HostConnectionSnapshot = {
+          ...latestSnap,
+          phase: 'ready',
+          routeTier: 'tier1_lan_quic',
+          lanTransportKind: 'str0m_webrtc',
+          rttUs: session.rttUs,
+          relayBytesOffloaded: (latestSnap.relayBytesOffloaded ?? 0) + probeOffloadedBytes,
+          statusError: null,
+        };
+        liveSnapshots.set(hostId, promoted);
+        emitConnectionEvent({ type: 'snapshot_updated', snapshot: promoted });
+        return promoted;
+      })();
+
+      const trackedTask = probeTask.finally(() => {
+        if (inflightLanProbes.get(hostId) === trackedTask) {
+          inflightLanProbes.delete(hostId);
+        }
+      });
+
+      inflightLanProbes.set(hostId, trackedTask);
+      return trackedTask;
+    },
+    async resetLocalDeviceCache(): Promise<void> {
+      resetEpoch += 1;
+      inflightLanProbes.clear();
+      for (const entry of Array.from(activeHandshakes.values())) {
+        window.clearTimeout(entry.timerId);
+        entry.abort();
+      }
+      activeHandshakes.clear();
+      for (const hostId of Array.from(activeSockets.keys())) {
+        closeHostSocket(hostId);
+      }
+      for (const session of activeLanSessions.values()) {
+        session.close();
+      }
+      activeLanSessions.clear();
+      activeLanCiphers.clear();
+      activeCiphers.clear();
+      ptyFrameListeners.clear();
+      activeIosTaskScope = null;
+      lastSyncedTrayBadge = null;
+      liveSnapshots.clear();
+      liveDoctorReports.clear();
+      liveEffectiveSettings.clear();
+      liveProjects.clear();
+      liveTasks.clear();
+      liveTaskAssets.clear();
+      liveQuotas.clear();
+      liveTeamTemplates.clear();
+      liveCronJobs.clear();
+      livePendingApprovals.clear();
+      writeStoredHosts([]);
+      if (typeof localStorage !== 'undefined') {
+        try {
+          const keysToRemove: string[] = [];
+          for (let i = 0; i < localStorage.length; i += 1) {
+            const key = localStorage.key(i);
+            if (
+              key &&
+              (key === LIVE_HOSTS_STORAGE_KEY ||
+                key.startsWith(LIVE_QUEUE_STORAGE_PREFIX) ||
+                key.startsWith(LIVE_QUOTAS_STORAGE_PREFIX) ||
+                key.startsWith(LIVE_TEAM_TEMPLATES_STORAGE_PREFIX) ||
+                key.startsWith(LIVE_CRON_JOBS_STORAGE_PREFIX) ||
+                ((key.startsWith('cc-agent-') || key.startsWith('cc-agent:')) &&
+                  key !== 'cc-agent-theme' &&
+                  key !== 'cc-agent-theme-pref'))
+            ) {
+              keysToRemove.push(key);
+            }
+          }
+          for (const key of keysToRemove) {
+            localStorage.removeItem(key);
+          }
+        } catch {
+          // Ignore restricted storage errors
+        }
+      }
+      await iosAssetStorage.clearAll();
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        try {
+          await invoke<void>('cc_reset_local_device_cache');
+        } catch {
+          // Graceful no-op if desktop host command is unavailable
+        }
+      }
+    },
     async listOfflineQueue(hostId: string): Promise<OfflineQueueItem[]> {
       const invoke = getTauriInvoke();
       if (invoke) {
@@ -1670,6 +2083,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           );
         }
 
+        const cmdEpoch = resetEpoch;
         const revokeBytes = wasm.encode_relay_mailbox_revoke(
           rec.hostEd25519PubHex,
           rec.clientEd25519SeedHex,
@@ -1683,6 +2097,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           wasm,
           hostAlias,
         );
+        if (cmdEpoch !== resetEpoch) {
+          return { clientCmdId: command.target_cmd_id, queuedOffline: false };
+        }
 
         if (ack.removed) {
           const nextQueue = readStoredQueue(hostId).filter(
@@ -1691,10 +2108,17 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           writeStoredQueue(hostId, nextQueue);
           emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue });
           const prevSnap = liveSnapshots.get(hostId);
+          const openLan = activeLanSessions.get(hostId);
+          const isLanOpen = Boolean(openLan?.isOpen());
+          const preservedLanTransport = isLanOpen
+            ? 'str0m_webrtc'
+            : prevSnap?.lanTransportKind !== 'str0m_webrtc'
+              ? prevSnap?.lanTransportKind
+              : undefined;
           const updatedSnap = buildSnapshot(hostId, hostAlias, nextQueue, {
-            online: prevSnap ? prevSnap.routeTier !== 'offline' : false,
+            online: isLanOpen || (prevSnap ? prevSnap.routeTier !== 'offline' : false),
             relayReachable: true,
-            rttUs: prevSnap?.rttUs ?? null,
+            rttUs: isLanOpen ? (prevSnap?.rttUs ?? openLan?.rttUs ?? null) : (prevSnap?.rttUs ?? null),
             lastEventSeq: prevSnap?.lastEventSeq ?? rec.lastEventSeq,
             usedBytesOverride: ack.remainingBytes,
             statusError:
@@ -1702,6 +2126,8 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               ack.remainingBytes < MAILBOX_QUOTA_BYTES
                 ? null
                 : (prevSnap?.statusError ?? null),
+            lanTransportKind: preservedLanTransport,
+            relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
           });
           liveSnapshots.set(hostId, updatedSnap);
           emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });
@@ -2003,16 +2429,28 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             const nextQueue = [...existing, item];
             writeStoredQueue(hostId, nextQueue);
             emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue });
+            const openLan = activeLanSessions.get(hostId);
+            const isLanOpen = Boolean(openLan?.isOpen());
             const wasOnline =
-              Boolean(prevSnap) &&
-              prevSnap?.routeTier !== 'offline' &&
-              prevSnap?.phase !== 'offline';
+              isLanOpen ||
+              (Boolean(prevSnap) &&
+                prevSnap?.routeTier !== 'offline' &&
+                prevSnap?.phase !== 'offline');
+            const preservedLanTransport = isLanOpen
+              ? 'str0m_webrtc'
+              : prevSnap?.lanTransportKind !== 'str0m_webrtc'
+                ? prevSnap?.lanTransportKind
+                : undefined;
             const updatedSnap = buildSnapshot(hostId, rec.summary.alias, nextQueue, {
               online: wasOnline,
               relayReachable: prevSnap?.relayReachable ?? false,
-              rttUs: wasOnline ? (prevSnap?.rttUs ?? null) : null,
+              rttUs: wasOnline
+                ? (prevSnap?.rttUs ?? (isLanOpen ? openLan?.rttUs ?? null : null))
+                : null,
               lastEventSeq: prevSnap?.lastEventSeq ?? rec.lastEventSeq,
               statusError: null,
+              lanTransportKind: preservedLanTransport,
+              relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
             });
             liveSnapshots.set(hostId, updatedSnap);
             emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });
@@ -2631,6 +3069,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
 
       const localHits: SearchHit[] = [];
       for (const ev of iosAssetStorage.listHotEvents(hostId)) {
+        if (!hostAliasById.has(ev.hostId)) continue;
         const text = extractSearchableEventText(ev);
         if (!text || !text.toLowerCase().includes(needle)) continue;
         localHits.push({
@@ -3029,21 +3468,46 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           );
         }
       }
-      // Mobile PWA / Browser Tier-3 E2EE binary WebSocket `StreamKind::Pty = 3` path (`S-15` §一 #2)
+      // Mobile PWA / Browser Tier-1 str0m LAN DataChannel OR Tier-3 E2EE binary WSS `StreamKind::Pty = 3` path (`S-15` & `S-32`)
       const storedRec = findStoredHost(hostId);
-      if (storedRec && storedRec.relayWsUrl && storedRec.hostEd25519PubHex) {
-        if (!activeSockets.has(hostId)) {
+      if (storedRec && storedRec.hostEd25519PubHex) {
+        const hasOpenLan =
+          Boolean(activeLanSessions.get(hostId)?.isOpen()) &&
+          Boolean(activeLanCiphers.get(hostId)?.seal_pty_lan_wire_frame);
+        if (!hasOpenLan && storedRec.relayWsUrl && !activeSockets.has(hostId)) {
           await connectBrowserRelayStream(storedRec);
         }
-        const ws = activeSockets.get(hostId);
-        const cipher = activeCiphers.get(hostId);
         const hostEd25519Hex = storedRec.hostEd25519PubHex;
-        if (ws && ws.readyState === WebSocket.OPEN && cipher?.seal_pty_relay_packet) {
+        const initialWs = activeSockets.get(hostId);
+        const canSendViaLan =
+          Boolean(activeLanSessions.get(hostId)?.isOpen()) &&
+          Boolean(activeLanCiphers.get(hostId)?.seal_pty_lan_wire_frame);
+        const canSendViaWss =
+          initialWs?.readyState === WebSocket.OPEN &&
+          Boolean(activeCiphers.get(hostId)?.seal_pty_relay_packet);
+        if (canSendViaLan || canSendViaWss) {
           const sendPtyFrame = (frame: PtyControlFrame) => {
-            if (ws.readyState !== WebSocket.OPEN || !cipher.seal_pty_relay_packet) return;
             try {
               ptyOutboundSeq += 1;
-              const packet = cipher.seal_pty_relay_packet(
+              const lanSession = activeLanSessions.get(hostId);
+              const lanCipher = activeLanCiphers.get(hostId);
+              if (lanSession?.isOpen() && lanCipher?.seal_pty_lan_wire_frame) {
+                const lanWire = lanCipher.seal_pty_lan_wire_frame(
+                  hostEd25519Hex,
+                  ptyOutboundSeq,
+                  JSON.stringify(frame),
+                );
+                if (lanSession.sendWireFrame(lanWire)) {
+                  addOffloadedLanBytes(hostId, lanWire.byteLength);
+                  return;
+                }
+              }
+              const ws = activeSockets.get(hostId);
+              const wssCipher = activeCiphers.get(hostId);
+              if (!ws || ws.readyState !== WebSocket.OPEN || !wssCipher?.seal_pty_relay_packet) {
+                return;
+              }
+              const packet = wssCipher.seal_pty_relay_packet(
                 hostEd25519Hex,
                 ptyOutboundSeq,
                 JSON.stringify(frame),
@@ -3128,7 +3592,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               window.clearTimeout(openTimer);
               openTimer = null;
             }
-            ws.removeEventListener('close', onEarlySocketClose);
+            if (!canSendViaLan) {
+              initialWs?.removeEventListener('close', onEarlySocketClose);
+            }
           };
 
           const listener = (frame: PtyControlFrame) => {
@@ -3208,7 +3674,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           return await new Promise<PtySessionHandle>((resolve, reject) => {
             settleResolve = resolve;
             settleReject = reject;
-            ws.addEventListener('close', onEarlySocketClose);
+            if (!canSendViaLan) {
+              initialWs?.addEventListener('close', onEarlySocketClose);
+            }
             openTimer = window.setTimeout(() => {
               if (openSettled) return;
               openSettled = true;

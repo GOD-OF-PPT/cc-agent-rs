@@ -6,12 +6,12 @@ import type {
   RouteTier,
 } from '../../bridge/generated';
 
-export function formatRouteTierLabel(tier: RouteTier): string {
+export function formatRouteTierLabel(tier: RouteTier, lanTransportKind?: string): string {
   switch (tier) {
     case 'tier0_ipc':
       return '本机 IPC';
     case 'tier1_lan_quic':
-      return '局域网 QUIC';
+      return lanTransportKind === 'str0m_webrtc' ? '局域网直连 (str0m)' : '局域网 QUIC';
     case 'tier2_p2p_quic':
       return 'P2P 直连';
     case 'tier3_relay_wss':
@@ -21,12 +21,12 @@ export function formatRouteTierLabel(tier: RouteTier): string {
   }
 }
 
-export function formatCompactRouteTierLabel(tier: RouteTier): string {
+export function formatCompactRouteTierLabel(tier: RouteTier, lanTransportKind?: string): string {
   switch (tier) {
     case 'tier0_ipc':
       return 'IPC';
     case 'tier1_lan_quic':
-      return 'LAN';
+      return lanTransportKind === 'str0m_webrtc' ? '局域网直连' : 'LAN';
     case 'tier2_p2p_quic':
       return 'P2P';
     case 'tier3_relay_wss':
@@ -37,12 +37,17 @@ export function formatCompactRouteTierLabel(tier: RouteTier): string {
 }
 
 /**
- * Formats microsecond RTT into crisp tabular-nums text (`100` -> `0.1 ms`, `18_000` -> `18 ms`).
+ * Formats microsecond RTT into crisp tabular-nums text
+ * (`100` -> `0.1 ms`, `1_400` -> `1.4 ms`, `18_000` -> `18 ms`).
  */
 export function formatRttUs(rttUs: number | null): string | null {
   if (rttUs === null || !Number.isFinite(rttUs) || rttUs < 0) return null;
   if (rttUs < 1000) {
     const tenths = Math.max(0.1, Math.round((rttUs / 1000) * 10) / 10);
+    return `${tenths.toFixed(1)} ms`;
+  }
+  if (rttUs < 10_000 && rttUs % 1000 !== 0) {
+    const tenths = Math.round((rttUs / 1000) * 10) / 10;
     return `${tenths.toFixed(1)} ms`;
   }
   return `${Math.round(rttUs / 1000)} ms`;
@@ -90,15 +95,14 @@ export function formatOfflineSkipReason(reason: OfflineSkipReason): string {
 export interface PendingCapabilityItem {
   key: keyof Pick<
     HostCapabilities,
-    'supportsTurnRollback' | 'supportsRemoteClone' | 'supportsRmcpTeam'
+    'supportsTurnRollback' | 'supportsRemoteClone' | 'supportsRmcpTeam' | 'supportsStr0mLan'
   >;
   label: string;
   supported: boolean;
 }
 
 /**
- * Projects negotiated `HostCapabilities` for S-05 diagnostics.
- * Note: `supportsStr0mLan` (iOS `str0m` WebRTC LAN upgrade) is intentionally hidden until `S-32` (`S-05` L17).
+ * Projects negotiated `HostCapabilities` for diagnostics (`S-05` + `S-32` unlocked `supportsStr0mLan`).
  */
 export function describeHostCapabilities(caps: HostCapabilities): PendingCapabilityItem[] {
   return [
@@ -117,6 +121,11 @@ export function describeHostCapabilities(caps: HostCapabilities): PendingCapabil
       label: '本地 rmcp 5 角色团队编排',
       supported: caps.supportsRmcpTeam,
     },
+    {
+      key: 'supportsStr0mLan',
+      label: 'str0m WebRTC 局域网直连',
+      supported: caps.supportsStr0mLan,
+    },
   ];
 }
 
@@ -127,8 +136,24 @@ export function hasMinorVersionLag(snapshot: HostConnectionSnapshot): boolean {
   return (
     !snapshot.capabilities.supportsTurnRollback ||
     !snapshot.capabilities.supportsRemoteClone ||
-    !snapshot.capabilities.supportsRmcpTeam
+    !snapshot.capabilities.supportsRmcpTeam ||
+    !snapshot.capabilities.supportsStr0mLan
   );
+}
+
+export function formatRelayOffloadSummary(snapshot: HostConnectionSnapshot): {
+  isStr0mDirect: boolean;
+  savedPctLabel: string;
+  offloadedBytesLabel: string;
+} {
+  const isStr0mDirect =
+    snapshot.routeTier === 'tier1_lan_quic' && snapshot.lanTransportKind === 'str0m_webrtc';
+  const bytes = Math.max(0, snapshot.relayBytesOffloaded ?? 0);
+  return {
+    isStr0mDirect,
+    savedPctLabel: isStr0mDirect ? '100%' : bytes > 0 ? '局域网阶段已节省' : '0%',
+    offloadedBytesLabel: formatByteSizeCompact(bytes),
+  };
 }
 
 export function badgeToneForConnection(

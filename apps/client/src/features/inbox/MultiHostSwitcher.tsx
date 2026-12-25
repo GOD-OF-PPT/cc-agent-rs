@@ -25,6 +25,9 @@ function formatRttCompact(
   if (!online) return '离线';
   if (snap?.rttUs !== null && snap?.rttUs !== undefined) {
     if (snap.rttUs < 1_000) return `${(snap.rttUs / 1_000).toFixed(1)}ms`;
+    if (snap.rttUs < 10_000 && snap.rttUs % 1_000 !== 0) {
+      return `${(snap.rttUs / 1_000).toFixed(1)}ms`;
+    }
     return `${Math.round(snap.rttUs / 1_000)}ms`;
   }
   if (host.rttMs !== null && host.rttMs !== undefined) {
@@ -60,7 +63,7 @@ export function MultiHostSwitcher({
             : host.online;
         const tierLabel = isIncompatible
           ? '版本不兼容'
-          : formatRouteTierCompact(snap?.routeTier ?? host.routeTier, online);
+          : formatRouteTierCompact(snap?.routeTier ?? host.routeTier, online, snap?.lanTransportKind);
         const rttLabel = isIncompatible ? '' : formatRttCompact(snap, host);
         const unmutedCount = unmutedCountByHost[host.hostId] ?? 0;
 

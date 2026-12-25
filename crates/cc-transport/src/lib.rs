@@ -5,7 +5,9 @@ pub mod ipc;
 pub mod memory;
 pub mod quic;
 pub mod router;
+mod str0m_crypto;
 pub mod types;
+pub mod webrtc_lan;
 pub mod wss;
 
 pub use error::TransportError;
@@ -16,6 +18,10 @@ pub use router::{FourTierConfig, FourTierTransportRouter};
 pub use types::{
     CommandAck, EventStream, HostTransport, IROH_ALPN, RouteState, TransportHandshakeHello,
     TransportHandshakeWelcome, TransportRpcReply,
+};
+pub use webrtc_lan::{
+    DEFAULT_WEBRTC_LAN_PING_TIMEOUT, DEFAULT_WEBRTC_LAN_PROBE_BUDGET, Str0mLanClientSession,
+    Str0mLanHostServer, Str0mLanSessionHandle, WEBRTC_LAN_CHANNEL_LABEL, ensure_str0m_rust_crypto,
 };
 pub use wss::{
     RelayWssHostServer, connect_relay_ws, enqueue_offline_mailbox_via_relay,

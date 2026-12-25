@@ -625,3 +625,29 @@ pub enum PtyControlFrame {
         error: AppError,
     },
 }
+
+/// Authenticated WebRTC LAN direct signaling & keepalive frame bound exclusively to
+/// `StreamKind::Rtc` (`stream_kind = 5`, `S-32` §五).
+///
+/// SDP Offers/Answers are exchanged strictly inside an already-authenticated E2EE channel
+/// to prevent unauthorized LAN scanning; `LanPing`/`LanPong` verify first-frame AEAD liveness
+/// over the opened `str0m` `RTCDataChannel` before Make-Before-Break promotion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RtcSignalFrame {
+    WebRtcLanOffer {
+        sdp: String,
+        nonce_hex: String,
+    },
+    WebRtcLanAnswer {
+        sdp: String,
+        accepted: bool,
+    },
+    LanPing {
+        sent_at_us: u64,
+    },
+    LanPong {
+        sent_at_us: u64,
+    },
+}
