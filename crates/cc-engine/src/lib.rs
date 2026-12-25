@@ -19,6 +19,7 @@ pub mod plan_manager;
 pub mod project_manager;
 pub mod qr;
 pub mod quota_router;
+pub mod security_audit;
 pub mod settings_service;
 pub mod slash_catalog;
 pub mod stream_pump;
@@ -130,11 +131,16 @@ pub use quota_router::{
     evaluate_shared_quota_guard, normalize_channel_id, resolve_quota_recovery_target,
     validate_equivalence_groups, validate_fallback_chain,
 };
+pub use security_audit::{
+    DataDirPermissionInspector, DataDirPermissionStatus, MockDataDirPermissionInspector,
+    SecurityPostureAuditor, SecurityTightenOutcome, SystemDataDirPermissionInspector,
+    default_host_data_dir, redact_security_posture_report,
+};
 pub use settings_service::{
     HostSettingsController, SettingsCommandOutcome, is_valid_hhmm, is_valid_relay_url,
     reject_layer0_settings_override, validate_and_merge_settings_patch,
 };
-pub use stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome};
+pub use stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome, redact_stream_event};
 pub use supervisor_scheduler::{
     CoalescingVapidEscalationNotifier, ManualSupervisorClock, SUPERVISOR_DEFAULT_PERIODIC_MS,
     SUPERVISOR_MAX_RECENT_NOTES, SUPERVISOR_MAX_SUMMARY_CHARS, SUPERVISOR_STALL_WATCHDOG_MS,

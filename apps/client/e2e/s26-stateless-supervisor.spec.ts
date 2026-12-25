@@ -90,7 +90,7 @@ async function assertZeroOverflow(page: Page) {
 async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline for S-26:
   // S-27 Design tab, S-28 Cron panel, and M4 Multi-Host Kanban / Inbox MUST be 0% rendered!
-  const forbiddenTexts = ['安全基线自检', '导入 v1'];
+  const forbiddenTexts = ['导入 v1'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

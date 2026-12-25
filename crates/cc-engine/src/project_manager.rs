@@ -251,10 +251,26 @@ pub fn normalize_repo_path(
     host_id: Option<&str>,
 ) -> Result<String, AppError> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c == '\0' || c.is_control())
+    {
         return Err(invalid_config_err(
             host_id,
-            "项目路径不能为空且不可包含控制字符",
+            "项目路径不能为空、不可以 - 开头且不可包含控制字符",
+        ));
+    }
+    if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(invalid_config_err(
+            host_id,
+            "项目路径不可包含 .. 路径穿越片段",
+        ));
+    }
+    let is_tilde = trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with(r"~\");
+    if !trimmed.starts_with('/') && !is_tilde && !is_windows_style_path(trimmed) {
+        return Err(invalid_config_err(
+            host_id,
+            "项目路径必须为绝对路径或以 ~/ 开头的用户目录路径",
         ));
     }
 

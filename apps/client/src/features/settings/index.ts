@@ -7,6 +7,10 @@ export {
   type SettingsTabKey,
 } from './HostDoctorSettingsOverlay';
 export {
+  SecurityPostureSection,
+  type SecurityPostureSectionProps,
+} from './SecurityPostureSection';
+export {
   buildHostSettingsPatch,
   effectiveSettingsToForm,
   getFirstDirtySettingKey,

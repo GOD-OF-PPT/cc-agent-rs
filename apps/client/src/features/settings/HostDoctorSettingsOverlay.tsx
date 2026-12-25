@@ -12,6 +12,7 @@ import type {
   HostToolKind,
   HostToolProbeItem,
   PermissionLevel,
+  SecurityPostureReport,
 } from '../../bridge/generated';
 import {
   DEFAULT_QUOTA_WARNING_PCT,
@@ -43,6 +44,7 @@ import {
   writeBiometricLockConfig,
   type BiometricLockConfig,
 } from '../security';
+import { SecurityPostureSection } from './SecurityPostureSection';
 import {
   buildHostSettingsPatch,
   effectiveSettingsToForm,
@@ -54,7 +56,7 @@ import {
 } from './settingsValidation';
 import './HostDoctorSettings.css';
 
-export type SettingsTabKey = 'doctor' | 'settings' | 'team_templates';
+export type SettingsTabKey = 'doctor' | 'security' | 'settings' | 'team_templates';
 
 export interface HostDoctorSettingsOverlayProps {
   open: boolean;
@@ -79,6 +81,14 @@ export interface HostDoctorSettingsOverlayProps {
   ) => Promise<{ queuedOffline: boolean; effectiveSettings?: EffectiveSettings }>;
   onOpenOfflineQueue: () => void;
   onOpenWorktreeGc?: () => void;
+  /** Optional S-33 Host Security Posture props (`S-33` §二/§三/§五). */
+  securityReport?: SecurityPostureReport | null;
+  securityLoading?: boolean;
+  securityError?: AppError | null;
+  onRunSecurityAudit?: () => Promise<SecurityPostureReport | void>;
+  onTightenDataDirPermissions?: () => Promise<SecurityPostureReport | void>;
+  onOpenAuthorizedDevices?: () => void;
+  onOpenUpgradeGuide?: () => void;
   /** Optional S-32 Client-Local biometric lock settings wiring (falls back to localStorage if omitted). */
   biometricConfig?: BiometricLockConfig;
   onChangeBiometricConfig?: (next: BiometricLockConfig) => void;
@@ -277,6 +287,13 @@ export function HostDoctorSettingsOverlay({
   onSaveHostSettings,
   onOpenOfflineQueue,
   onOpenWorktreeGc,
+  securityReport = null,
+  securityLoading = false,
+  securityError = null,
+  onRunSecurityAudit,
+  onTightenDataDirPermissions,
+  onOpenAuthorizedDevices,
+  onOpenUpgradeGuide,
   biometricConfig: externalBiometricConfig,
   onChangeBiometricConfig,
   onTriggerBiometricLockNow,
@@ -1013,7 +1030,7 @@ export function HostDoctorSettingsOverlay({
           role="tablist"
           aria-label="设置分区"
           onKeyDown={(e) => {
-            const order: SettingsTabKey[] = ['doctor', 'settings', 'team_templates'];
+            const order: SettingsTabKey[] = ['doctor', 'security', 'settings', 'team_templates'];
             const idx = order.indexOf(activeTab);
             let nextIdx: number | null = null;
             if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
@@ -1026,6 +1043,7 @@ export function HostDoctorSettingsOverlay({
             setActiveTab(nextKey);
             const testIds: Record<SettingsTabKey, string> = {
               doctor: 'settings-tab-doctor',
+              security: 'settings-tab-security',
               settings: 'settings-tab-general',
               team_templates: 'settings-tab-team-templates',
             };
@@ -1045,6 +1063,17 @@ export function HostDoctorSettingsOverlay({
             data-testid="settings-tab-doctor"
           >
             环境体检
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            role="tab"
+            aria-selected={activeTab === 'security'}
+            className={activeTab === 'security' ? 'cc-settings-tab-btn--active' : undefined}
+            onClick={() => setActiveTab('security')}
+            data-testid="settings-tab-security"
+          >
+            安全基线
           </Button>
           <Button
             variant="secondary"
@@ -1070,7 +1099,21 @@ export function HostDoctorSettingsOverlay({
           </Button>
         </div>
 
-        {activeTab === 'team_templates' ? (
+        {activeTab === 'security' ? (
+          <div className="cc-settings-stack" role="tabpanel" data-testid="security-tabpanel">
+            <SecurityPostureSection
+              host={host}
+              snapshot={snapshot}
+              report={securityReport}
+              loading={securityLoading}
+              error={securityError}
+              onRunAudit={onRunSecurityAudit ?? (async () => {})}
+              onTightenPermissions={onTightenDataDirPermissions ?? (async () => {})}
+              onOpenAuthorizedDevices={onOpenAuthorizedDevices}
+              onOpenUpgradeGuide={onOpenUpgradeGuide}
+            />
+          </div>
+        ) : activeTab === 'team_templates' ? (
           <div className="cc-settings-stack" role="tabpanel" data-testid="team-templates-tabpanel">
             <TeamTemplatesSettingsPane
               hostId={host?.hostId ?? 'default'}

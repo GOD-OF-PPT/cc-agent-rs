@@ -51,6 +51,9 @@ import type {
   RtcSignalFrame,
   SafeSwitchbackState,
   SearchHit,
+  SecurityCheckItem,
+  SecurityCheckStatus,
+  SecurityPostureReport,
   SlashCommandItem,
   TaskAssetSummary,
   SubtaskDispatchSummary,
@@ -103,6 +106,9 @@ export type {
   RtcSignalFrame,
   SafeSwitchbackState,
   SearchHit,
+  SecurityCheckItem,
+  SecurityCheckStatus,
+  SecurityPostureReport,
   SubtaskDispatchSummary,
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
@@ -163,9 +169,10 @@ export interface PtySessionHandle {
 export interface ClientBridge {
   readonly mode: 'desktop_tauri' | 'mobile_pwa';
 
-  /** Multi-host snapshots, doctor status, resolved settings, and task detail (offline-first). */
+  /** Multi-host snapshots, doctor status, resolved settings, security posture, and task detail (offline-first). */
   listHosts(): Promise<HostSummary[]>;
   getHostDoctor(hostId: string): Promise<HostDoctorReport>;
+  getSecurityPosture(hostId: string): Promise<SecurityPostureReport>;
   getEffectiveSettings(
     hostId: string,
     projectId?: string,

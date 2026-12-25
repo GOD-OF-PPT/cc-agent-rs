@@ -132,7 +132,7 @@
   font-family: var(--font-mono);
   font-size: var(--text-mono);
   font-weight: 600;
-  color: var(--accent-primary);
+  color: var(--badge-accent-fg);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }

@@ -8,12 +8,13 @@
 use crate::quota_router::{
     MAX_QUOTA_WARNING_PCT, MIN_QUOTA_WARNING_PCT, validate_equivalence_groups,
 };
+use crate::security_audit::{SecurityPostureAuditor, SecurityTightenOutcome};
 use cc_adapters::{CommandSafetyGuard, ConstitutionalSafetyGuard, HostDoctorProber};
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, EffectiveSettings, ErrorCode, EventEnvelope,
-    HostDoctorReport, HostSettingsPatch, RecoveryAction,
+    HostDoctorReport, HostSettingsPatch, RecoveryAction, SecurityPostureReport,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -28,6 +29,10 @@ pub enum SettingsCommandOutcome {
     },
     SettingsUpdated {
         settings: EffectiveSettings,
+        event_seq: u64,
+    },
+    SecurityPostureUpdated {
+        report: SecurityPostureReport,
         event_seq: u64,
     },
     DuplicateIgnored {
@@ -354,6 +359,7 @@ pub struct HostSettingsController<S: HostStore> {
     host_id: String,
     store: Arc<S>,
     prober: HostDoctorProber,
+    security_auditor: SecurityPostureAuditor,
     redactor: Arc<SecretRedactor>,
     /// Serializes read-validate-merge-commit for `UpdateHostSettings` to eliminate concurrent TOCTOU lost updates (`HV-02`/`I-01`).
     settings_write_lock: Arc<Mutex<()>>,
@@ -367,10 +373,24 @@ impl<S: HostStore> HostSettingsController<S> {
             host_id: host_id.into(),
             store,
             prober,
+            security_auditor: SecurityPostureAuditor::default(),
             redactor: Arc::new(SecretRedactor::new()),
             settings_write_lock: Arc::new(Mutex::new(())),
             broadcast_tx,
         }
+    }
+
+    /// Configures a custom `SecurityPostureAuditor` (e.g., isolated test `data_dir` or mock permission inspector).
+    pub fn with_security_auditor(mut self, auditor: SecurityPostureAuditor) -> Self {
+        self.security_auditor = auditor;
+        self
+    }
+
+    /// Evaluates the live 6-item Host security posture snapshot (`S-33` §五).
+    pub async fn get_security_posture(&self, now_ms: i64) -> Result<SecurityPostureReport, AppError> {
+        self.security_auditor
+            .evaluate(&self.host_id, self.store.as_ref(), now_ms)
+            .await
     }
 
     fn redact_settings(&self, settings: &mut EffectiveSettings) {
@@ -533,6 +553,28 @@ impl<S: HostStore> HostSettingsController<S> {
                         })
                     }
                     CommitOutcome::Duplicate { result_seq } => {
+                        Ok(SettingsCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::TightenDataDirPermissions => {
+                match self
+                    .security_auditor
+                    .tighten_and_commit(
+                        &self.host_id,
+                        self.store.as_ref(),
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        now_ms,
+                    )
+                    .await?
+                {
+                    SecurityTightenOutcome::Updated { report, envelope } => {
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(SettingsCommandOutcome::SecurityPostureUpdated { report, event_seq })
+                    }
+                    SecurityTightenOutcome::DuplicateIgnored { result_seq } => {
                         Ok(SettingsCommandOutcome::DuplicateIgnored { result_seq })
                     }
                 }

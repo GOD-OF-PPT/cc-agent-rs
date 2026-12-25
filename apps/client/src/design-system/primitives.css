@@ -83,22 +83,22 @@
 
 .cc-btn--danger {
   background-color: var(--status-danger-tint);
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
   border-color: var(--status-danger-border);
 }
 
 @media (hover: hover) {
   .cc-btn--danger:hover:not(:disabled) {
-    background-color: var(--status-danger);
+    background-color: var(--status-danger-hover);
     color: var(--fg-on-danger);
-    border-color: var(--status-danger);
+    border-color: var(--status-danger-hover);
   }
 }
 
 .cc-btn--armed {
-  background-color: var(--status-danger);
+  background-color: var(--status-danger-hover);
   color: var(--fg-on-danger);
-  border-color: var(--status-danger);
+  border-color: var(--status-danger-hover);
 }
 
 .cc-btn--armed:hover:not(:disabled) {
@@ -273,51 +273,83 @@
 }
 
 .cc-badge--accent {
-  color: var(--accent-primary);
+  color: var(--badge-accent-fg);
   background-color: var(--accent-primary-tint);
   border-color: var(--accent-primary-border);
 }
 
+.cc-badge--accent .cc-badge-dot {
+  background-color: var(--accent-primary);
+}
+
 .cc-badge--success {
-  color: var(--status-success);
+  color: var(--badge-success-fg);
   background-color: var(--status-success-tint);
   border-color: var(--status-success-border);
 }
 
+.cc-badge--success .cc-badge-dot {
+  background-color: var(--status-success);
+}
+
 .cc-badge--warning {
-  color: var(--status-warning);
+  color: var(--badge-warning-fg);
   background-color: var(--status-warning-tint);
   border-color: var(--status-warning-border);
 }
 
+.cc-badge--warning .cc-badge-dot {
+  background-color: var(--status-warning);
+}
+
 .cc-badge--danger {
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
   background-color: var(--status-danger-tint);
   border-color: var(--status-danger-border);
 }
 
+.cc-badge--danger .cc-badge-dot {
+  background-color: var(--status-danger);
+}
+
 .cc-badge--codex {
-  color: var(--harness-codex);
+  color: var(--badge-codex-fg);
   background-color: var(--harness-codex-tint);
   border-color: var(--harness-codex-border);
 }
 
+.cc-badge--codex .cc-badge-dot {
+  background-color: var(--harness-codex);
+}
+
 .cc-badge--claude {
-  color: var(--harness-claude);
+  color: var(--badge-claude-fg);
   background-color: var(--harness-claude-tint);
   border-color: var(--harness-claude-border);
 }
 
+.cc-badge--claude .cc-badge-dot {
+  background-color: var(--harness-claude);
+}
+
 .cc-badge--droid {
-  color: var(--harness-droid);
+  color: var(--badge-droid-fg);
   background-color: var(--harness-droid-tint);
   border-color: var(--harness-droid-border);
 }
 
+.cc-badge--droid .cc-badge-dot {
+  background-color: var(--harness-droid);
+}
+
 .cc-badge--agy {
-  color: var(--harness-agy);
+  color: var(--badge-agy-fg);
   background-color: var(--harness-agy-tint);
   border-color: var(--harness-agy-border);
+}
+
+.cc-badge--agy .cc-badge-dot {
+  background-color: var(--harness-agy);
 }
 
 /* ---------------- 4. Kbd ---------------- */
@@ -832,7 +864,7 @@
 
 .cc-composer-validation {
   font-size: var(--text-caption);
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
 }
 
 .cc-composer-escape {
@@ -1077,7 +1109,7 @@
 
 .cc-textfield-error {
   font-size: var(--text-caption);
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
   line-height: 1.4;
 }
 

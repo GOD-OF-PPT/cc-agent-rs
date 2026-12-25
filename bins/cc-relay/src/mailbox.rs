@@ -374,6 +374,7 @@ impl RedbSealedMailbox {
         sig_hex: &str,
     ) -> Result<MailboxRevokeOutcome, RelayMailboxError> {
         let canonical_sender = canonical_ed25519_hex(sender_pubkey_hex)?;
+        self.check_sender_allowed(&target_key_prefix, &canonical_sender)?;
         let server_now_ms = self.verify_clock_skew(signed_at_ms)?;
         verify_mailbox_revoke(
             &canonical_sender,

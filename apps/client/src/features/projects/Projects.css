@@ -731,7 +731,7 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--status-danger-border);
   background-color: var(--status-danger-tint);
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
   font-size: var(--text-body-sm);
 }
 

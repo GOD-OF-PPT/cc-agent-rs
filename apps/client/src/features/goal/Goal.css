@@ -414,7 +414,7 @@
 .cc-goal-field-error {
   margin: 0;
   font-size: var(--text-caption);
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
 }
 
 .cc-goal-overlay-footer {

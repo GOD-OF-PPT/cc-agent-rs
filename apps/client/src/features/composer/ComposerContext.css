@@ -95,7 +95,7 @@
 .cc-composer-popover-range {
   font-family: var(--font-mono);
   font-size: var(--text-caption);
-  color: var(--accent-primary);
+  color: var(--badge-accent-fg);
   font-variant-numeric: tabular-nums;
   flex-shrink: 0;
 }
@@ -182,7 +182,7 @@
 .cc-mention-chip-at {
   font-family: var(--font-mono);
   font-size: var(--text-mono);
-  color: var(--accent-primary);
+  color: var(--badge-accent-fg);
   font-weight: 600;
   flex-shrink: 0;
 }
@@ -297,7 +297,7 @@
 }
 
 .cc-image-chip-status--error {
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
 }
 
 .cc-image-chip-error-row {
@@ -364,7 +364,7 @@
   border: 1px solid var(--status-warning-border);
   background-color: var(--status-warning-tint);
   font-size: var(--text-caption);
-  color: var(--status-warning);
+  color: var(--badge-warning-fg);
   line-height: 1.45;
 }
 

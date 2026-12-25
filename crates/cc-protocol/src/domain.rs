@@ -1738,3 +1738,43 @@ pub struct NativeTrayBadgeState {
     pub total_host_count: u32,
     pub tooltip: String,
 }
+
+/// Evaluation status for a single Host security posture check (`S-33` §五 / `CS-10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityCheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+
+/// Single security baseline check item surfaced in `SecurityPostureSection` (`S-33` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityCheckItem {
+    pub id: String,
+    pub title: String,
+    pub status: SecurityCheckStatus,
+    pub detail: String,
+    #[serde(default)]
+    pub remediation_cmd: Option<String>,
+}
+
+/// Real-time 6-item Host security posture snapshot (`S-33` §五 / `CS-10`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityPostureReport {
+    pub host_id: String,
+    pub checked_at_ms: i64,
+    pub passed_count: u32,
+    pub total_count: u32,
+    pub data_dir_path: String,
+    pub data_dir_permissions_tight: bool,
+    pub active_device_count: u32,
+    pub revoked_device_count: u32,
+    #[serde(default)]
+    pub checks: Vec<SecurityCheckItem>,
+}

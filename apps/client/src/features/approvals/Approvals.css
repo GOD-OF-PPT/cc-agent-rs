@@ -258,7 +258,7 @@
 .cc-sticky-approval-banner {
   border-color: var(--status-warning-border);
   background-color: var(--bg-elevated);
-  color: var(--status-warning);
+  color: var(--badge-warning-fg);
   box-shadow: var(--shadow-elevated);
   max-width: 100%;
 }

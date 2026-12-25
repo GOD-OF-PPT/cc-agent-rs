@@ -19,6 +19,7 @@ import type {
   ProjectSummary,
   QuotaSnapshotDto,
   SearchHit,
+  SecurityPostureReport,
   TaskAssetSummary,
   TaskDetail,
   TaskTeamTopologySnapshot,
@@ -199,6 +200,9 @@ export function PairingWorkspaceView() {
   snapshotsByHostRef.current = snapshotsByHost;
   const [queueByHost, setQueueByHost] = useState<Record<string, OfflineQueueItem[]>>({});
   const [doctorByHost, setDoctorByHost] = useState<Record<string, HostDoctorReport>>({});
+  const [securityPostureByHost, setSecurityPostureByHost] = useState<
+    Record<string, SecurityPostureReport>
+  >({});
   const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
   const [quotasByHost, setQuotasByHost] = useState<Record<string, QuotaSnapshotDto[]>>({});
   const [teamTemplatesByHost, setTeamTemplatesByHost] = useState<
@@ -226,6 +230,8 @@ export function PairingWorkspaceView() {
   const [activeTaskIdByHost, setActiveTaskIdByHost] = useState<Record<string, string | null>>({});
   const [cloneJobsByHost, setCloneJobsByHost] = useState<Record<string, ActiveCloneJobView[]>>({});
   const [doctorLoading, setDoctorLoading] = useState(false);
+  const [securityLoading, setSecurityLoading] = useState(false);
+  const [securityError, setSecurityError] = useState<AppError | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [doctorError, setDoctorError] = useState<AppError | null>(null);
@@ -382,6 +388,7 @@ export function PairingWorkspaceView() {
   const liveApprovalsVerRef = useRef<Record<string, number>>({});
   const liveProjectsVerRef = useRef<Record<string, number>>({});
   const liveTasksVerRef = useRef<Record<string, number>>({});
+  const liveSecurityVerRef = useRef<Record<string, number>>({});
   const hostsRef = useRef<HostSummary[]>([]);
   hostsRef.current = hosts;
   const externalScanSeqRef = useRef(0);
@@ -389,6 +396,8 @@ export function PairingWorkspaceView() {
   const externalScanStalledTimerRef = useRef<number | null>(null);
   const doctorByHostRef = useRef<Record<string, HostDoctorReport>>({});
   doctorByHostRef.current = doctorByHost;
+  const securityPostureByHostRef = useRef<Record<string, SecurityPostureReport>>({});
+  securityPostureByHostRef.current = securityPostureByHost;
   const settingsByHostRef = useRef<Record<string, EffectiveSettings>>({});
   settingsByHostRef.current = settingsByHost;
   const teamTemplatesByHostRef = useRef<Record<string, TeamTemplateDto[]>>({});
@@ -500,6 +509,9 @@ export function PairingWorkspaceView() {
   const activeQueue: OfflineQueueItem[] = activeHost ? (queueByHost[activeHost.hostId] ?? []) : [];
   const activeDoctor: HostDoctorReport | null = activeHost
     ? (doctorByHost[activeHost.hostId] ?? null)
+    : null;
+  const activeSecurityPosture: SecurityPostureReport | null = activeHost
+    ? (securityPostureByHost[activeHost.hostId] ?? null)
     : null;
   const activeSettings: EffectiveSettings | null = activeHost
     ? (settingsByHost[activeHost.hostId] ?? null)
@@ -742,6 +754,7 @@ export function PairingWorkspaceView() {
       const snapVerBefore = liveSnapshotVerRef.current[hostId] ?? 0;
       const queueVerBefore = liveQueueVerRef.current[hostId] ?? 0;
       const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
+      const securityVerBefore = liveSecurityVerRef.current[hostId] ?? 0;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
       const quotasVerBefore = liveQuotasVerRef.current[hostId] ?? 0;
       const teamTemplatesVerBefore = liveTeamTemplatesVerRef.current[hostId] ?? 0;
@@ -750,10 +763,12 @@ export function PairingWorkspaceView() {
       const cronJobsVerBefore = liveCronJobsVerRef.current[hostId] ?? 0;
       const approvalsVerBefore = liveApprovalsVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
+      setSecurityLoading(true);
       setSettingsLoading(true);
       setProjectsLoading(true);
       setTeamTemplatesLoading(true);
       setDoctorError(null);
+      setSecurityError(null);
       setSettingsLoadError(null);
       setProjectsError(null);
       setTeamTemplatesError(null);
@@ -763,6 +778,7 @@ export function PairingWorkspaceView() {
           nextSnapshot,
           nextQueue,
           nextDoctor,
+          nextSecurityPosture,
           nextSettings,
           nextQuotas,
           nextTeamTemplates,
@@ -776,6 +792,7 @@ export function PairingWorkspaceView() {
           bridge.getConnectionSnapshot(hostId),
           bridge.listOfflineQueue(hostId),
           bridge.getHostDoctor(hostId),
+          bridge.getSecurityPosture(hostId).catch(() => null),
           bridge.getEffectiveSettings(hostId),
           bridge.listQuotas(hostId),
           bridge.listTeamTemplates(hostId).catch((err: unknown) => {
@@ -836,6 +853,12 @@ export function PairingWorkspaceView() {
         if ((liveDoctorVerRef.current[hostId] ?? 0) === doctorVerBefore) {
           setDoctorByHost((prev) => ({ ...prev, [hostId]: nextDoctor }));
         }
+        if (
+          nextSecurityPosture !== null &&
+          (liveSecurityVerRef.current[hostId] ?? 0) === securityVerBefore
+        ) {
+          setSecurityPostureByHost((prev) => ({ ...prev, [hostId]: nextSecurityPosture }));
+        }
         if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
           setSettingsByHost((prev) => ({ ...prev, [hostId]: nextSettings }));
         }
@@ -867,6 +890,7 @@ export function PairingWorkspaceView() {
       } finally {
         if (hostLoadSeqRef.current === seq) {
           setDoctorLoading(false);
+          setSecurityLoading(false);
           setSettingsLoading(false);
           setProjectsLoading(false);
           setTeamTemplatesLoading(false);
@@ -986,6 +1010,16 @@ export function PairingWorkspaceView() {
             if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveDoctorVerRef.current[confirmedHost.hostId] ?? 0) === doctorVerBefore) {
               setDoctorByHost((prev) => ({ ...prev, [confirmedHost.hostId]: report }));
+            }
+          })
+          .catch(() => {});
+        const securityVerBefore = liveSecurityVerRef.current[confirmedHost.hostId] ?? 0;
+        void bridge
+          .getSecurityPosture(confirmedHost.hostId)
+          .then((report) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
+            if ((liveSecurityVerRef.current[confirmedHost.hostId] ?? 0) === securityVerBefore) {
+              setSecurityPostureByHost((prev) => ({ ...prev, [confirmedHost.hostId]: report }));
             }
           })
           .catch(() => {});
@@ -1202,6 +1236,62 @@ export function PairingWorkspaceView() {
           }));
           if (selectedHostIdRef.current === env.hostId) {
             setDoctorError(null);
+          }
+        } else if (env.event.kind === 'security_posture_updated') {
+          const updatedReport = env.event.report;
+          liveSecurityVerRef.current[env.hostId] =
+            (liveSecurityVerRef.current[env.hostId] ?? 0) + 1;
+          setSecurityPostureByHost((prev) => ({
+            ...prev,
+            [env.hostId]: updatedReport,
+          }));
+          if (selectedHostIdRef.current === env.hostId) {
+            setSecurityError(null);
+          }
+        } else if (env.event.kind === 'authorized_client_updated') {
+          const isRevoked = Boolean(env.event.revoked);
+          liveSecurityVerRef.current[env.hostId] =
+            (liveSecurityVerRef.current[env.hostId] ?? 0) + 1;
+          setSecurityPostureByHost((prev) => {
+            const existing = prev[env.hostId];
+            if (!existing) return prev;
+            const nextActive = isRevoked
+              ? Math.max(0, existing.activeDeviceCount - 1)
+              : existing.activeDeviceCount + 1;
+            const nextRevoked = isRevoked
+              ? existing.revokedDeviceCount + 1
+              : existing.revokedDeviceCount;
+            return {
+              ...prev,
+              [env.hostId]: {
+                ...existing,
+                activeDeviceCount: nextActive,
+                revokedDeviceCount: nextRevoked,
+                checks: existing.checks.map((c) =>
+                  c.id === 'authorized_devices_audit'
+                    ? {
+                        ...c,
+                        detail: `当前活跃授权设备 ${nextActive} 台 · 历史已吊销设备 ${nextRevoked} 台（吊销 < 100 ms 强制断流）`,
+                      }
+                    : c,
+                ),
+              },
+            };
+          });
+          if (selectedHostIdRef.current === env.hostId) {
+            const resetEpochAtEvent = workspaceResetEpochRef.current;
+            void bridge
+              .listAuthorizedClients(env.hostId)
+              .then((nextClients) => {
+                if (
+                  workspaceResetEpochRef.current !== resetEpochAtEvent ||
+                  selectedHostIdRef.current !== env.hostId
+                ) {
+                  return;
+                }
+                setClients(nextClients);
+              })
+              .catch(() => {});
           }
         } else if (env.event.kind === 'host_settings_updated') {
           const updated = env.event.settings;
@@ -2511,6 +2601,7 @@ export function PairingWorkspaceView() {
     hostsRef.current = [];
     snapshotsByHostRef.current = {};
     doctorByHostRef.current = {};
+    securityPostureByHostRef.current = {};
     settingsByHostRef.current = {};
     teamTemplatesByHostRef.current = {};
     projectsByHostRef.current = {};
@@ -2547,11 +2638,13 @@ export function PairingWorkspaceView() {
     setTaskAssetsLoadingByScope({});
     setTaskAssetsErrorByScope({});
     setDoctorLoading(false);
+    setSecurityLoading(false);
     setSettingsLoading(false);
     setProjectsLoading(false);
     setTeamTemplatesLoading(false);
     setCronJobsLoading(false);
     setDoctorError(null);
+    setSecurityError(null);
     setSettingsLoadError(null);
     setProjectsError(null);
     setTeamTemplatesError(null);
@@ -2571,6 +2664,7 @@ export function PairingWorkspaceView() {
     setSnapshotsByHost({});
     setQueueByHost({});
     setDoctorByHost({});
+    setSecurityPostureByHost({});
     setSettingsByHost({});
     setQuotasByHost({});
     setTeamTemplatesByHost({});
@@ -3046,6 +3140,42 @@ export function PairingWorkspaceView() {
     ) {
       setDoctorByHost((prev) => ({ ...prev, [hostId]: latest }));
     }
+  }, [bridge]);
+
+  const handleRunSecurityAudit = useCallback(async () => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    const resetEpochAtStart = workspaceResetEpochRef.current;
+    setSecurityError(null);
+    const verBeforeFetch = (liveSecurityVerRef.current[hostId] ?? 0) + 1;
+    liveSecurityVerRef.current[hostId] = verBeforeFetch;
+    const latest = await bridge.getSecurityPosture(hostId);
+    if (
+      workspaceResetEpochRef.current === resetEpochAtStart &&
+      (liveSecurityVerRef.current[hostId] ?? 0) === verBeforeFetch
+    ) {
+      setSecurityPostureByHost((prev) => ({ ...prev, [hostId]: latest }));
+    }
+    return latest;
+  }, [bridge]);
+
+  const handleTightenDataDirPermissions = useCallback(async () => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    const resetEpochAtStart = workspaceResetEpochRef.current;
+    setSecurityError(null);
+    await bridge.sendCommand(hostId, { type: 'tighten_data_dir_permissions' });
+    if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
+    const verBeforeFetch = (liveSecurityVerRef.current[hostId] ?? 0) + 1;
+    liveSecurityVerRef.current[hostId] = verBeforeFetch;
+    const latest = await bridge.getSecurityPosture(hostId);
+    if (
+      workspaceResetEpochRef.current === resetEpochAtStart &&
+      (liveSecurityVerRef.current[hostId] ?? 0) === verBeforeFetch
+    ) {
+      setSecurityPostureByHost((prev) => ({ ...prev, [hostId]: latest }));
+    }
+    return latest;
   }, [bridge]);
 
   const handleSaveHostSettings = useCallback(
@@ -6096,6 +6226,19 @@ export function PairingWorkspaceView() {
         }}
         onOpenWorktreeGc={() => {
           handleOpenWorktreeGc(activeHost?.hostId);
+        }}
+        securityReport={activeSecurityPosture}
+        securityLoading={securityLoading}
+        securityError={securityError}
+        onRunSecurityAudit={handleRunSecurityAudit}
+        onTightenDataDirPermissions={handleTightenDataDirPermissions}
+        onOpenAuthorizedDevices={() => {
+          setSettingsOpen(false);
+          setDevicesOpen(true);
+        }}
+        onOpenUpgradeGuide={() => {
+          setSettingsOpen(false);
+          setUpgradeGuideOpen(true);
         }}
         biometricConfig={biometricConfig}
         onChangeBiometricConfig={handleChangeBiometricConfig}

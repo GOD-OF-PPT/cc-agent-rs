@@ -270,12 +270,18 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(device_alias, redactor);
         }
         DomainEvent::TurnStarted {
+            role,
+            triple,
             prompt,
             mentions,
             asset_hashes,
             missing_mentions,
             ..
         } => {
+            if let cc_protocol::RoleSlot::Custom(custom_role) = role {
+                redact_in_place(custom_role, redactor);
+            }
+            redact_in_place(&mut triple.model_id, redactor);
             redact_in_place(prompt, redactor);
             for m in mentions {
                 redact_in_place(&mut m.rel_path, redactor);
@@ -353,6 +359,18 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TaskMuteUpdated { .. }
         | DomainEvent::TaskArchived { .. }
         | DomainEvent::WorktreeGcExecuted { .. } => {}
+        DomainEvent::SecurityPostureUpdated { report } => {
+            redact_in_place(&mut report.host_id, redactor);
+            redact_in_place(&mut report.data_dir_path, redactor);
+            for item in &mut report.checks {
+                redact_in_place(&mut item.id, redactor);
+                redact_in_place(&mut item.title, redactor);
+                redact_in_place(&mut item.detail, redactor);
+                if let Some(cmd) = &mut item.remediation_cmd {
+                    redact_in_place(cmd, redactor);
+                }
+            }
+        }
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

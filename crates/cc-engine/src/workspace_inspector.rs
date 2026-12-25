@@ -579,9 +579,14 @@ impl WorkspaceInspector {
                         cache.diffs.remove(&rel_path);
                         continue;
                     }
+                    if ensure_no_symlink_in_worktree_rel_path(&root, &rel_path).is_err() {
+                        cache.file_stats.remove(&rel_path);
+                        cache.diffs.remove(&rel_path);
+                        continue;
+                    }
                     let full_path = root.join(&rel_path);
-                    match std::fs::metadata(&full_path) {
-                        Ok(meta) if meta.is_file() => {
+                    match std::fs::symlink_metadata(&full_path) {
+                        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
                             let len = meta.len();
                             let mtime_ns = meta
                                 .modified()
@@ -759,6 +764,7 @@ impl WorkspaceInspector {
         let normalized_rel = validate_safe_worktree_rel_path(rel_path)
             .map_err(|_| AppError::from_code(ErrorCode::InvalidProjectConfig, None, None))?;
         let root = canonical_or_original(worktree_root);
+        ensure_no_symlink_in_worktree_rel_path(&root, &normalized_rel)?;
         let clamped_count = if count == 0 {
             DEFAULT_DIFF_VIEWPORT_LINES
         } else {
@@ -901,11 +907,57 @@ pub fn format_diff_comments_rework_prompt(comments: &[DiffCommentItem]) -> Strin
     out
 }
 
+/// Rejects any symlink segment along `root.join(normalized_rel)` so diff inspection can never
+/// follow a symlink escaping `worktree_root` (`S-33` §一 #1 / `CS-10`).
+pub(crate) fn ensure_no_symlink_in_worktree_rel_path(
+    root: &Path,
+    normalized_rel: &str,
+) -> Result<(), AppError> {
+    let mut cur = root.to_path_buf();
+    for comp in Path::new(normalized_rel).components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(AppError::from_code(
+                        ErrorCode::InvalidProjectConfig,
+                        None,
+                        None,
+                    )
+                    .with_summary("检测到工作区符号链接逃逸，已拦截读取"));
+                }
+            }
+            _ => {
+                return Err(AppError::from_code(
+                    ErrorCode::InvalidProjectConfig,
+                    None,
+                    None,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validates a relative path inside a Task Worktree (rejects absolute paths, `..`, and NUL bytes).
 pub fn validate_safe_worktree_rel_path(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim().replace('\\', "/");
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("empty_or_nul");
+    }
+    if trimmed.starts_with('/')
+        || trimmed
+            .as_bytes()
+            .get(1)
+            .is_some_and(|b| *b == b':')
+            && trimmed
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic())
+    {
+        return Err("absolute_path_forbidden");
     }
     let p = Path::new(&trimmed);
     if p.is_absolute() {

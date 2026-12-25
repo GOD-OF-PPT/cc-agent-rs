@@ -16,8 +16,8 @@ use crate::ipc::HostEndpointState;
 use crate::types::{CommandAck, TransportRpcReply};
 use cc_crypto::{SessionCipher, SessionRole};
 use cc_protocol::{
-    ClientCommandEnvelope, EventEnvelope, FrameCodec, PtyControlFrame, RtcSignalFrame, StreamKind,
-    WireFrame,
+    AppError, ClientCommandEnvelope, ErrorCode, EventEnvelope, FrameCodec, PtyControlFrame,
+    RtcSignalFrame, StreamKind, WireFrame,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -147,7 +147,37 @@ impl Str0mLanHostServer {
         target_key_prefix: [u8; 16],
         host_state: Arc<HostEndpointState>,
     ) -> Result<(RtcSignalFrame, Str0mLanSessionHandle), TransportError> {
+        self.accept_authenticated_offer_for_client(
+            offer_frame,
+            session_key,
+            target_key_prefix,
+            host_state,
+            None,
+        )
+        .await
+    }
+
+    /// Accepts an E2EE-authenticated offer bound to a specific `client_pubkey_hex` so revoking
+    /// that client terminates the active `str0m` DataChannel in `< 100 ms` (`S-33` §一 #1).
+    pub async fn accept_authenticated_offer_for_client(
+        &self,
+        offer_frame: RtcSignalFrame,
+        session_key: [u8; 32],
+        target_key_prefix: [u8; 16],
+        host_state: Arc<HostEndpointState>,
+        client_pubkey_hex: Option<String>,
+    ) -> Result<(RtcSignalFrame, Str0mLanSessionHandle), TransportError> {
         ensure_str0m_rust_crypto();
+
+        let canonical_client = client_pubkey_hex
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(ref pk) = canonical_client
+            && let Err(err) = host_state.verify_client_pubkey(pk).await
+        {
+            return Err(crate::ipc::map_app_error_to_transport(err));
+        }
 
         let sdp = match offer_frame {
             RtcSignalFrame::WebRtcLanOffer { sdp, nonce_hex } => {
@@ -207,6 +237,7 @@ impl Str0mLanHostServer {
                 cipher,
                 target_key_prefix,
                 host_state,
+                canonical_client,
                 driver_offloaded,
                 driver_rejected,
                 event_rx,
@@ -241,6 +272,7 @@ async fn run_host_str0m_loop(
     mut cipher: SessionCipher,
     target_key_prefix: [u8; 16],
     host_state: Arc<HostEndpointState>,
+    bound_client_pubkey: Option<String>,
     offloaded_bytes: Arc<AtomicU64>,
     rejected_tampered_frames: Arc<AtomicU64>,
     mut event_rx: mpsc::UnboundedReceiver<EventEnvelope>,
@@ -252,6 +284,7 @@ async fn run_host_str0m_loop(
     let (pty_out_tx, mut pty_out_rx) = mpsc::channel::<PtyControlFrame>(16);
     let mut pty_out_seq = 1u64;
     let mut bcast_rx = host_state.subscribe_broadcast();
+    let mut revoke_rx = host_state.subscribe_revocations();
     let mut buf = vec![0u8; 65_536];
 
     loop {
@@ -262,6 +295,7 @@ async fn run_host_str0m_loop(
             &mut cipher,
             target_key_prefix,
             &host_state,
+            bound_client_pubkey.as_deref(),
             &pty_out_tx,
             &offloaded_bytes,
             &rejected_tampered_frames,
@@ -281,6 +315,29 @@ async fn run_host_str0m_loop(
         tokio::pin!(timer);
 
         tokio::select! {
+            revoked = revoke_rx.recv() => {
+                if let Ok(pk) = revoked
+                    && bound_client_pubkey.as_deref() == Some(pk.as_str())
+                {
+                    rtc.disconnect();
+                    let _ = drain_host_outputs(
+                        &mut rtc,
+                        &socket,
+                        &mut cipher,
+                        target_key_prefix,
+                        &host_state,
+                        bound_client_pubkey.as_deref(),
+                        &pty_out_tx,
+                        &offloaded_bytes,
+                        &rejected_tampered_frames,
+                        &mut open_channel,
+                        &mut queued_events,
+                        &mut queued_pty_frames,
+                        &mut pty_out_seq,
+                    ).await;
+                    break;
+                }
+            }
             _ = &mut shutdown_rx => {
                 rtc.disconnect();
                 let _ = drain_host_outputs(
@@ -289,6 +346,7 @@ async fn run_host_str0m_loop(
                     &mut cipher,
                     target_key_prefix,
                     &host_state,
+                    bound_client_pubkey.as_deref(),
                     &pty_out_tx,
                     &offloaded_bytes,
                     &rejected_tampered_frames,
@@ -421,6 +479,7 @@ async fn drain_host_outputs(
     cipher: &mut SessionCipher,
     target_key_prefix: [u8; 16],
     host_state: &Arc<HostEndpointState>,
+    bound_client_pubkey: Option<&str>,
     pty_out_tx: &mpsc::Sender<PtyControlFrame>,
     offloaded_bytes: &Arc<AtomicU64>,
     rejected_tampered_frames: &Arc<AtomicU64>,
@@ -478,8 +537,8 @@ async fn drain_host_outputs(
                         continue;
                     }
                     let frame = match WireFrame::decode_wire(&data.data) {
-                        Ok(f) => f,
-                        Err(_) => {
+                        Ok(f) if f.header.target_key_prefix == target_key_prefix => f,
+                        _ => {
                             rejected_tampered_frames.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
@@ -517,14 +576,42 @@ async fn drain_host_outputs(
                                 &plaintext,
                                 compressed,
                             ) {
-                                let reply = match (host_state.on_command)(cmd_env) {
-                                    Ok((ack, emitted)) => {
-                                        for emitted_ev in emitted {
-                                            host_state.push_event(emitted_ev).await;
+                                let auth_err = if cmd_env.host_id != host_state.host_id {
+                                    Some(AppError::from_code(
+                                        ErrorCode::FrameIntegrityFailed,
+                                        Some(host_state.host_id.clone()),
+                                        None,
+                                    ))
+                                } else if let Err(app_err) =
+                                    host_state.verify_client_pubkey(&cmd_env.client_pubkey_hex).await
+                                {
+                                    Some(app_err)
+                                } else if let Some(bound_pk) = bound_client_pubkey
+                                    && !cmd_env
+                                        .client_pubkey_hex
+                                        .trim()
+                                        .eq_ignore_ascii_case(bound_pk)
+                                {
+                                    Some(AppError::from_code(
+                                        ErrorCode::DeviceRevoked,
+                                        Some(host_state.host_id.clone()),
+                                        None,
+                                    ))
+                                } else {
+                                    None
+                                };
+                                let reply = if let Some(app_err) = auth_err {
+                                    TransportRpcReply::Err(app_err)
+                                } else {
+                                    match (host_state.on_command)(cmd_env) {
+                                        Ok((ack, emitted)) => {
+                                            for emitted_ev in emitted {
+                                                host_state.push_event(emitted_ev).await;
+                                            }
+                                            TransportRpcReply::Ack(ack)
                                         }
-                                        TransportRpcReply::Ack(ack)
+                                        Err(app_err) => TransportRpcReply::Err(app_err),
                                     }
-                                    Err(app_err) => TransportRpcReply::Err(app_err),
                                 };
                                 if let Ok(reply_wire) = seal_msgpack_wire(
                                     cipher,

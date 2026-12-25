@@ -219,15 +219,26 @@ pub async fn probe_relay_wss_handshake(
     let rtt_us = (t0.elapsed().as_micros().max(1)).min(u32::MAX as u128) as u32;
     let _ = ws.close(None).await;
 
-    if let Some(ref welcome) = welcome_opt
-        && (welcome.capabilities.protocol_major != client_major || welcome.error.is_some())
-    {
-        return Err(TransportError::MajorMismatch {
-            client_major,
-            client_minor,
-            host_major: welcome.capabilities.protocol_major,
-            host_minor: welcome.capabilities.protocol_minor,
-        });
+    if let Some(ref welcome) = welcome_opt {
+        if let Some(err) = welcome.error.clone() {
+            if err.code == cc_protocol::ErrorCode::ProtocolMajorMismatch {
+                return Err(TransportError::MajorMismatch {
+                    client_major,
+                    client_minor,
+                    host_major: welcome.capabilities.protocol_major,
+                    host_minor: welcome.capabilities.protocol_minor,
+                });
+            }
+            return Err(map_app_error_to_transport(err));
+        }
+        if welcome.capabilities.protocol_major != client_major {
+            return Err(TransportError::MajorMismatch {
+                client_major,
+                client_minor,
+                host_major: welcome.capabilities.protocol_major,
+                host_minor: welcome.capabilities.protocol_minor,
+            });
+        }
     }
 
     Ok((true, welcome_opt, rtt_us))
@@ -557,6 +568,9 @@ impl RelayWssHostServer {
                             continue;
                         };
                         let Ok(wf) = WireFrame::decode_wire(&raw_wire_frame) else { continue };
+                        if wf.header.target_key_prefix != prefix {
+                            continue;
+                        }
                         if wf.header.stream_kind == StreamKind::Pty {
                             let pt_res = if wf.header.is_sealed_offline() {
                                 open_offline_frame(&state.identity.x25519_seed(), &wf)
@@ -594,7 +608,7 @@ impl RelayWssHostServer {
                                         Some(state.host_id.clone()),
                                     ))
                                 } else {
-                                    None
+                                    state.verify_client_pubkey(&hello.client_ed25519_pub_hex).await.err()
                                 };
                                 let welcome = TransportHandshakeWelcome {
                                     host_id: state.host_id.clone(),
@@ -618,6 +632,27 @@ impl RelayWssHostServer {
                                 }
                             }
                             RelayWssRpcEnvelope::Command { hello, command, reply_x25519_pub } => {
+                                let auth_err = if command.host_id != state.host_id {
+                                    Some(AppError::from_code(
+                                        cc_protocol::ErrorCode::FrameIntegrityFailed,
+                                        Some(state.host_id.clone()),
+                                        None,
+                                    ))
+                                } else if let Err(err) = state.verify_client_pubkey(&hello.client_ed25519_pub_hex).await {
+                                    Some(err)
+                                } else if let Err(err) = state.verify_client_pubkey(&command.client_pubkey_hex).await {
+                                    Some(err)
+                                } else if state.has_client_access_policy().await
+                                    && !command.client_pubkey_hex.trim().eq_ignore_ascii_case(hello.client_ed25519_pub_hex.trim())
+                                {
+                                    Some(AppError::from_code(
+                                        cc_protocol::ErrorCode::DeviceRevoked,
+                                        Some(state.host_id.clone()),
+                                        None,
+                                    ))
+                                } else {
+                                    None
+                                };
                                 let reply = if hello.client_major != state.capabilities.protocol_major {
                                     TransportRpcReply::Err(AppError::protocol_major_mismatch(
                                         hello.client_major,
@@ -626,6 +661,8 @@ impl RelayWssHostServer {
                                         state.capabilities.protocol_minor,
                                         Some(state.host_id.clone()),
                                     ))
+                                } else if let Some(err) = auth_err {
+                                    TransportRpcReply::Err(err)
                                 } else {
                                     match (state.on_command)(*command) {
                                         Ok((ack, emitted)) => {

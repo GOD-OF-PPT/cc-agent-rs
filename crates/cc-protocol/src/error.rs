@@ -64,6 +64,7 @@ pub enum ErrorCode {
     WorktreeDirtyProtected,
     WebauthnUnsupported,
     WebauthnVerificationFailed,
+    DataDirChmodFailed,
     InternalError,
 }
 
@@ -388,6 +389,11 @@ impl AppError {
                 "生物识别验证未通过，请重新验证以解锁工作台",
                 "retry_biometric_unlock",
                 "重试生物识别解锁",
+            ),
+            ErrorCode::DataDirChmodFailed => (
+                "无法自动收紧本地数据目录权限，请在宿主机手动调整",
+                "copy_remediation_command",
+                "复制修正命令",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

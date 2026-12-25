@@ -129,11 +129,11 @@
 }
 
 .cc-diff-file-stat-add {
-  color: var(--status-success);
+  color: var(--badge-success-fg);
 }
 
 .cc-diff-file-stat-del {
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
 }
 
 /* Mobile file picker trigger */

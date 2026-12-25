@@ -87,7 +87,7 @@
 .cc-sidebar-quota-reset {
   font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
 }
 
 .cc-quota-dot {

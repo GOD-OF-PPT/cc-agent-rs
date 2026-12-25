@@ -187,13 +187,13 @@
 }
 
 .cc-pty-url-feedback {
-  color: var(--status-success);
+  color: var(--badge-success-fg);
   font-size: var(--text-caption);
   white-space: nowrap;
 }
 
 .cc-pty-url-feedback--warn {
-  color: var(--status-warning);
+  color: var(--badge-warning-fg);
 }
 
 .cc-pty-mobile-url-sheet {

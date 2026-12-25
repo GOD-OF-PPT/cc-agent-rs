@@ -119,7 +119,7 @@
 .cc-disposal-notice--warning {
   border-color: var(--status-warning-border);
   background-color: var(--status-warning-tint);
-  color: var(--status-warning);
+  color: var(--badge-warning-fg);
 }
 
 .cc-disposal-result-card {

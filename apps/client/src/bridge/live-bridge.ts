@@ -56,6 +56,7 @@ import type {
   QuotaSnapshotDto,
   RtcSignalFrame,
   SearchHit,
+  SecurityPostureReport,
   SlashCommandItem,
   TaskAssetSummary,
   TaskDetail,
@@ -461,6 +462,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   }`;
   const liveSnapshots = new Map<string, HostConnectionSnapshot>();
   const liveDoctorReports = new Map<string, HostDoctorReport>();
+  const liveSecurityPosture = new Map<string, SecurityPostureReport>();
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
   const liveProjects = new Map<string, ProjectSummary[]>();
   const liveTasks = new Map<string, TaskDetail[]>();
@@ -689,6 +691,31 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
           discoveredModels: ev.event.discovered_models ?? [],
           channels: ev.event.channels ?? [],
         });
+      } else if (ev.event.kind === 'security_posture_updated') {
+        liveSecurityPosture.set(hostId, ev.event.report);
+      } else if (ev.event.kind === 'authorized_client_updated') {
+        const prevSec = liveSecurityPosture.get(hostId);
+        if (prevSec) {
+          const nextActive = ev.event.revoked
+            ? Math.max(0, prevSec.activeDeviceCount - 1)
+            : prevSec.activeDeviceCount + 1;
+          const nextRevoked = ev.event.revoked
+            ? prevSec.revokedDeviceCount + 1
+            : prevSec.revokedDeviceCount;
+          liveSecurityPosture.set(hostId, {
+            ...prevSec,
+            activeDeviceCount: nextActive,
+            revokedDeviceCount: nextRevoked,
+            checks: prevSec.checks.map((c) =>
+              c.id === 'authorized_devices_audit'
+                ? {
+                    ...c,
+                    detail: `当前活跃授权设备 ${nextActive} 台 · 历史已吊销设备 ${nextRevoked} 台（吊销 < 100 ms 强制断流）`,
+                  }
+                : c,
+            ),
+          });
+        }
       } else if (ev.event.kind === 'host_settings_updated') {
         liveEffectiveSettings.set(hostId, ev.event.settings);
       } else if (ev.event.kind === 'quota_updated') {
@@ -1552,6 +1579,30 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         }
       );
     },
+    async getSecurityPosture(hostId: string): Promise<SecurityPostureReport> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<SecurityPostureReport>('cc_get_security_posture', { hostId });
+      }
+      const cached = liveSecurityPosture.get(hostId);
+      if (cached) {
+        return {
+          ...cached,
+          checks: cached.checks.map((c) => ({ ...c })),
+        };
+      }
+      return {
+        hostId,
+        checkedAtMs: 0,
+        passedCount: 0,
+        totalCount: 6,
+        dataDirPath: '~/.cc-agent-rs',
+        dataDirPermissionsTight: true,
+        activeDeviceCount: 1,
+        revokedDeviceCount: 0,
+        checks: [],
+      };
+    },
     async getEffectiveSettings(
       hostId: string,
       projectId?: string,
@@ -1975,6 +2026,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       lastSyncedTrayBadge = null;
       liveSnapshots.clear();
       liveDoctorReports.clear();
+      liveSecurityPosture.clear();
       liveEffectiveSettings.clear();
       liveProjects.clear();
       liveTasks.clear();

@@ -76,7 +76,7 @@ async function assertZeroOverflow(page: Page) {
 
 async function assertZeroM5FutureStubs(page: Page) {
   const bodyText = await page.evaluate(() => document.body.innerText);
-  const forbiddenTexts = ['安全基线自检', '导入 v1', '7 天影子压测'];
+  const forbiddenTexts = ['导入 v1', '7 天影子压测'];
   for (const forbidden of forbiddenTexts) {
     expect(bodyText).not.toContain(forbidden);
   }

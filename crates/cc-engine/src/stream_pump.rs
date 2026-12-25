@@ -50,6 +50,7 @@ use crate::plan_manager::{
     PLAN_MAX_FEEDBACK_CHARS, PLAN_MIN_FEEDBACK_CHARS, format_role_slot_str, redact_plan_dag,
     write_scoped_task_artifact, write_workspace_plan_json,
 };
+use crate::security_audit::{SecurityPostureAuditor, SecurityTightenOutcome};
 use crate::supervisor_scheduler::{
     CoalescingVapidEscalationNotifier, SUPERVISOR_MAX_RECENT_NOTES, SUPERVISOR_MAX_SUMMARY_CHARS,
     SUPERVISOR_STALL_WATCHDOG_MS, SupervisorClock, SupervisorTickDecision, SystemSupervisorClock,
@@ -299,6 +300,10 @@ pub enum StreamCommandOutcome {
         freed_bytes: u64,
         event_seq: u64,
     },
+    SecurityPostureUpdated {
+        report: Box<cc_protocol::SecurityPostureReport>,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +439,7 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     agents_md_decision_lock: Arc<Mutex<()>>,
     cron_dispatch_lock: Arc<Mutex<()>>,
     worktree_gc_lock: Arc<Mutex<()>>,
+    security_auditor: SecurityPostureAuditor,
     queued_cron_prompts: Arc<Mutex<VecDeque<(String, String, String)>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -469,6 +475,7 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             agents_md_decision_lock: Arc::clone(&self.agents_md_decision_lock),
             cron_dispatch_lock: Arc::clone(&self.cron_dispatch_lock),
             worktree_gc_lock: Arc::clone(&self.worktree_gc_lock),
+            security_auditor: self.security_auditor.clone(),
             queued_cron_prompts: Arc::clone(&self.queued_cron_prompts),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
@@ -522,10 +529,27 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             agents_md_decision_lock: Arc::new(Mutex::new(())),
             cron_dispatch_lock: Arc::new(Mutex::new(())),
             worktree_gc_lock: Arc::new(Mutex::new(())),
+            security_auditor: SecurityPostureAuditor::default(),
             queued_cron_prompts: Arc::new(Mutex::new(VecDeque::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
         }
+    }
+
+    /// Configures a custom `SecurityPostureAuditor` (e.g., isolated test data dir or mock permission inspector).
+    pub fn with_security_auditor(mut self, auditor: SecurityPostureAuditor) -> Self {
+        self.security_auditor = auditor;
+        self
+    }
+
+    /// Evaluates the live 6-item Host security posture snapshot (`S-33` §五).
+    pub async fn get_security_posture(
+        &self,
+        now_ms: i64,
+    ) -> Result<cc_protocol::SecurityPostureReport, AppError> {
+        self.security_auditor
+            .evaluate(&self.host_id, self.store.as_ref(), now_ms)
+            .await
     }
 
     /// Returns live resident process count for `(task_id, role)` (`S-25` 0-idle-process check).
@@ -1667,6 +1691,32 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     now_ms,
                 )
                 .await
+            }
+            ClientCommand::TightenDataDirPermissions => {
+                match self
+                    .security_auditor
+                    .tighten_and_commit(
+                        &self.host_id,
+                        self.store.as_ref(),
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        now_ms,
+                    )
+                    .await?
+                {
+                    SecurityTightenOutcome::Updated { report, mut envelope } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::SecurityPostureUpdated {
+                            report: Box::new(report),
+                            event_seq,
+                        })
+                    }
+                    SecurityTightenOutcome::DuplicateIgnored { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
             }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
@@ -10798,18 +10848,24 @@ fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
 
 /// Exhaustively redacts every free-form string across all `DomainEvent` variants before SQLite WAL
 /// persistence, FTS5 indexing, or wire broadcast (`CODING_STANDARDS.md#CS-10`).
-fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
+pub fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
     match event {
         DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
             redact_in_place(device_alias, redactor);
         }
         DomainEvent::TurnStarted {
+            role,
+            triple,
             prompt,
             mentions,
             asset_hashes,
             missing_mentions,
             ..
         } => {
+            if let RoleSlot::Custom(custom_role) = role {
+                redact_in_place(custom_role, redactor);
+            }
+            redact_in_place(&mut triple.model_id, redactor);
             redact_in_place(prompt, redactor);
             for m in mentions {
                 redact_in_place(&mut m.rel_path, redactor);
@@ -10893,6 +10949,18 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TaskMuteUpdated { .. }
         | DomainEvent::TaskArchived { .. }
         | DomainEvent::WorktreeGcExecuted { .. } => {}
+        DomainEvent::SecurityPostureUpdated { report } => {
+            redact_in_place(&mut report.host_id, redactor);
+            redact_in_place(&mut report.data_dir_path, redactor);
+            for item in &mut report.checks {
+                redact_in_place(&mut item.id, redactor);
+                redact_in_place(&mut item.title, redactor);
+                redact_in_place(&mut item.detail, redactor);
+                if let Some(cmd) = &mut item.remediation_cmd {
+                    redact_in_place(cmd, redactor);
+                }
+            }
+        }
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

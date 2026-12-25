@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限无障碍与安全自检实机截图及双轴 `/review` 签收单）
 - **所属里程碑**：`M5`（1/2，闭环 **`CS-10` & `CS-12` 零高危对抗安全与四象限无障碍总检**）
 - **前置依赖切片**：`S-02`, `S-04`, `S-05`, `S-10`, `S-24`, `S-29`, `S-30`, `S-31`, `S-32`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`
 - **预计代码增量**：`~1,100 LoC`（`crates/cc-transport/tests/s33_wire_adversarial.rs`、`bins/cc-relay/tests/s33_relay_mailbox_adversarial.rs`、`crates/cc-engine/src/security_audit.rs`、`crates/cc-engine/tests/s33_adversarial_security_audit.rs`、`apps/client/src/features/settings/SecurityPostureSection.tsx`、`apps/client/e2e/s33-adversarial-security-a11y.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-adapters/src/{claude.rs,mock.rs}`、`crates/cc-client-wasm/src/lib.rs`、`crates/cc-transport/tests/s33_wire_adversarial.rs`、`bins/cc-relay/tests/s33_relay_mailbox_adversarial.rs`、`crates/cc-engine/src/{security_audit.rs,stream_pump.rs,lib.rs}`、`crates/cc-engine/tests/s33_adversarial_security_audit.rs`、`apps/client/src/bridge/`、`apps/client/src/features/settings/`、`apps/client/e2e/s33-adversarial-security-a11y.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -92,21 +92,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-33-security-posture-warn-and-tighten`：打开「环境体检与设置中心 → 安全基线」展示目录权限过宽预警 → 点击 `[一键收紧目录权限]` → 断言 `6/6` 项全部绿灯通过，离线态正确置 `Guarded`；
-- [ ] `scenario-33-full-surface-a11y-and-escape-isolation`：在四象限依次遍历主工作台、统一收件箱、7 列看板、`⌘K` 面板、设置与安全基线面板，断言 WCAG 对比度、ARIA 语义、`:focus-visible`、纯键盘导航、`Esc` LIFO 关闭 0 误断运行中任务、中文 IME 组字 0 误发、iOS 热区 `>= 44×44px` 与输入 `>= 16px`。
+- [x] `scenario-33-security-posture-warn-and-tighten`：打开「环境体检与设置中心 → 安全基线」展示目录权限过宽预警 → 点击 `[一键收紧目录权限]` → 断言 `6/6` 项全部绿灯通过，离线态正确置 `Guarded`；
+- [x] `scenario-33-full-surface-a11y-and-escape-isolation`：在四象限依次遍历主工作台、统一收件箱、7 列看板、`⌘K` 面板、设置与安全基线面板，断言 WCAG 对比度、ARIA 语义、`:focus-visible`、纯键盘导航、`Esc` LIFO 关闭 0 误断运行中任务、中文 IME 组字 0 误发、iOS 热区 `>= 44×44px` 与输入 `>= 16px`。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 对抗安全套件：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `s33_wire_adversarial`、`s33_relay_mailbox_adversarial` 与 `s33_adversarial_security_audit` 覆盖帧篡改、超限帧拒止、重放、8 MiB 洪水、零明文、秒级吊销、文件及 MCP `read_artifact`/`write_artifact` 路径/符号链接逃逸、`rmcp` 越权、30+ 混淆危险命令与全事件 `SecretRedactor` 审计）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 全界面零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、输入字号 `>= 16px`
-  - [ ] Zero-Stub 断言：`S-34` 未来入口（`导入 v1 项目清单`、`7 天影子压测与切流`）**0% 渲染**
+- [x] Rust 对抗安全套件：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `s33_wire_adversarial`、`s33_relay_mailbox_adversarial` 与 `s33_adversarial_security_audit` 覆盖帧篡改、超限帧拒止、重放、8 MiB 洪水、零明文、秒级吊销、文件及 MCP `read_artifact`/`write_artifact` 路径/符号链接逃逸、`rmcp` 越权、30+ 混淆危险命令与全事件 `SecretRedactor` 审计）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 全界面零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、输入字号 `>= 16px`
+  - [x] Zero-Stub 断言：`S-34` 未来入口（`导入 v1 项目清单`、`7 天影子压测与切流`）**0% 渲染**
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`22fc61dfbcb0b27870b9a55b26c610dce8d196eb`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（`0` 缺陷，[S-33 Spec Reviewer R2](conversation://d30f048a-3ab5-459b-b13a-67da9d4450a5)）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（`0` 违规，[S-33 Standards Reviewer R2](conversation://b4710e33-0cd6-4ef8-87d3-704fa0ea3399)）
+- **视觉截图抽检结论（4 象限）**：`PASS`（已高分辨率目视核验全部 12 张 `@2x` 截图：`s33-security-warn-{desktop,ios}-{dark,light}.png`、`s33-security-pass-{desktop,ios}-{dark,light}.png`、`s33-a11y-sweep-{desktop,ios}-{dark,light}.png`；暗/浅双主题 WCAG 2.1 AA 对比度 `>= 4.5:1`、6 项安全体征卡布局清晰、`tabular-nums` 与 `<MiddleTruncate />` 排版无裁切无溢出、移动端热区 `>= 44×44px`、`S-34` 未来入口 0% 渲染）
+- **签收模式**：用户授权 `/goal` 自动签收并持续推进（`33/34`）

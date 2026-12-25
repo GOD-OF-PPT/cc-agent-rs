@@ -51,7 +51,7 @@ async function assertZeroOverflow(page: Page) {
 
 async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline for S-30: S-31..S-34 surfaces MUST remain 0% rendered!
-  const forbiddenTexts = ['安全基线自检', '导入 v1'];
+  const forbiddenTexts = ['导入 v1'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

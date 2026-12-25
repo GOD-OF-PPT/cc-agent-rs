@@ -434,12 +434,18 @@ impl ScriptedMockHarness {
                 *device_alias = self.redact(device_alias);
             }
             DomainEvent::TurnStarted {
+                role,
+                triple,
                 prompt,
                 mentions,
                 asset_hashes,
                 missing_mentions,
                 ..
             } => {
+                if let cc_protocol::RoleSlot::Custom(custom_role) = role {
+                    *custom_role = self.redact(custom_role);
+                }
+                triple.model_id = self.redact(&triple.model_id);
                 *prompt = self.redact(prompt);
                 for m in mentions {
                     m.rel_path = self.redact(&m.rel_path);
@@ -892,6 +898,18 @@ impl ScriptedMockHarness {
             DomainEvent::TaskMuteUpdated { .. }
             | DomainEvent::TaskArchived { .. }
             | DomainEvent::WorktreeGcExecuted { .. } => {}
+            DomainEvent::SecurityPostureUpdated { report } => {
+                report.host_id = self.redact(&report.host_id);
+                report.data_dir_path = self.redact(&report.data_dir_path);
+                for item in &mut report.checks {
+                    item.id = self.redact(&item.id);
+                    item.title = self.redact(&item.title);
+                    item.detail = self.redact(&item.detail);
+                    if let Some(cmd) = &mut item.remediation_cmd {
+                        *cmd = self.redact(cmd);
+                    }
+                }
+            }
             DomainEvent::GoalIterated {
                 verify_output_excerpt,
                 goal_state,

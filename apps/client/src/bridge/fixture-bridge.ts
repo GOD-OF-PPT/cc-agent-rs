@@ -107,6 +107,8 @@ import type {
   RouteTier,
   SafeSwitchbackState,
   SearchHit,
+  SecurityCheckItem,
+  SecurityPostureReport,
   SlashCommandItem,
   SubtaskDispatchSummary,
   SupervisorEscalationDto,
@@ -368,6 +370,14 @@ export interface PairingFixtureController {
   runScenarioS32Str0mLanDirectUpgradeAnd5gFallback(): void;
   runScenarioS32WebauthnFaceIdLockAndDraftPreservation(): void;
   runScenarioS32M4MilestoneExitAudit(): void;
+  // S-33 Host Security Posture Audit, Data-Dir Tighten & Full-Surface 4-Quadrant A11y (`M5 1/2`)
+  setSecurityAuditLatencyMs(ms: number): void;
+  setFailNextTightenWithChmod(fail: boolean): void;
+  setFailNextSecurityAudit(fail: boolean): void;
+  setSecurityDataDirTight(hostId: string, tight: boolean): void;
+  simulateRemoteDeviceRevokedForSecurity(hostId?: string): void;
+  runScenarioS33SecurityPostureWarnAndTighten(): void;
+  runScenarioS33FullSurfaceA11yAndEscapeIsolation(): void;
 }
 
 interface PendingPairingState {
@@ -779,7 +789,90 @@ export function createFixtureBridge(): ClientBridge {
   const snapshotsByHost = new Map<string, HostConnectionSnapshot>();
   const queueByHost = new Map<string, OfflineQueueItem[]>();
   const doctorByHost = new Map<string, HostDoctorReport>();
+  const securityPostureByHost = new Map<string, SecurityPostureReport>();
+  const revokedDeviceCountByHost = new Map<string, number>();
   const settingsByHost = new Map<string, EffectiveSettings>();
+  let securityAuditLatencyMs = 40;
+  let failNextTightenWithChmod = false;
+  let failNextSecurityAudit = false;
+
+  function buildFixtureSecurityPosture(
+    hostId: string,
+    tight: boolean,
+    checkedAtMs: number,
+  ): SecurityPostureReport {
+    const activeDeviceCount = (clientsByHost.get(hostId) ?? []).length || 1;
+    const revokedDeviceCount = revokedDeviceCountByHost.get(hostId) ?? 1;
+    const isWin = hostId === WIN11_HOST_ID;
+    const dataDirPath = isWin
+      ? 'C:\\Users\\gordon\\.cc-agent-rs'
+      : '/Users/gordon/.cc-agent-rs';
+    const remediationCmd = isWin
+      ? `icacls "${dataDirPath}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"`
+      : `chmod 700 "${dataDirPath}" && chmod 600 "${dataDirPath}"/*`;
+    const checks: SecurityCheckItem[] = [
+      {
+        id: 'layer0_command_guard',
+        title: '第 0 层高危命令护栏',
+        status: 'pass',
+        detail: '30+ 条宿主机硬护栏规则强制生效，不可关闭（覆盖嵌套壳与 UTF-16LE 混淆）',
+        remediationCmd: null,
+      },
+      {
+        id: 'secret_redactor_engine',
+        title: '敏感凭据脱敏引擎',
+        status: 'pass',
+        detail: 'SecretRedactor 自检通过，全通道事件、日志与搜索索引零明文凭据残留',
+        remediationCmd: null,
+      },
+      {
+        id: 'data_dir_permissions',
+        title: '本地数据目录与密钥文件权限',
+        status: tight ? 'pass' : 'warn',
+        detail: tight
+          ? isWin
+            ? '本地数据目录已收紧为当前 Windows 用户独占 ACL'
+            : '本地数据目录与密钥/数据库文件已锁定为用户独占（0700 / 0600）'
+          : isWin
+            ? '检测到共享继承 ACL，建议一键收紧为当前 Windows 用户独占 ACL'
+            : '目录权限过宽（当前 0755），建议一键收紧为 0700/0600 用户独占',
+        remediationCmd: tight ? null : remediationCmd,
+      },
+      {
+        id: 'e2ee_zero_knowledge_relay',
+        title: 'E2EE 零知识中继验证态',
+        status: 'pass',
+        detail: 'ChaCha20-Poly1305 端到端加密与 36B 路由头完整性自检通过，中继全程零明文',
+        remediationCmd: null,
+      },
+      {
+        id: 'authorized_devices_audit',
+        title: '已授权与已吊销设备审计',
+        status: 'pass',
+        detail: `当前活跃授权设备 ${activeDeviceCount} 台 · 历史已吊销设备 ${revokedDeviceCount} 台（吊销 < 100 ms 强制断流）`,
+        remediationCmd: null,
+      },
+      {
+        id: 'rmcp_and_worktree_isolation',
+        title: 'rmcp 任务作用域与 Worktree 路径隔离守卫',
+        status: 'pass',
+        detail: 'rmcp 跨任务越权拦阻、路径穿越（../ / NUL）与符号链接逃逸守卫均处于生效态',
+        remediationCmd: null,
+      },
+    ];
+    const passedCount = checks.filter((c) => c.status === 'pass').length;
+    return {
+      hostId,
+      checkedAtMs,
+      passedCount,
+      totalCount: checks.length,
+      dataDirPath,
+      dataDirPermissionsTight: tight,
+      activeDeviceCount,
+      revokedDeviceCount,
+      checks,
+    };
+  }
   const projectsByHost = new Map<string, ProjectSummary[]>();
   const tasksByHost = new Map<string, TaskDetail[]>();
   const quotasByHost = new Map<string, QuotaSnapshotDto[]>();
@@ -2047,6 +2140,31 @@ export function createFixtureBridge(): ClientBridge {
       return { ...initial };
     },
 
+    async getSecurityPosture(hostId: string): Promise<SecurityPostureReport> {
+      await delay(securityAuditLatencyMs);
+      if (failNextSecurityAudit) {
+        failNextSecurityAudit = false;
+        throw makeError(
+          'PAIRING_HOST_UNREACHABLE',
+          '无法联系宿主机完成实时安全基线核验，请确认守护进程在线后重试',
+          'retry_security_audit',
+          '重试自检',
+          snapshotsByHost.get(hostId)?.hostAlias ?? hostId,
+        );
+      }
+      const existing = securityPostureByHost.get(hostId);
+      const tight = existing ? existing.dataDirPermissionsTight : true;
+      const snap = snapshotsByHost.get(hostId);
+      const isOfflineHost = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+      const checkedAtMs = isOfflineHost && existing ? existing.checkedAtMs : Date.now();
+      const report = buildFixtureSecurityPosture(hostId, tight, checkedAtMs);
+      securityPostureByHost.set(hostId, report);
+      return {
+        ...report,
+        checks: report.checks.map((c) => ({ ...c })),
+      };
+    },
+
     async getEffectiveSettings(hostId: string): Promise<EffectiveSettings> {
       const existing = settingsByHost.get(hostId);
       if (existing) return { ...existing, defaultTriple: { ...existing.defaultTriple } };
@@ -2339,6 +2457,8 @@ export function createFixtureBridge(): ClientBridge {
       snapshotsByHost.clear();
       queueByHost.clear();
       doctorByHost.clear();
+      securityPostureByHost.clear();
+      revokedDeviceCountByHost.clear();
       settingsByHost.clear();
       projectsByHost.clear();
       tasksByHost.clear();
@@ -2490,11 +2610,95 @@ export function createFixtureBridge(): ClientBridge {
         }
         const nextList = list.filter((c) => c.clientPubkeyHex !== command.client_pubkey_hex);
         clientsByHost.set(hostId, nextList);
+        revokedDeviceCountByHost.set(hostId, (revokedDeviceCountByHost.get(hostId) ?? 1) + 1);
         hosts = hosts.map((h) =>
           h.hostId === hostId ? { ...h, authorizedDeviceCount: nextList.length } : h,
         );
+        const prevSec = securityPostureByHost.get(hostId);
+        if (prevSec) {
+          securityPostureByHost.set(
+            hostId,
+            buildFixtureSecurityPosture(hostId, prevSec.dataDirPermissionsTight, prevSec.checkedAtMs),
+          );
+        }
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: Date.now(),
+            causalityCmdId: null,
+            event: {
+              kind: 'authorized_client_updated',
+              client_pubkey_hex: target.clientPubkeyHex,
+              device_alias: target.deviceAlias,
+              client_form: target.clientForm,
+              revoked: true,
+            },
+          },
+        ]);
         return {
           clientCmdId: `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`,
+          queuedOffline: false,
+        };
+      }
+
+      if (command.type === 'tighten_data_dir_permissions') {
+        if (snap?.phase === 'incompatible_major') {
+          throw makeError(
+            'PROTOCOL_MAJOR_MISMATCH',
+            '宿主机主版本不兼容，请先升级两端后再执行安全基线核验',
+            'open_upgrade_guide',
+            '查看升级指引',
+            snap.hostAlias,
+          );
+        }
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+          throw makeError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，恢复在线后可执行实时安全基线核验与目录权限收紧',
+            'retry_pairing_connect',
+            '重试连接',
+            snap.hostAlias,
+          );
+        }
+        await delay(securityAuditLatencyMs);
+        if (failNextTightenWithChmod) {
+          failNextTightenWithChmod = false;
+          throw makeError(
+            'DATA_DIR_CHMOD_FAILED',
+            '无法自动收紧本地数据目录权限，请在宿主机手动调整',
+            'copy_remediation_command',
+            '复制修正命令',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+        const now = Date.now();
+        const tightenedReport = buildFixtureSecurityPosture(hostId, true, now);
+        securityPostureByHost.set(hostId, tightenedReport);
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: {
+              kind: 'security_posture_updated',
+              report: {
+                ...tightenedReport,
+                checks: tightenedReport.checks.map((c) => ({ ...c })),
+              },
+            },
+          },
+        ]);
+        return {
+          clientCmdId: cmdId,
           queuedOffline: false,
         };
       }
@@ -7478,6 +7682,8 @@ export function createFixtureBridge(): ClientBridge {
       snapshotsByHost.clear();
       queueByHost.clear();
       doctorByHost.clear();
+      securityPostureByHost.clear();
+      revokedDeviceCountByHost.clear();
       settingsByHost.clear();
       quotasByHost.clear();
       projectsByHost.clear();
@@ -11784,6 +11990,157 @@ export function createFixtureBridge(): ClientBridge {
           capabilities: { ...macSnap.capabilities, supportsStr0mLan: true },
         });
       }
+    },
+
+    setSecurityAuditLatencyMs(ms: number) {
+      securityAuditLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextTightenWithChmod(fail: boolean) {
+      failNextTightenWithChmod = fail;
+    },
+
+    setFailNextSecurityAudit(fail: boolean) {
+      failNextSecurityAudit = fail;
+    },
+
+    setSecurityDataDirTight(hostId: string, tight: boolean) {
+      const now = Date.now();
+      const nextReport = buildFixtureSecurityPosture(hostId, tight, now);
+      securityPostureByHost.set(hostId, nextReport);
+      emitEventBatch(hostId, [
+        {
+          hostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'security_posture_updated',
+            report: {
+              ...nextReport,
+              checks: nextReport.checks.map((c) => ({ ...c })),
+            },
+          },
+        },
+      ]);
+    },
+
+    simulateRemoteDeviceRevokedForSecurity(hostId: string = DEFAULT_HOST_ID) {
+      const list = clientsByHost.get(hostId) ?? [];
+      const nonCurrent = list.find((c) => !c.isCurrentDevice);
+      if (nonCurrent) {
+        clientsByHost.set(
+          hostId,
+          list.filter((c) => c.clientPubkeyHex !== nonCurrent.clientPubkeyHex),
+        );
+      }
+      revokedDeviceCountByHost.set(hostId, (revokedDeviceCountByHost.get(hostId) ?? 1) + 1);
+      const prevSec = securityPostureByHost.get(hostId);
+      const updatedReport = buildFixtureSecurityPosture(
+        hostId,
+        prevSec ? prevSec.dataDirPermissionsTight : false,
+        Date.now(),
+      );
+      securityPostureByHost.set(hostId, updatedReport);
+      emitEventBatch(hostId, [
+        {
+          hostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: Date.now(),
+          causalityCmdId: null,
+          event: {
+            kind: 'authorized_client_updated',
+            client_pubkey_hex: nonCurrent?.clientPubkeyHex ?? 'bb'.repeat(32),
+            device_alias: nonCurrent?.deviceAlias ?? '旧 iPad Pro',
+            client_form: 'mobile_pwa',
+            revoked: true,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS33SecurityPostureWarnAndTighten() {
+      securityAuditLatencyMs = 40;
+      failNextTightenWithChmod = false;
+      failNextSecurityAudit = false;
+      controller.runScenarioS32Str0mLanDirectUpgradeAnd5gFallback();
+      const now = Date.now();
+      clientsByHost.set(DEFAULT_HOST_ID, [
+        {
+          clientPubkeyHex: 'aa'.repeat(32),
+          x25519PubkeyHex: '11'.repeat(32),
+          deviceAlias: 'MacBook Pro (当前设备)',
+          clientForm: 'desktop_native',
+          pairedAtMs: now - 86_400_000,
+          revokedAtMs: null,
+          isCurrentDevice: true,
+        },
+        {
+          clientPubkeyHex: 'bb'.repeat(32),
+          x25519PubkeyHex: '22'.repeat(32),
+          deviceAlias: 'iPhone 16 Pro',
+          clientForm: 'mobile_pwa',
+          pairedAtMs: now - 43_200_000,
+          revokedAtMs: null,
+          isCurrentDevice: false,
+        },
+      ]);
+      revokedDeviceCountByHost.set(DEFAULT_HOST_ID, 1);
+      const warnReport = buildFixtureSecurityPosture(DEFAULT_HOST_ID, false, now - 5_000);
+      securityPostureByHost.set(DEFAULT_HOST_ID, warnReport);
+      emitEventBatch(DEFAULT_HOST_ID, [
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'security_posture_updated',
+            report: {
+              ...warnReport,
+              checks: warnReport.checks.map((c) => ({ ...c })),
+            },
+          },
+        },
+      ]);
+    },
+
+    runScenarioS33FullSurfaceA11yAndEscapeIsolation() {
+      securityAuditLatencyMs = 30;
+      failNextTightenWithChmod = false;
+      failNextSecurityAudit = false;
+      controller.runScenarioS31DesktopVibrancyTrayAndQuickApproval();
+      const now = Date.now();
+      revokedDeviceCountByHost.set(DEFAULT_HOST_ID, 2);
+      const warnReport = buildFixtureSecurityPosture(DEFAULT_HOST_ID, false, now - 3_000);
+      securityPostureByHost.set(DEFAULT_HOST_ID, warnReport);
+      emitEventBatch(DEFAULT_HOST_ID, [
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'security_posture_updated',
+            report: {
+              ...warnReport,
+              checks: warnReport.checks.map((c) => ({ ...c })),
+            },
+          },
+        },
+      ]);
     },
   };
 

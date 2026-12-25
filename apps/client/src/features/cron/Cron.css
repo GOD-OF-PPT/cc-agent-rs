@@ -401,7 +401,7 @@
 
 .cc-cron-preview-invalid {
   font-size: var(--text-label);
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
 }
 
 .cc-cron-example-toggle {
@@ -435,7 +435,7 @@
 
 .cc-cron-inline-warn {
   font-size: var(--text-label);
-  color: var(--status-warning);
+  color: var(--badge-warning-fg);
 }
 
 .cc-cron-advanced-wrap {

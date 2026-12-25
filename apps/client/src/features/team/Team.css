@@ -246,7 +246,7 @@
 
 .cc-team-field-error {
   font-size: var(--text-caption);
-  color: var(--status-danger);
+  color: var(--badge-danger-fg);
 }
 
 .cc-team-fallbacks {
@@ -574,7 +574,7 @@
 
 .cc-agents-md-diff-line--hunk {
   display: block;
-  color: var(--accent-primary);
+  color: var(--badge-accent-fg);
 }
 
 .cc-agents-md-diff-line--ctx {

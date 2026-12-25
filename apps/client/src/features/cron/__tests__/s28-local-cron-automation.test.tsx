@@ -112,6 +112,7 @@ function makeMockBridge(overrides: Partial<ClientBridge> = {}): ClientBridge {
     mode: 'desktop_tauri',
     listHosts: vi.fn(async () => [makeHost()]),
     getHostDoctor: vi.fn(),
+    getSecurityPosture: vi.fn(),
     getEffectiveSettings: vi.fn(),
     getTaskDetail: vi.fn(),
     listTasks: vi.fn(async () => []),

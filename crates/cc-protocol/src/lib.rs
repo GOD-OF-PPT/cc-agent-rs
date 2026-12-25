@@ -27,7 +27,8 @@ pub use domain::{
     PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight,
     ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel,
     RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier,
-    SafeSwitchbackState, SearchHit, SessionTrustRule, SlashCommandItem, SteerMode,
+    SafeSwitchbackState, SearchHit, SecurityCheckItem, SecurityCheckStatus,
+    SecurityPostureReport, SessionTrustRule, SlashCommandItem, SteerMode,
     SubtaskDispatchSummary, SupervisorEscalationDto, SupervisorEscalationSeverity,
     SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, SyntaxTokenKind,
     TaskAssetSummary, TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
@@ -280,6 +281,9 @@ mod tests {
         RouteTier::export_all(&cfg).expect("export RouteTier");
         SafeSwitchbackState::export_all(&cfg).expect("export SafeSwitchbackState");
         SearchHit::export_all(&cfg).expect("export SearchHit");
+        SecurityCheckItem::export_all(&cfg).expect("export SecurityCheckItem");
+        SecurityCheckStatus::export_all(&cfg).expect("export SecurityCheckStatus");
+        SecurityPostureReport::export_all(&cfg).expect("export SecurityPostureReport");
         SessionTrustRule::export_all(&cfg).expect("export SessionTrustRule");
         SlashCommandItem::export_all(&cfg).expect("export SlashCommandItem");
         StreamKind::export_all(&cfg).expect("export StreamKind");
@@ -1963,5 +1967,61 @@ mod tests {
         assert_eq!(failed.code, ErrorCode::WebauthnVerificationFailed);
         assert!(failed.summary.contains("生物识别验证未通过"));
         assert_eq!(failed.recovery.label, "重试生物识别解锁");
+    }
+
+    #[test]
+    fn s33_security_posture_and_chmod_error_roundtrip() {
+        let report = SecurityPostureReport {
+            host_id: "host-mac-studio".into(),
+            checked_at_ms: 1_760_000_999_000,
+            passed_count: 5,
+            total_count: 6,
+            data_dir_path: "/Users/gordon/.cc-agent-rs".into(),
+            data_dir_permissions_tight: false,
+            active_device_count: 2,
+            revoked_device_count: 1,
+            checks: vec![
+                SecurityCheckItem {
+                    id: "layer0_command_guard".into(),
+                    title: "第 0 层高危命令护栏".into(),
+                    status: SecurityCheckStatus::Pass,
+                    detail: "30+ 规则强制生效，不可关闭".into(),
+                    remediation_cmd: None,
+                },
+                SecurityCheckItem {
+                    id: "data_dir_permissions".into(),
+                    title: "本地数据目录与密钥文件权限".into(),
+                    status: SecurityCheckStatus::Warn,
+                    detail: "目录权限过宽 (0755)，建议收紧为 0700/0600".into(),
+                    remediation_cmd: Some(
+                        "chmod 700 \"/Users/gordon/.cc-agent-rs\" && chmod 600 \"/Users/gordon/.cc-agent-rs\"/*".into(),
+                    ),
+                },
+            ],
+        };
+
+        let cmd = ClientCommand::TightenDataDirPermissions;
+        let (c_bytes, c_comp) = FrameCodec::encode_named(&cmd).expect("encode tighten cmd");
+        let c_dec: ClientCommand = FrameCodec::decode_named(&c_bytes, c_comp).expect("decode cmd");
+        assert_eq!(c_dec, cmd);
+
+        let ev = DomainEvent::SecurityPostureUpdated {
+            report: Box::new(report.clone()),
+        };
+        assert_eq!(ev.kind_name(), "security_posture_updated");
+        assert_eq!(ev.searchable_text(), None);
+        let (e_bytes, e_comp) = FrameCodec::encode_named(&ev).expect("encode posture ev");
+        let e_dec: DomainEvent = FrameCodec::decode_named(&e_bytes, e_comp).expect("decode ev");
+        assert_eq!(e_dec, ev);
+
+        let chmod_err =
+            AppError::from_code(ErrorCode::DataDirChmodFailed, Some("host-mac".into()), None);
+        assert_eq!(chmod_err.code, ErrorCode::DataDirChmodFailed);
+        assert_eq!(
+            chmod_err.summary,
+            "无法自动收紧本地数据目录权限，请在宿主机手动调整"
+        );
+        assert_eq!(chmod_err.recovery.kind, "copy_remediation_command");
+        assert_eq!(chmod_err.recovery.label, "复制修正命令");
     }
 }

@@ -302,7 +302,7 @@
 .cc-auth-resume-phase {
   margin: 0;
   font-size: var(--text-caption);
-  color: var(--accent-primary);
+  color: var(--badge-accent-fg);
   font-weight: 500;
 }
 
@@ -647,7 +647,7 @@
 
 .cc-steer-prefix {
   font-weight: 600;
-  color: var(--accent-primary);
+  color: var(--badge-accent-fg);
   white-space: nowrap;
 }
 

@@ -3,8 +3,8 @@ use crate::domain::{
     DiffCommentItem, DiffSide, DisposalPolicy, EffectiveSettings, ExecutorTriple,
     GoalControlAction, GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel,
     ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, RollbackStrategy, SafeSwitchbackState,
-    SessionTrustRule, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus, ToolCategory,
-    TurnErrorCategory, WorkMode,
+    SecurityPostureReport, SessionTrustRule, SteerMode, SupervisorTrigger, TaskDetail, TaskStatus,
+    ToolCategory, TurnErrorCategory, WorkMode,
 };
 use crate::error::AppError;
 use serde::{Deserialize, Serialize};
@@ -289,6 +289,8 @@ pub enum ClientCommand {
         #[serde(default)]
         force_dirty: bool,
     },
+    /// Atomically tightens local Host data directory & key/DB file permissions (`S-33` §五).
+    TightenDataDirPermissions,
 }
 
 /// Complete v2.0 normalized domain event primitives (`roadmap-rs.md` §2.1 & `domain-spec.md` §1.4).
@@ -604,6 +606,9 @@ pub enum DomainEvent {
         #[serde(default)]
         freed_bytes: u64,
     },
+    SecurityPostureUpdated {
+        report: Box<SecurityPostureReport>,
+    },
 }
 
 impl DomainEvent {
@@ -658,6 +663,7 @@ impl DomainEvent {
             Self::TaskMuteUpdated { .. } => "task_mute_updated",
             Self::TaskArchived { .. } => "task_archived",
             Self::WorktreeGcExecuted { .. } => "worktree_gc_executed",
+            Self::SecurityPostureUpdated { .. } => "security_posture_updated",
         }
     }
 
@@ -900,6 +906,7 @@ impl DomainEvent {
                     Some(text)
                 }
             }
+            Self::SecurityPostureUpdated { .. } => None,
             _ => None,
         }
     }

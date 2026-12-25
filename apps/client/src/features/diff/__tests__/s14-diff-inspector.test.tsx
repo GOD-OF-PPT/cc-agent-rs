@@ -188,6 +188,17 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
       discoveredModels: [],
       channels: [],
     })),
+    getSecurityPosture: vi.fn(async () => ({
+      hostId: 'host-mac-studio',
+      checkedAtMs: Date.now(),
+      passedCount: 6,
+      totalCount: 6,
+      dataDirPath: '~/.cc-agent-rs',
+      dataDirPermissionsTight: true,
+      activeDeviceCount: 1,
+      revokedDeviceCount: 0,
+      checks: [],
+    })),
     getEffectiveSettings: vi.fn(
       async (): Promise<EffectiveSettings> => ({
         hostId: 'host-mac-studio',

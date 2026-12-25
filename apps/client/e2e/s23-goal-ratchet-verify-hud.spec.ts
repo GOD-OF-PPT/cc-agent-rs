@@ -73,7 +73,7 @@ async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline for S-23:
   // S-24 DAG plan confirmation card, S-25 Team Templates & Supervision tab, S-26 Supervisor alert bar,
   // S-27 Design Artifacts tab, S-28 Cron panel, and M4 Multi-Host Kanban / Global Quota Dashboard MUST be 0% rendered!
-  const forbiddenTexts = ['团队与监督', '团队模板', '安全基线自检', '导入 v1'];
+  const forbiddenTexts = ['团队与监督', '团队模板', '导入 v1'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

@@ -14,6 +14,7 @@
   --p-slate-700: #2b303c;
   --p-slate-600: #454b57;
   --p-slate-500: #68707e;
+  --p-slate-450: #8a92a0;
   --p-slate-400: #9ba1ae;
   --p-slate-100: #eceef2;
 
@@ -23,6 +24,7 @@
   --p-paper-200: #e5e8ee;
   --p-ink-900: #111318;
   --p-ink-700: #4b5262;
+  --p-ink-600: #5c6373;
   --p-ink-500: #7a8292;
   --p-ink-300: #b0b7c3;
 
@@ -125,7 +127,8 @@
 
   --fg-primary: var(--p-slate-100);
   --fg-secondary: var(--p-slate-400);
-  --fg-muted: var(--p-slate-500);
+  /* S-33 WCAG 2.1 AA >= 4.5:1 calibration across elevated/active surfaces */
+  --fg-muted: var(--p-slate-450);
   --fg-disabled: var(--p-slate-600);
   --fg-on-accent: var(--p-paper-50);
   --fg-on-danger: var(--p-paper-50);
@@ -189,8 +192,18 @@
   --syn-fn: #60a5fa;
   --syn-type: #38bdf8;
   --syn-str: #86efac;
-  --syn-comment: #68707e;
+  --syn-comment: var(--fg-muted);
   --syn-num: #fbbf24;
+
+  /* S-33 WCAG 2.1 AA >= 4.5:1 text foregrounds on tinted badges & controls (Dark) */
+  --badge-accent-fg: #9aa4f8;
+  --badge-success-fg: #3cc98e;
+  --badge-warning-fg: #f0a52b;
+  --badge-danger-fg: #ff7b80;
+  --badge-codex-fg: #34d399;
+  --badge-claude-fg: #f09365;
+  --badge-droid-fg: #c48cfc;
+  --badge-agy-fg: #5ccbfb;
 }
 
 /* ---------------- Layer 2: Semantic Tokens (Light Parity) ---------------- */
@@ -209,7 +222,8 @@
 
   --fg-primary: var(--p-ink-900);
   --fg-secondary: var(--p-ink-700);
-  --fg-muted: var(--p-ink-500);
+  /* S-33 WCAG 2.1 AA >= 4.5:1 calibration across elevated/active surfaces */
+  --fg-muted: var(--p-ink-600);
   --fg-disabled: var(--p-ink-300);
   --fg-on-accent: var(--p-paper-50);
   --fg-on-danger: var(--p-paper-50);
@@ -273,8 +287,18 @@
   --syn-fn: #1d4ed8;
   --syn-type: #0369a1;
   --syn-str: #15803d;
-  --syn-comment: #7a8292;
+  --syn-comment: var(--fg-muted);
   --syn-num: #b45309;
+
+  /* S-33 WCAG 2.1 AA >= 4.5:1 text foregrounds on tinted badges & controls (Light) */
+  --badge-accent-fg: #3944b3;
+  --badge-success-fg: #116b32;
+  --badge-warning-fg: #944206;
+  --badge-danger-fg: #b41c1c;
+  --badge-codex-fg: #046c4e;
+  --badge-claude-fg: #9e4318;
+  --badge-droid-fg: #6b1cb0;
+  --badge-agy-fg: #036194;
 }
 
 /* ---------------- Layer 3: Component & Utility Tokens ---------------- */
