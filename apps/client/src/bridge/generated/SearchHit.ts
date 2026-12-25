@@ -3,4 +3,4 @@
 /**
  * Full-text or fallback search hit returned by `HostStore::search_events` & `ClientBridge::searchGlobal`.
  */
-export type SearchHit = { hostId: string, eventSeq: number, projectId: string | null, taskId: string | null, kind: string, tsMs: number, snippet: string, };
+export type SearchHit = { hostId: string, eventSeq: number, projectId: string | null, taskId: string | null, kind: string, tsMs: number, snippet: string, taskTitle?: string, hostAlias?: string, };

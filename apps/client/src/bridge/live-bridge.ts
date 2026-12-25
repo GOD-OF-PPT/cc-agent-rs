@@ -10,6 +10,16 @@ import {
   sortCronJobsForDisplay,
 } from '../features/cron/cronValidation';
 import { synthesizeUnifiedInboxItems } from '../features/inbox/inboxModel';
+import {
+  buildMatchedSnippet,
+  extractSearchableEventText,
+  mergeHybridSearchHits,
+} from '../features/palette/paletteModel';
+import {
+  NATIVE_SHELL_WINDOW_ID,
+  postNativeShellBroadcast,
+  trayBadgeEquals,
+} from '../features/native-shell/nativeShellModel';
 import { IosThreeTableStorage } from './wasm-worker/ios-storage';
 import type {
   AppError,
@@ -30,6 +40,7 @@ import type {
   HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
+  NativeTrayBadgeState,
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
@@ -90,6 +101,7 @@ export interface PwaWasmCryptoRuntime {
   ): Uint8Array;
   decode_relay_revoke_ack_json(packetBytes: Uint8Array): string;
   compute_blake3_hex?(bytes: Uint8Array): string;
+  search_host_events?(hostId: string, query: string, limit: number): Promise<SearchHit[]>;
 }
 
 export interface StoredLiveHostRecord {
@@ -421,6 +433,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveTaskAssets = new Map<string, TaskAssetSummary[]>();
   const iosAssetStorage = new IosThreeTableStorage();
   let activeIosTaskScope: { hostId: string; taskId: string } | null = null;
+  let lastSyncedTrayBadge: NativeTrayBadgeState | null = null;
 
   const syncIosAdoptedPins = (
     hostId: string,
@@ -737,6 +750,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
 
             if (decoded.kind === 'event') {
               const ev = decoded.event;
+              void iosAssetStorage.insertHotEvent(ev, Date.now()).catch(() => {
+                // Non-fatal hot_projection cache write failure (e.g. Safari private mode / quota)
+              });
               const prevSnap = liveSnapshots.get(hostId);
               const nextSeq = Math.max(ev.eventSeq, prevSnap?.lastEventSeq ?? sinceSeq);
               persistHostCursor(hostId, nextSeq);
@@ -2579,8 +2595,181 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         alias,
       );
     },
-    async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
-      return { hits: [], offlinePartial: true };
+    async searchGlobal(
+      query: string,
+      hostId?: string,
+    ): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        return { hits: [], offlinePartial: false };
+      }
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        return await tauriInvoke<{ hits: SearchHit[]; offlinePartial: boolean }>(
+          'cc_search_global',
+          {
+            query: trimmed,
+            hostId: hostId ?? null,
+          },
+        );
+      }
+
+      const needle = trimmed.toLowerCase();
+      const storedHosts = readStoredHosts();
+      const targetHosts = hostId
+        ? storedHosts.filter((r) => r.summary.hostId === hostId)
+        : storedHosts;
+      const hostAliasById = new Map<string, string>(
+        storedHosts.map((r) => [r.summary.hostId, r.summary.alias]),
+      );
+      const taskTitleByKey = new Map<string, string>();
+      for (const [hid, tasks] of liveTasks.entries()) {
+        for (const t of tasks) {
+          taskTitleByKey.set(`${hid}:${t.taskId}`, t.title);
+        }
+      }
+
+      const localHits: SearchHit[] = [];
+      for (const ev of iosAssetStorage.listHotEvents(hostId)) {
+        const text = extractSearchableEventText(ev);
+        if (!text || !text.toLowerCase().includes(needle)) continue;
+        localHits.push({
+          hostId: ev.hostId,
+          eventSeq: ev.eventSeq,
+          projectId: ev.projectId,
+          taskId: ev.taskId,
+          kind: ev.event.kind,
+          tsMs: ev.tsMs,
+          snippet: buildMatchedSnippet(text, trimmed, 140),
+          taskTitle: ev.taskId ? taskTitleByKey.get(`${ev.hostId}:${ev.taskId}`) : undefined,
+          hostAlias: hostAliasById.get(ev.hostId),
+        });
+      }
+
+      for (const rec of targetHosts) {
+        const hid = rec.summary.hostId;
+        const alias = rec.summary.alias;
+        for (const task of liveTasks.get(hid) ?? []) {
+          const hay = `${task.title} ${task.branchName ?? ''}`.toLowerCase();
+          if (!hay.includes(needle)) continue;
+          const raw = task.branchName ? `${task.title} · ${task.branchName}` : task.title;
+          localHits.push({
+            hostId: hid,
+            eventSeq: 0,
+            projectId: task.projectId,
+            taskId: task.taskId,
+            kind: 'task_title',
+            tsMs: task.updatedAtMs,
+            snippet: buildMatchedSnippet(raw, trimmed, 140),
+            taskTitle: task.title,
+            hostAlias: alias,
+          });
+        }
+        for (const proj of liveProjects.get(hid) ?? []) {
+          const hay = `${proj.name} ${proj.repoPath}`.toLowerCase();
+          if (!hay.includes(needle)) continue;
+          localHits.push({
+            hostId: hid,
+            eventSeq: 0,
+            projectId: proj.projectId,
+            taskId: null,
+            kind: 'project_title',
+            tsMs: proj.createdAtMs,
+            snippet: buildMatchedSnippet(`${proj.name} · ${proj.repoPath}`, trimmed, 140),
+            taskTitle: proj.name,
+            hostAlias: alias,
+          });
+        }
+      }
+
+      const onlineTargetHosts: StoredLiveHostRecord[] = [];
+      let degradedOrOffline = targetHosts.length === 0;
+      for (const rec of targetHosts) {
+        const snap = liveSnapshots.get(rec.summary.hostId);
+        const isOnline = Boolean(snap && snap.routeTier !== 'offline' && snap.phase !== 'offline');
+        if (isOnline) {
+          onlineTargetHosts.push(rec);
+        } else {
+          degradedOrOffline = true;
+        }
+      }
+
+      const remoteHits: SearchHit[] = [];
+      const wasmRuntime = resolveWasmRuntime(injectedWasm);
+      const REMOTE_SEARCH_TIMEOUT_MS = 5_000;
+
+      if (onlineTargetHosts.length > 0) {
+        if (typeof wasmRuntime?.search_host_events === 'function') {
+          const searchHostEvents = wasmRuntime.search_host_events.bind(wasmRuntime);
+          const remoteResults = await Promise.all(
+            onlineTargetHosts.map(async (rec) => {
+              const hid = rec.summary.hostId;
+              let timeoutId: ReturnType<typeof setTimeout> | null = null;
+              try {
+                const outcome = await Promise.race<
+                  { ok: true; hits: SearchHit[] } | { ok: false; hits: SearchHit[] }
+                >([
+                  searchHostEvents(hid, trimmed, 80)
+                    .then((hits) => ({ ok: true as const, hits }))
+                    .catch(() => ({ ok: false as const, hits: [] as SearchHit[] })),
+                  new Promise<{ ok: false; hits: SearchHit[] }>((resolve) => {
+                    timeoutId = setTimeout(() => {
+                      timeoutId = null;
+                      resolve({ ok: false, hits: [] });
+                    }, REMOTE_SEARCH_TIMEOUT_MS);
+                  }),
+                ]);
+                return { hostId: hid, ...outcome };
+              } finally {
+                if (timeoutId !== null) {
+                  clearTimeout(timeoutId);
+                  timeoutId = null;
+                }
+              }
+            }),
+          );
+
+          for (const res of remoteResults) {
+            if (!res.ok) {
+              degradedOrOffline = true;
+              continue;
+            }
+            for (const hit of res.hits) {
+              remoteHits.push({
+                ...hit,
+                hostAlias: hit.hostAlias ?? hostAliasById.get(hit.hostId),
+                taskTitle:
+                  hit.taskTitle ??
+                  (hit.taskId ? taskTitleByKey.get(`${hit.hostId}:${hit.taskId}`) : undefined),
+              });
+            }
+          }
+        } else {
+          degradedOrOffline = true;
+        }
+      }
+
+      const merged = mergeHybridSearchHits(localHits, remoteHits, 80);
+      return { hits: merged, offlinePartial: degradedOrOffline };
+    },
+    async syncNativeTrayBadge(state: NativeTrayBadgeState): Promise<void> {
+      if (trayBadgeEquals(lastSyncedTrayBadge, state)) {
+        return;
+      }
+      lastSyncedTrayBadge = { ...state };
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          await tauriInvoke<void>('cc_sync_native_tray_badge', { state: lastSyncedTrayBadge });
+        } catch {
+          // Graceful no-op when running in pure web preview without native tray handler
+        }
+      }
+      postNativeShellBroadcast({
+        type: 'tray_badge_updated',
+        senderId: NATIVE_SHELL_WINDOW_ID,
+        state: lastSyncedTrayBadge,
+      });
     },
     async openInExternalIde(
       hostId: string,

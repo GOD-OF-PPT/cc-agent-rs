@@ -2,6 +2,7 @@
 //! replica aggregation, warmed syntect two-stage Diff, and `cc-asset://`.
 
 pub mod connection;
+pub mod native_shell;
 pub mod pairing;
 pub mod pool;
 pub mod pty;
@@ -9,6 +10,10 @@ pub mod syntax;
 
 pub use connection::{
     DesktopConnectionController, OfflineRevokeUiOutcome, list_pending_upgrade_capabilities,
+};
+pub use native_shell::{
+    InMemoryNativeTraySink, NativeShellCoordinator, NativeTraySink, filter_quick_approval_queue,
+    merge_hybrid_search_hits, synthesize_native_tray_badge_state,
 };
 pub use pairing::{ClientPairingError, DesktopPairingController};
 pub use pool::MultiHostConnectionPool;

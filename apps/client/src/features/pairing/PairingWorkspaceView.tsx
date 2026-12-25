@@ -18,6 +18,7 @@ import type {
   ProjectPathPreflight,
   ProjectSummary,
   QuotaSnapshotDto,
+  SearchHit,
   TaskAssetSummary,
   TaskDetail,
   TaskTeamTopologySnapshot,
@@ -31,6 +32,7 @@ import {
   EmptyState,
   ErrorBanner,
   IconButton,
+  Kbd,
   MiddleTruncate,
   QuietContactFooter,
   ResponsiveOverlay,
@@ -85,6 +87,18 @@ import { ExternalSessionPreviewOverlay } from '../external-sessions';
 import { GlobalQuotaDashboard, normalizeChannelId } from '../quota';
 import { GlobalKanbanView } from '../kanban';
 import { WorktreeGcOverlay, type WorktreeGcExecutionSummary } from '../gc';
+import { GlobalCommandPalette, type PaletteQuickCommand } from '../palette';
+import {
+  createSafeBroadcastChannel,
+  QuickApprovalFloatingOverlay,
+  filterQuickApprovalQueue,
+  NATIVE_SHELL_BROADCAST_CHANNEL,
+  NATIVE_SHELL_WINDOW_ID,
+  postNativeShellBroadcast,
+  synthesizeNativeTrayBadgeState,
+  trayBadgeEquals,
+  type NativeShellBroadcastMessage,
+} from '../native-shell';
 import { TeamTopologyPanel } from '../team';
 import { DesignGalleryPanel } from '../design';
 import {
@@ -289,6 +303,15 @@ export function PairingWorkspaceView() {
   const [lastGcSummaryByHost, setLastGcSummaryByHost] = useState<
     Record<string, WorktreeGcExecutionSummary | null>
   >({});
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [quickApprovalOpen, setQuickApprovalOpen] = useState(false);
+  const [pendingEventAnchor, setPendingEventAnchor] = useState<{
+    hostId: string;
+    taskId: string;
+    eventSeq: number;
+    nonce: number;
+  } | null>(null);
+  const eventAnchorSeqRef = useRef(0);
   const [restoredGoalDraftJson, setRestoredGoalDraftJson] = useState<string | null>(null);
   const [activeStreamRunning, setActiveStreamRunning] = useState(false);
   const [autoSubmitTurnInjection, setAutoSubmitTurnInjection] =
@@ -365,12 +388,20 @@ export function PairingWorkspaceView() {
       handoffOverlayOpen ||
       cronOverlayOpen ||
       inboxOverlayOpen ||
+      globalQuotaOpen ||
+      worktreeGcOpen ||
+      commandPaletteOpen ||
+      quickApprovalOpen ||
       Boolean(previewExternalSession),
   );
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
   const isNarrowDesktopRef = useRef(isNarrowDesktop);
   isNarrowDesktopRef.current = isNarrowDesktop;
+  const commandPaletteOpenRef = useRef(commandPaletteOpen);
+  commandPaletteOpenRef.current = commandPaletteOpen;
+  const quickApprovalOpenRef = useRef(quickApprovalOpen);
+  quickApprovalOpenRef.current = quickApprovalOpen;
   const diffJumpSeqRef = useRef(0);
 
   const getHostStreamCache = useCallback((hostId: string): StreamHostCache => {
@@ -2214,7 +2245,7 @@ export function PairingWorkspaceView() {
       globalComposingRef.current = false;
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey) {
+      if ((!event.metaKey && !event.ctrlKey) || event.altKey) {
         return;
       }
       if (
@@ -2225,8 +2256,24 @@ export function PairingWorkspaceView() {
       ) {
         return;
       }
-      if (event.key === ',') {
+      if (event.shiftKey) {
+        if (!isMobileRef.current && event.key.toLowerCase() === 'a') {
+          event.preventDefault();
+          const next = !quickApprovalOpenRef.current;
+          if (next) setCommandPaletteOpen(false);
+          setQuickApprovalOpen(next);
+        }
+        return;
+      }
+      if (event.key.toLowerCase() === 'k') {
         event.preventDefault();
+        const next = !commandPaletteOpenRef.current;
+        if (next) setQuickApprovalOpen(false);
+        setCommandPaletteOpen(next);
+      } else if (event.key === ',') {
+        event.preventDefault();
+        setCommandPaletteOpen(false);
+        setQuickApprovalOpen(false);
         handleOpenDoctorSettings('doctor');
       } else if (event.key.toLowerCase() === 'b') {
         event.preventDefault();
@@ -3572,6 +3619,194 @@ export function PairingWorkspaceView() {
     [bridge],
   );
 
+  const trayBadgeState = useMemo(
+    () => synthesizeNativeTrayBadgeState(hosts, snapshotsByHost, unifiedInboxItems),
+    [hosts, snapshotsByHost, unifiedInboxItems],
+  );
+
+  const quickApprovalQueue = useMemo(
+    () => filterQuickApprovalQueue(unifiedInboxItems),
+    [unifiedInboxItems],
+  );
+
+  const lastSyncedTrayBadgeRef = useRef<ReturnType<typeof synthesizeNativeTrayBadgeState> | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (isMobile) return;
+    if (trayBadgeEquals(lastSyncedTrayBadgeRef.current, trayBadgeState)) return;
+    lastSyncedTrayBadgeRef.current = trayBadgeState;
+    void bridge.syncNativeTrayBadge?.(trayBadgeState);
+  }, [bridge, isMobile, trayBadgeState]);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const channel = createSafeBroadcastChannel(NATIVE_SHELL_BROADCAST_CHANNEL);
+    if (!channel) return;
+    channel.onmessage = (event: MessageEvent<unknown>) => {
+      const msg = event.data as Partial<NativeShellBroadcastMessage> | null;
+      if (!msg || msg.senderId === NATIVE_SHELL_WINDOW_ID) return;
+      if (msg.type === 'approval_mutated') {
+        void handleRefreshUnifiedInbox();
+      }
+    };
+    return () => {
+      channel.close();
+    };
+  }, [handleRefreshUnifiedInbox, isMobile]);
+
+  useEffect(() => {
+    if (quickApprovalOpen) {
+      void handleRefreshUnifiedInbox();
+    }
+  }, [quickApprovalOpen, handleRefreshUnifiedInbox]);
+
+  const handleSearchGlobal = useCallback(
+    (query: string, hostId?: string) => bridge.searchGlobal(query, hostId),
+    [bridge],
+  );
+
+  const handleQuickApprovalSubmit = useCallback(
+    async (
+      hostId: string,
+      approvalId: string,
+      decision: 'allow_once' | 'deny',
+      options?: { preferOfflineMailbox?: boolean },
+    ) => {
+      const res = await bridge.sendCommand(
+        hostId,
+        {
+          type: 'resolve_approval',
+          approval_id: approvalId,
+          decision: decision === 'allow_once' ? 'allow_once' : 'reject',
+          updated_input_json: null,
+          trust_prefix: null,
+        },
+        options,
+      );
+      if (res.queuedOffline) {
+        const nextQueue = await bridge.listOfflineQueue(hostId).catch(() => null);
+        if (nextQueue) {
+          liveQueueVerRef.current[hostId] = (liveQueueVerRef.current[hostId] ?? 0) + 1;
+          setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
+          reconcilePendingOfflineTasks(hostId, nextQueue);
+        }
+      }
+      postNativeShellBroadcast({
+        type: 'approval_mutated',
+        senderId: NATIVE_SHELL_WINDOW_ID,
+        hostId,
+        approvalId,
+      });
+      void handleRefreshUnifiedInbox();
+      return res;
+    },
+    [bridge, handleRefreshUnifiedInbox, reconcilePendingOfflineTasks],
+  );
+
+  const handleExecutePaletteCommand = useCallback(
+    (action: PaletteQuickCommand['action']) => {
+      switch (action.kind) {
+        case 'switch_host':
+          void handleSelectHost(action.hostId);
+          break;
+        case 'open_inbox':
+          handleOpenUnifiedInbox();
+          break;
+        case 'set_main_view':
+          if (isMobileRef.current) {
+            setMobileTaskDetailOpen(false);
+            setMobileRootTab(action.view === 'kanban' ? 'kanban' : 'sessions');
+          } else {
+            setDesktopMainView(action.view);
+          }
+          break;
+        case 'open_quota_dashboard':
+          handleOpenGlobalQuotaDashboard();
+          break;
+        case 'open_cron':
+          handleOpenCronAutomation();
+          break;
+        case 'open_worktree_gc':
+          handleOpenWorktreeGc();
+          break;
+        case 'open_settings':
+          handleOpenDoctorSettings('doctor');
+          break;
+        case 'open_quick_approval':
+          if (!isMobileRef.current) {
+            setCommandPaletteOpen(false);
+            setQuickApprovalOpen(true);
+            void handleRefreshUnifiedInbox();
+          }
+          break;
+        case 'toggle_theme':
+          toggleTheme();
+          break;
+      }
+    },
+    [
+      handleOpenCronAutomation,
+      handleOpenDoctorSettings,
+      handleOpenGlobalQuotaDashboard,
+      handleOpenUnifiedInbox,
+      handleOpenWorktreeGc,
+      handleRefreshUnifiedInbox,
+      handleSelectHost,
+      toggleTheme,
+    ],
+  );
+
+  const handleJumpToSearchHit = useCallback(
+    (hit: SearchHit): boolean => {
+      if (!hit.hostId || !hostsRef.current.some((h) => h.hostId === hit.hostId)) {
+        return false;
+      }
+      const hostTasks = tasksByHostRef.current[hit.hostId] ?? [];
+      if (hit.taskId) {
+        const matchedTask = hostTasks.find((t) => t.taskId === hit.taskId);
+        const resolvedProjectId = hit.projectId ?? matchedTask?.projectId ?? null;
+        if (!resolvedProjectId) return false;
+        const ok = handleJumpToInboxTask(hit.hostId, resolvedProjectId, hit.taskId);
+        if (!ok) return false;
+        if (hit.eventSeq > 0) {
+          eventAnchorSeqRef.current += 1;
+          setPendingEventAnchor({
+            hostId: hit.hostId,
+            taskId: hit.taskId,
+            eventSeq: hit.eventSeq,
+            nonce: eventAnchorSeqRef.current,
+          });
+        }
+        return true;
+      }
+      if (hit.projectId) {
+        if (
+          Object.prototype.hasOwnProperty.call(projectsByHostRef.current, hit.hostId) &&
+          !projectsByHostRef.current[hit.hostId]!.some((p) => p.projectId === hit.projectId)
+        ) {
+          return false;
+        }
+        setDesktopMainView('stream');
+        setMobileProjectsOpen(false);
+        setMobileTaskDetailOpen(false);
+        setMobileRootTab('sessions');
+        if (selectedHostIdRef.current !== hit.hostId) {
+          void handleSelectHost(hit.hostId);
+        }
+        setActiveProjectIdByHost((prev) => ({ ...prev, [hit.hostId]: hit.projectId! }));
+        return true;
+      }
+      return false;
+    },
+    [handleJumpToInboxTask, handleSelectHost],
+  );
+
+  const handleConsumeFocusEventAnchor = useCallback(() => {
+    setPendingEventAnchor(null);
+  }, []);
+
   const projectSidebarNode = activeHost ? (
     <ProjectSidebar
       hostId={activeHost.hostId}
@@ -3618,6 +3853,7 @@ export function PairingWorkspaceView() {
       }}
       cronJobs={activeCronJobs}
       onOpenCronAutomation={handleOpenCronAutomation}
+      desktopVibrancy={!isMobile}
     />
   ) : null;
 
@@ -4468,6 +4704,14 @@ export function PairingWorkspaceView() {
                 );
               }}
               onOpenDiffFile={handleOpenDiffFile}
+              focusEventAnchor={
+                pendingEventAnchor &&
+                pendingEventAnchor.hostId === activeHost.hostId &&
+                pendingEventAnchor.taskId === activeTask.taskId
+                  ? { eventSeq: pendingEventAnchor.eventSeq, nonce: pendingEventAnchor.nonce }
+                  : null
+              }
+              onConsumeFocusEventAnchor={handleConsumeFocusEventAnchor}
               onOpenTerminalRelogin={handleOpenTerminalRelogin}
               onOpenMobileTerminalPane={handleOpenMobileTerminalPane}
             />
@@ -4608,6 +4852,78 @@ export function PairingWorkspaceView() {
           </div>
 
           <div className="cc-pairing-topbar-actions">
+            {isMobile ? (
+              <IconButton
+                ariaLabel="打开全局检索与命令面板"
+                onClick={() => {
+                  setQuickApprovalOpen(false);
+                  setCommandPaletteOpen(true);
+                }}
+                data-testid="topbar-cmdk-trigger-btn"
+              >
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.5" />
+                  <path
+                    d="M10.75 10.75L14 14"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              </IconButton>
+            ) : (
+              <Button
+                variant="secondary"
+                size="md"
+                onClick={() => {
+                  setQuickApprovalOpen(false);
+                  setCommandPaletteOpen(true);
+                }}
+                data-testid="topbar-cmdk-trigger-btn"
+              >
+                <span className="cc-topbar-cmdk-inner">
+                  <span>检索与命令</span>
+                  <Kbd keys={['Mod', 'K']} />
+                </span>
+              </Button>
+            )}
+            {!isMobile ? (
+              <Button
+                variant={quickApprovalOpen ? 'primary' : 'secondary'}
+                size="md"
+                onClick={() => {
+                  setCommandPaletteOpen(false);
+                  setQuickApprovalOpen(true);
+                  void handleRefreshUnifiedInbox();
+                }}
+                data-testid="topbar-quick-approval-btn"
+              >
+                <span
+                  className="cc-topbar-tray-inner"
+                  title={trayBadgeState.tooltip}
+                  data-tray-pending={trayBadgeState.pendingCount}
+                  data-tray-tooltip={trayBadgeState.tooltip}
+                >
+                  <span>快捷审批</span>
+                  {trayBadgeState.pendingCount > 0 ? (
+                    <Badge
+                      tone={trayBadgeState.urgentEscalationCount > 0 ? 'danger' : 'warning'}
+                      numeric
+                      data-testid="desktop-tray-pending-badge"
+                    >
+                      {trayBadgeState.pendingCount}
+                    </Badge>
+                  ) : null}
+                  <Kbd keys={['Mod', 'Shift', 'A']} />
+                </span>
+              </Button>
+            ) : null}
             {!isMobile ? (
               <div
                 className="cc-topbar-view-switch"
@@ -4701,7 +5017,8 @@ export function PairingWorkspaceView() {
       ) : null}
 
       <main
-        className={`cc-pairing-main${activeHost ? ' cc-pairing-main--ready cc-pairing-main--split' : ''}`}
+        className={`cc-pairing-main cc-native-main-opaque${activeHost ? ' cc-pairing-main--ready cc-pairing-main--split' : ''}`}
+        data-surface-opacity="opaque"
       >
         {activeHost ? (
           isMobile ? (
@@ -5289,6 +5606,42 @@ export function PairingWorkspaceView() {
         }}
         isMobile={false}
       />
+
+      <GlobalCommandPalette
+        open={commandPaletteOpen && Boolean(activeHost)}
+        onClose={() => setCommandPaletteOpen(false)}
+        hosts={hosts}
+        activeHostId={activeHost?.hostId ?? null}
+        snapshotsByHost={snapshotsByHost}
+        desktopMainView={desktopMainView}
+        isMobile={isMobile}
+        theme={theme}
+        unmutedInboxCount={totalUnmutedInboxCount}
+        quickApprovalCount={quickApprovalQueue.length}
+        onSearchGlobal={handleSearchGlobal}
+        onExecuteCommand={handleExecutePaletteCommand}
+        onJumpToSearchHit={handleJumpToSearchHit}
+      />
+
+      {!isMobile ? (
+        <QuickApprovalFloatingOverlay
+          open={quickApprovalOpen && Boolean(activeHost)}
+          onClose={() => setQuickApprovalOpen(false)}
+          hosts={hosts}
+          snapshotsByHost={snapshotsByHost}
+          inboxItems={unifiedInboxItems}
+          pendingApprovalsByHost={pendingApprovalsByHost}
+          onSubmitApproval={handleQuickApprovalSubmit}
+          onRevokeOfflineCommand={handleRevokeOfflineItemForHost}
+          onOpenUpgradeGuide={(hostId) => {
+            setQuickApprovalOpen(false);
+            if (selectedHostIdRef.current !== hostId) {
+              void handleSelectHost(hostId);
+            }
+            setUpgradeGuideOpen(true);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

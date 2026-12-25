@@ -10,11 +10,12 @@
   height: 100%;
   min-height: 0;
   min-width: 0;
-  background-color: var(--bg-sidebar);
 }
 
 .cc-overlay-body .cc-project-sidebar {
   background-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .cc-project-sidebar-head {

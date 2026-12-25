@@ -50,6 +50,16 @@ import {
   sortCronJobsForDisplay,
 } from '../features/cron/cronValidation';
 import { synthesizeUnifiedInboxItems } from '../features/inbox/inboxModel';
+import {
+  buildMatchedSnippet,
+  extractSearchableEventText,
+  mergeHybridSearchHits,
+} from '../features/palette/paletteModel';
+import {
+  NATIVE_SHELL_WINDOW_ID,
+  postNativeShellBroadcast,
+  trayBadgeEquals,
+} from '../features/native-shell/nativeShellModel';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AgentsMdSyncProposalDto,
@@ -83,6 +93,7 @@ import type {
   HostSummary,
   HostToolAuthState,
   HostToolProbeItem,
+  NativeTrayBadgeState,
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
@@ -335,6 +346,14 @@ export interface PairingFixtureController {
   runScenarioS30GlobalKanban7ColumnsAndQuotaOverview(opts?: { win11Offline?: boolean }): void;
   runScenarioS30ArchiveTaskAndReversibleFilter(): void;
   runScenarioS30WorktreeGcDirtyProtectionAndToctou(): void;
+  // S-31 Cmd/Ctrl+K Global Command & Async FTS5 (<10ms) Palette + Desktop Vibrancy/Tray/Quick Approval (`M4 3/4`)
+  setSearchGlobalLatencyMs(ms: number): void;
+  setFailNextSearchGlobal(code: AppError['code'] | null): void;
+  setSearchGlobalRemoteFallback(mode: 'none' | 'timeout' | 'disconnect'): void;
+  getLastTrayBadgeState(): NativeTrayBadgeState | null;
+  runScenarioS31CmdkFts5100kUnder10msAndJump(): void;
+  runScenarioS31IosOfflinePartialSearch(): void;
+  runScenarioS31DesktopVibrancyTrayAndQuickApproval(): void;
 }
 
 interface PendingPairingState {
@@ -828,6 +847,26 @@ export function createFixtureBridge(): ClientBridge {
   let failNextWorktreeGcScan: AppError['code'] | null = null;
   let failNextWorktreeGcCommand: AppError['code'] | null = null;
   let failNextArchiveCommand: AppError['code'] | null = null;
+  const searchableEventsByHost = new Map<string, EventEnvelope[]>();
+  const hotOnlyCutoffSeqByHost = new Map<string, number>();
+  let searchGlobalLatencyMs = 6;
+  let failNextSearchGlobal: AppError['code'] | null = null;
+  let searchGlobalRemoteFallback: 'none' | 'timeout' | 'disconnect' = 'none';
+  let lastTrayBadgeState: NativeTrayBadgeState | null = null;
+
+  const recordSearchableEvents = (hostId: string, events: readonly EventEnvelope[]) => {
+    if (events.length === 0) return;
+    const prev = searchableEventsByHost.get(hostId) ?? [];
+    const bySeq = new Map<number, EventEnvelope>();
+    for (const item of prev) {
+      bySeq.set(item.eventSeq, item);
+    }
+    for (const item of events) {
+      bySeq.set(item.eventSeq, item);
+    }
+    const sorted = Array.from(bySeq.values()).sort((a, b) => a.eventSeq - b.eventSeq);
+    searchableEventsByHost.set(hostId, sorted.slice(-5000));
+  };
 
   const buildStudioDesignSvgUrl = (
     title: string,
@@ -1044,6 +1083,7 @@ export function createFixtureBridge(): ClientBridge {
 
   const emitEventBatch = (hostId: string, events: EventEnvelope[]) => {
     if (events.length === 0) return;
+    recordSearchableEvents(hostId, events);
     // Keep fixture quota projection synchronized with `quota_updated` events (`S-20`)
     for (const ev of events) {
       if (ev.event.kind === 'quota_updated') {
@@ -2242,7 +2282,20 @@ export function createFixtureBridge(): ClientBridge {
       beforeSeq: number,
       limit: number,
     ): Promise<EventEnvelope[]> {
-      return streamEngine.fetchEventsBefore(hostId, taskId, beforeSeq, limit);
+      const engineEvents = await streamEngine.fetchEventsBefore(hostId, taskId, beforeSeq, limit);
+      const indexed = (searchableEventsByHost.get(hostId) ?? []).filter(
+        (ev) => ev.taskId === taskId && ev.eventSeq < beforeSeq,
+      );
+      if (indexed.length === 0) return engineEvents;
+      const bySeq = new Map<number, EventEnvelope>();
+      for (const ev of engineEvents) {
+        bySeq.set(ev.eventSeq, ev);
+      }
+      for (const ev of indexed) {
+        bySeq.set(ev.eventSeq, ev);
+      }
+      const merged = Array.from(bySeq.values()).sort((a, b) => a.eventSeq - b.eventSeq);
+      return merged.slice(Math.max(0, merged.length - limit));
     },
 
     async sendCommand(
@@ -7022,8 +7075,129 @@ export function createFixtureBridge(): ClientBridge {
       };
     },
 
-    async searchGlobal(): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
-      return { hits: [], offlinePartial: false };
+    async searchGlobal(
+      query: string,
+      hostId?: string,
+    ): Promise<{ hits: SearchHit[]; offlinePartial: boolean }> {
+      const trimmed = query.trim();
+      if (!trimmed) {
+        return { hits: [], offlinePartial: false };
+      }
+      if (searchGlobalLatencyMs > 0) {
+        await delay(searchGlobalLatencyMs);
+      }
+      if (failNextSearchGlobal) {
+        const code = failNextSearchGlobal;
+        failNextSearchGlobal = null;
+        throw makeError(
+          code,
+          '历史检索暂时不可用，已保留输入关键词',
+          'retry_operation',
+          '重试检索',
+          hostId ? (snapshotsByHost.get(hostId)?.hostAlias ?? hostId) : '全部宿主机',
+        );
+      }
+
+      const needle = trimmed.toLowerCase();
+      const targetHosts = hostId ? hosts.filter((h) => h.hostId === hostId) : hosts;
+      const remoteDegraded = searchGlobalRemoteFallback !== 'none';
+      const offlinePartial =
+        remoteDegraded ||
+        targetHosts.some((h) => {
+          const snap = snapshotsByHost.get(h.hostId);
+          return Boolean(snap && (snap.routeTier === 'offline' || snap.phase === 'offline'));
+        });
+
+      const localHits: SearchHit[] = [];
+      const remoteHits: SearchHit[] = [];
+      for (const host of targetHosts) {
+        const hid = host.hostId;
+        const snap = snapshotsByHost.get(hid);
+        const isHostOffline = Boolean(
+          snap && (snap.routeTier === 'offline' || snap.phase === 'offline'),
+        );
+        const localOnly = isHostOffline || remoteDegraded;
+        const hotCutoff = hotOnlyCutoffSeqByHost.get(hid) ?? 0;
+
+        const hostTasks = tasksByHost.get(hid) ?? [];
+        const taskTitleById = new Map<string, string>(
+          hostTasks.map((t) => [t.taskId, t.title]),
+        );
+
+        const events = searchableEventsByHost.get(hid) ?? [];
+        for (const ev of events) {
+          const isColdHistorical = hotCutoff > 0 && ev.eventSeq < hotCutoff;
+          if (localOnly && isColdHistorical) continue;
+          const text = extractSearchableEventText(ev);
+          if (!text || !text.toLowerCase().includes(needle)) continue;
+          const hit: SearchHit = {
+            hostId: hid,
+            eventSeq: ev.eventSeq,
+            projectId: ev.projectId,
+            taskId: ev.taskId,
+            kind: ev.event.kind,
+            tsMs: ev.tsMs,
+            snippet: buildMatchedSnippet(text, trimmed, 140),
+            taskTitle: ev.taskId ? taskTitleById.get(ev.taskId) : undefined,
+            hostAlias: host.alias,
+          };
+          if (isColdHistorical) {
+            remoteHits.push(hit);
+          } else {
+            localHits.push(hit);
+          }
+        }
+
+        for (const task of hostTasks) {
+          const hay = `${task.title} ${task.branchName ?? ''}`.toLowerCase();
+          if (!hay.includes(needle)) continue;
+          const raw = task.branchName ? `${task.title} · ${task.branchName}` : task.title;
+          localHits.push({
+            hostId: hid,
+            eventSeq: 0,
+            projectId: task.projectId,
+            taskId: task.taskId,
+            kind: 'task_title',
+            tsMs: task.updatedAtMs,
+            snippet: buildMatchedSnippet(raw, trimmed, 140),
+            taskTitle: task.title,
+            hostAlias: host.alias,
+          });
+        }
+
+        for (const proj of projectsByHost.get(hid) ?? []) {
+          const hay = `${proj.name} ${proj.repoPath}`.toLowerCase();
+          if (!hay.includes(needle)) continue;
+          localHits.push({
+            hostId: hid,
+            eventSeq: 0,
+            projectId: proj.projectId,
+            taskId: null,
+            kind: 'project_title',
+            tsMs: proj.createdAtMs,
+            snippet: buildMatchedSnippet(`${proj.name} · ${proj.repoPath}`, trimmed, 140),
+            taskTitle: proj.name,
+            hostAlias: host.alias,
+          });
+        }
+      }
+
+      return {
+        hits: mergeHybridSearchHits(localHits, remoteHits, 120),
+        offlinePartial,
+      };
+    },
+
+    async syncNativeTrayBadge(state: NativeTrayBadgeState): Promise<void> {
+      if (trayBadgeEquals(lastTrayBadgeState, state)) {
+        return;
+      }
+      lastTrayBadgeState = { ...state };
+      postNativeShellBroadcast({
+        type: 'tray_badge_updated',
+        senderId: NATIVE_SHELL_WINDOW_ID,
+        state: lastTrayBadgeState,
+      });
     },
 
     async openInExternalIde(
@@ -7270,6 +7444,12 @@ export function createFixtureBridge(): ClientBridge {
       failNextWorktreeGcScan = null;
       failNextWorktreeGcCommand = null;
       failNextArchiveCommand = null;
+      searchableEventsByHost.clear();
+      hotOnlyCutoffSeqByHost.clear();
+      searchGlobalLatencyMs = 6;
+      failNextSearchGlobal = null;
+      searchGlobalRemoteFallback = 'none';
+      lastTrayBadgeState = null;
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
       harnessAuthOverrideByHost.clear();
@@ -10930,6 +11110,335 @@ export function createFixtureBridge(): ClientBridge {
       ];
       worktreeGcCandidatesByHost.set(DEFAULT_HOST_ID, macCandidates);
       worktreeGcCandidatesByHost.set(WIN11_HOST_ID, winCandidates);
+    },
+
+    setSearchGlobalLatencyMs(ms: number) {
+      searchGlobalLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextSearchGlobal(code: AppError['code'] | null) {
+      failNextSearchGlobal = code;
+    },
+
+    setSearchGlobalRemoteFallback(mode: 'none' | 'timeout' | 'disconnect') {
+      searchGlobalRemoteFallback = mode;
+    },
+
+    getLastTrayBadgeState(): NativeTrayBadgeState | null {
+      return lastTrayBadgeState ? { ...lastTrayBadgeState } : null;
+    },
+
+    runScenarioS31CmdkFts5100kUnder10msAndJump() {
+      controller.runScenarioS29DualHostPoolZeroSplitBrain({ win11Offline: false });
+      searchableEventsByHost.clear();
+      hotOnlyCutoffSeqByHost.clear();
+      const now = Date.now();
+      const macProjId = (projectsByHost.get(DEFAULT_HOST_ID) ?? [])[0]?.projectId ?? 'proj-s29-mac';
+      const winProjId = (projectsByHost.get(WIN11_HOST_ID) ?? [])[0]?.projectId ?? 'proj-s29-win11';
+
+      const macTasks = tasksByHost.get(DEFAULT_HOST_ID) ?? [];
+      const macActiveTaskId = macTasks[0]?.taskId ?? 'task-s29-mac-01';
+      tasksByHost.set(
+        DEFAULT_HOST_ID,
+        macTasks.map((t, i) =>
+          i === 0 ? { ...t, status: 'running' as const, updatedAtMs: now - 5_000 } : t,
+        ),
+      );
+      const winTasks = tasksByHost.get(WIN11_HOST_ID) ?? [];
+      const winTaskId = winTasks[0]?.taskId ?? 'task-s29-win-01';
+
+      const macHistory: EventEnvelope[] = [];
+      for (let i = 1; i <= 62; i += 1) {
+        const seq = ++doctorEventSeq;
+        macHistory.push({
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: seq,
+          projectId: macProjId,
+          taskId: macActiveTaskId,
+          sessionId: 'sess-s31-mac',
+          tsMs: now - (70 - i) * 30_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'message_completed',
+            full_text:
+              i === 48
+                ? '前置工程日志片段 · 核心锚点：无损热切换契约与 replica_events_fts trigram 10万条 < 10 ms 检索压测通过。'
+                : `FTS5 trigram 异步索引批量追平校验记录 #${i} · MacBook-Pro 零写阻塞验证`,
+            tps: 74.2,
+          },
+        });
+      }
+      macHistory.push({
+        hostId: DEFAULT_HOST_ID,
+        eventSeq: ++doctorEventSeq,
+        projectId: macProjId,
+        taskId: macActiveTaskId,
+        sessionId: 'sess-s31-mac',
+        tsMs: now - 4_000,
+        causalityCmdId: null,
+        event: {
+          kind: 'turn_started',
+          turn_seq: 3,
+          role: 'implementer',
+          triple: { harness: 'claude', modelId: 'claude-opus-5-5', effort: 'high' },
+          prompt: '持续执行后台编译与 FTS5 索引健康监测（测试 Esc 关闭命令面板不中断运行中任务）',
+          mentions: [],
+          asset_hashes: [],
+          missing_mentions: [],
+        },
+      });
+
+      const winHistory: EventEnvelope[] = [
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: winProjId,
+          taskId: winTaskId,
+          sessionId: 'sess-s31-win',
+          tsMs: now - 42_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'turn_started',
+            turn_seq: 1,
+            role: 'implementer',
+            triple: { harness: 'codex', modelId: 'gpt-6.2-sol', effort: 'high' },
+            prompt: '请核查 Win11 JobObject 孙进程回收与句柄隔离实现',
+            mentions: [],
+            asset_hashes: [],
+            missing_mentions: [],
+          },
+        },
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: winProjId,
+          taskId: winTaskId,
+          sessionId: 'sess-s31-win',
+          tsMs: now - 38_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'message_completed',
+            full_text:
+              'Win11 孙进程回收与句柄隔离验证完成：ProcessTreeGuard::kill_tree 已确保所有孙进程在 120 ms 内干净回收，零句柄泄漏。',
+            tps: 66.5,
+          },
+        },
+      ];
+
+      recordSearchableEvents(DEFAULT_HOST_ID, macHistory);
+      recordSearchableEvents(WIN11_HOST_ID, winHistory);
+      emitEventBatch(DEFAULT_HOST_ID, [
+        macHistory[macHistory.length - 2]!,
+        macHistory[macHistory.length - 1]!,
+      ]);
+      emitEventBatch(WIN11_HOST_ID, winHistory);
+    },
+
+    runScenarioS31IosOfflinePartialSearch() {
+      controller.runScenarioS31CmdkFts5100kUnder10msAndJump();
+      const macEvents = searchableEventsByHost.get(DEFAULT_HOST_ID) ?? [];
+      const hotCutoff = macEvents[Math.max(0, macEvents.length - 12)]?.eventSeq ?? 0;
+      hotOnlyCutoffSeqByHost.set(DEFAULT_HOST_ID, hotCutoff);
+      controller.setHostOfflineForHost(DEFAULT_HOST_ID, true);
+      controller.setHostOfflineForHost(WIN11_HOST_ID, true);
+    },
+
+    runScenarioS31DesktopVibrancyTrayAndQuickApproval() {
+      controller.runScenarioS29DualHostPoolZeroSplitBrain({ win11Offline: false });
+      const now = Date.now();
+      // Emit approval_resolved for any prior pending approvals seeded by s29 so React state stays 100% clean
+      for (const [hid, prevApprovals] of pendingApprovalsByHost.entries()) {
+        if (prevApprovals.length === 0) continue;
+        emitEventBatch(
+          hid,
+          prevApprovals.map((appr) => ({
+            hostId: hid,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: appr.taskId,
+            sessionId: appr.sessionId || null,
+            tsMs: now - 60_000,
+            causalityCmdId: null,
+            event: {
+              kind: 'approval_resolved' as const,
+              approval_id: appr.approvalId,
+              decision: 'allow_once' as const,
+              decided_by: 'scenario-reset',
+              updated_input_json: null,
+            },
+          })),
+        );
+      }
+      pendingApprovalsByHost.clear();
+      fixtureOwnedApprovalIds.clear();
+      const macProjId = (projectsByHost.get(DEFAULT_HOST_ID) ?? [])[0]?.projectId ?? 'proj-s29-mac';
+      const winProjId = (projectsByHost.get(WIN11_HOST_ID) ?? [])[0]?.projectId ?? 'proj-s29-win11';
+
+      const macTasks: TaskDetail[] = [
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s31-mac-appr',
+          projectId: macProjId,
+          title: 'Mac 主线发布构建与签名校验',
+          workMode: 'worktree',
+          branchName: 'cc/s31-mac-release',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s31-mac-appr',
+          status: 'awaiting_approval',
+          lastTurnSeq: 2,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'claude', modelId: 'claude-opus-5-5', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 1,
+          sessionTrustRules: [],
+          createdAtMs: now - 300_000,
+          updatedAtMs: now - 12_000,
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          taskId: 'task-s31-mac-muted',
+          projectId: macProjId,
+          title: '后台慢速基准扫描（已静音免打扰）',
+          workMode: 'worktree',
+          branchName: 'cc/s31-mac-muted',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s31-mac-muted',
+          status: 'awaiting_approval',
+          lastTurnSeq: 1,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'droid', modelId: 'claude-opus-5-5', effort: 'medium' },
+          channelId: 'default',
+          disposalPolicy: 'keep_worktree',
+          pendingApprovalCount: 1,
+          sessionTrustRules: [],
+          mutedUntilMs: -1,
+          createdAtMs: now - 600_000,
+          updatedAtMs: now - 40_000,
+        },
+      ];
+
+      const winTasks: TaskDetail[] = [
+        {
+          hostId: WIN11_HOST_ID,
+          taskId: 'task-s31-win-appr',
+          projectId: winProjId,
+          title: 'Win11 CUDA 算子编译与集成验证',
+          workMode: 'worktree',
+          branchName: 'cc/s31-win-cuda',
+          baseBranch: 'main',
+          worktreePath: 'C:/Users/gordon/.cc-agent-rs/worktrees/proj-s29-win11/task-s31-win-appr',
+          status: 'awaiting_approval',
+          lastTurnSeq: 2,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'codex', modelId: 'gpt-6.2-sol', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 1,
+          sessionTrustRules: [],
+          createdAtMs: now - 240_000,
+          updatedAtMs: now - 8_000,
+        },
+      ];
+
+      tasksByHost.set(DEFAULT_HOST_ID, macTasks);
+      tasksByHost.set(WIN11_HOST_ID, winTasks);
+
+      fixtureOwnedApprovalIds.add('appr-s31-mac-01');
+      fixtureOwnedApprovalIds.add('appr-s31-mac-muted');
+      fixtureOwnedApprovalIds.add('appr-s31-win-01');
+
+      emitEventBatch(DEFAULT_HOST_ID, [
+        ...macTasks.map((task) => ({
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: task.projectId,
+          taskId: task.taskId,
+          sessionId: null,
+          tsMs: task.updatedAtMs,
+          causalityCmdId: null,
+          event: { kind: 'task_created' as const, task },
+        })),
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: macProjId,
+          taskId: 'task-s31-mac-appr',
+          sessionId: 'sess-s31-mac-appr',
+          tsMs: now - 12_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'approval_requested',
+            approval_id: 'appr-s31-mac-01',
+            risk: 'medium',
+            tool_name: 'Bash',
+            input_json: JSON.stringify({
+              command: 'cargo test --workspace -- --test-threads=2',
+              cwd: '/Users/gordon/githome/cc-agent-rs',
+            }),
+            supports_updated_input: true,
+            session_trust_prefix: 'cargo test',
+            hibernated: false,
+          },
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: macProjId,
+          taskId: 'task-s31-mac-muted',
+          sessionId: 'sess-s31-mac-muted',
+          tsMs: now - 40_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'approval_requested',
+            approval_id: 'appr-s31-mac-muted',
+            risk: 'medium',
+            tool_name: 'Bash',
+            input_json: JSON.stringify({
+              command: 'cargo bench --no-run',
+              cwd: '/Users/gordon/githome/cc-agent-rs',
+            }),
+            supports_updated_input: false,
+            session_trust_prefix: null,
+            hibernated: false,
+          },
+        },
+      ]);
+
+      emitEventBatch(WIN11_HOST_ID, [
+        ...winTasks.map((task) => ({
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: task.projectId,
+          taskId: task.taskId,
+          sessionId: null,
+          tsMs: task.updatedAtMs,
+          causalityCmdId: null,
+          event: { kind: 'task_created' as const, task },
+        })),
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: winProjId,
+          taskId: 'task-s31-win-appr',
+          sessionId: 'sess-s31-win-appr',
+          tsMs: now - 8_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'approval_requested',
+            approval_id: 'appr-s31-win-01',
+            risk: 'high',
+            tool_name: 'PowerShell',
+            input_json: JSON.stringify({
+              command: 'cargo build --release -p gpu-inference-rs',
+              cwd: 'C:/Users/gordon/repos/gpu-inference-rs',
+            }),
+            supports_updated_input: false,
+            session_trust_prefix: null,
+            hibernated: false,
+          },
+        },
+      ]);
     },
   };
 

@@ -30,6 +30,7 @@ import type {
   HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
+  NativeTrayBadgeState,
   OfflineQueueItem,
   OfflineSkippedNotice,
   PairingChallenge,
@@ -81,6 +82,7 @@ export type {
   GoalRunStatus,
   GoalStateSnapshot,
   HostConnectionSnapshot,
+  NativeTrayBadgeState,
   OfflineQueueItem,
   OfflineSkippedNotice,
   PairingHostEvent,
@@ -98,6 +100,7 @@ export type {
   RoleSlotBinding,
   RouteTier,
   SafeSwitchbackState,
+  SearchHit,
   SubtaskDispatchSummary,
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
@@ -277,6 +280,9 @@ export interface ClientBridge {
     query: string,
     hostId?: string,
   ): Promise<{ hits: SearchHit[]; offlinePartial: boolean }>;
+
+  /** Desktop OS system tray live badge synchronization (`S-31` §五 / `D2-11`). */
+  syncNativeTrayBadge?(state: NativeTrayBadgeState): Promise<void>;
 
   /** External IDE handoff, OS native browser URL handoff (`B-06`), & safe Worktree GC preview. */
   openInExternalIde(

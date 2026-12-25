@@ -383,6 +383,9 @@ export interface EngineeringStreamViewProps {
   onOpenTerminalRelogin?: (commandText: string) => void;
   /** Mobile `HARNESS_AUTH_EXPIRED` optional recovery: switch mobile pane to `终端` tab (`S-17` §四 4.1). */
   onOpenMobileTerminalPane?: () => void;
+  /** Cross-host FTS5 `Cmd+K` jump target anchor (`S-31` §一 #1 & §三 row 4). */
+  focusEventAnchor?: { eventSeq: number; nonce: number } | null;
+  onConsumeFocusEventAnchor?: () => void;
 }
 
 /**
@@ -418,6 +421,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   onOpenDiffFile,
   onOpenTerminalRelogin,
   onOpenMobileTerminalPane,
+  focusEventAnchor = null,
+  onConsumeFocusEventAnchor,
 }: EngineeringStreamViewProps) {
   const bridge = useClientBridge();
   const taskId = explicitTaskId ?? task?.taskId ?? DEFAULT_TASK_ID;
@@ -451,6 +456,16 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     lastVisibleIndex: Number.MAX_SAFE_INTEGER,
   });
   const [highlightedApprovalId, setHighlightedApprovalId] = useState<string | null>(null);
+  const [highlightedEventSeq, setHighlightedEventSeq] = useState<number | null>(null);
+  const [anchorUnavailableSeq, setAnchorUnavailableSeq] = useState<number | null>(null);
+  const [coldHydratedTick, setColdHydratedTick] = useState(0);
+  const [anchorFetchSettledTick, setAnchorFetchSettledTick] = useState(0);
+  const coldHydrationSettledScopeRef = useRef<Set<string>>(new Set());
+  const eventAnchorHighlightTimerRef = useRef<number | null>(null);
+  const lastFetchedAnchorNonceRef = useRef<number | null>(null);
+  const fetchingAnchorNonceRef = useRef<number | null>(null);
+  const activeAnchorNonceRef = useRef<number | null>(focusEventAnchor?.nonce ?? null);
+  activeAnchorNonceRef.current = focusEventAnchor?.nonce ?? null;
   const [highlightedPlanId, setHighlightedPlanId] = useState<string | null>(null);
   const [highlightedAgentsMdId, setHighlightedAgentsMdId] = useState<string | null>(null);
   const [highlightedDesignHash, setHighlightedDesignHash] = useState<string | null>(null);
@@ -790,6 +805,14 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     setQuotaSwitchState({ blockId: null, phase: 'idle' });
     setQuotaSwitchNoticeByBlock({});
     setQuotaDetailOpen(false);
+    if (eventAnchorHighlightTimerRef.current !== null) {
+      window.clearTimeout(eventAnchorHighlightTimerRef.current);
+      eventAnchorHighlightTimerRef.current = null;
+    }
+    lastFetchedAnchorNonceRef.current = null;
+    fetchingAnchorNonceRef.current = null;
+    setHighlightedEventSeq(null);
+    setAnchorUnavailableSeq(null);
     setHighlightedPlanId(null);
     setHighlightedAgentsMdId(null);
     setHighlightedDesignHash(null);
@@ -837,8 +860,10 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     }
 
     if (hydratedColdScopesRef.current.has(scopeKey)) {
+      coldHydrationSettledScopeRef.current.add(scopeKey);
       return;
     }
+    coldHydrationSettledScopeRef.current.delete(scopeKey);
 
     const beforeSeq = cached?.earliestEventSeq ?? Number.MAX_SAFE_INTEGER;
     if (!cached || cached.blocks.length === 0) {
@@ -874,7 +899,9 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           coldLoadTimerRef.current = null;
         }
         if (scopeGenRef.current === gen) {
+          coldHydrationSettledScopeRef.current.add(scopeKey);
           setColdLoading(false);
+          setColdHydratedTick((tick) => tick + 1);
         }
       });
 
@@ -3607,6 +3634,9 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       if (designHighlightTimerRef.current !== null) {
         window.clearTimeout(designHighlightTimerRef.current);
       }
+      if (eventAnchorHighlightTimerRef.current !== null) {
+        window.clearTimeout(eventAnchorHighlightTimerRef.current);
+      }
       clearStickyPlanTimers();
       clearStickyAgentsMdTimers();
       clearStickyDesignTimers();
@@ -5242,6 +5272,162 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     );
   }, [activeSupervisorEscalation, offlineQueue, taskId]);
 
+  // S-31 Cmd+K FTS5 event anchor scroll & highlight (`(hostId, taskId, eventSeq)`).
+  useEffect(() => {
+    if (!focusEventAnchor || focusEventAnchor.eventSeq <= 0) return;
+    if (
+      !hydratedColdScopesRef.current.has(scopeKey) &&
+      !coldHydrationSettledScopeRef.current.has(scopeKey)
+    ) {
+      return;
+    }
+
+    const blockContainsEventSeq = (block: StreamBlock, seq: number): boolean => {
+      if (block.eventSeq === seq) return true;
+      if (block.kind === 'readonly_tool_group') {
+        return block.items.some((item) => item.eventSeq === seq);
+      }
+      if (block.kind === 'rolled_back_group') {
+        if (block.originalBlocks.some((child) => blockContainsEventSeq(child, seq))) {
+          return true;
+        }
+        let minChildSeq: number | null = null;
+        for (const child of block.originalBlocks) {
+          if (child.eventSeq !== null) {
+            minChildSeq = minChildSeq === null ? child.eventSeq : Math.min(minChildSeq, child.eventSeq);
+          }
+        }
+        return minChildSeq !== null && seq >= minChildSeq && seq <= block.eventSeq;
+      }
+      return false;
+    };
+
+    const targetSeq = focusEventAnchor.eventSeq;
+    const scrollAndHighlight = (idx: number, highlightSeq: number) => {
+      scrollToIndexRef.current?.(idx);
+      setAnchorUnavailableSeq(null);
+      setHighlightedEventSeq(highlightSeq);
+      if (eventAnchorHighlightTimerRef.current !== null) {
+        window.clearTimeout(eventAnchorHighlightTimerRef.current);
+      }
+      eventAnchorHighlightTimerRef.current = window.setTimeout(() => {
+        eventAnchorHighlightTimerRef.current = null;
+        setHighlightedEventSeq(null);
+      }, 2400);
+      onConsumeFocusEventAnchor?.();
+    };
+
+    const exactIdx = stream.blocks.findIndex((b) => blockContainsEventSeq(b, targetSeq));
+    if (exactIdx >= 0) {
+      scrollAndHighlight(exactIdx, stream.blocks[exactIdx]?.eventSeq ?? targetSeq);
+      return;
+    }
+
+    const isTargetSeen = stream.seenSeqs.includes(targetSeq);
+    if (!isTargetSeen) {
+      if (fetchingAnchorNonceRef.current === focusEventAnchor.nonce) {
+        return;
+      }
+      if (lastFetchedAnchorNonceRef.current !== focusEventAnchor.nonce) {
+        if (loadingOlder || loadingOlderRef.current) return;
+        const nonce = focusEventAnchor.nonce;
+        lastFetchedAnchorNonceRef.current = nonce;
+        fetchingAnchorNonceRef.current = nonce;
+        const gen = scopeGenRef.current;
+        const targetScope = scopeKeyRef.current;
+        void bridge
+          .fetchEventsBefore(host.hostId, taskId, targetSeq + 25, 100)
+          .then((older) => {
+            if (fetchingAnchorNonceRef.current === nonce) {
+              fetchingAnchorNonceRef.current = null;
+            }
+            if (scopeGenRef.current !== gen || activeAnchorNonceRef.current !== nonce) return;
+            const liveSeen = new Set(streamCacheRef.current.get(targetScope)?.seenSeqs ?? []);
+            const hasUnseen = older.some((ev) => !liveSeen.has(ev.eventSeq));
+            if (!hasUnseen) {
+              setAnchorUnavailableSeq(targetSeq);
+              onConsumeFocusEventAnchor?.();
+              return;
+            }
+            commitScopeStream(targetScope, (prev) =>
+              prependBackfillEvents(prev, older, hostAliasRef.current),
+            );
+            setAnchorFetchSettledTick((t) => t + 1);
+          })
+          .catch(() => {
+            if (fetchingAnchorNonceRef.current === nonce) {
+              fetchingAnchorNonceRef.current = null;
+            }
+            if (scopeGenRef.current !== gen || activeAnchorNonceRef.current !== nonce) return;
+            setAnchorUnavailableSeq(targetSeq);
+            onConsumeFocusEventAnchor?.();
+          });
+        return;
+      }
+    }
+
+    // Coalesced event already absorbed into an opening block (e.g., `message_completed`
+    // coalesced into its `assistant_message` block whose `eventSeq <= targetSeq`).
+    if (isTargetSeen) {
+      let owningIdx = -1;
+      for (let i = stream.blocks.length - 1; i >= 0; i -= 1) {
+        const blk = stream.blocks[i];
+        if (blk && blk.eventSeq !== null && blk.eventSeq <= targetSeq) {
+          owningIdx = i;
+          break;
+        }
+      }
+      if (owningIdx < 0) {
+        owningIdx = stream.blocks.findIndex(
+          (b) => b.eventSeq !== null && b.eventSeq >= targetSeq,
+        );
+      }
+      if (owningIdx >= 0) {
+        scrollAndHighlight(owningIdx, stream.blocks[owningIdx]?.eventSeq ?? targetSeq);
+        return;
+      }
+    }
+
+    setAnchorUnavailableSeq(targetSeq);
+    onConsumeFocusEventAnchor?.();
+  }, [
+    anchorFetchSettledTick,
+    bridge,
+    coldHydratedTick,
+    commitScopeStream,
+    focusEventAnchor,
+    host.hostId,
+    loadingOlder,
+    onConsumeFocusEventAnchor,
+    scopeKey,
+    stream.blocks,
+    stream.seenSeqs,
+    taskId,
+  ]);
+
+  const renderAnchoredBlock = useCallback(
+    (block: StreamBlock) => {
+      const isEventHighlighted =
+        highlightedEventSeq !== null &&
+        block.eventSeq !== null &&
+        block.eventSeq === highlightedEventSeq;
+      return (
+        <div
+          className={
+            isEventHighlighted
+              ? 'cc-stream-event-anchor cc-stream-event-anchor--highlighted'
+              : 'cc-stream-event-anchor'
+          }
+          data-event-seq={block.eventSeq ?? undefined}
+          data-event-highlighted={isEventHighlighted ? 'true' : undefined}
+        >
+          {renderBlock(block)}
+        </div>
+      );
+    },
+    [highlightedEventSeq, renderBlock],
+  );
+
   return (
     <section className="cc-stream-workspace" data-testid="engineering-stream-workspace">
       {task && activeSupervisorEscalation ? (
@@ -5286,6 +5472,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             ? ' cc-stream-viewport-shell--has-sticky-plan'
             : ''
         }`}
+        data-highlighted-event-seq={highlightedEventSeq ?? undefined}
         ref={viewportHostRef}
       >
         {coldLoading && stream.blocks.length === 0 ? (
@@ -5310,6 +5497,25 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           </div>
         ) : stream.blocks.length === 0 && !loadingOlder ? (
           <div className="cc-stream-empty-wrap">
+            {anchorUnavailableSeq !== null ? (
+              <div
+                className="cc-stream-anchor-unavailable-pill"
+                role="status"
+                data-testid="stream-anchor-unavailable-notice"
+              >
+                <span>
+                  目标历史事件（#{anchorUnavailableSeq}）当前不可用或暂未同步至本机
+                </span>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setAnchorUnavailableSeq(null)}
+                  data-testid="stream-anchor-unavailable-dismiss"
+                >
+                  知道了
+                </Button>
+              </div>
+            ) : null}
             <EmptyState
               title={task ? `任务「${task.title}」已就绪` : `已连接 ${host.alias}`}
               description="在下方输入指令即可验证端到端加密流式对话。"
@@ -5334,7 +5540,9 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             scrollToBottomRef={scrollToBottomRef}
             className="cc-stream-vlist"
             topSlot={
-              loadingOlder || firstOutOfViewPending !== null ? (
+              loadingOlder ||
+              anchorUnavailableSeq !== null ||
+              firstOutOfViewPending !== null ? (
                 <>
                   {loadingOlder ? (
                     <div
@@ -5343,6 +5551,25 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                       data-testid="stream-backfill-loading"
                     >
                       正在加载更早记录…
+                    </div>
+                  ) : null}
+                  {anchorUnavailableSeq !== null ? (
+                    <div
+                      className="cc-stream-anchor-unavailable-pill"
+                      role="status"
+                      data-testid="stream-anchor-unavailable-notice"
+                    >
+                      <span>
+                        目标历史事件（#{anchorUnavailableSeq}）当前不可用或暂未同步至本机
+                      </span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => setAnchorUnavailableSeq(null)}
+                        data-testid="stream-anchor-unavailable-dismiss"
+                      >
+                        知道了
+                      </Button>
                     </div>
                   ) : null}
                   {firstOutOfViewPending !== null ? (
@@ -5355,7 +5582,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
               ) : null
             }
             getItemKey={(item) => item.id}
-            renderItem={renderBlock}
+            renderItem={renderAnchoredBlock}
             data-testid="stream-vlist"
           />
         )}

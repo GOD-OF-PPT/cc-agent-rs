@@ -52,6 +52,7 @@ export type { HostSummary } from './HostSummary';
 export type { HostToolAuthState } from './HostToolAuthState';
 export type { HostToolKind } from './HostToolKind';
 export type { HostToolProbeItem } from './HostToolProbeItem';
+export type { NativeTrayBadgeState } from './NativeTrayBadgeState';
 export type { OfflineMailboxEntry } from './OfflineMailboxEntry';
 export type { OfflineQueueItem } from './OfflineQueueItem';
 export type { OfflineSkipReason } from './OfflineSkipReason';

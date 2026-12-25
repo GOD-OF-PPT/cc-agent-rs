@@ -1,5 +1,5 @@
 use crate::error::{DbError, map_rusqlite_error};
-use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
+use crate::fts::{build_matched_snippet, escape_fts5_phrase, escape_like_contains};
 use crate::host_store::{
     MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, StoredQuotaSnapshotRecord,
     client_form_str, disposal_policy_str, parse_client_form, parse_disposal_policy,
@@ -170,10 +170,28 @@ struct ReplicaInner {
     tx: Mutex<Option<mpsc::Sender<ReplicaCmd>>>,
     readers: Vec<Mutex<Connection>>,
     reader_rr: AtomicUsize,
+    /// Shared-cache in-memory SQLite (`mode=memory&cache=shared`) cannot use WAL mode and returns
+    /// immediate `SQLITE_LOCKED` under concurrent reader+writer access; file-backed WAL leaves
+    /// this `None` for 100% lock-free concurrent readers.
+    shared_mem_lock: Option<Arc<std::sync::RwLock<()>>>,
+    busy_count: Arc<AtomicUsize>,
     fts_notify: Arc<(Mutex<bool>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     writer_handle: Mutex<Option<JoinHandle<()>>>,
     fts_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct ReplicaReaderGuard<'a> {
+    conn: std::sync::MutexGuard<'a, Connection>,
+    _shared_read: Option<std::sync::RwLockReadGuard<'a, ()>>,
+}
+
+impl std::ops::Deref for ReplicaReaderGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
 }
 
 impl Drop for ReplicaInner {
@@ -230,13 +248,20 @@ impl SqliteClientReplicaStore {
         }
 
         let (tx, rx) = mpsc::channel::<ReplicaCmd>(REPLICA_CHANNEL_CAPACITY);
+        let shared_mem_lock = match location {
+            ReplicaLocation::SharedMemoryUri(_) => Some(Arc::new(std::sync::RwLock::new(()))),
+            ReplicaLocation::File(_) => None,
+        };
+        let busy_count = Arc::new(AtomicUsize::new(0));
         let fts_notify = Arc::new((Mutex::new(true), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
+        let w_busy = Arc::clone(&busy_count);
         let w_notify = Arc::clone(&fts_notify);
+        let w_shared_lock = shared_mem_lock.clone();
         let writer_handle = thread::Builder::new()
             .name("cc-db-replica-writer".into())
-            .spawn(move || run_replica_writer(writer_conn, rx, w_notify))
+            .spawn(move || run_replica_writer(writer_conn, rx, w_busy, w_notify, w_shared_lock))
             .map_err(|e| DbError::WriteFailed(format!("spawn replica writer: {e}")))?;
 
         let f_tx = tx.clone();
@@ -259,12 +284,18 @@ impl SqliteClientReplicaStore {
                 tx: Mutex::new(Some(tx)),
                 readers,
                 reader_rr: AtomicUsize::new(0),
+                shared_mem_lock,
+                busy_count,
                 fts_notify,
                 shutdown,
                 writer_handle: Mutex::new(Some(writer_handle)),
                 fts_handle: Mutex::new(Some(fts_handle)),
             }),
         })
+    }
+
+    pub fn busy_count(&self) -> usize {
+        self.inner.busy_count.load(Ordering::Relaxed)
     }
 
     pub async fn flush_fts(&self) -> Result<u64, DbError> {
@@ -283,11 +314,22 @@ impl SqliteClientReplicaStore {
 }
 
 impl ReplicaInner {
-    fn acquire_reader(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
+    fn acquire_reader(&self) -> Result<ReplicaReaderGuard<'_>, DbError> {
+        let shared_read = match &self.shared_mem_lock {
+            Some(lock) => Some(
+                lock.read()
+                    .map_err(|_| DbError::WriteFailed("replica shared mem lock poisoned".into()))?,
+            ),
+            None => None,
+        };
         let idx = self.reader_rr.fetch_add(1, Ordering::Relaxed) % self.readers.len();
-        self.readers[idx]
+        let conn = self.readers[idx]
             .lock()
-            .map_err(|_| DbError::WriteFailed("replica reader lock poisoned".into()))
+            .map_err(|_| DbError::WriteFailed("replica reader lock poisoned".into()))?;
+        Ok(ReplicaReaderGuard {
+            conn,
+            _shared_read: shared_read,
+        })
     }
 }
 
@@ -403,7 +445,9 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                             )
                             .map_err(map_rusqlite_error)?;
                         let rows = stmt
-                            .query_map(params![phrase, hid, tid, limit as i64], parse_replica_search_hit)
+                            .query_map(params![phrase, hid, tid, limit as i64], |row| {
+                                parse_replica_search_hit(&trimmed, row)
+                            })
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
                             hits.push(row.map_err(map_rusqlite_error)?);
@@ -421,7 +465,9 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                             )
                             .map_err(map_rusqlite_error)?;
                         let rows = stmt
-                            .query_map(params![phrase, hid, limit as i64], parse_replica_search_hit)
+                            .query_map(params![phrase, hid, limit as i64], |row| {
+                                parse_replica_search_hit(&trimmed, row)
+                            })
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
                             hits.push(row.map_err(map_rusqlite_error)?);
@@ -439,7 +485,9 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                             )
                             .map_err(map_rusqlite_error)?;
                         let rows = stmt
-                            .query_map(params![phrase, tid, limit as i64], parse_replica_search_hit)
+                            .query_map(params![phrase, tid, limit as i64], |row| {
+                                parse_replica_search_hit(&trimmed, row)
+                            })
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
                             hits.push(row.map_err(map_rusqlite_error)?);
@@ -457,7 +505,9 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                             )
                             .map_err(map_rusqlite_error)?;
                         let rows = stmt
-                            .query_map(params![phrase, limit as i64], parse_replica_search_hit)
+                            .query_map(params![phrase, limit as i64], |row| {
+                                parse_replica_search_hit(&trimmed, row)
+                            })
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
                             hits.push(row.map_err(map_rusqlite_error)?);
@@ -487,7 +537,7 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                         let rows = stmt
                             .query_map(
                                 params![pattern, hid, tid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
-                                parse_replica_search_hit,
+                                |row| parse_replica_search_hit(&trimmed, row),
                             )
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
@@ -514,7 +564,7 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                         let rows = stmt
                             .query_map(
                                 params![pattern, hid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
-                                parse_replica_search_hit,
+                                |row| parse_replica_search_hit(&trimmed, row),
                             )
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
@@ -541,7 +591,7 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                         let rows = stmt
                             .query_map(
                                 params![pattern, tid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
-                                parse_replica_search_hit,
+                                |row| parse_replica_search_hit(&trimmed, row),
                             )
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
@@ -567,7 +617,7 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                         let rows = stmt
                             .query_map(
                                 params![pattern, SHORT_QUERY_SCAN_LIMIT, limit as i64],
-                                parse_replica_search_hit,
+                                |row| parse_replica_search_hit(&trimmed, row),
                             )
                             .map_err(map_rusqlite_error)?;
                         for row in rows {
@@ -576,10 +626,17 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
                     }
                 }
             }
+
+            enrich_replica_search_hits(&conn, &mut hits)?;
             Ok(hits)
         })
         .await
         .map_err(|e| DbError::WriteFailed(format!("replica search_events join: {e}")))?
+        .inspect_err(|err| {
+            if is_sqlite_busy_db_error(err) {
+                self.inner.busy_count.fetch_add(1, Ordering::Relaxed);
+            }
+        })
     }
 
     async fn fts_lag_count(&self) -> Result<u64, DbError> {
@@ -1867,7 +1924,10 @@ fn enrich_replica_tasks_from_events(
     Ok(())
 }
 
-fn parse_replica_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+fn parse_replica_search_hit(
+    query: &str,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<SearchHit> {
     let seq: i64 = row.get(1)?;
     let text: String = row.get::<_, Option<String>>(6)?.unwrap_or_default();
     Ok(SearchHit {
@@ -1877,8 +1937,59 @@ fn parse_replica_search_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchH
         task_id: row.get(3)?,
         kind: row.get(4)?,
         ts_ms: row.get(5)?,
-        snippet: build_snippet(&text, 140),
+        snippet: build_matched_snippet(&text, query, 140),
+        task_title: None,
+        host_alias: None,
     })
+}
+
+fn enrich_replica_search_hits(conn: &Connection, hits: &mut [SearchHit]) -> Result<(), DbError> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let mut host_stmt = conn
+        .prepare_cached("SELECT alias FROM replica_hosts WHERE host_id = ?1")
+        .map_err(map_rusqlite_error)?;
+    let mut task_stmt = conn
+        .prepare_cached("SELECT title FROM replica_tasks WHERE host_id = ?1 AND task_id = ?2")
+        .map_err(map_rusqlite_error)?;
+    let mut host_cache: std::collections::BTreeMap<String, Option<String>> =
+        std::collections::BTreeMap::new();
+    let mut task_cache: std::collections::BTreeMap<(String, String), Option<String>> =
+        std::collections::BTreeMap::new();
+
+    for hit in hits.iter_mut() {
+        if let Some(cached) = host_cache.get(&hit.host_id) {
+            hit.host_alias = cached.clone();
+        } else {
+            let fetched =
+                match host_stmt.query_row(params![&hit.host_id], |r| r.get::<_, String>(0)) {
+                    Ok(alias) => Some(alias),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(map_rusqlite_error(e)),
+                };
+            host_cache.insert(hit.host_id.clone(), fetched.clone());
+            hit.host_alias = fetched;
+        }
+
+        if let Some(ref task_id) = hit.task_id {
+            let key = (hit.host_id.clone(), task_id.clone());
+            if let Some(cached) = task_cache.get(&key) {
+                hit.task_title = cached.clone();
+            } else {
+                let fetched = match task_stmt
+                    .query_row(params![&hit.host_id, task_id], |r| r.get::<_, String>(0))
+                {
+                    Ok(title) => Some(title),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(e) => return Err(map_rusqlite_error(e)),
+                };
+                task_cache.insert(key, fetched.clone());
+                hit.task_title = fetched;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn open_replica_writer(location: &ReplicaLocation) -> Result<Connection, DbError> {
@@ -1958,16 +2069,27 @@ fn migrate_replica(conn: &mut Connection) -> Result<(), DbError> {
 fn run_replica_writer(
     mut conn: Connection,
     mut rx: mpsc::Receiver<ReplicaCmd>,
+    busy_count: Arc<AtomicUsize>,
     fts_notify: Arc<(Mutex<bool>, Condvar)>,
+    shared_mem_lock: Option<Arc<std::sync::RwLock<()>>>,
 ) {
     while let Some(cmd) = rx.blocking_recv() {
+        let _write_guard = shared_mem_lock
+            .as_ref()
+            .map(|l| l.write().unwrap_or_else(|e| e.into_inner()));
         match cmd {
             ReplicaCmd::ApplyBatch {
                 host_id,
                 events,
                 reply,
             } => {
-                let (res, appended) = apply_replica_batch_tx(&mut conn, &host_id, events);
+                let (res, appended) =
+                    apply_replica_batch_tx(&mut conn, &host_id, events, &busy_count);
+                if let Err(ref err) = res
+                    && is_sqlite_busy_db_error(err)
+                {
+                    busy_count.fetch_add(1, Ordering::Relaxed);
+                }
                 if appended {
                     let (lock, cvar) = &*fts_notify;
                     let mut pending = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -2066,7 +2188,7 @@ fn run_replica_writer(
                 let _ = reply.send(res);
             }
             ReplicaCmd::IndexFtsBatch { max_rows, reply } => {
-                let res = index_replica_fts_batch(&mut conn, max_rows);
+                let res = index_replica_fts_batch(&mut conn, max_rows, &busy_count);
                 if let Some(ch) = reply {
                     let _ = ch.send(res);
                 }
@@ -2075,7 +2197,11 @@ fn run_replica_writer(
                 let mut total = 0u64;
                 let mut err = None;
                 loop {
-                    match index_replica_fts_batch(&mut conn, REPLICA_FTS_FLUSH_BATCH_SIZE) {
+                    match index_replica_fts_batch(
+                        &mut conn,
+                        REPLICA_FTS_FLUSH_BATCH_SIZE,
+                        &busy_count,
+                    ) {
                         Ok(0) => break,
                         Ok(n) => total += n,
                         Err(e) => {
@@ -2159,15 +2285,39 @@ fn remove_host_tx(conn: &mut Connection, host_id: &str) -> Result<(), DbError> {
     Ok(())
 }
 
+fn record_replica_if_busy(err: &rusqlite::Error, busy_count: &AtomicUsize) {
+    if let rusqlite::Error::SqliteFailure(code, _) = err
+        && (code.code == rusqlite::ErrorCode::DatabaseBusy
+            || code.code == rusqlite::ErrorCode::DatabaseLocked)
+    {
+        busy_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn is_sqlite_busy_db_error(err: &DbError) -> bool {
+    if let DbError::WriteFailed(msg) = err {
+        let lower = msg.to_ascii_lowercase();
+        lower.contains("database is locked")
+            || lower.contains("database table is locked")
+            || lower.contains("database is busy")
+    } else {
+        false
+    }
+}
+
 fn apply_replica_batch_tx(
     conn: &mut Connection,
     host_id: &str,
     events: Vec<EventEnvelope>,
+    busy_count: &AtomicUsize,
 ) -> (Result<u64, DbError>, bool) {
     let res = (|| -> Result<(u64, bool), DbError> {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_rusqlite_error)?;
+            .map_err(|e| {
+                record_replica_if_busy(&e, busy_count);
+                map_rusqlite_error(e)
+            })?;
 
         let initial_cursor: u64 = match tx.query_row(
             "SELECT last_event_seq FROM sync_cursors WHERE host_id = ?1",
@@ -2692,10 +2842,17 @@ fn apply_replica_projection(
     Ok(())
 }
 
-fn index_replica_fts_batch(conn: &mut Connection, max_rows: i64) -> Result<u64, DbError> {
+fn index_replica_fts_batch(
+    conn: &mut Connection,
+    max_rows: i64,
+    busy_count: &AtomicUsize,
+) -> Result<u64, DbError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(map_rusqlite_error)?;
+        .map_err(|e| {
+            record_replica_if_busy(&e, busy_count);
+            map_rusqlite_error(e)
+        })?;
 
     let last_rowid: i64 = tx
         .query_row(

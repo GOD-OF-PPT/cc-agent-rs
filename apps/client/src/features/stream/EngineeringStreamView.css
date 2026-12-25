@@ -59,8 +59,10 @@
 .cc-stream-empty-wrap {
   flex: 1 1 auto;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: var(--space-3);
   padding: var(--space-6) 0;
 }
 
@@ -86,6 +88,17 @@
 .cc-stream-row-pad {
   padding: var(--space-2) 0;
   min-width: 0;
+}
+
+.cc-stream-event-anchor {
+  border-radius: var(--radius-sm);
+  transition: background-color 180ms ease-out;
+  min-width: 0;
+}
+
+.cc-stream-event-anchor--highlighted {
+  background-color: var(--accent-primary-tint);
+  box-shadow: var(--ring-focus);
 }
 
 /* 1. User Prompt Anchor Block (left 2px accent bar, bubble-less full width) */
@@ -947,4 +960,24 @@
   .cc-stream-viewport-shell--has-sticky-plan .cc-vlist-jump {
     bottom: calc(var(--space-3) + var(--space-8) * 3 + var(--space-4));
   }
+}
+
+.cc-stream-anchor-unavailable-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 100%;
+  min-width: 0;
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--bg-elevated);
+  color: var(--fg-primary);
+  font-size: var(--text-caption);
+  box-shadow: var(--shadow-elevated);
+}
+
+.cc-stream-anchor-unavailable-pill > span {
+  min-width: 0;
+  word-break: break-word;
 }

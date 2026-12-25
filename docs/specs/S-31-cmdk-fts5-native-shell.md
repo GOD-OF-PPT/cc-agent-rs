@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单）
 - **所属里程碑**：`M4`（3/4，闭环 **`SR-04` `< 10 ms` `⌘K` 全局检索与 `D2-11` 桌面原生融合**）
 - **前置依赖切片**：`S-03`, `S-29`, `S-30`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`
 - **预计代码增量**：`~1,150 LoC`（`crates/cc-client-core/src/native_shell.rs`、`crates/cc-db/src/replica_store.rs`、`apps/client/src/features/palette/`、`apps/client/src/features/native-shell/`、`apps/client/e2e/s31-cmdk-fts5-native-shell.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,lib.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-client-core/src/{native_shell.rs,pool.rs,lib.rs}`、`apps/client/src/App.tsx`、`apps/client/src/bridge/`、`apps/client/src/design-system/tokens.css`、`apps/client/src/features/{palette,native-shell,pairing,projects}/`、`apps/client/e2e/s31-cmdk-fts5-native-shell.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -92,22 +92,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-31-cmdk-fts5-100k-under-10ms-and-jump`：注入多主机历史事件（含中文词与英文代码标识符），按 `⌘/Ctrl+K` 唤醒面板 → 验证中文 IME 组字态按 `Enter` 不误触发 → 检索精确命中并按 `↵` 跳转目标 `(hostId, taskId, eventSeq)` 锚点 → 验证 `Esc` `0–80 ms` 栈顶关闭绝不中断运行中任务；
-- [ ] `scenario-31-ios-offline-partial-search`：移动端宿主机离线时执行 `searchGlobal`，断言展示本地缓存命中与 `宿主机离线 · 当前展示本机已缓存结果` 温和提示；
-- [ ] `scenario-31-desktop-vibrancy-tray-and-quick-approval`：验证桌面端侧栏 Vibrancy 类启用且主内容区 100% 不透明、`NativeTrayBadgeState` 随跨机审批实时增减、全局悬浮快捷审批窗原地 `⌘↵` 批准后主窗口与托盘角标 `< 100 ms` 同步归零。
+- [x] `scenario-31-cmdk-fts5-100k-under-10ms-and-jump`：注入多主机历史事件（含中文词与英文代码标识符），按 `⌘/Ctrl+K` 唤醒面板 → 验证中文 IME 组字态按 `Enter` 不误触发 → 检索精确命中并按 `↵` 跳转目标 `(hostId, taskId, eventSeq)` 锚点 → 验证 `Esc` `0–80 ms` 栈顶关闭绝不中断运行中任务；
+- [x] `scenario-31-ios-offline-partial-search`：移动端宿主机离线时执行 `searchGlobal`，断言展示本地缓存命中与 `宿主机离线 · 当前展示本机已缓存结果` 温和提示；
+- [x] `scenario-31-desktop-vibrancy-tray-and-quick-approval`：验证桌面端侧栏 Vibrancy 类启用且主内容区 100% 不透明、`NativeTrayBadgeState` 随跨机审批实时增减、全局悬浮快捷审批窗原地 `⌘↵` 批准后主窗口与托盘角标 `< 100 ms` 同步归零。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `cc-db` 10 万条异步 `replica_events_fts` `trigram` 基准 `< 10 ms` & `SQLITE_BUSY == 0`、`cc-client-core` `NativeTrayBadgeState` 聚合测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、输入字号 `>= 16px`、`Esc` 不中断运行任务、IME 组字不误触发
-  - [ ] Zero-Stub 断言：`S-32`–`S-34` 未来 UI（`str0m` 局域网徽标、`Face ID` 门禁、`安全基线自检`、`导入 v1`）**0% 渲染**
+- [x] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `cc-db` 10 万条异步 `replica_events_fts` `trigram` 基准 `< 10 ms` & `SQLITE_BUSY == 0`、`cc-client-core` `NativeTrayBadgeState` 聚合测试）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`、输入字号 `>= 16px`、`Esc` 不中断运行任务、IME 组字不误触发
+  - [x] Zero-Stub 断言：`S-32`–`S-34` 未来 UI（`str0m` 局域网徽标、`Face ID` 门禁、`安全基线自检`、`导入 v1`）**0% 渲染**
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`736a92a`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（R4 `0` defects，详见 [s31-cmdk-fts5-native-shell-review.md](file:///Users/gordon/.gemini/antigravity/brain/6bb734ef-bb88-48a3-9fb5-8597af22374f/s31-cmdk-fts5-native-shell-review.md)）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（R4 `0` violations，详见 [s31-cmdk-fts5-native-shell-review.md](file:///Users/gordon/.gemini/antigravity/brain/6bb734ef-bb88-48a3-9fb5-8597af22374f/s31-cmdk-fts5-native-shell-review.md)）
+- **视觉截图抽检结论（4 象限）**：`PASS`（12 张 `@2x` 四象限实机截图高分抽检通过：桌面暗/浅与 iOS 暗/浅 `⌘K` 命令面板、离线缓存检索、桌面 Vibrancy/实色回退与悬浮审批窗、iOS 100% 不透明抽屉均零重叠、零溢出、零透字）

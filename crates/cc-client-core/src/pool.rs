@@ -9,13 +9,15 @@
 //!   (`DG-3`: single task stays on single Host SSoT; write commands always route by `host_id`).
 
 use crate::connection::{DesktopConnectionController, OfflineRevokeUiOutcome};
+use crate::native_shell::synthesize_native_tray_badge_state;
 use cc_crypto::DeviceIdentity;
-use cc_db::ClientReplicaStore;
+use cc_db::{ClientReplicaStore, build_matched_snippet};
 use cc_protocol::{
     AppError, AssetState, ClientCommand, ConnectionPhase, ErrorCode, EventEnvelope,
-    HostConnectionSnapshot, HostSummary, PendingApprovalSummary, PlanDecisionStatus,
-    ProjectSummary, QuotaSnapshotDto, RouteTier, TaskDetail, TaskStatus, UnifiedInboxItem,
-    UnifiedInboxKind, is_muted_until_active, urgency_rank_for_inbox_kind,
+    HostConnectionSnapshot, HostSummary, NativeTrayBadgeState, PendingApprovalSummary,
+    PlanDecisionStatus, ProjectSummary, QuotaSnapshotDto, RouteTier, SearchHit, TaskDetail,
+    TaskStatus, UnifiedInboxItem, UnifiedInboxKind, is_muted_until_active,
+    urgency_rank_for_inbox_kind,
 };
 use cc_transport::{CommandAck, HostTransport};
 use std::collections::{BTreeMap, HashMap};
@@ -645,5 +647,139 @@ impl<R: ClientReplicaStore + Clone, T: HostTransport + Clone> MultiHostConnectio
         });
 
         Ok(items)
+    }
+
+    /// Synthesizes the live desktop system tray badge state across all paired Hosts (`S-31` §五).
+    pub async fn compute_tray_badge_state(
+        &self,
+        now_ms: i64,
+    ) -> Result<NativeTrayBadgeState, AppError> {
+        let hosts = self.list_hosts().await?;
+        let inbox_items = self.list_unified_inbox(None, now_ms).await?;
+
+        let controllers: Vec<(String, Arc<DesktopConnectionController<R, T>>)> = {
+            let guard = self.hosts.read().await;
+            guard
+                .iter()
+                .map(|(id, entry)| (id.clone(), Arc::clone(&entry.controller)))
+                .collect()
+        };
+        let mut snapshots_by_host: HashMap<String, HostConnectionSnapshot> =
+            HashMap::with_capacity(controllers.len());
+        for (host_id, controller) in controllers {
+            snapshots_by_host.insert(host_id, controller.current_snapshot());
+        }
+
+        Ok(synthesize_native_tray_badge_state(
+            &hosts,
+            &snapshots_by_host,
+            &inbox_items,
+        ))
+    }
+
+    /// Desktop local replica global search (`FD-1` §1.3 & `S-31` §一 #1):
+    /// - Queries `client-replica.db` async `replica_events_fts` (`>= 3` chars) or recent
+    ///   `5,000`-row `LIKE` (`< 3` chars) via `ClientReplicaStore::search_events`.
+    /// - Supplements matching task & project titles (capped to `limit`) when space remains so
+    ///   short/title queries find matching tasks even before long message history accrues.
+    pub async fn search_global(
+        &self,
+        query: &str,
+        host_filter: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<SearchHit>, bool), AppError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok((Vec::new(), false));
+        }
+        let max_hits = limit as usize;
+
+        let mut hits = self
+            .replica
+            .search_events(trimmed, host_filter, None, limit)
+            .await
+            .map_err(|e| e.to_app_error(host_filter.map(str::to_owned)))?;
+
+        if hits.len() < max_hits {
+            let needle = trimmed.to_lowercase();
+            let hosts = self.list_hosts().await?;
+            let existing_task_ids: std::collections::HashSet<(String, String)> = hits
+                .iter()
+                .filter_map(|h| h.task_id.as_ref().map(|t| (h.host_id.clone(), t.clone())))
+                .collect();
+
+            'outer: for host in hosts {
+                if let Some(filter) = host_filter
+                    && host.host_id != filter
+                {
+                    continue;
+                }
+
+                let tasks = self
+                    .replica
+                    .list_tasks(&host.host_id, None)
+                    .await
+                    .map_err(|e| e.to_app_error(Some(host.alias.clone())))?;
+                for task in tasks {
+                    if hits.len() >= max_hits {
+                        break 'outer;
+                    }
+                    if existing_task_ids.contains(&(host.host_id.clone(), task.task_id.clone())) {
+                        continue;
+                    }
+                    let branch_matches = task
+                        .branch_name
+                        .as_deref()
+                        .is_some_and(|b| b.to_lowercase().contains(&needle));
+                    if task.title.to_lowercase().contains(&needle) || branch_matches {
+                        let raw_snippet = match task.branch_name.as_deref() {
+                            Some(branch) => format!("{} · {}", task.title, branch),
+                            None => task.title.clone(),
+                        };
+                        hits.push(SearchHit {
+                            host_id: host.host_id.clone(),
+                            event_seq: 0,
+                            project_id: Some(task.project_id.clone()),
+                            task_id: Some(task.task_id.clone()),
+                            kind: "task_title".to_owned(),
+                            ts_ms: task.updated_at_ms,
+                            snippet: build_matched_snippet(&raw_snippet, trimmed, 140),
+                            task_title: Some(task.title.clone()),
+                            host_alias: Some(host.alias.clone()),
+                        });
+                    }
+                }
+
+                let projects = self
+                    .replica
+                    .list_projects(&host.host_id)
+                    .await
+                    .map_err(|e| e.to_app_error(Some(host.alias.clone())))?;
+                for project in projects {
+                    if hits.len() >= max_hits {
+                        break 'outer;
+                    }
+                    if project.name.to_lowercase().contains(&needle)
+                        || project.repo_path.to_lowercase().contains(&needle)
+                    {
+                        let raw_snippet = format!("{} · {}", project.name, project.repo_path);
+                        hits.push(SearchHit {
+                            host_id: host.host_id.clone(),
+                            event_seq: 0,
+                            project_id: Some(project.project_id.clone()),
+                            task_id: None,
+                            kind: "project_title".to_owned(),
+                            ts_ms: project.created_at_ms,
+                            snippet: build_matched_snippet(&raw_snippet, trimmed, 140),
+                            task_title: Some(project.name.clone()),
+                            host_alias: Some(host.alias.clone()),
+                        });
+                    }
+                }
+            }
+        }
+
+        hits.truncate(max_hits);
+        Ok((hits, false))
     }
 }

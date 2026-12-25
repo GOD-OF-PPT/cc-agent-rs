@@ -1,0 +1,240 @@
+/* ==========================================================================
+   S-31 Desktop Native Vibrancy/Mica, System Tray Badge & Quick-Approval Window
+   100% Layer-2/3 semantic tokens only (CS-04 / CS-06 compliant)
+   ========================================================================== */
+
+/* Desktop Left Sidebar OS Vibrancy / Mica translucency (S-31 §四 4.1) */
+.cc-native-vibrancy-sidebar {
+  background-color: var(--bg-sidebar-solid);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+@media (min-width: 768px) and (pointer: fine) {
+  .cc-native-vibrancy-sidebar[data-vibrancy='active'] {
+    background-color: var(--bg-sidebar);
+    backdrop-filter: var(--sidebar-backdrop-filter);
+    -webkit-backdrop-filter: var(--sidebar-backdrop-filter);
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .cc-native-vibrancy-sidebar[data-vibrancy='active'] {
+    background-color: var(--bg-sidebar-solid);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+/* Main reading / engineering stream / diff / kanban surfaces MUST remain 100% opaque */
+.cc-native-main-opaque {
+  background-color: var(--bg-app);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Topbar Cmd+K trigger & desktop-only tray quick-approval pill */
+.cc-topbar-cmdk-inner,
+.cc-topbar-tray-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* Quick-Approval Floating Window Panel */
+.cc-quick-appr-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.cc-quick-appr-header-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cc-quick-appr-counter {
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--fg-secondary);
+}
+
+.cc-quick-appr-offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-warning-border);
+  background-color: var(--status-warning-tint);
+  font-size: var(--text-body-sm);
+  color: var(--fg-primary);
+  min-width: 0;
+}
+
+.cc-quick-appr-offline-banner > span {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.cc-quick-appr-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  border-left-width: 3px;
+  background-color: var(--bg-surface);
+  min-width: 0;
+}
+
+.cc-quick-appr-card--warning {
+  border-left-color: var(--status-warning);
+}
+
+.cc-quick-appr-card--danger {
+  border-left-color: var(--status-danger);
+}
+
+.cc-quick-appr-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-quick-appr-task-title {
+  display: inline-flex;
+  max-width: 240px;
+  min-width: 0;
+  font-size: var(--text-body-sm);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cc-quick-appr-cwd {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  min-width: 0;
+}
+
+.cc-quick-appr-code {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-code);
+  color: var(--fg-primary);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono);
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.cc-quick-appr-incompatible-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-danger-border);
+  background-color: var(--status-danger-tint);
+  color: var(--fg-primary);
+  font-size: var(--text-body-sm);
+}
+
+.cc-quick-appr-status-row {
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+}
+
+.cc-quick-appr-stalled-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-subtle);
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+}
+
+.cc-quick-appr-stalled-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cc-quick-appr-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.cc-quick-appr-approve-inner {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+/* Standalone floating window route (`?window=quick-approval`) */
+.cc-quick-appr-standalone-shell {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: var(--space-4);
+}
+
+.cc-quick-appr-standalone-card {
+  width: min(560px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-elevated);
+  box-shadow: var(--shadow-window);
+}
+
+.cc-quick-appr-standalone-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.cc-quick-appr-standalone-title {
+  margin: 0;
+  font-size: var(--text-title-panel);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-quick-appr-actions .cc-btn {
+    flex: 1 1 0%;
+    min-height: 48px;
+  }
+}

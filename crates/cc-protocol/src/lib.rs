@@ -20,7 +20,8 @@ pub use domain::{
     GoalAcceptanceCriterion, GoalContractDto, GoalControlAction, GoalRunStatus, GoalStateSnapshot,
     HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HostCapabilities,
     HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary, HostToolAuthState,
-    HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
+    HostToolKind, HostToolProbeItem, NativeTrayBadgeState, OfflineMailboxEntry, OfflineQueueItem,
+    OfflineSkipReason,
     OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
     PairingOfferV2, PairingRevokedNotice, PendingApprovalSummary, PermissionLevel, PinnedDraft,
     PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight,
@@ -253,6 +254,7 @@ mod tests {
         HostToolAuthState::export_all(&cfg).expect("export HostToolAuthState");
         HostToolKind::export_all(&cfg).expect("export HostToolKind");
         HostToolProbeItem::export_all(&cfg).expect("export HostToolProbeItem");
+        NativeTrayBadgeState::export_all(&cfg).expect("export NativeTrayBadgeState");
         OfflineMailboxEntry::export_all(&cfg).expect("export OfflineMailboxEntry");
         OfflineQueueItem::export_all(&cfg).expect("export OfflineQueueItem");
         OfflineSkippedNotice::export_all(&cfg).expect("export OfflineSkippedNotice");
@@ -1845,5 +1847,42 @@ mod tests {
         let skip_reason_json =
             serde_json::to_string(&OfflineSkipReason::TaskNotTerminal).expect("ser skip");
         assert_eq!(skip_reason_json, "\"task_not_terminal\"");
+    }
+
+    #[test]
+    fn s31_search_hit_compat_and_native_tray_badge_state_roundtrip() {
+        let legacy_hit: SearchHit = serde_json::from_str(
+            r#"{"hostId":"host-mac","eventSeq":42,"projectId":"p1","taskId":"t1","kind":"message_completed","tsMs":1760000100000,"snippet":"孙进程回收"}"#,
+        )
+        .expect("decode legacy SearchHit");
+        assert_eq!(legacy_hit.task_title, None);
+        assert_eq!(legacy_hit.host_alias, None);
+
+        let enriched_hit = SearchHit {
+            host_id: "host-win11".into(),
+            event_seq: 901,
+            project_id: Some("proj-win".into()),
+            task_id: Some("task-win".into()),
+            kind: "tool_called".into(),
+            ts_ms: 1_760_000_200_000,
+            snippet: "…ProcessTreeGuard::kill_tree 孙进程回收完成…".into(),
+            task_title: Some("Win11 句柄隔离验证".into()),
+            host_alias: Some("Win11-Workstation".into()),
+        };
+        let (h_bytes, h_comp) = FrameCodec::encode_named(&enriched_hit).expect("encode hit");
+        let h_dec: SearchHit = FrameCodec::decode_named(&h_bytes, h_comp).expect("decode hit");
+        assert_eq!(h_dec, enriched_hit);
+
+        let tray = NativeTrayBadgeState {
+            pending_count: 3,
+            urgent_escalation_count: 1,
+            online_host_count: 2,
+            total_host_count: 2,
+            tooltip: "CC-AGENT · 待处理 3 项（含 1 项监督升级） · 2/2 台在线".into(),
+        };
+        let (t_bytes, t_comp) = FrameCodec::encode_named(&tray).expect("encode tray");
+        let t_dec: NativeTrayBadgeState =
+            FrameCodec::decode_named(&t_bytes, t_comp).expect("decode tray");
+        assert_eq!(t_dec, tray);
     }
 }

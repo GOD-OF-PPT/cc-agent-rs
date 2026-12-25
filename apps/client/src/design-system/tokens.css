@@ -284,6 +284,7 @@
   --approval-danger-border: var(--status-danger-border);
   --kbd-on-primary-bg: rgba(255, 255, 255, 0.18);
   --kbd-on-primary-border: rgba(255, 255, 255, 0.34);
+  --sidebar-backdrop-filter: blur(20px) saturate(140%);
   --theme-color-dark: #090a0c;
   --theme-color-light: #f7f8fa;
 }

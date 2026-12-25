@@ -294,6 +294,18 @@ export class IosThreeTableStorage {
     return this.hotTasks.get(scopeKey)?.events.map((item) => item.event) ?? [];
   }
 
+  /** Lists all cached `hot_projection` events (optionally filtered by `hostId`) for offline/hybrid `searchGlobal` (`FD-1` §1.3). */
+  listHotEvents(hostId?: string): EventEnvelope[] {
+    const out: EventEnvelope[] = [];
+    for (const bucket of this.hotTasks.values()) {
+      for (const item of bucket.events) {
+        if (hostId && item.event.hostId !== hostId) continue;
+        out.push(item.event);
+      }
+    }
+    return out;
+  }
+
   getAssetBlob(blake3Hex: string, nowMs: number): Uint8Array | undefined {
     const blob = this.assetBlobs.get(blake3Hex);
     if (!blob) return undefined;

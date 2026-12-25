@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { BridgeProvider } from './bridge/BridgeContext';
 import { OverlayStackProvider, ThemeProvider } from './design-system';
+import { QuickApprovalStandaloneWindow } from './features/native-shell';
 import { PairingWorkspaceView } from './features/pairing/PairingWorkspaceView';
 
 // Q1 Zero-Prod-Leak Gate: PrimitivesLab is tree-shaken to 0 bytes in production builds!
@@ -11,11 +12,20 @@ function readPathname(): string {
   return typeof window !== 'undefined' ? window.location.pathname : '/';
 }
 
+function readWindowMode(): string | null {
+  if (typeof window === 'undefined') return null;
+  return new URLSearchParams(window.location.search).get('window');
+}
+
 export function App() {
   const [pathname, setPathname] = useState<string>(readPathname);
+  const [windowMode, setWindowMode] = useState<string | null>(readWindowMode);
 
   useEffect(() => {
-    const onPopState = () => setPathname(readPathname());
+    const onPopState = () => {
+      setPathname(readPathname());
+      setWindowMode(readWindowMode());
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -25,9 +35,11 @@ export function App() {
       window.history.pushState({}, '', nextPath);
     }
     setPathname(nextPath);
+    setWindowMode(readWindowMode());
   }, []);
 
   const showLab = LAB_ENABLED && LazyPrimitivesLab !== null && pathname === '/__lab';
+  const showQuickApprovalWindow = windowMode === 'quick-approval';
 
   return (
     <ThemeProvider>
@@ -37,6 +49,8 @@ export function App() {
             <Suspense fallback={null}>
               <LazyPrimitivesLab onBackHome={() => navigate('/')} />
             </Suspense>
+          ) : showQuickApprovalWindow ? (
+            <QuickApprovalStandaloneWindow />
           ) : (
             <PairingWorkspaceView />
           )}

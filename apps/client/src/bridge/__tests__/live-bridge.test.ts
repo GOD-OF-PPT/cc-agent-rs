@@ -364,4 +364,116 @@ describe('live-bridge PWA /ws/e2ee RelayPacket framing & signed MailboxRevoke (S
     unsubAll();
     expect(ws.closed).toBe(true);
   });
+
+  it('merges iOS PWA local hot_projection + remote HostStore FTS5 hits and degrades to offlinePartial on remote error or >5s timeout (S-31)', async () => {
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    seedHostAndQueue();
+
+    const searchHostEvents = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          hostId: 'host-pwa-01',
+          eventSeq: 11,
+          projectId: 'proj-1',
+          taskId: 'task-1',
+          kind: 'message_completed',
+          tsMs: 1_760_000_000_011,
+          snippet: 'remote authoritative FTS5 match: ProcessTreeGuard',
+          taskTitle: '核心进程守护',
+        },
+        {
+          hostId: 'host-pwa-01',
+          eventSeq: 4,
+          projectId: 'proj-1',
+          taskId: 'task-1',
+          kind: 'message_completed',
+          tsMs: 1_760_000_000_004,
+          snippet: 'cold historical FTS5 match: ProcessTreeGuard',
+        },
+      ])
+      .mockRejectedValueOnce(new Error('relay dropped mid-search'));
+
+    const decodeStream = vi.fn((bytes: Uint8Array) => {
+      if (bytes[0] === 0xaa) {
+        return JSON.stringify({
+          kind: 'subscribe_client_ack',
+          hostOnline: true,
+          replayedFrames: 1,
+        });
+      }
+      return JSON.stringify({
+        kind: 'event',
+        event: {
+          hostId: 'host-pwa-01',
+          eventSeq: 11,
+          projectId: 'proj-1',
+          taskId: 'task-1',
+          sessionId: 'sess-1',
+          tsMs: 1_760_000_000_011,
+          causalityCmdId: null,
+          event: { kind: 'message_completed', full_text: 'local hot cache: ProcessTreeGuard' },
+        },
+      });
+    });
+
+    const wasm: PwaWasmCryptoRuntime = {
+      createSessionCipher: () => ({
+        decode_relay_packet_and_open_event: decodeStream,
+      }),
+      encode_relay_subscribe_client: () => new Uint8Array([0x01]),
+      encode_relay_mailbox_revoke: () => new Uint8Array([0x02]),
+      decode_relay_revoke_ack_json: () => '{}',
+      search_host_events: searchHostEvents,
+    };
+
+    const bridge = createLiveClientBridge(wasm);
+    const unsub = bridge.subscribeEvents('host-pwa-01', () => {});
+    const ws = MockWebSocket.instances[0]!;
+    ws.emitOpen();
+    ws.emitBinary(new Uint8Array([0xaa]));
+    ws.emitBinary(new Uint8Array([0xbb]));
+    await new Promise((r) => setTimeout(r, 0));
+
+    // 1. Online hybrid search merges & deduplicates (host-pwa-01, 11) preferring remote snippet
+    const hybrid = await bridge.searchGlobal('ProcessTreeGuard');
+    expect(hybrid.offlinePartial).toBe(false);
+    expect(hybrid.hits).toHaveLength(2);
+    expect(hybrid.hits[0]?.eventSeq).toBe(11);
+    expect(hybrid.hits[0]?.snippet).toContain('remote authoritative FTS5');
+    expect(hybrid.hits[0]?.hostAlias).toBe('MacBook-Pro-M4');
+    expect(hybrid.hits[1]?.eventSeq).toBe(4);
+
+    // 2. Remote failure mid-search degrades seamlessly to local hot_projection with offlinePartial = true
+    const degraded = await bridge.searchGlobal('ProcessTreeGuard');
+    expect(degraded.offlinePartial).toBe(true);
+    expect(degraded.hits).toHaveLength(1);
+    expect(degraded.hits[0]?.eventSeq).toBe(11);
+    expect(degraded.hits[0]?.snippet).toContain('local hot cache');
+
+    // 3. syncNativeTrayBadge deduplicates identical state payloads
+    const invoke = vi.fn().mockResolvedValue(undefined);
+    const tauriWindow = window as unknown as {
+      __TAURI_INTERNALS__?: { invoke?: typeof invoke };
+    };
+    tauriWindow.__TAURI_INTERNALS__ = { invoke };
+    try {
+      const tray = {
+        pendingCount: 2,
+        urgentEscalationCount: 0,
+        onlineHostCount: 1,
+        totalHostCount: 1,
+        tooltip: 'CC-AGENT · 待处理 2 项 · 1/1 台宿主机在线',
+      };
+      await bridge.syncNativeTrayBadge?.(tray);
+      await bridge.syncNativeTrayBadge?.({ ...tray });
+      expect(invoke).toHaveBeenCalledTimes(1);
+      await bridge.syncNativeTrayBadge?.({ ...tray, pendingCount: 1 });
+      expect(invoke).toHaveBeenCalledTimes(2);
+    } finally {
+      delete tauriWindow.__TAURI_INTERNALS__;
+    }
+
+    unsub();
+  });
 });

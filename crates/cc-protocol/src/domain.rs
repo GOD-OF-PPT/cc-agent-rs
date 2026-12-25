@@ -771,6 +771,12 @@ pub struct SearchHit {
     pub kind: String,
     pub ts_ms: i64,
     pub snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub task_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_alias: Option<String>,
 }
 
 /// Probed local CLI tool category for Host Doctor (`S-07` §五).
@@ -1707,4 +1713,17 @@ pub struct UnifiedInboxItem {
     pub asset_blake3_hex: Option<String>,
     #[serde(default)]
     pub escalation_id: Option<String>,
+}
+
+/// Read-only desktop system tray & floating quick-approval badge summary synthesized
+/// deterministically across all paired Hosts (`S-31` §五 / `D2-11`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeTrayBadgeState {
+    pub pending_count: u32,
+    pub urgent_escalation_count: u32,
+    pub online_host_count: u32,
+    pub total_host_count: u32,
+    pub tooltip: String,
 }

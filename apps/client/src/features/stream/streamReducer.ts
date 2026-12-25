@@ -1572,9 +1572,20 @@ export function prependBackfillEvents(
     applySingleEnvelope(prependedBlocks, ev, hostAlias, ctx);
   }
 
+  const needsChronoMerge =
+    state.earliestEventSeq !== null &&
+    fresh.some((ev) => ev.eventSeq > state.earliestEventSeq!);
+  const nextBlocks = needsChronoMerge
+    ? [...prependedBlocks, ...state.blocks].sort((a, b) => {
+        const aSeq = a.eventSeq ?? Number.MAX_SAFE_INTEGER;
+        const bSeq = b.eventSeq ?? Number.MAX_SAFE_INTEGER;
+        return aSeq - bSeq;
+      })
+    : [...prependedBlocks, ...state.blocks];
+
   return {
     ...state,
-    blocks: [...prependedBlocks, ...state.blocks],
+    blocks: nextBlocks,
     seenSeqs: nextSeen,
     earliestEventSeq: earliest,
   };

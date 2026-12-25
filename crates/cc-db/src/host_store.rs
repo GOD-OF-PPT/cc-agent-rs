@@ -1,5 +1,5 @@
 use crate::error::{DbError, map_rusqlite_error};
-use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
+use crate::fts::{build_matched_snippet, escape_fts5_phrase, escape_like_contains};
 use cc_protocol::{
     AgentsMdSyncProposalDto, AppError, ApprovalResolution, AssetState, AuthorizedClientSummary,
     ClientForm, ContextMention, CronJobPayload, CronJobSummary, CronMissedPolicy, CronRunRecord,
@@ -2516,7 +2516,7 @@ impl HostStore for SqliteHostStore {
                         .map_err(map_rusqlite_error)?;
                     let rows = stmt
                         .query_map(params![phrase, tid, limit as i64], |row| {
-                            parse_host_search_hit(&inner.host_id, row)
+                            parse_host_search_hit(&inner.host_id, &trimmed, row)
                         })
                         .map_err(map_rusqlite_error)?;
                     for row in rows {
@@ -2535,7 +2535,7 @@ impl HostStore for SqliteHostStore {
                         .map_err(map_rusqlite_error)?;
                     let rows = stmt
                         .query_map(params![phrase, limit as i64], |row| {
-                            parse_host_search_hit(&inner.host_id, row)
+                            parse_host_search_hit(&inner.host_id, &trimmed, row)
                         })
                         .map_err(map_rusqlite_error)?;
                     for row in rows {
@@ -2564,7 +2564,7 @@ impl HostStore for SqliteHostStore {
                     let rows = stmt
                         .query_map(
                             params![pattern, tid, SHORT_QUERY_SCAN_LIMIT, limit as i64],
-                            |row| parse_host_search_hit(&inner.host_id, row),
+                            |row| parse_host_search_hit(&inner.host_id, &trimmed, row),
                         )
                         .map_err(map_rusqlite_error)?;
                     for row in rows {
@@ -2589,7 +2589,7 @@ impl HostStore for SqliteHostStore {
                     let rows = stmt
                         .query_map(
                             params![pattern, SHORT_QUERY_SCAN_LIMIT, limit as i64],
-                            |row| parse_host_search_hit(&inner.host_id, row),
+                            |row| parse_host_search_hit(&inner.host_id, &trimmed, row),
                         )
                         .map_err(map_rusqlite_error)?;
                     for row in rows {
@@ -2597,6 +2597,8 @@ impl HostStore for SqliteHostStore {
                     }
                 }
             }
+
+            enrich_host_search_hits(&conn, &mut hits)?;
             Ok(hits)
         })
         .await
@@ -4689,7 +4691,11 @@ fn parse_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSummary
     })
 }
 
-fn parse_host_search_hit(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<SearchHit> {
+fn parse_host_search_hit(
+    host_id: &str,
+    query: &str,
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<SearchHit> {
     let seq: i64 = row.get(0)?;
     let text: String = row.get::<_, Option<String>>(5)?.unwrap_or_default();
     Ok(SearchHit {
@@ -4699,8 +4705,37 @@ fn parse_host_search_hit(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Re
         task_id: row.get(2)?,
         kind: row.get(3)?,
         ts_ms: row.get(4)?,
-        snippet: build_snippet(&text, 140),
+        snippet: build_matched_snippet(&text, query, 140),
+        task_title: None,
+        host_alias: None,
     })
+}
+
+fn enrich_host_search_hits(conn: &Connection, hits: &mut [SearchHit]) -> Result<(), DbError> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    let mut task_stmt = conn
+        .prepare_cached("SELECT title FROM tasks WHERE task_id = ?1")
+        .map_err(map_rusqlite_error)?;
+    let mut title_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for hit in hits.iter_mut() {
+        let Some(ref task_id) = hit.task_id else {
+            continue;
+        };
+        if let Some(cached) = title_cache.get(task_id) {
+            hit.task_title = cached.clone();
+            continue;
+        }
+        let fetched = match task_stmt.query_row(params![task_id], |r| r.get::<_, String>(0)) {
+            Ok(title) => Some(title),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(map_rusqlite_error(e)),
+        };
+        title_cache.insert(task_id.clone(), fetched.clone());
+        hit.task_title = fetched;
+    }
+    Ok(())
 }
 
 fn open_writer_connection(location: &DbLocation) -> Result<Connection, DbError> {

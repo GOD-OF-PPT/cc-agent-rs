@@ -94,6 +94,8 @@ export interface ProjectSidebarProps {
   onReconnectHost?: () => void;
   cronJobs?: readonly CronJobSummary[];
   onOpenCronAutomation?: () => void;
+  /** Desktop OS Vibrancy/Mica optical translucency flag (`S-31` §四 4.1). */
+  desktopVibrancy?: boolean;
 }
 
 export const ProjectSidebar = memo(function ProjectSidebar({
@@ -137,6 +139,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   onReconnectHost,
   cronJobs = [],
   onOpenCronAutomation,
+  desktopVibrancy = false,
 }: ProjectSidebarProps) {
   const [showArchived, setShowArchived] = useState(false);
   const [pendingArchive, setPendingArchive] = useState<{
@@ -307,7 +310,12 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   }, []);
 
   return (
-    <aside className="cc-project-sidebar" aria-label="项目与任务列表" data-testid="project-sidebar">
+    <aside
+      className="cc-project-sidebar cc-native-vibrancy-sidebar"
+      aria-label="项目与任务列表"
+      data-vibrancy={desktopVibrancy ? 'active' : 'solid-fallback'}
+      data-testid="project-sidebar"
+    >
       <div className="cc-project-sidebar-head">
         <div className="cc-project-sidebar-title-wrap">
           <span className="cc-project-sidebar-title">项目</span>

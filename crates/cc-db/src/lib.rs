@@ -7,6 +7,7 @@ pub mod host_store;
 pub mod replica_store;
 
 pub use error::DbError;
+pub use fts::{build_matched_snippet, build_snippet, escape_fts5_phrase, escape_like_contains};
 pub use host_store::{
     AdoptAssetCommitOutcome, AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome,
     CompactRecentEventSummary, CompactTaskMcpStatus, CrossHarnessHandoffCommit,
