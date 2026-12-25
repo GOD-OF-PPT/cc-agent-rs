@@ -5,16 +5,25 @@
 //! `HostStore` mutations via `cmd_dedup_log`, and broadcasts `HostDoctorUpdated` /
 //! `HostSettingsUpdated` events to all paired client devices.
 
+use crate::burnin_telemetry::{
+    BurnInTelemetrySource, CutoverSignOffExecutionOutcome, default_telemetry_source,
+    evaluate_burnin_cutover_report, execute_record_cutover_signoff,
+};
 use crate::quota_router::{
     MAX_QUOTA_WARNING_PCT, MIN_QUOTA_WARNING_PCT, validate_equivalence_groups,
 };
 use crate::security_audit::{SecurityPostureAuditor, SecurityTightenOutcome};
+use crate::v1_migration::{
+    V1ImportExecutionOutcome, V1MigrationConfig, execute_v1_project_import,
+    preview_v1_project_import,
+};
 use cc_adapters::{CommandSafetyGuard, ConstitutionalSafetyGuard, HostDoctorProber};
 use cc_crypto::SecretRedactor;
 use cc_db::{CommitOutcome, HostMutation, HostStore};
 use cc_protocol::{
-    AppError, ClientCommand, ClientCommandEnvelope, EffectiveSettings, ErrorCode, EventEnvelope,
-    HostDoctorReport, HostSettingsPatch, RecoveryAction, SecurityPostureReport,
+    AppError, BurnInCutoverReport, ClientCommand, ClientCommandEnvelope, EffectiveSettings,
+    ErrorCode, EventEnvelope, HostDoctorReport, HostSettingsPatch, RecoveryAction,
+    SecurityPostureReport, V1ProjectImportPreview,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -33,6 +42,15 @@ pub enum SettingsCommandOutcome {
     },
     SecurityPostureUpdated {
         report: SecurityPostureReport,
+        event_seq: u64,
+    },
+    V1ProjectsImported {
+        imported_count: u32,
+        skipped_count: u32,
+        event_seq: u64,
+    },
+    CutoverSignOffUpdated {
+        report: BurnInCutoverReport,
         event_seq: u64,
     },
     DuplicateIgnored {
@@ -360,6 +378,8 @@ pub struct HostSettingsController<S: HostStore> {
     store: Arc<S>,
     prober: HostDoctorProber,
     security_auditor: SecurityPostureAuditor,
+    v1_migration_config: V1MigrationConfig,
+    burnin_telemetry: Arc<dyn BurnInTelemetrySource>,
     redactor: Arc<SecretRedactor>,
     /// Serializes read-validate-merge-commit for `UpdateHostSettings` to eliminate concurrent TOCTOU lost updates (`HV-02`/`I-01`).
     settings_write_lock: Arc<Mutex<()>>,
@@ -374,6 +394,8 @@ impl<S: HostStore> HostSettingsController<S> {
             store,
             prober,
             security_auditor: SecurityPostureAuditor::default(),
+            v1_migration_config: V1MigrationConfig::default(),
+            burnin_telemetry: default_telemetry_source(None),
             redactor: Arc::new(SecretRedactor::new()),
             settings_write_lock: Arc::new(Mutex::new(())),
             broadcast_tx,
@@ -384,6 +406,46 @@ impl<S: HostStore> HostSettingsController<S> {
     pub fn with_security_auditor(mut self, auditor: SecurityPostureAuditor) -> Self {
         self.security_auditor = auditor;
         self
+    }
+
+    /// Configures a custom `V1MigrationConfig` (e.g., isolated test home directory).
+    pub fn with_v1_migration_config(mut self, config: V1MigrationConfig) -> Self {
+        self.v1_migration_config = config;
+        self
+    }
+
+    /// Configures a custom `BurnInTelemetrySource` for shadow burn-in & cutover evaluation (`S-34`).
+    pub fn with_burnin_telemetry_source(mut self, source: Arc<dyn BurnInTelemetrySource>) -> Self {
+        self.burnin_telemetry = source;
+        self
+    }
+
+    /// Previews a legacy v1 project manifest strictly `O_RDONLY` without mutating disk (`S-34` §五).
+    pub async fn preview_v1_project_import(
+        &self,
+        manifest_path: &str,
+    ) -> Result<V1ProjectImportPreview, AppError> {
+        preview_v1_project_import(
+            &self.host_id,
+            self.store.as_ref(),
+            &self.v1_migration_config,
+            manifest_path,
+        )
+        .await
+    }
+
+    /// Evaluates the 7-day shadow burn-in & `GAS-01`–`GAS-04` cutover readiness report (`S-34` §五).
+    pub async fn get_burnin_cutover_report(
+        &self,
+        now_ms: i64,
+    ) -> Result<BurnInCutoverReport, AppError> {
+        evaluate_burnin_cutover_report(
+            &self.host_id,
+            self.store.as_ref(),
+            self.burnin_telemetry.as_ref(),
+            now_ms,
+        )
+        .await
     }
 
     /// Evaluates the live 6-item Host security posture snapshot (`S-33` §五).
@@ -575,6 +637,74 @@ impl<S: HostStore> HostSettingsController<S> {
                         Ok(SettingsCommandOutcome::SecurityPostureUpdated { report, event_seq })
                     }
                     SecurityTightenOutcome::DuplicateIgnored { result_seq } => {
+                        Ok(SettingsCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::ImportV1Projects {
+                manifest_path,
+                selected_repo_paths,
+            } => {
+                match execute_v1_project_import(
+                    &self.host_id,
+                    self.store.as_ref(),
+                    &self.v1_migration_config,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &manifest_path,
+                    &selected_repo_paths,
+                    now_ms,
+                )
+                .await?
+                {
+                    V1ImportExecutionOutcome::Applied {
+                        imported_count,
+                        skipped_count,
+                        envelopes,
+                        ..
+                    } => {
+                        let event_seq = envelopes.last().map_or(0, |e| e.event_seq);
+                        for ev in envelopes {
+                            let _ = self.broadcast_tx.send(ev);
+                        }
+                        Ok(SettingsCommandOutcome::V1ProjectsImported {
+                            imported_count,
+                            skipped_count,
+                            event_seq,
+                        })
+                    }
+                    V1ImportExecutionOutcome::DuplicateIgnored { result_seq } => {
+                        Ok(SettingsCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::RecordCutoverSignOff {
+                checklist_digest_blake3,
+                note,
+            } => {
+                match execute_record_cutover_signoff(
+                    &self.host_id,
+                    self.store.as_ref(),
+                    self.burnin_telemetry.as_ref(),
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &checklist_digest_blake3,
+                    note.as_deref(),
+                    now_ms,
+                )
+                .await?
+                {
+                    CutoverSignOffExecutionOutcome::Applied {
+                        report, envelope, ..
+                    } => {
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(SettingsCommandOutcome::CutoverSignOffUpdated {
+                            report: *report,
+                            event_seq,
+                        })
+                    }
+                    CutoverSignOffExecutionOutcome::DuplicateIgnored { result_seq } => {
                         Ok(SettingsCommandOutcome::DuplicateIgnored { result_seq })
                     }
                 }

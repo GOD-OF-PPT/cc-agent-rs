@@ -29,6 +29,7 @@ import {
 import type {
   AppError,
   AuthorizedClientSummary,
+  BurnInCutoverReport,
   ChangedFileSummary,
   ClientCommand,
   ClientForm,
@@ -63,6 +64,7 @@ import type {
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
   UnifiedInboxItem,
+  V1ProjectImportPreview,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
@@ -463,6 +465,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveSnapshots = new Map<string, HostConnectionSnapshot>();
   const liveDoctorReports = new Map<string, HostDoctorReport>();
   const liveSecurityPosture = new Map<string, SecurityPostureReport>();
+  const liveBurnInReports = new Map<string, BurnInCutoverReport>();
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
   const liveProjects = new Map<string, ProjectSummary[]>();
   const liveTasks = new Map<string, TaskDetail[]>();
@@ -693,6 +696,27 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         });
       } else if (ev.event.kind === 'security_posture_updated') {
         liveSecurityPosture.set(hostId, ev.event.report);
+      } else if (ev.event.kind === 'cutover_sign_off_updated') {
+        const prevBurnIn = liveBurnInReports.get(hostId);
+        if (prevBurnIn) {
+          liveBurnInReports.set(hostId, {
+            ...prevBurnIn,
+            signedOffAtMs: ev.event.signed_off_at_ms,
+            signedOffNote: ev.event.note ?? null,
+          });
+        } else {
+          liveBurnInReports.set(hostId, {
+            hostId,
+            generatedAtMs: ev.tsMs,
+            burninDaysElapsed: 7,
+            isolationVerified: true,
+            metrics: [],
+            goldenScenarios: [],
+            readyForCutover: true,
+            signedOffAtMs: ev.event.signed_off_at_ms,
+            signedOffNote: ev.event.note ?? null,
+          });
+        }
       } else if (ev.event.kind === 'authorized_client_updated') {
         const prevSec = liveSecurityPosture.get(hostId);
         if (prevSec) {
@@ -1603,6 +1627,60 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         checks: [],
       };
     },
+    async previewV1ProjectImport(
+      hostId: string,
+      manifestPath: string,
+    ): Promise<V1ProjectImportPreview> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<V1ProjectImportPreview>('cc_preview_v1_project_import', {
+          hostId,
+          manifestPath,
+        });
+      }
+      const snap = liveSnapshots.get(hostId);
+      if (!snap || snap.routeTier === 'offline' || snap.phase === 'offline') {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线，恢复在线后可执行只读导入与切流签署',
+          'retry_pairing_connect',
+          '重试连接',
+          hostId,
+        );
+      }
+      throw makeAppError(
+        'V1_MANIFEST_NOT_FOUND',
+        '未找到指定的只读 v1 清单文件，请核对路径后重试',
+        'edit_manifest_path',
+        '修改路径',
+        hostId,
+      );
+    },
+    async getBurnInCutoverReport(hostId: string): Promise<BurnInCutoverReport> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<BurnInCutoverReport>('cc_get_burnin_cutover_report', { hostId });
+      }
+      const cached = liveBurnInReports.get(hostId);
+      if (cached) {
+        return {
+          ...cached,
+          metrics: cached.metrics.map((m) => ({ ...m })),
+          goldenScenarios: cached.goldenScenarios.map((g) => ({ ...g })),
+        };
+      }
+      return {
+        hostId,
+        generatedAtMs: 0,
+        burninDaysElapsed: 0,
+        isolationVerified: true,
+        metrics: [],
+        goldenScenarios: [],
+        readyForCutover: false,
+        signedOffAtMs: null,
+        signedOffNote: null,
+      };
+    },
     async getEffectiveSettings(
       hostId: string,
       projectId?: string,
@@ -2027,6 +2105,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       liveSnapshots.clear();
       liveDoctorReports.clear();
       liveSecurityPosture.clear();
+      liveBurnInReports.clear();
       liveEffectiveSettings.clear();
       liveProjects.clear();
       liveTasks.clear();

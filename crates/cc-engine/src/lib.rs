@@ -3,6 +3,7 @@
 
 pub mod approval_manager;
 pub mod asset_store;
+pub mod burnin_telemetry;
 pub mod checkpoint;
 pub mod cron_scheduler;
 pub mod design_pipeline;
@@ -26,6 +27,7 @@ pub mod stream_pump;
 pub mod supervisor_scheduler;
 pub mod task_manager;
 pub mod team_orchestrator;
+pub mod v1_migration;
 pub mod workspace_inspector;
 pub mod worktree;
 pub mod worktree_gc;
@@ -37,6 +39,13 @@ pub use approval_manager::{
 pub use asset_store::{
     AssetChunkIngestOutcome, MAX_ASSETS_PER_TURN, TaskAssetStore, is_valid_blake3_hex,
     mime_to_ext, probe_image_dimensions,
+};
+pub use burnin_telemetry::{
+    BurnInTelemetrySnapshot, BurnInTelemetrySource, CutoverSignOffExecutionOutcome,
+    DualTrackIsolationConfig, FakeBurnInTelemetrySource, HostBurnInTelemetryCollector,
+    REQUIRED_BURNIN_DAYS, SUPPORT_CONTACT_EMAIL, build_cutover_retirement_markdown,
+    compute_cutover_checklist_digest, default_golden_scenarios_all_pass, default_telemetry_source,
+    evaluate_burnin_cutover_report, execute_record_cutover_signoff, redact_burnin_cutover_report,
 };
 pub use design_pipeline::{
     LOCAL_REFERENCE_ROLE_NAME, MAX_ADOPTED_MOCKUPS_PER_TURN, MIN_DESIGN_PROMPT_CHARS,
@@ -166,6 +175,10 @@ pub use team_orchestrator::{
     prepare_agents_md_proposal, redact_agents_md_proposal, redact_team_template,
     redact_team_topology, resolve_role_execution_target, role_requires_exclusive_writer_lease,
     validate_and_sanitize_team_template,
+};
+pub use v1_migration::{
+    DEFAULT_V1_MANIFEST_PATH, MAX_V1_MANIFEST_BYTES, V1ImportExecutionOutcome, V1MigrationConfig,
+    execute_v1_project_import, filter_v1_safe_commands, preview_v1_project_import,
 };
 pub use workspace_inspector::{
     ActiveWorktreeWatch, DEFAULT_DIFF_VIEWPORT_LINES, ExternalIdeKind, ExternalIdeLauncher,

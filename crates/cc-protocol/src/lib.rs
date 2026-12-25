@@ -10,7 +10,8 @@ pub mod relay;
 
 pub use domain::{
     AgentsMdSyncProposalDto, ApprovalResolution, AssetState, AuthorizedClientSummary,
-    BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID, ChangedFileSummary, ClientForm, ConnectionHostEvent,
+    BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID, BurnInCutoverReport, BurnInMetricRow, ChangedFileSummary,
+    ClientForm, ConnectionHostEvent,
     ConnectionPhase, ContextMention, CronJobPayload, CronJobSummary, CronMissedPolicy,
     CronRunRecord, CronSchedulePreview, CronTriggerKind, DEFAULT_QUOTA_WARNING_PCT,
     DiffCommentItem, DiffSide,
@@ -18,6 +19,7 @@ pub use domain::{
     EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry, ExternalSessionPreview,
     ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
     GoalAcceptanceCriterion, GoalContractDto, GoalControlAction, GoalRunStatus, GoalStateSnapshot,
+    GoldenScenarioSignoff,
     HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HostCapabilities,
     HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary, HostToolAuthState,
     HostToolKind, HostToolProbeItem, NativeTrayBadgeState, OfflineMailboxEntry, OfflineQueueItem,
@@ -33,6 +35,7 @@ pub use domain::{
     SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, SyntaxTokenKind,
     TaskAssetSummary, TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
     ToolCategory, TurnCheckpointSummary, TurnErrorCategory, UnifiedInboxItem, UnifiedInboxKind,
+    V1ImportCandidateStatus, V1ProjectImportCandidate, V1ProjectImportPreview,
     WorkMode, WorkspaceFileMatch, WorktreeGcCandidate, builtin_equivalence_groups,
     builtin_project_fallback_chain, builtin_team_templates, default_goal_completion_promise,
     default_quota_warning_pct, is_archivable_terminal_status, is_muted_until_active,
@@ -219,6 +222,8 @@ mod tests {
         AppError::export_all(&cfg).expect("export AppError");
         AssetChunkFrame::export_all(&cfg).expect("export AssetChunkFrame");
         AuthorizedClientSummary::export_all(&cfg).expect("export AuthorizedClientSummary");
+        BurnInCutoverReport::export_all(&cfg).expect("export BurnInCutoverReport");
+        BurnInMetricRow::export_all(&cfg).expect("export BurnInMetricRow");
         ChangedFileSummary::export_all(&cfg).expect("export ChangedFileSummary");
         ClientCommandEnvelope::export_all(&cfg).expect("export ClientCommandEnvelope");
         ConnectionHostEvent::export_all(&cfg).expect("export ConnectionHostEvent");
@@ -245,6 +250,7 @@ mod tests {
         GoalControlAction::export_all(&cfg).expect("export GoalControlAction");
         GoalRunStatus::export_all(&cfg).expect("export GoalRunStatus");
         GoalStateSnapshot::export_all(&cfg).expect("export GoalStateSnapshot");
+        GoldenScenarioSignoff::export_all(&cfg).expect("export GoldenScenarioSignoff");
         HarnessChannelDescriptor::export_all(&cfg).expect("export HarnessChannelDescriptor");
         HarnessModelDescriptor::export_all(&cfg).expect("export HarnessModelDescriptor");
         HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
@@ -301,6 +307,9 @@ mod tests {
         TurnCheckpointSummary::export_all(&cfg).expect("export TurnCheckpointSummary");
         UnifiedInboxItem::export_all(&cfg).expect("export UnifiedInboxItem");
         UnifiedInboxKind::export_all(&cfg).expect("export UnifiedInboxKind");
+        V1ImportCandidateStatus::export_all(&cfg).expect("export V1ImportCandidateStatus");
+        V1ProjectImportCandidate::export_all(&cfg).expect("export V1ProjectImportCandidate");
+        V1ProjectImportPreview::export_all(&cfg).expect("export V1ProjectImportPreview");
         WorkspaceFileMatch::export_all(&cfg).expect("export WorkspaceFileMatch");
         WorktreeGcCandidate::export_all(&cfg).expect("export WorktreeGcCandidate");
 
@@ -2023,5 +2032,110 @@ mod tests {
         );
         assert_eq!(chmod_err.recovery.kind, "copy_remediation_command");
         assert_eq!(chmod_err.recovery.label, "复制修正命令");
+    }
+
+    #[test]
+    fn s34_v1_import_and_cutover_protocol_roundtrip() {
+        let preview = V1ProjectImportPreview {
+            host_id: "host-mac-studio".into(),
+            manifest_path: "/Users/gordon/.cc-agent/projects.json".into(),
+            read_only_verified: true,
+            candidates: vec![
+                V1ProjectImportCandidate {
+                    name: "cc-agent-rs".into(),
+                    repo_path: "/Users/gordon/githome/cc-agent-rs".into(),
+                    default_branch: "main".into(),
+                    safe_commands: vec!["cargo test".into()],
+                    stripped_unsafe_commands: vec!["rm -rf /".into()],
+                    status: V1ImportCandidateStatus::Importable,
+                    note: Some("已自动剔除 1 条高危命令".into()),
+                },
+                V1ProjectImportCandidate {
+                    name: "missing-repo".into(),
+                    repo_path: "/Users/gordon/does-not-exist".into(),
+                    default_branch: "main".into(),
+                    safe_commands: vec![],
+                    stripped_unsafe_commands: vec![],
+                    status: V1ImportCandidateStatus::MissingOrInvalidRepo,
+                    note: None,
+                },
+            ],
+        };
+        let (p_bytes, p_comp) = FrameCodec::encode_named(&preview).expect("encode preview");
+        let p_dec: V1ProjectImportPreview =
+            FrameCodec::decode_named(&p_bytes, p_comp).expect("decode preview");
+        assert_eq!(p_dec, preview);
+
+        let report = BurnInCutoverReport {
+            host_id: "host-mac-studio".into(),
+            generated_at_ms: 1_760_600_000_000,
+            burnin_days_elapsed: 7,
+            isolation_verified: true,
+            metrics: vec![BurnInMetricRow {
+                id: "vps_peak_rss_mb".into(),
+                label: "VPS 中继峰值常驻内存".into(),
+                observed_value: "18.4 MB".into(),
+                target_threshold: "< 30 MB".into(),
+                passed: true,
+            }],
+            golden_scenarios: vec![GoldenScenarioSignoff {
+                id: "GAS-01".into(),
+                title: "停 VPS 本地 Goal 2.0 闭环".into(),
+                passed: true,
+                evidence: "cargo test s23_goal_ratchet_verify_hud PASS".into(),
+            }],
+            ready_for_cutover: true,
+            signed_off_at_ms: Some(1_760_600_001_000),
+            signed_off_note: Some("v2 零停机切流签署".into()),
+        };
+        let (r_bytes, r_comp) = FrameCodec::encode_named(&report).expect("encode report");
+        let r_dec: BurnInCutoverReport =
+            FrameCodec::decode_named(&r_bytes, r_comp).expect("decode report");
+        assert_eq!(r_dec, report);
+
+        for cmd in [
+            ClientCommand::ImportV1Projects {
+                manifest_path: "/tmp/projects.json".into(),
+                selected_repo_paths: vec!["/Users/gordon/githome/cc-agent-rs".into()],
+            },
+            ClientCommand::RecordCutoverSignOff {
+                checklist_digest_blake3: "ab".repeat(32),
+                note: Some("GA cutover".into()),
+            },
+        ] {
+            let (cb, cc) = FrameCodec::encode_named(&cmd).expect("encode cmd");
+            let cd: ClientCommand = FrameCodec::decode_named(&cb, cc).expect("decode cmd");
+            assert_eq!(cd, cmd);
+        }
+
+        let ev_imp = DomainEvent::V1ProjectsImported {
+            imported_count: 3,
+            skipped_count: 1,
+        };
+        assert_eq!(ev_imp.kind_name(), "v1_projects_imported");
+        assert_eq!(ev_imp.searchable_text(), None);
+
+        let ev_co = DomainEvent::CutoverSignOffUpdated {
+            signed_off_at_ms: 1_760_600_001_000,
+            checklist_digest_blake3: "cd".repeat(32),
+            note: Some("signed".into()),
+        };
+        assert_eq!(ev_co.kind_name(), "cutover_sign_off_updated");
+        assert_eq!(ev_co.searchable_text(), None);
+        let (eb, ec) = FrameCodec::encode_named(&ev_co).expect("encode cutover ev");
+        let ed: DomainEvent = FrameCodec::decode_named(&eb, ec).expect("decode cutover ev");
+        assert_eq!(ed, ev_co);
+
+        let err_nf = AppError::from_code(ErrorCode::V1ManifestNotFound, None, None);
+        assert_eq!(err_nf.summary, "未找到指定的只读 v1 清单文件，请核对路径后重试");
+        assert_eq!(err_nf.recovery.label, "修改路径");
+
+        let err_inv = AppError::from_code(ErrorCode::V1ManifestInvalid, None, None);
+        assert_eq!(err_inv.summary, "v1 项目清单 JSON 格式无效，请检查文件内容后重试");
+        assert_eq!(err_inv.recovery.label, "修改路径");
+
+        let err_inc = AppError::from_code(ErrorCode::CutoverGatesIncomplete, None, None);
+        assert_eq!(err_inc.summary, "尚有必选验收门禁未通过，暂不可签署正式切流");
+        assert_eq!(err_inc.recovery.label, "查看未通过项");
     }
 }

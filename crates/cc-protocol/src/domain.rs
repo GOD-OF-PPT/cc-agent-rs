@@ -1778,3 +1778,85 @@ pub struct SecurityPostureReport {
     #[serde(default)]
     pub checks: Vec<SecurityCheckItem>,
 }
+
+/// Classification of a single candidate entry parsed from a read-only v1 JSON project manifest (`S-34` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum V1ImportCandidateStatus {
+    Importable,
+    AlreadyRegistered,
+    MissingOrInvalidRepo,
+}
+
+/// Single candidate project parsed from a read-only v1 JSON manifest (`S-34` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct V1ProjectImportCandidate {
+    pub name: String,
+    pub repo_path: String,
+    pub default_branch: String,
+    #[serde(default)]
+    pub safe_commands: Vec<String>,
+    #[serde(default)]
+    pub stripped_unsafe_commands: Vec<String>,
+    pub status: V1ImportCandidateStatus,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Read-only preview returned by `ClientBridge::previewV1ProjectImport` (`S-34` §五 / `D2-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct V1ProjectImportPreview {
+    pub host_id: String,
+    pub manifest_path: String,
+    pub read_only_verified: bool,
+    #[serde(default)]
+    pub candidates: Vec<V1ProjectImportCandidate>,
+}
+
+/// Single hard shadow burn-in telemetry metric row (`S-34` §五 / `roadmap-rs.md` §6.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnInMetricRow {
+    pub id: String,
+    pub label: String,
+    pub observed_value: String,
+    pub target_threshold: String,
+    pub passed: bool,
+}
+
+/// Golden Acceptance Scenario (`GAS-01`–`GAS-04`) sign-off row (`S-34` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct GoldenScenarioSignoff {
+    pub id: String,
+    pub title: String,
+    pub passed: bool,
+    pub evidence: String,
+}
+
+/// Complete 7-day dual-track shadow burn-in telemetry & v1 cutover readiness report (`S-34` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnInCutoverReport {
+    pub host_id: String,
+    pub generated_at_ms: i64,
+    pub burnin_days_elapsed: u32,
+    pub isolation_verified: bool,
+    #[serde(default)]
+    pub metrics: Vec<BurnInMetricRow>,
+    #[serde(default)]
+    pub golden_scenarios: Vec<GoldenScenarioSignoff>,
+    pub ready_for_cutover: bool,
+    #[serde(default)]
+    pub signed_off_at_ms: Option<i64>,
+    #[serde(default)]
+    pub signed_off_note: Option<String>,
+}

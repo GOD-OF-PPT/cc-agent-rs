@@ -1664,7 +1664,18 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
         }
         DomainEvent::TaskMuteUpdated { .. }
         | DomainEvent::TaskArchived { .. }
-        | DomainEvent::WorktreeGcExecuted { .. } => {}
+        | DomainEvent::WorktreeGcExecuted { .. }
+        | DomainEvent::V1ProjectsImported { .. } => {}
+        DomainEvent::CutoverSignOffUpdated {
+            checklist_digest_blake3,
+            note,
+            ..
+        } => {
+            redact_in_place(checklist_digest_blake3, redactor);
+            if let Some(n) = note {
+                redact_in_place(n, redactor);
+            }
+        }
         DomainEvent::SecurityPostureUpdated { report } => {
             redact_in_place(&mut report.host_id, redactor);
             redact_in_place(&mut report.data_dir_path, redactor);

@@ -9,6 +9,10 @@ use crate::approval_manager::{
     ApprovalManager, ApprovalResolveOutcome, build_hibernated_wakeup_prompt,
 };
 use crate::asset_store::{MAX_ASSETS_PER_TURN, TaskAssetStore};
+use crate::burnin_telemetry::{
+    BurnInTelemetrySource, CutoverSignOffExecutionOutcome, default_telemetry_source,
+    evaluate_burnin_cutover_report, execute_record_cutover_signoff,
+};
 use crate::checkpoint::{
     MAX_CHECKPOINT_WINDOW, capture_post_turn_tree, capture_pre_turn_tree, execute_turn_rollback,
     prune_checkpoint_refs, resolve_git_dir,
@@ -71,6 +75,10 @@ use crate::team_orchestrator::{
 };
 use crate::workspace_inspector::{
     format_diff_comments_rework_prompt, validate_safe_worktree_rel_path,
+};
+use crate::v1_migration::{
+    V1ImportExecutionOutcome, V1MigrationConfig, execute_v1_project_import,
+    preview_v1_project_import,
 };
 use crate::worktree_gc::{
     WorktreeGcExecutionOutcome, execute_worktree_gc_on_host, preview_worktree_gc_candidates,
@@ -304,6 +312,15 @@ pub enum StreamCommandOutcome {
         report: Box<cc_protocol::SecurityPostureReport>,
         event_seq: u64,
     },
+    V1ProjectsImported {
+        imported_count: u32,
+        skipped_count: u32,
+        event_seq: u64,
+    },
+    CutoverSignOffUpdated {
+        report: Box<cc_protocol::BurnInCutoverReport>,
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +457,8 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     cron_dispatch_lock: Arc<Mutex<()>>,
     worktree_gc_lock: Arc<Mutex<()>>,
     security_auditor: SecurityPostureAuditor,
+    v1_migration_config: V1MigrationConfig,
+    burnin_telemetry: Arc<dyn BurnInTelemetrySource>,
     queued_cron_prompts: Arc<Mutex<VecDeque<(String, String, String)>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -476,6 +495,8 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             cron_dispatch_lock: Arc::clone(&self.cron_dispatch_lock),
             worktree_gc_lock: Arc::clone(&self.worktree_gc_lock),
             security_auditor: self.security_auditor.clone(),
+            v1_migration_config: self.v1_migration_config.clone(),
+            burnin_telemetry: Arc::clone(&self.burnin_telemetry),
             queued_cron_prompts: Arc::clone(&self.queued_cron_prompts),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
@@ -530,6 +551,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             cron_dispatch_lock: Arc::new(Mutex::new(())),
             worktree_gc_lock: Arc::new(Mutex::new(())),
             security_auditor: SecurityPostureAuditor::default(),
+            v1_migration_config: V1MigrationConfig::default(),
+            burnin_telemetry: default_telemetry_source(None),
             queued_cron_prompts: Arc::new(Mutex::new(VecDeque::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -542,6 +565,18 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         self
     }
 
+    /// Configures a custom `V1MigrationConfig` (e.g., isolated test home directory).
+    pub fn with_v1_migration_config(mut self, config: V1MigrationConfig) -> Self {
+        self.v1_migration_config = config;
+        self
+    }
+
+    /// Configures a custom `BurnInTelemetrySource` for shadow burn-in & cutover evaluation (`S-34`).
+    pub fn with_burnin_telemetry_source(mut self, source: Arc<dyn BurnInTelemetrySource>) -> Self {
+        self.burnin_telemetry = source;
+        self
+    }
+
     /// Evaluates the live 6-item Host security posture snapshot (`S-33` §五).
     pub async fn get_security_posture(
         &self,
@@ -550,6 +585,34 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         self.security_auditor
             .evaluate(&self.host_id, self.store.as_ref(), now_ms)
             .await
+    }
+
+    /// Previews a legacy v1 project manifest strictly `O_RDONLY` (`S-34` §五).
+    pub async fn preview_v1_project_import(
+        &self,
+        manifest_path: &str,
+    ) -> Result<cc_protocol::V1ProjectImportPreview, AppError> {
+        preview_v1_project_import(
+            &self.host_id,
+            self.store.as_ref(),
+            &self.v1_migration_config,
+            manifest_path,
+        )
+        .await
+    }
+
+    /// Evaluates the 7-day shadow burn-in & `GAS-01`–`GAS-04` cutover readiness report (`S-34` §五).
+    pub async fn get_burnin_cutover_report(
+        &self,
+        now_ms: i64,
+    ) -> Result<cc_protocol::BurnInCutoverReport, AppError> {
+        evaluate_burnin_cutover_report(
+            &self.host_id,
+            self.store.as_ref(),
+            self.burnin_telemetry.as_ref(),
+            now_ms,
+        )
+        .await
     }
 
     /// Returns live resident process count for `(task_id, role)` (`S-25` 0-idle-process check).
@@ -1714,6 +1777,77 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         })
                     }
                     SecurityTightenOutcome::DuplicateIgnored { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::ImportV1Projects {
+                manifest_path,
+                selected_repo_paths,
+            } => {
+                match execute_v1_project_import(
+                    &self.host_id,
+                    self.store.as_ref(),
+                    &self.v1_migration_config,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &manifest_path,
+                    &selected_repo_paths,
+                    now_ms,
+                )
+                .await?
+                {
+                    V1ImportExecutionOutcome::Applied {
+                        imported_count,
+                        skipped_count,
+                        mut envelopes,
+                        ..
+                    } => {
+                        let event_seq = envelopes.last().map_or(0, |e| e.event_seq);
+                        for ev in &mut envelopes {
+                            redact_stream_event(&mut ev.event, &self.redactor);
+                        }
+                        for ev in envelopes {
+                            let _ = self.broadcast_tx.send(ev);
+                        }
+                        Ok(StreamCommandOutcome::V1ProjectsImported {
+                            imported_count,
+                            skipped_count,
+                            event_seq,
+                        })
+                    }
+                    V1ImportExecutionOutcome::DuplicateIgnored { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::RecordCutoverSignOff {
+                checklist_digest_blake3,
+                note,
+            } => {
+                match execute_record_cutover_signoff(
+                    &self.host_id,
+                    self.store.as_ref(),
+                    self.burnin_telemetry.as_ref(),
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &checklist_digest_blake3,
+                    note.as_deref(),
+                    now_ms,
+                )
+                .await?
+                {
+                    CutoverSignOffExecutionOutcome::Applied {
+                        report,
+                        mut envelope,
+                        ..
+                    } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::CutoverSignOffUpdated { report, event_seq })
+                    }
+                    CutoverSignOffExecutionOutcome::DuplicateIgnored { result_seq } => {
                         Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
                     }
                 }
@@ -10948,7 +11082,18 @@ pub fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         }
         DomainEvent::TaskMuteUpdated { .. }
         | DomainEvent::TaskArchived { .. }
-        | DomainEvent::WorktreeGcExecuted { .. } => {}
+        | DomainEvent::WorktreeGcExecuted { .. }
+        | DomainEvent::V1ProjectsImported { .. } => {}
+        DomainEvent::CutoverSignOffUpdated {
+            checklist_digest_blake3,
+            note,
+            ..
+        } => {
+            redact_in_place(checklist_digest_blake3, redactor);
+            if let Some(n) = note {
+                redact_in_place(n, redactor);
+            }
+        }
         DomainEvent::SecurityPostureUpdated { report } => {
             redact_in_place(&mut report.host_id, redactor);
             redact_in_place(&mut report.data_dir_path, redactor);

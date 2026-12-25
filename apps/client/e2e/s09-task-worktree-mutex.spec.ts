@@ -89,7 +89,7 @@ async function assertZeroOverflow(page: Page) {
 
 async function assertZeroFutureStubControls(page: Page) {
   // S-30+ future surfaces must stay hidden (`CS-02` zero-stub redline)
-  const forbiddenTexts = ['导入 v1'];
+  const forbiddenTexts = ['敬请期待', 'Coming soon'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

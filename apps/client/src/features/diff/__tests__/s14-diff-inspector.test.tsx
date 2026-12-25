@@ -199,6 +199,23 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
       revokedDeviceCount: 0,
       checks: [],
     })),
+    previewV1ProjectImport: vi.fn(async (hostId, manifestPath) => ({
+      hostId,
+      manifestPath,
+      readOnlyVerified: true,
+      candidates: [],
+    })),
+    getBurnInCutoverReport: vi.fn(async (hostId) => ({
+      hostId,
+      generatedAtMs: Date.now(),
+      burninDaysElapsed: 7,
+      isolationVerified: true,
+      metrics: [],
+      goldenScenarios: [],
+      readyForCutover: false,
+      signedOffAtMs: null,
+      signedOffNote: null,
+    })),
     getEffectiveSettings: vi.fn(
       async (): Promise<EffectiveSettings> => ({
         hostId: 'host-mac-studio',

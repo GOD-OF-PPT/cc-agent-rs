@@ -65,6 +65,8 @@ import type {
   AgentsMdSyncProposalDto,
   AppError,
   AuthorizedClientSummary,
+  BurnInCutoverReport,
+  BurnInMetricRow,
   ChangedFileSummary,
   ClientCommand,
   ClientForm,
@@ -84,6 +86,7 @@ import type {
   ExternalTakeoverInfo,
   GoalContractDto,
   GoalStateSnapshot,
+  GoldenScenarioSignoff,
   HostConnectionSnapshot,
   HostDoctorReport,
   HarnessChannelDescriptor,
@@ -119,6 +122,8 @@ import type {
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
   UnifiedInboxItem,
+  V1ProjectImportCandidate,
+  V1ProjectImportPreview,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
@@ -378,6 +383,15 @@ export interface PairingFixtureController {
   simulateRemoteDeviceRevokedForSecurity(hostId?: string): void;
   runScenarioS33SecurityPostureWarnAndTighten(): void;
   runScenarioS33FullSurfaceA11yAndEscapeIsolation(): void;
+  setV1ImportLatencyMs(ms: number): void;
+  setCutoverTelemetryLatencyMs(ms: number): void;
+  setNextV1PreviewError(code: 'V1_MANIFEST_NOT_FOUND' | 'V1_MANIFEST_INVALID' | null): void;
+  setCutoverGateBlocked(hostId: string, blocked: boolean): void;
+  setFailNextBurnInRefresh(fail: boolean): void;
+  simulateRemoteCutoverSignOff(hostId?: string, note?: string): void;
+  runScenarioS34V1ReadonlyImportAndGuardStrip(): void;
+  runScenarioS34BurninTelemetryGas0104AndCutoverSignoff(): void;
+  runScenarioS34FinalProjectExit34Of34(): void;
 }
 
 interface PendingPairingState {
@@ -791,10 +805,220 @@ export function createFixtureBridge(): ClientBridge {
   const doctorByHost = new Map<string, HostDoctorReport>();
   const securityPostureByHost = new Map<string, SecurityPostureReport>();
   const revokedDeviceCountByHost = new Map<string, number>();
+  const burnInReportByHost = new Map<string, BurnInCutoverReport>();
+  const burnInBlockedByHost = new Map<string, boolean>();
+  const burnInSignOffByHost = new Map<
+    string,
+    { signedOffAtMs: number; note: string | null }
+  >();
+  const v1ManifestCandidatesByHost = new Map<string, V1ProjectImportCandidate[]>();
   const settingsByHost = new Map<string, EffectiveSettings>();
   let securityAuditLatencyMs = 40;
   let failNextTightenWithChmod = false;
   let failNextSecurityAudit = false;
+  let v1ImportLatencyMs = 40;
+  let cutoverTelemetryLatencyMs = 40;
+  let nextV1PreviewError: 'V1_MANIFEST_NOT_FOUND' | 'V1_MANIFEST_INVALID' | null = null;
+  let failNextBurnInRefresh = false;
+
+  function buildFixtureV1Candidates(hostId: string): V1ProjectImportCandidate[] {
+    const existing = projectsByHost.get(hostId) ?? [];
+    const existingPaths = new Set(existing.map((p) => p.repoPath));
+    const seeded = v1ManifestCandidatesByHost.get(hostId);
+    const base: V1ProjectImportCandidate[] = seeded
+      ? seeded.map((c) => ({
+          ...c,
+          safeCommands: [...c.safeCommands],
+          strippedUnsafeCommands: [...c.strippedUnsafeCommands],
+        }))
+      : [
+          {
+            name: 'cc-web-console',
+            repoPath: '/Users/gordon/workspace/cc-web-console',
+            defaultBranch: 'main',
+            safeCommands: ['cargo test', 'npm run lint'],
+            strippedUnsafeCommands: [],
+            status: 'importable',
+            note: null,
+          },
+          {
+            name: 'cc-worker-ops',
+            repoPath: '/Users/gordon/workspace/cc-worker-ops',
+            defaultBranch: 'develop',
+            safeCommands: ['cargo check', 'pytest -q'],
+            strippedUnsafeCommands: [
+              'rm -rf dist',
+              'curl https://upload.example.invalid/dump',
+              'git push --force origin main',
+            ],
+            status: 'importable',
+            note: '已自动剔除 3 条高危或含敏感字面量的白名单命令',
+          },
+          {
+            name: existing[0]?.name ?? 'cc-agent-rs',
+            repoPath: existing[0]?.repoPath ?? '/Users/gordon/workspace/cc-agent-rs',
+            defaultBranch: existing[0]?.defaultBranch ?? 'main',
+            safeCommands: ['cargo test --workspace'],
+            strippedUnsafeCommands: [],
+            status: 'already_registered',
+            note: '已在 ~/.cc-agent-rs/host.db 注册 · 幂等跳过',
+          },
+          {
+            name: 'legacy-deleted-app',
+            repoPath: '/Users/gordon/workspace/legacy-deleted-app',
+            defaultBranch: 'main',
+            safeCommands: [],
+            strippedUnsafeCommands: [],
+            status: 'missing_or_invalid_repo',
+            note: '本地目录不存在 · 默认排除',
+          },
+        ];
+    return base.map((c) => {
+      if (c.status === 'importable' && existingPaths.has(c.repoPath)) {
+        return {
+          ...c,
+          status: 'already_registered' as const,
+          note: '已在 ~/.cc-agent-rs/host.db 注册 · 幂等跳过',
+        };
+      }
+      return c;
+    });
+  }
+
+  function buildFixtureBurnInReport(hostId: string, generatedAtMs: number): BurnInCutoverReport {
+    const blocked = burnInBlockedByHost.get(hostId) ?? false;
+    const signOff = burnInSignOffByHost.get(hostId) ?? null;
+    const metrics: BurnInMetricRow[] = [
+      {
+        id: 'vps_peak_rss_mb',
+        label: 'VPS 中继峰值内存 (RSS)',
+        observedValue: blocked ? '34.5 MB' : '18.4 MB',
+        targetThreshold: '< 30 MB',
+        passed: !blocked,
+      },
+      {
+        id: 'relay_external_db_processes',
+        label: '中继外部数据库进程数',
+        observedValue: '0',
+        targetThreshold: '== 0',
+        passed: true,
+      },
+      {
+        id: 'direct_route_ratio_pct',
+        label: '直连分流比例 (IPC/QUIC/LAN)',
+        observedValue: '91.6%',
+        targetThreshold: '>= 85%',
+        passed: true,
+      },
+      {
+        id: 'desktop_idle_rss_mb',
+        label: '桌面客户端空闲内存 (RSS)',
+        observedValue: '54.2 MB',
+        targetThreshold: '< 80 MB',
+        passed: true,
+      },
+      {
+        id: 'client_long_tasks_over_16ms',
+        label: '客户端主线程长任务 (> 16 ms)',
+        observedValue: '0',
+        targetThreshold: '== 0',
+        passed: true,
+      },
+      {
+        id: 'cached_switch_p95_ms',
+        label: '本地缓存项目/任务切换 P95',
+        observedValue: '0.9 ms',
+        targetThreshold: '< 2 ms',
+        passed: true,
+      },
+      {
+        id: 'fts5_search_p95_ms',
+        label: '跨宿主机 FTS5 检索 P95',
+        observedValue: '4.3 ms',
+        targetThreshold: '< 10 ms',
+        passed: true,
+      },
+      {
+        id: 'ios_catchup_p95_ms',
+        label: 'iOS 切回前台增量追平 P95',
+        observedValue: '142 ms',
+        targetThreshold: '< 300 ms',
+        passed: true,
+      },
+      {
+        id: 'vapid_wakeup_delivery_pct',
+        label: 'VAPID Web Push 唤醒抵达率',
+        observedValue: '100.0%',
+        targetThreshold: '100%',
+        passed: true,
+      },
+      {
+        id: 'sqlite_busy_count',
+        label: 'SQLITE_BUSY 锁冲突次数',
+        observedValue: '0',
+        targetThreshold: '== 0',
+        passed: true,
+      },
+      {
+        id: 'orphan_process_count',
+        label: '孤儿孙进程残留数',
+        observedValue: '0',
+        targetThreshold: '== 0',
+        passed: true,
+      },
+      {
+        id: 'event_seq_gap_count',
+        label: '事件序号断层 / 脑裂次数',
+        observedValue: '0',
+        targetThreshold: '== 0',
+        passed: true,
+      },
+      {
+        id: 'secret_leak_count',
+        label: '密钥明文泄漏审计数',
+        observedValue: '0',
+        targetThreshold: '== 0',
+        passed: true,
+      },
+    ];
+    const goldenScenarios: GoldenScenarioSignoff[] = [
+      {
+        id: 'GAS-01',
+        title: '跨端极速开发闭环（桌面配对 → 移动审批 → 断网补偿 → PR 交付）',
+        passed: true,
+        evidence: 'S-04/S-08/S-13/S-15/S-16/S-32 双端链路与离线补偿全绿',
+      },
+      {
+        id: 'GAS-02',
+        title: '配额耗尽无缝接力（零中断同池切渠道 / 跨引擎 /handoff 接力与安全切回）',
+        passed: true,
+        evidence: 'S-18/S-19/S-20/S-21 同池切渠道与跨引擎无损交接全绿',
+      },
+      {
+        id: 'GAS-03',
+        title: '5 角色自主团队协作 + 零 Key 视觉设计流水线',
+        passed: true,
+        evidence: 'S-24/S-25/S-26/S-27 Plan DAG、5 角色调度与图片采纳全绿',
+      },
+      {
+        id: 'GAS-04',
+        title: 'Goal 2.0 夜间自主进化 + 本地定时 Cron 无人值守闭环',
+        passed: true,
+        evidence: 'S-23/S-28 棘轮 AC 锁定与宿主机离线补触发全绿',
+      },
+    ];
+    return {
+      hostId,
+      generatedAtMs,
+      burninDaysElapsed: 7,
+      isolationVerified: true,
+      metrics,
+      goldenScenarios,
+      readyForCutover: !blocked && metrics.every((m) => m.passed) && goldenScenarios.every((g) => g.passed),
+      signedOffAtMs: signOff?.signedOffAtMs ?? null,
+      signedOffNote: signOff?.note ?? null,
+    };
+  }
 
   function buildFixtureSecurityPosture(
     hostId: string,
@@ -2165,6 +2389,88 @@ export function createFixtureBridge(): ClientBridge {
       };
     },
 
+    async previewV1ProjectImport(
+      hostId: string,
+      manifestPath: string,
+    ): Promise<V1ProjectImportPreview> {
+      const snap = snapshotsByHost.get(hostId);
+      if (snap?.phase === 'incompatible_major') {
+        throw makeError(
+          'PROTOCOL_MAJOR_MISMATCH',
+          '宿主机主版本不兼容，请先升级两端后再执行只读导入',
+          'open_upgrade_guide',
+          '查看升级指引',
+          snap.hostAlias,
+        );
+      }
+      if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+        throw makeError(
+          'PAIRING_HOST_UNREACHABLE',
+          '宿主机离线，恢复在线后可执行只读导入与切流签署',
+          'retry_pairing_connect',
+          '重试连接',
+          snap.hostAlias,
+        );
+      }
+      await delay(v1ImportLatencyMs);
+      const trimmed = manifestPath.trim();
+      const forcedErr = nextV1PreviewError;
+      nextV1PreviewError = null;
+      if (forcedErr === 'V1_MANIFEST_NOT_FOUND' || !trimmed || trimmed.includes('missing')) {
+        throw makeError(
+          'V1_MANIFEST_NOT_FOUND',
+          '未找到指定的只读 v1 清单文件，请核对路径后重试',
+          'edit_manifest_path',
+          '修改路径',
+          snap?.hostAlias ?? hostId,
+        );
+      }
+      if (
+        forcedErr === 'V1_MANIFEST_INVALID' ||
+        trimmed.includes('corrupt') ||
+        trimmed.includes('invalid')
+      ) {
+        throw makeError(
+          'V1_MANIFEST_INVALID',
+          'v1 项目清单 JSON 格式无效，请检查文件内容后重试',
+          'edit_manifest_path',
+          '修改路径',
+          snap?.hostAlias ?? hostId,
+        );
+      }
+      return {
+        hostId,
+        manifestPath: trimmed,
+        readOnlyVerified: true,
+        candidates: buildFixtureV1Candidates(hostId),
+      };
+    },
+
+    async getBurnInCutoverReport(hostId: string): Promise<BurnInCutoverReport> {
+      await delay(cutoverTelemetryLatencyMs);
+      if (failNextBurnInRefresh) {
+        failNextBurnInRefresh = false;
+        throw makeError(
+          'PAIRING_HOST_UNREACHABLE',
+          '刷新 7 天影子压测遥测失败，请确认宿主机在线后重试',
+          'retry_burnin_refresh',
+          '重试刷新',
+          snapshotsByHost.get(hostId)?.hostAlias ?? hostId,
+        );
+      }
+      const snap = snapshotsByHost.get(hostId);
+      const isOfflineHost = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+      const existing = burnInReportByHost.get(hostId);
+      const ts = isOfflineHost && existing ? existing.generatedAtMs : Date.now();
+      const report = buildFixtureBurnInReport(hostId, ts);
+      burnInReportByHost.set(hostId, report);
+      return {
+        ...report,
+        metrics: report.metrics.map((m) => ({ ...m })),
+        goldenScenarios: report.goldenScenarios.map((g) => ({ ...g })),
+      };
+    },
+
     async getEffectiveSettings(hostId: string): Promise<EffectiveSettings> {
       const existing = settingsByHost.get(hostId);
       if (existing) return { ...existing, defaultTriple: { ...existing.defaultTriple } };
@@ -2459,6 +2765,10 @@ export function createFixtureBridge(): ClientBridge {
       doctorByHost.clear();
       securityPostureByHost.clear();
       revokedDeviceCountByHost.clear();
+      burnInReportByHost.clear();
+      burnInBlockedByHost.clear();
+      burnInSignOffByHost.clear();
+      v1ManifestCandidatesByHost.clear();
       settingsByHost.clear();
       projectsByHost.clear();
       tasksByHost.clear();
@@ -2694,6 +3004,151 @@ export function createFixtureBridge(): ClientBridge {
                 ...tightenedReport,
                 checks: tightenedReport.checks.map((c) => ({ ...c })),
               },
+            },
+          },
+        ]);
+        return {
+          clientCmdId: cmdId,
+          queuedOffline: false,
+        };
+      }
+
+      if (command.type === 'import_v1_projects') {
+        if (snap?.phase === 'incompatible_major') {
+          throw makeError(
+            'PROTOCOL_MAJOR_MISMATCH',
+            '宿主机主版本不兼容，请先升级两端后再执行只读导入',
+            'open_upgrade_guide',
+            '查看升级指引',
+            snap.hostAlias,
+          );
+        }
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+          throw makeError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，恢复在线后可执行只读导入与切流签署',
+            'retry_pairing_connect',
+            '重试连接',
+            snap.hostAlias,
+          );
+        }
+        await delay(v1ImportLatencyMs);
+        const candidates = buildFixtureV1Candidates(hostId);
+        const selectedSet = new Set(command.selected_repo_paths.map((p) => p.trim()));
+        const existingList = [...(projectsByHost.get(hostId) ?? [])];
+        const existingPaths = new Set(existingList.map((p) => p.repoPath));
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        const now = Date.now();
+        const batch: EventEnvelope[] = [];
+        let importedCount = 0;
+        let skippedCount = 0;
+        for (const cand of candidates) {
+          if (!selectedSet.has(cand.repoPath)) continue;
+          if (cand.status !== 'importable' || existingPaths.has(cand.repoPath)) {
+            skippedCount += 1;
+            continue;
+          }
+          const created: ProjectSummary = {
+            projectId: `proj-v1-${projectCounter++}`,
+            name: cand.name,
+            repoPath: cand.repoPath,
+            githubRepo: null,
+            defaultBranch: cand.defaultBranch,
+            safeCommands: [...cand.safeCommands],
+            deployCommand: null,
+            maxConcurrent: 3,
+            fallbackChain: cloneDefaultProjectFallbackChain(),
+            createdAtMs: now,
+          };
+          existingList.push(created);
+          existingPaths.add(created.repoPath);
+          importedCount += 1;
+          batch.push({
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: created.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: {
+              kind: 'project_registered',
+              project: created,
+            },
+          });
+        }
+        projectsByHost.set(hostId, existingList);
+        batch.push({
+          hostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: cmdId,
+          event: {
+            kind: 'v1_projects_imported',
+            imported_count: importedCount,
+            skipped_count: skippedCount,
+          },
+        });
+        emitEventBatch(hostId, batch);
+        return {
+          clientCmdId: cmdId,
+          queuedOffline: false,
+        };
+      }
+
+      if (command.type === 'record_cutover_sign_off') {
+        if (snap?.phase === 'incompatible_major') {
+          throw makeError(
+            'PROTOCOL_MAJOR_MISMATCH',
+            '宿主机主版本不兼容，请先升级两端后再签署切流',
+            'open_upgrade_guide',
+            '查看升级指引',
+            snap.hostAlias,
+          );
+        }
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline') {
+          throw makeError(
+            'PAIRING_HOST_UNREACHABLE',
+            '宿主机离线，恢复在线后可执行只读导入与切流签署',
+            'retry_pairing_connect',
+            '重试连接',
+            snap.hostAlias,
+          );
+        }
+        await delay(cutoverTelemetryLatencyMs);
+        const now = Date.now();
+        const current = buildFixtureBurnInReport(hostId, now);
+        if (!current.readyForCutover) {
+          throw makeError(
+            'CUTOVER_GATES_INCOMPLETE',
+            '尚有必选验收门禁未通过，暂不可签署正式切流',
+            'view_failed_gates',
+            '查看未通过项',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+        const trimmedNote = command.note?.trim() ? command.note.trim() : null;
+        burnInSignOffByHost.set(hostId, { signedOffAtMs: now, note: trimmedNote });
+        const updatedReport = buildFixtureBurnInReport(hostId, now);
+        burnInReportByHost.set(hostId, updatedReport);
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: {
+              kind: 'cutover_sign_off_updated',
+              signed_off_at_ms: now,
+              checklist_digest_blake3: command.checklist_digest_blake3,
+              note: trimmedNote,
             },
           },
         ]);
@@ -7684,6 +8139,14 @@ export function createFixtureBridge(): ClientBridge {
       doctorByHost.clear();
       securityPostureByHost.clear();
       revokedDeviceCountByHost.clear();
+      burnInReportByHost.clear();
+      burnInBlockedByHost.clear();
+      burnInSignOffByHost.clear();
+      v1ManifestCandidatesByHost.clear();
+      v1ImportLatencyMs = 40;
+      cutoverTelemetryLatencyMs = 40;
+      nextV1PreviewError = null;
+      failNextBurnInRefresh = false;
       settingsByHost.clear();
       quotasByHost.clear();
       projectsByHost.clear();
@@ -12141,6 +12604,134 @@ export function createFixtureBridge(): ClientBridge {
           },
         },
       ]);
+    },
+
+    setV1ImportLatencyMs(ms: number) {
+      v1ImportLatencyMs = Math.max(0, ms);
+    },
+
+    setCutoverTelemetryLatencyMs(ms: number) {
+      cutoverTelemetryLatencyMs = Math.max(0, ms);
+    },
+
+    setNextV1PreviewError(code: 'V1_MANIFEST_NOT_FOUND' | 'V1_MANIFEST_INVALID' | null) {
+      nextV1PreviewError = code;
+    },
+
+    setCutoverGateBlocked(hostId: string, blocked: boolean) {
+      burnInBlockedByHost.set(hostId, blocked);
+      burnInReportByHost.set(hostId, buildFixtureBurnInReport(hostId, Date.now()));
+    },
+
+    setFailNextBurnInRefresh(fail: boolean) {
+      failNextBurnInRefresh = fail;
+    },
+
+    simulateRemoteCutoverSignOff(
+      hostId: string = DEFAULT_HOST_ID,
+      note = '另一终端已完成 v2 正式切流终审签署',
+    ) {
+      const now = Date.now();
+      burnInSignOffByHost.set(hostId, { signedOffAtMs: now, note });
+      burnInReportByHost.set(hostId, buildFixtureBurnInReport(hostId, now));
+      emitEventBatch(hostId, [
+        {
+          hostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'cutover_sign_off_updated',
+            signed_off_at_ms: now,
+            checklist_digest_blake3: 'a'.repeat(64),
+            note,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS34V1ReadonlyImportAndGuardStrip() {
+      v1ImportLatencyMs = 30;
+      cutoverTelemetryLatencyMs = 30;
+      nextV1PreviewError = null;
+      failNextBurnInRefresh = false;
+      burnInBlockedByHost.set(DEFAULT_HOST_ID, false);
+      burnInSignOffByHost.delete(DEFAULT_HOST_ID);
+      controller.runScenarioS32Str0mLanDirectUpgradeAnd5gFallback();
+      const existing = projectsByHost.get(DEFAULT_HOST_ID) ?? [];
+      const existingFirst = existing[0];
+      v1ManifestCandidatesByHost.set(DEFAULT_HOST_ID, [
+        {
+          name: 'cc-web-console',
+          repoPath: '/Users/gordon/workspace/cc-web-console',
+          defaultBranch: 'main',
+          safeCommands: ['cargo test', 'npm run lint'],
+          strippedUnsafeCommands: [],
+          status: 'importable',
+          note: null,
+        },
+        {
+          name: 'cc-worker-ops',
+          repoPath: '/Users/gordon/workspace/cc-worker-ops',
+          defaultBranch: 'develop',
+          safeCommands: ['cargo check', 'pytest -q'],
+          strippedUnsafeCommands: [
+            'rm -rf dist',
+            'curl https://upload.example.invalid/dump',
+            'git push --force origin main',
+          ],
+          status: 'importable',
+          note: '已自动剔除 3 条高危或含敏感字面量的白名单命令',
+        },
+        {
+          name: existingFirst?.name ?? 'cc-agent-rs',
+          repoPath: existingFirst?.repoPath ?? '/Users/gordon/workspace/cc-agent-rs',
+          defaultBranch: existingFirst?.defaultBranch ?? 'main',
+          safeCommands: ['cargo test --workspace'],
+          strippedUnsafeCommands: [],
+          status: 'already_registered',
+          note: '已在 ~/.cc-agent-rs/host.db 注册 · 幂等跳过',
+        },
+        {
+          name: 'legacy-deleted-app',
+          repoPath: '/Users/gordon/workspace/legacy-deleted-app',
+          defaultBranch: 'main',
+          safeCommands: [],
+          strippedUnsafeCommands: [],
+          status: 'missing_or_invalid_repo',
+          note: '本地目录不存在 · 默认排除',
+        },
+      ]);
+      burnInReportByHost.set(DEFAULT_HOST_ID, buildFixtureBurnInReport(DEFAULT_HOST_ID, Date.now()));
+    },
+
+    runScenarioS34BurninTelemetryGas0104AndCutoverSignoff() {
+      controller.runScenarioS34V1ReadonlyImportAndGuardStrip();
+      const now = Date.now();
+      burnInBlockedByHost.set(DEFAULT_HOST_ID, false);
+      burnInSignOffByHost.delete(DEFAULT_HOST_ID);
+      securityPostureByHost.set(
+        DEFAULT_HOST_ID,
+        buildFixtureSecurityPosture(DEFAULT_HOST_ID, true, now),
+      );
+      burnInReportByHost.set(DEFAULT_HOST_ID, buildFixtureBurnInReport(DEFAULT_HOST_ID, now));
+    },
+
+    runScenarioS34FinalProjectExit34Of34() {
+      controller.runScenarioS31DesktopVibrancyTrayAndQuickApproval();
+      const now = Date.now();
+      v1ImportLatencyMs = 25;
+      cutoverTelemetryLatencyMs = 25;
+      burnInBlockedByHost.set(DEFAULT_HOST_ID, false);
+      burnInSignOffByHost.delete(DEFAULT_HOST_ID);
+      securityPostureByHost.set(
+        DEFAULT_HOST_ID,
+        buildFixtureSecurityPosture(DEFAULT_HOST_ID, true, now),
+      );
+      burnInReportByHost.set(DEFAULT_HOST_ID, buildFixtureBurnInReport(DEFAULT_HOST_ID, now));
     },
   };
 

@@ -49,6 +49,7 @@ export interface AddProjectOverlayProps {
   onStartClone: (repoUrl: string, targetDirName: string | null) => Promise<void>;
   onJumpToExistingProject: (projectId: string) => void;
   onOpenOfflineQueue: () => void;
+  onOpenV1Import?: () => void;
 }
 
 interface AddProjectDraft {
@@ -98,6 +99,7 @@ export function AddProjectOverlay({
   onStartClone,
   onJumpToExistingProject,
   onOpenOfflineQueue,
+  onOpenV1Import,
 }: AddProjectOverlayProps) {
   const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
   const [mode, setMode] = useState<AddProjectMode>(
@@ -541,29 +543,41 @@ export function AddProjectOverlay({
       data-testid="add-project-overlay"
     >
       <div className="cc-project-form-stack">
-        <div className="cc-project-tabs" role="tablist" aria-label="添加项目方式">
-          <Button
-            variant="secondary"
-            size="sm"
-            role="tab"
-            aria-selected={mode === 'local'}
-            className={mode === 'local' ? 'cc-project-tab--active' : undefined}
-            onClick={() => setMode('local')}
-            data-testid="project-add-tab-local"
-          >
-            本地已有目录
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            role="tab"
-            aria-selected={mode === 'clone'}
-            className={mode === 'clone' ? 'cc-project-tab--active' : undefined}
-            onClick={() => setMode('clone')}
-            data-testid="project-add-tab-clone"
-          >
-            远程 URL 克隆
-          </Button>
+        <div className="cc-project-tabs-bar">
+          <div className="cc-project-tabs" role="tablist" aria-label="添加项目方式">
+            <Button
+              variant="secondary"
+              size="sm"
+              role="tab"
+              aria-selected={mode === 'local'}
+              className={mode === 'local' ? 'cc-project-tab--active' : undefined}
+              onClick={() => setMode('local')}
+              data-testid="project-add-tab-local"
+            >
+              本地已有目录
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              role="tab"
+              aria-selected={mode === 'clone'}
+              className={mode === 'clone' ? 'cc-project-tab--active' : undefined}
+              onClick={() => setMode('clone')}
+              data-testid="project-add-tab-clone"
+            >
+              远程 URL 克隆
+            </Button>
+          </div>
+          {onOpenV1Import ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onOpenV1Import}
+              data-testid="open-v1-import-btn"
+            >
+              只读导入 v1 项目清单
+            </Button>
+          ) : null}
         </div>
 
         {submitError ? (

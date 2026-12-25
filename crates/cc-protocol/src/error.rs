@@ -65,6 +65,9 @@ pub enum ErrorCode {
     WebauthnUnsupported,
     WebauthnVerificationFailed,
     DataDirChmodFailed,
+    V1ManifestNotFound,
+    V1ManifestInvalid,
+    CutoverGatesIncomplete,
     InternalError,
 }
 
@@ -394,6 +397,21 @@ impl AppError {
                 "无法自动收紧本地数据目录权限，请在宿主机手动调整",
                 "copy_remediation_command",
                 "复制修正命令",
+            ),
+            ErrorCode::V1ManifestNotFound => (
+                "未找到指定的只读 v1 清单文件，请核对路径后重试",
+                "edit_manifest_path",
+                "修改路径",
+            ),
+            ErrorCode::V1ManifestInvalid => (
+                "v1 项目清单 JSON 格式无效，请检查文件内容后重试",
+                "edit_manifest_path",
+                "修改路径",
+            ),
+            ErrorCode::CutoverGatesIncomplete => (
+                "尚有必选验收门禁未通过，暂不可签署正式切流",
+                "view_failed_gates",
+                "查看未通过项",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

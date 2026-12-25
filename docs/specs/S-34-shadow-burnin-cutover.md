@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单；**`M5` 与全项目 `S-01`–`S-34` 总收官节点**）
 - **所属里程碑**：`M5`（2/2，闭环 **`D2-01` 零停机切流与 `GAS-01`–`GAS-04` 全量终签**）
 - **前置依赖切片**：`S-08`, `S-10`, `S-21`, `S-23`, `S-27`, `S-31`, `S-32`, `S-33`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off（已签收收官 · M5 2/2 & 全项目 34/34 总收官 · Auto /goal）`
 - **预计代码增量**：`~1,150 LoC`（`crates/cc-engine/src/{v1_migration.rs,burnin_telemetry.rs}`、`crates/cc-engine/tests/s34_v1_import_and_cutover.rs`、`apps/client/src/features/cutover/`、`apps/client/e2e/s34-shadow-burnin-cutover.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,error.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-adapters/src/{claude.rs,mock.rs}`、`crates/cc-client-wasm/src/lib.rs`、`crates/cc-engine/src/{v1_migration.rs,burnin_telemetry.rs,stream_pump.rs,lib.rs}`、`crates/cc-engine/tests/s34_v1_import_and_cutover.rs`、`apps/client/src/bridge/`、`apps/client/src/features/{cutover,projects,settings}/`、`apps/client/e2e/s34-shadow-burnin-cutover.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -101,22 +101,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-34-v1-readonly-import-and-guard-strip`：构造含合法 Git 仓、已注册仓、不存在路径及夹带高危命令与敏感字面量的临时 v1 清单 → 预览验证状态精准归类与危险命令自动剔除 → 勾选导入成功，断言原清单文件 `mtime`/字节哈希 100% 未变更（严格只读）；
-- [ ] `scenario-34-burnin-telemetry-gas01-04-and-cutover-signoff`：展示 13 项 7 天影子压测指标全绿（含 VPS `< 30 MB`、零外部数据库、直连 `>= 85%`、长任务 `> 16 ms == 0`、VAPID `100%` 抵达）与 `GAS-01`–`GAS-04` 全部就绪 → 复制 Markdown 退役核对单 → 经 3 秒 `Arm-to-Confirm` 签署切流完成并验证双端实时同步；
-- [ ] `scenario-34-final-project-exit-34-of-34`（**全项目 `34/34` 终局总检**）：核验全站零未接通空壳控件、零死按钮、底部 `gordonhu2025@gmail.com` 联系入口在桌面左栏/`⌘K` 与移动设置区均清晰可达。
+- [x] `scenario-34-v1-readonly-import-and-guard-strip`：构造含合法 Git 仓、已注册仓、不存在路径及夹带高危命令与敏感字面量的临时 v1 清单 → 预览验证状态精准归类与危险命令自动剔除 → 勾选导入成功，断言原清单文件 `mtime`/字节哈希 100% 未变更（严格只读）；
+- [x] `scenario-34-burnin-telemetry-gas01-04-and-cutover-signoff`：展示 13 项 7 天影子压测指标全绿（含 VPS `< 30 MB`、零外部数据库、直连 `>= 85%`、长任务 `> 16 ms == 0`、VAPID `100%` 抵达）与 `GAS-01`–`GAS-04` 全部就绪 → 复制 Markdown 退役核对单 → 经 3 秒 `Arm-to-Confirm` 签署切流完成并验证双端实时同步；
+- [x] `scenario-34-final-project-exit-34-of-34`（**全项目 `34/34` 终局总检**）：核验全站零未接通空壳控件、零死按钮、底部 `gordonhu2025@gmail.com` 联系入口在桌面左栏/`⌘K` 与移动设置区均清晰可达。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `s34_v1_import_and_cutover` 验证只读导入零写源清单、危险命令剔除、幂等去重、物理隔离核验与切流签署）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（主钮 `>= 48px`）、输入字号 `>= 16px`
-  - [ ] **全项目 `S-01`–`S-34` 终局出口总检通过**
+- [x] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `s34_v1_import_and_cutover` 验证只读导入零写源清单、危险命令剔除、幂等去重、物理隔离核验与切流签署）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（主钮 `>= 48px`）、输入字号 `>= 16px`
+  - [x] **全项目 `S-01`–`S-34` 终局出口总检通过**
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`dd9b20e`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round-2 `b5385c98-fe4b-4a53-8203-f28f816b84a9`，0 缺陷；Round-1 `46aa9006-2c8c-4010-bcda-321cbf24e5c8` 识别的 9 项边界与竞态问题全部修复并补齐单测/集成测试回归闭环）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round-2 `86a8d47d-980d-4841-b87e-75d3923841b3`，0 违规；Round-1 `f66e2d84-175b-4ffc-8575-e256237ae17a` 识别的 5 项样式 Token、对比度与无障碍细节及纯 TS `BLAKE3-256` 零依赖双端字节对齐全部修复闭环）
+- **视觉截图抽检结论（4 象限）**：`PASS`（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light` 共 12 张 `@2x` 实机截图高清逐张核验通过：零横向溢出、零裁切重叠、WCAG 2.1 AA 对比度达标、iOS 触控热区 `>= 44×44px` / 主按钮 `>= 48px`、`gordonhu2025@gmail.com` 双端清晰可达，全项目 `34/34` 终局总检 100% 通过）

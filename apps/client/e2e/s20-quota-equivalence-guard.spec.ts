@@ -68,7 +68,7 @@ async function assertZeroFutureStubs(page: Page) {
   // CS-02 Zero-Stub redline:
   // S-25 team supervision and S-30 global quota dashboard MUST NOT render.
   // (S-21 `/handoff`, S-22 external sessions & S-23 Goal 2.0 shipped.)
-  const forbiddenTexts = ['团队与监督', '导入 v1'];
+  const forbiddenTexts = ['团队与监督'];
   const bodyText = await page.locator('body').innerText();
   for (const label of forbiddenTexts) {
     expect(bodyText).not.toContain(label);

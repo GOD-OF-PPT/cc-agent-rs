@@ -1194,6 +1194,15 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
                 }],
             }),
         },
+        DomainEvent::V1ProjectsImported {
+            imported_count: 3,
+            skipped_count: 1,
+        },
+        DomainEvent::CutoverSignOffUpdated {
+            signed_off_at_ms: 1_760_600_000_000,
+            checklist_digest_blake3: format!("digest-{poison}"),
+            note: Some(format!("cutover-note-{poison}")),
+        },
     ];
 
     // Compile-time exhaustive match asserting our vector covers 100% of DomainEvent variants!
@@ -1249,10 +1258,12 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
             DomainEvent::TaskArchived { .. } => "TaskArchived",
             DomainEvent::WorktreeGcExecuted { .. } => "WorktreeGcExecuted",
             DomainEvent::SecurityPostureUpdated { .. } => "SecurityPostureUpdated",
+            DomainEvent::V1ProjectsImported { .. } => "V1ProjectsImported",
+            DomainEvent::CutoverSignOffUpdated { .. } => "CutoverSignOffUpdated",
         };
         assert!(seen_kinds.insert(tag), "duplicate variant in test vector: {tag}");
     }
-    assert_eq!(seen_kinds.len(), 49);
+    assert_eq!(seen_kinds.len(), 51);
 
     let store = Arc::new(SqliteHostStore::open_in_memory("host-s33-redact").expect("mem db"));
 

@@ -2,6 +2,8 @@ import type {
   AgentsMdSyncProposalDto,
   AppError,
   AuthorizedClientSummary,
+  BurnInCutoverReport,
+  BurnInMetricRow,
   ChangedFileSummary,
   ClientCommand,
   ClientForm,
@@ -26,6 +28,7 @@ import type {
   GoalControlAction,
   GoalRunStatus,
   GoalStateSnapshot,
+  GoldenScenarioSignoff,
   HarnessKind,
   HostConnectionSnapshot,
   HostDoctorReport,
@@ -62,12 +65,17 @@ import type {
   TeamTemplateDto,
   UnifiedInboxItem,
   UnifiedInboxKind,
+  V1ImportCandidateStatus,
+  V1ProjectImportCandidate,
+  V1ProjectImportPreview,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
 
 export type {
   AgentsMdSyncProposalDto,
+  BurnInCutoverReport,
+  BurnInMetricRow,
   ConnectionHostEvent,
   CronJobPayload,
   CronJobSummary,
@@ -85,6 +93,7 @@ export type {
   GoalControlAction,
   GoalRunStatus,
   GoalStateSnapshot,
+  GoldenScenarioSignoff,
   HostConnectionSnapshot,
   NativeTrayBadgeState,
   OfflineQueueItem,
@@ -114,6 +123,9 @@ export type {
   TeamTemplateDto,
   UnifiedInboxItem,
   UnifiedInboxKind,
+  V1ImportCandidateStatus,
+  V1ProjectImportCandidate,
+  V1ProjectImportPreview,
 };
 
 /**
@@ -173,6 +185,8 @@ export interface ClientBridge {
   listHosts(): Promise<HostSummary[]>;
   getHostDoctor(hostId: string): Promise<HostDoctorReport>;
   getSecurityPosture(hostId: string): Promise<SecurityPostureReport>;
+  previewV1ProjectImport(hostId: string, manifestPath: string): Promise<V1ProjectImportPreview>;
+  getBurnInCutoverReport(hostId: string): Promise<BurnInCutoverReport>;
   getEffectiveSettings(
     hostId: string,
     projectId?: string,

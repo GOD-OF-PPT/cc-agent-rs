@@ -1,10 +1,10 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v4.1（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6`、`M4` `4/4` 及 `M5` `1/2`（`S-33`）全部签收收官（`33/34`），进入最后一张切片 `S-34` 最终收官冲刺）
+- **文档版本**：v4.2（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6`、`M4` `4/4` 及 `M5` `2/2`（`S-33`–`S-34`）全量签收收官 —— **全项目 `34/34` 100% 交付闭环**）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 已 `6/6` 签收收官（闭环 `GAS-01`、`SR-09`、`GAS-03` 与本地 Cron 零雪崩补偿）**；**`M4` `S-29`–`S-32` 已 `4/4` 签收收官（闭环 `DG-3` 跨机 0 脑裂、脏 Worktree 0 误删、`SR-04` `<10ms` FTS5、`D2-11` 原生托盘/Vibrancy 与 `SR-03` iOS `str0m` 局域网零 VPS 流量 + Face ID 本地门禁）**；**`M5` `S-33` 已 `1/2` 签收收官（闭环 `CS-10` & `CS-12` 全栈对抗安全、宿主机安全基线自检与四象限 WCAG 2.1 AA 无障碍总检，`33/34`）**；剩余最终切片 **`S-34`** 规格卡已审定，进入最终收官冲刺），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 已 `6/6` 签收收官（闭环 `GAS-01`、`SR-09`、`GAS-03` 与本地 Cron 零雪崩补偿）**；**`M4` `S-29`–`S-32` 已 `4/4` 签收收官（闭环 `DG-3` 跨机 0 脑裂、脏 Worktree 0 误删、`SR-04` `<10ms` FTS5、`D2-11` 原生托盘/Vibrancy 与 `SR-03` iOS `str0m` 局域网零 VPS 流量 + Face ID 本地门禁）**；**`M5` `S-33`–`S-34` 已 `2/2` 签收收官（闭环 `CS-10` & `CS-12` 全栈对抗安全、四象限 WCAG 2.1 AA 无障碍总检、`D2-01` 严格只读 v1 导入与 7 天双轨影子压测切流及 `GAS-01`–`GAS-04` 终签，全项目 `34/34` 100% 签收闭环）**），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
@@ -128,7 +128,7 @@ flowchart TD
 | **`S-31`** | [S-31-cmdk-fts5-native-shell.md](S-31-cmdk-fts5-native-shell.md) | `⌘/Ctrl+K` 全局命令与 FTS5 `trigram` `< 10 ms` 检索面板 + 桌面 OS Vibrancy/Mica、系统托盘实时角标与全局悬浮审批窗 | `UC-16` / `B-01` | `UI-Visible` | `SR-04` `<10ms`, `D2-11` | ✅ 已签收收官 (`M4 3/4` · Auto `/goal` · `SR-04` `<10ms` & `D2-11`) |
 | **`S-32`** | [S-32-ios-str0m-lan-webauthn.md](S-32-ios-str0m-lan-webauthn.md) | iOS 主屏幕 PWA 家庭 Wi-Fi 下自动升级 `str0m` WebRTC DataChannel 局域网直连（失败无感维持 WSS）+ WebAuthn / Face ID 本地解锁门禁 | `UC-16` / `B-06`, `B-07` | `UI-Visible` | `SR-03` 局域网零 VPS 流量 | ✅ 已签收收官 (`M4 4/4` · Auto `/goal` · `SR-03` 局域网零 VPS 流量 & `M4` 里程碑收官) |
 | **`S-33`** | [S-33-adversarial-security-a11y.md](S-33-adversarial-security-a11y.md) | 全栈对抗安全与故障注入总检（帧篡改/重放、信箱满额洪水、路径穿越、吊销秒踢、Playwright 四象限无障碍回归） | `UC-01`–`UC-16` / `B-01`–`B-07` | `UI-Visible` | `CS-10`, `CS-12` 零高危 | ✅ 已签收收官 (`M5 1/2` · Auto `/goal` · `CS-10` & `CS-12` 零高危) |
-| **`S-34`** | [S-34-shadow-burnin-cutover.md](S-34-shadow-burnin-cutover.md) | 只读 v1 项目清单导入助手、7 天双轨影子压测遥测、`GAS-01`–`GAS-04` 最终签署与 v1 退役清单 | `UC-03`, `UC-16` / `B-02`, `B-04` | `UI-Visible` | `D2-01` 零停机切流 | ✅ 规格卡已审定 (`M5 2/2` 待实施) |
+| **`S-34`** | [S-34-shadow-burnin-cutover.md](S-34-shadow-burnin-cutover.md) | 只读 v1 项目清单导入助手、7 天双轨影子压测遥测、`GAS-01`–`GAS-04` 最终签署与 v1 退役清单 | `UC-03`, `UC-16` / `B-02`, `B-04` | `UI-Visible` | `D2-01` 零停机切流 | ✅ 已签收收官 (`M5 2/2` · Auto `/goal` · `D2-01` 零停机切流 & 全项目 `34/34` 总收官) |
 
 ---
 

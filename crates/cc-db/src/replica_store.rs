@@ -1,11 +1,11 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_matched_snippet, escape_fts5_phrase, escape_like_contains};
 use crate::host_store::{
-    MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, StoredQuotaSnapshotRecord,
-    client_form_str, disposal_policy_str, parse_client_form, parse_disposal_policy,
-    parse_harness_kind, parse_permission_level, parse_quota_health, parse_risk_level,
-    parse_task_status, parse_work_mode, permission_level_str, sanitize_usage_pct, task_status_str,
-    work_mode_str,
+    MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, StoredCutoverSignOffRecord,
+    StoredQuotaSnapshotRecord, client_form_str, disposal_policy_str, parse_client_form,
+    parse_disposal_policy, parse_harness_kind, parse_permission_level, parse_quota_health,
+    parse_risk_level, parse_task_status, parse_work_mode, permission_level_str, sanitize_usage_pct,
+    task_status_str, work_mode_str,
 };
 use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, CronJobSummary, DiffCommentItem,
@@ -128,6 +128,11 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         &self,
         host_id: &str,
     ) -> impl Future<Output = Result<Vec<PendingApprovalSummary>, DbError>> + Send;
+
+    fn get_latest_cutover_signoff(
+        &self,
+        host_id: &str,
+    ) -> impl Future<Output = Result<Option<StoredCutoverSignOffRecord>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -1324,6 +1329,49 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         })
         .await
         .map_err(|e| DbError::WriteFailed(format!("replica list_pending_approvals join: {e}")))?
+    }
+
+    async fn get_latest_cutover_signoff(
+        &self,
+        host_id: &str,
+    ) -> Result<Option<StoredCutoverSignOffRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let hid = host_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT payload_rmp
+                     FROM replica_events
+                     WHERE host_id = ?1 AND kind = 'cutover_sign_off_updated'
+                     ORDER BY event_seq DESC
+                     LIMIT 1",
+                )
+                .map_err(map_rusqlite_error)?;
+            match stmt.query_row(params![&hid], |r| r.get::<_, Vec<u8>>(0)) {
+                Ok(blob) => {
+                    if let Ok(DomainEvent::CutoverSignOffUpdated {
+                        signed_off_at_ms,
+                        checklist_digest_blake3,
+                        note,
+                    }) = rmp_serde::from_slice::<DomainEvent>(&blob)
+                    {
+                        Ok(Some(StoredCutoverSignOffRecord {
+                            signed_off_at_ms,
+                            checklist_digest_blake3,
+                            note,
+                            signed_by_client_pubkey: None,
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica get_latest_cutover_signoff join: {e}")))?
     }
 
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {

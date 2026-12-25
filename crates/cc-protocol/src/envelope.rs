@@ -291,6 +291,18 @@ pub enum ClientCommand {
     },
     /// Atomically tightens local Host data directory & key/DB file permissions (`S-33` §五).
     TightenDataDirPermissions,
+    /// Strictly read-only import of selected v1 JSON project manifest entries into `~/.cc-agent-rs/host.db` (`S-34` §五).
+    ImportV1Projects {
+        manifest_path: String,
+        #[serde(default)]
+        selected_repo_paths: Vec<String>,
+    },
+    /// Records formal v2 cutover sign-off into `host_settings["cutover_signoff"]` once all blocking gates pass (`S-34` §五).
+    RecordCutoverSignOff {
+        checklist_digest_blake3: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
 }
 
 /// Complete v2.0 normalized domain event primitives (`roadmap-rs.md` §2.1 & `domain-spec.md` §1.4).
@@ -609,6 +621,16 @@ pub enum DomainEvent {
     SecurityPostureUpdated {
         report: Box<SecurityPostureReport>,
     },
+    V1ProjectsImported {
+        imported_count: u32,
+        skipped_count: u32,
+    },
+    CutoverSignOffUpdated {
+        signed_off_at_ms: i64,
+        checklist_digest_blake3: String,
+        #[serde(default)]
+        note: Option<String>,
+    },
 }
 
 impl DomainEvent {
@@ -664,6 +686,8 @@ impl DomainEvent {
             Self::TaskArchived { .. } => "task_archived",
             Self::WorktreeGcExecuted { .. } => "worktree_gc_executed",
             Self::SecurityPostureUpdated { .. } => "security_posture_updated",
+            Self::V1ProjectsImported { .. } => "v1_projects_imported",
+            Self::CutoverSignOffUpdated { .. } => "cutover_sign_off_updated",
         }
     }
 
@@ -906,7 +930,9 @@ impl DomainEvent {
                     Some(text)
                 }
             }
-            Self::SecurityPostureUpdated { .. } => None,
+            Self::SecurityPostureUpdated { .. }
+            | Self::V1ProjectsImported { .. }
+            | Self::CutoverSignOffUpdated { .. } => None,
             _ => None,
         }
     }

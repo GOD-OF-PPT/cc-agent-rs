@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
   AuthorizedClientSummary,
+  BurnInCutoverReport,
   ChangedFileSummary,
   CronJobSummary,
   DiffCommentItem,
@@ -58,6 +59,7 @@ import {
   type StreamHostCache,
 } from '../stream';
 import { TaskDisposalOverlay } from '../disposal';
+import { V1ProjectImportOverlay } from '../cutover';
 import { GoalContractOverlay, writePersistedGoalDraft, goalContractDtoToDraft } from '../goal';
 import {
   HostDoctorSettingsOverlay,
@@ -203,6 +205,9 @@ export function PairingWorkspaceView() {
   const [securityPostureByHost, setSecurityPostureByHost] = useState<
     Record<string, SecurityPostureReport>
   >({});
+  const [burnInReportByHost, setBurnInReportByHost] = useState<
+    Record<string, BurnInCutoverReport>
+  >({});
   const [settingsByHost, setSettingsByHost] = useState<Record<string, EffectiveSettings>>({});
   const [quotasByHost, setQuotasByHost] = useState<Record<string, QuotaSnapshotDto[]>>({});
   const [teamTemplatesByHost, setTeamTemplatesByHost] = useState<
@@ -232,6 +237,9 @@ export function PairingWorkspaceView() {
   const [doctorLoading, setDoctorLoading] = useState(false);
   const [securityLoading, setSecurityLoading] = useState(false);
   const [securityError, setSecurityError] = useState<AppError | null>(null);
+  const [burnInLoading, setBurnInLoading] = useState(false);
+  const [burnInError, setBurnInError] = useState<AppError | null>(null);
+  const [v1ImportOpen, setV1ImportOpen] = useState(false);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [projectsLoading, setProjectsLoading] = useState(false);
   const [doctorError, setDoctorError] = useState<AppError | null>(null);
@@ -389,6 +397,7 @@ export function PairingWorkspaceView() {
   const liveProjectsVerRef = useRef<Record<string, number>>({});
   const liveTasksVerRef = useRef<Record<string, number>>({});
   const liveSecurityVerRef = useRef<Record<string, number>>({});
+  const liveBurnInVerRef = useRef<Record<string, number>>({});
   const hostsRef = useRef<HostSummary[]>([]);
   hostsRef.current = hosts;
   const externalScanSeqRef = useRef(0);
@@ -398,6 +407,11 @@ export function PairingWorkspaceView() {
   doctorByHostRef.current = doctorByHost;
   const securityPostureByHostRef = useRef<Record<string, SecurityPostureReport>>({});
   securityPostureByHostRef.current = securityPostureByHost;
+  const burnInReportByHostRef = useRef<Record<string, BurnInCutoverReport>>({});
+  burnInReportByHostRef.current = burnInReportByHost;
+  const v1ImportOutcomeByCmdIdRef = useRef<
+    Map<string, { importedCount: number; skippedCount: number }>
+  >(new Map());
   const settingsByHostRef = useRef<Record<string, EffectiveSettings>>({});
   settingsByHostRef.current = settingsByHost;
   const teamTemplatesByHostRef = useRef<Record<string, TeamTemplateDto[]>>({});
@@ -415,6 +429,7 @@ export function PairingWorkspaceView() {
   anyOverlayOpenRef.current = Boolean(
     createTaskProjectId ||
       addProjectOpen ||
+      v1ImportOpen ||
       settingsProjectId ||
       settingsOpen ||
       wizardOpen ||
@@ -512,6 +527,9 @@ export function PairingWorkspaceView() {
     : null;
   const activeSecurityPosture: SecurityPostureReport | null = activeHost
     ? (securityPostureByHost[activeHost.hostId] ?? null)
+    : null;
+  const activeBurnInReport: BurnInCutoverReport | null = activeHost
+    ? (burnInReportByHost[activeHost.hostId] ?? null)
     : null;
   const activeSettings: EffectiveSettings | null = activeHost
     ? (settingsByHost[activeHost.hostId] ?? null)
@@ -755,6 +773,7 @@ export function PairingWorkspaceView() {
       const queueVerBefore = liveQueueVerRef.current[hostId] ?? 0;
       const doctorVerBefore = liveDoctorVerRef.current[hostId] ?? 0;
       const securityVerBefore = liveSecurityVerRef.current[hostId] ?? 0;
+      const burnInVerBefore = liveBurnInVerRef.current[hostId] ?? 0;
       const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
       const quotasVerBefore = liveQuotasVerRef.current[hostId] ?? 0;
       const teamTemplatesVerBefore = liveTeamTemplatesVerRef.current[hostId] ?? 0;
@@ -764,11 +783,13 @@ export function PairingWorkspaceView() {
       const approvalsVerBefore = liveApprovalsVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
       setSecurityLoading(true);
+      setBurnInLoading(true);
       setSettingsLoading(true);
       setProjectsLoading(true);
       setTeamTemplatesLoading(true);
       setDoctorError(null);
       setSecurityError(null);
+      setBurnInError(null);
       setSettingsLoadError(null);
       setProjectsError(null);
       setTeamTemplatesError(null);
@@ -779,6 +800,7 @@ export function PairingWorkspaceView() {
           nextQueue,
           nextDoctor,
           nextSecurityPosture,
+          nextBurnInReport,
           nextSettings,
           nextQuotas,
           nextTeamTemplates,
@@ -793,6 +815,7 @@ export function PairingWorkspaceView() {
           bridge.listOfflineQueue(hostId),
           bridge.getHostDoctor(hostId),
           bridge.getSecurityPosture(hostId).catch(() => null),
+          bridge.getBurnInCutoverReport(hostId).catch(() => null),
           bridge.getEffectiveSettings(hostId),
           bridge.listQuotas(hostId),
           bridge.listTeamTemplates(hostId).catch((err: unknown) => {
@@ -859,6 +882,12 @@ export function PairingWorkspaceView() {
         ) {
           setSecurityPostureByHost((prev) => ({ ...prev, [hostId]: nextSecurityPosture }));
         }
+        if (
+          nextBurnInReport !== null &&
+          (liveBurnInVerRef.current[hostId] ?? 0) === burnInVerBefore
+        ) {
+          setBurnInReportByHost((prev) => ({ ...prev, [hostId]: nextBurnInReport }));
+        }
         if ((liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
           setSettingsByHost((prev) => ({ ...prev, [hostId]: nextSettings }));
         }
@@ -891,6 +920,7 @@ export function PairingWorkspaceView() {
         if (hostLoadSeqRef.current === seq) {
           setDoctorLoading(false);
           setSecurityLoading(false);
+          setBurnInLoading(false);
           setSettingsLoading(false);
           setProjectsLoading(false);
           setTeamTemplatesLoading(false);
@@ -1020,6 +1050,16 @@ export function PairingWorkspaceView() {
             if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
             if ((liveSecurityVerRef.current[confirmedHost.hostId] ?? 0) === securityVerBefore) {
               setSecurityPostureByHost((prev) => ({ ...prev, [confirmedHost.hostId]: report }));
+            }
+          })
+          .catch(() => {});
+        const burnInVerBefore = liveBurnInVerRef.current[confirmedHost.hostId] ?? 0;
+        void bridge
+          .getBurnInCutoverReport(confirmedHost.hostId)
+          .then((report) => {
+            if (workspaceResetEpochRef.current !== resetEpochAtPair) return;
+            if ((liveBurnInVerRef.current[confirmedHost.hostId] ?? 0) === burnInVerBefore) {
+              setBurnInReportByHost((prev) => ({ ...prev, [confirmedHost.hostId]: report }));
             }
           })
           .catch(() => {});
@@ -1248,6 +1288,76 @@ export function PairingWorkspaceView() {
           if (selectedHostIdRef.current === env.hostId) {
             setSecurityError(null);
           }
+        } else if (env.event.kind === 'cutover_sign_off_updated') {
+          const signedOffAtMs = env.event.signed_off_at_ms;
+          const signedOffNote = env.event.note ?? null;
+          const targetHostId = env.hostId;
+          const resetEpochAtEvent = workspaceResetEpochRef.current;
+          const verBefore = (liveBurnInVerRef.current[targetHostId] ?? 0) + 1;
+          liveBurnInVerRef.current[targetHostId] = verBefore;
+          if (burnInReportByHostRef.current[targetHostId]) {
+            setBurnInReportByHost((prev) => {
+              const existing = prev[targetHostId];
+              if (!existing) return prev;
+              return {
+                ...prev,
+                [targetHostId]: {
+                  ...existing,
+                  signedOffAtMs,
+                  signedOffNote,
+                },
+              };
+            });
+          } else {
+            void bridge
+              .getBurnInCutoverReport(targetHostId)
+              .then((fetched) => {
+                if (
+                  workspaceResetEpochRef.current === resetEpochAtEvent &&
+                  (liveBurnInVerRef.current[targetHostId] ?? 0) === verBefore
+                ) {
+                  setBurnInReportByHost((prev) => ({
+                    ...prev,
+                    [targetHostId]: {
+                      ...fetched,
+                      signedOffAtMs,
+                      signedOffNote,
+                    },
+                  }));
+                }
+              })
+              .catch(() => {});
+          }
+          if (selectedHostIdRef.current === targetHostId) {
+            setBurnInError(null);
+          }
+        } else if (env.event.kind === 'v1_projects_imported') {
+          if (env.causalityCmdId) {
+            const cache = v1ImportOutcomeByCmdIdRef.current;
+            cache.set(env.causalityCmdId, {
+              importedCount: env.event.imported_count,
+              skippedCount: env.event.skipped_count,
+            });
+            if (cache.size > 32) {
+              const oldest = cache.keys().next().value;
+              if (oldest) cache.delete(oldest);
+            }
+          }
+          const resetEpochAtEvent = workspaceResetEpochRef.current;
+          const targetHostId = env.hostId;
+          const verBefore = (liveProjectsVerRef.current[targetHostId] ?? 0) + 1;
+          liveProjectsVerRef.current[targetHostId] = verBefore;
+          void bridge
+            .listProjects(targetHostId)
+            .then((projects) => {
+              if (
+                workspaceResetEpochRef.current === resetEpochAtEvent &&
+                (liveProjectsVerRef.current[targetHostId] ?? 0) === verBefore
+              ) {
+                setProjectsByHost((prev) => ({ ...prev, [targetHostId]: projects }));
+              }
+            })
+            .catch(() => {});
         } else if (env.event.kind === 'authorized_client_updated') {
           const isRevoked = Boolean(env.event.revoked);
           liveSecurityVerRef.current[env.hostId] =
@@ -2602,6 +2712,8 @@ export function PairingWorkspaceView() {
     snapshotsByHostRef.current = {};
     doctorByHostRef.current = {};
     securityPostureByHostRef.current = {};
+    burnInReportByHostRef.current = {};
+    v1ImportOutcomeByCmdIdRef.current.clear();
     settingsByHostRef.current = {};
     teamTemplatesByHostRef.current = {};
     projectsByHostRef.current = {};
@@ -2639,12 +2751,15 @@ export function PairingWorkspaceView() {
     setTaskAssetsErrorByScope({});
     setDoctorLoading(false);
     setSecurityLoading(false);
+    setBurnInLoading(false);
     setSettingsLoading(false);
     setProjectsLoading(false);
     setTeamTemplatesLoading(false);
     setCronJobsLoading(false);
     setDoctorError(null);
     setSecurityError(null);
+    setBurnInError(null);
+    setV1ImportOpen(false);
     setSettingsLoadError(null);
     setProjectsError(null);
     setTeamTemplatesError(null);
@@ -2665,6 +2780,7 @@ export function PairingWorkspaceView() {
     setQueueByHost({});
     setDoctorByHost({});
     setSecurityPostureByHost({});
+    setBurnInReportByHost({});
     setSettingsByHost({});
     setQuotasByHost({});
     setTeamTemplatesByHost({});
@@ -3177,6 +3293,104 @@ export function PairingWorkspaceView() {
     }
     return latest;
   }, [bridge]);
+
+  const handlePreviewV1ProjectImport = useCallback(
+    async (manifestPath: string) => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) {
+        throw {
+          code: 'PAIRING_HOST_UNREACHABLE',
+          hostId: null,
+          harness: null,
+          summary: '请先选择已配对宿主机后再执行只读导入',
+          recovery: { kind: 'retry_pairing_connect', label: '重试连接' },
+        } satisfies AppError;
+      }
+      return bridge.previewV1ProjectImport(hostId, manifestPath);
+    },
+    [bridge],
+  );
+
+  const handleImportV1Projects = useCallback(
+    async (
+      manifestPath: string,
+      selectedRepoPaths: string[],
+    ): Promise<{ importedCount: number; skippedCount: number }> => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return { importedCount: 0, skippedCount: 0 };
+      const resetEpochAtStart = workspaceResetEpochRef.current;
+      const beforeCount = (projectsByHostRef.current[hostId] ?? []).length;
+      const ack = await bridge.sendCommand(hostId, {
+        type: 'import_v1_projects',
+        manifest_path: manifestPath,
+        selected_repo_paths: selectedRepoPaths,
+      });
+      if (workspaceResetEpochRef.current !== resetEpochAtStart) {
+        return { importedCount: 0, skippedCount: 0 };
+      }
+      const verBeforeFetch = (liveProjectsVerRef.current[hostId] ?? 0) + 1;
+      liveProjectsVerRef.current[hostId] = verBeforeFetch;
+      const refreshed = await bridge.listProjects(hostId);
+      if (
+        workspaceResetEpochRef.current === resetEpochAtStart &&
+        (liveProjectsVerRef.current[hostId] ?? 0) === verBeforeFetch
+      ) {
+        setProjectsByHost((prev) => ({ ...prev, [hostId]: refreshed }));
+      }
+      const authoritative = v1ImportOutcomeByCmdIdRef.current.get(ack.clientCmdId);
+      if (authoritative) {
+        v1ImportOutcomeByCmdIdRef.current.delete(ack.clientCmdId);
+        return authoritative;
+      }
+      const importedCount = Math.max(0, refreshed.length - beforeCount);
+      const skippedCount = Math.max(0, selectedRepoPaths.length - importedCount);
+      return { importedCount, skippedCount };
+    },
+    [bridge],
+  );
+
+  const handleRefreshBurnInReport = useCallback(async () => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    const resetEpochAtStart = workspaceResetEpochRef.current;
+    setBurnInError(null);
+    const verBeforeFetch = (liveBurnInVerRef.current[hostId] ?? 0) + 1;
+    liveBurnInVerRef.current[hostId] = verBeforeFetch;
+    const latest = await bridge.getBurnInCutoverReport(hostId);
+    if (
+      workspaceResetEpochRef.current === resetEpochAtStart &&
+      (liveBurnInVerRef.current[hostId] ?? 0) === verBeforeFetch
+    ) {
+      setBurnInReportByHost((prev) => ({ ...prev, [hostId]: latest }));
+    }
+    return latest;
+  }, [bridge]);
+
+  const handleRecordCutoverSignOff = useCallback(
+    async (checklistDigestBlake3: string, note: string | null) => {
+      const hostId = selectedHostIdRef.current;
+      if (!hostId) return;
+      const resetEpochAtStart = workspaceResetEpochRef.current;
+      setBurnInError(null);
+      await bridge.sendCommand(hostId, {
+        type: 'record_cutover_sign_off',
+        checklist_digest_blake3: checklistDigestBlake3,
+        note,
+      });
+      if (workspaceResetEpochRef.current !== resetEpochAtStart) return;
+      const verBeforeFetch = (liveBurnInVerRef.current[hostId] ?? 0) + 1;
+      liveBurnInVerRef.current[hostId] = verBeforeFetch;
+      const latest = await bridge.getBurnInCutoverReport(hostId);
+      if (
+        workspaceResetEpochRef.current === resetEpochAtStart &&
+        (liveBurnInVerRef.current[hostId] ?? 0) === verBeforeFetch
+      ) {
+        setBurnInReportByHost((prev) => ({ ...prev, [hostId]: latest }));
+      }
+      return latest;
+    },
+    [bridge],
+  );
 
   const handleSaveHostSettings = useCallback(
     async (
@@ -6002,6 +6216,23 @@ export function PairingWorkspaceView() {
           setAddProjectOpen(false);
           setMailboxOpen(true);
         }}
+        onOpenV1Import={() => {
+          setAddProjectOpen(false);
+          setV1ImportOpen(true);
+        }}
+      />
+
+      <V1ProjectImportOverlay
+        open={v1ImportOpen && Boolean(activeHost)}
+        onClose={() => setV1ImportOpen(false)}
+        host={activeHost}
+        snapshot={activeSnapshot}
+        onPreviewManifest={handlePreviewV1ProjectImport}
+        onImportProjects={handleImportV1Projects}
+        onOpenUpgradeGuide={() => {
+          setV1ImportOpen(false);
+          setUpgradeGuideOpen(true);
+        }}
       />
 
       <ProjectSettingsOverlay
@@ -6239,6 +6470,15 @@ export function PairingWorkspaceView() {
         onOpenUpgradeGuide={() => {
           setSettingsOpen(false);
           setUpgradeGuideOpen(true);
+        }}
+        burnInReport={activeBurnInReport}
+        burnInLoading={burnInLoading}
+        burnInError={burnInError}
+        onRefreshBurnInReport={handleRefreshBurnInReport}
+        onRecordCutoverSignOff={handleRecordCutoverSignOff}
+        onOpenV1Import={() => {
+          setSettingsOpen(false);
+          setV1ImportOpen(true);
         }}
         biometricConfig={biometricConfig}
         onChangeBiometricConfig={handleChangeBiometricConfig}

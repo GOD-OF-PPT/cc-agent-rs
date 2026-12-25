@@ -309,6 +309,56 @@ pub enum RecordWorktreeGcOutcome {
     },
 }
 
+/// Validated project entry ready to be atomically persisted by `HostStore::import_v1_projects_idempotent` (`S-34` §五).
+#[derive(Debug, Clone, PartialEq)]
+pub struct V1ProjectImportCommitEntry {
+    pub project_id: String,
+    pub name: String,
+    pub repo_path: String,
+    pub github_repo: Option<String>,
+    pub default_branch: String,
+    pub safe_commands: Vec<String>,
+    pub fallback_chain: Vec<ExecutorTriple>,
+}
+
+/// Structured outcome for `HostStore::import_v1_projects_idempotent` (`S-34` §四/§五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportV1ProjectsOutcome {
+    Applied {
+        imported_projects: Vec<ProjectSummary>,
+        imported_count: u32,
+        skipped_count: u32,
+        envelopes: Vec<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+}
+
+/// Persisted v2 cutover sign-off record stored in existing `host_settings["cutover_signoff"]` (`S-34` §五, zero schema migration).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredCutoverSignOffRecord {
+    pub signed_off_at_ms: i64,
+    pub checklist_digest_blake3: String,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub signed_by_client_pubkey: Option<String>,
+}
+
+/// Structured outcome for `HostStore::record_cutover_signoff_idempotent` (`S-34` §五).
+#[derive(Debug, Clone, PartialEq)]
+pub enum RecordCutoverSignOffOutcome {
+    Applied {
+        record: StoredCutoverSignOffRecord,
+        envelope: Box<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+}
+
 /// Durable private Git tree checkpoint record stored in existing `turn_checkpoints` (`S-16`, zero migration).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredTurnCheckpointRecord {
@@ -1355,6 +1405,42 @@ pub trait HostStore: Send + Sync + 'static {
         freed_bytes: u64,
         ts_ms: i64,
     ) -> impl Future<Output = Result<RecordWorktreeGcOutcome, DbError>> + Send;
+
+    /// Atomically imports validated v1 project entries into `projects` (`S-34` §四/§五, zero schema migration):
+    /// skips any `repo_path` already registered (even under concurrent Desktop+iPhone race), appends
+    /// `ProjectRegistered` for each newly inserted project, appends `V1ProjectsImported`, and logs `cmd_dedup_log`.
+    fn import_v1_projects_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        entries: Vec<V1ProjectImportCommitEntry>,
+        pre_skipped_count: u32,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<ImportV1ProjectsOutcome, DbError>> + Send;
+
+    /// Reads the persisted v2 cutover sign-off record from `host_settings["cutover_signoff"]` (`S-34` §五).
+    fn get_cutover_signoff(
+        &self,
+    ) -> impl Future<Output = Result<Option<StoredCutoverSignOffRecord>, DbError>> + Send;
+
+    /// Atomically persists v2 cutover sign-off in `host_settings["cutover_signoff"]`, appends
+    /// `DomainEvent::CutoverSignOffUpdated`, and logs `cmd_dedup_log` (`S-34` §五).
+    fn record_cutover_signoff_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        checklist_digest_blake3: String,
+        note: Option<String>,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<RecordCutoverSignOffOutcome, DbError>> + Send;
+
+    /// Returns total `SQLITE_BUSY` / `SQLITE_LOCKED` occurrences observed by `DbWriterActor` (`S-34` telemetry).
+    fn sqlite_busy_count(&self) -> usize;
+
+    /// Checks `event_log` monotonicity and returns `(event_count, seq_gap_count)` (`S-34` telemetry).
+    fn event_log_integrity_summary(
+        &self,
+    ) -> impl Future<Output = Result<(u64, u64), DbError>> + Send;
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
@@ -1603,6 +1689,22 @@ enum WriterCommand {
         ts_ms: i64,
         reply: oneshot::Sender<Result<RecordWorktreeGcOutcome, DbError>>,
     },
+    ImportV1ProjectsIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        entries: Vec<V1ProjectImportCommitEntry>,
+        pre_skipped_count: u32,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<ImportV1ProjectsOutcome, DbError>>,
+    },
+    RecordCutoverSignOffIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        checklist_digest_blake3: String,
+        note: Option<String>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<RecordCutoverSignOffOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1765,6 +1867,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<RecordWorktreeGcOutcome, DbError>>,
         result: Result<RecordWorktreeGcOutcome, DbError>,
     },
+    ImportV1ProjectsIdempotent {
+        reply: oneshot::Sender<Result<ImportV1ProjectsOutcome, DbError>>,
+        result: Result<ImportV1ProjectsOutcome, DbError>,
+    },
+    RecordCutoverSignOffIdempotent {
+        reply: oneshot::Sender<Result<RecordCutoverSignOffOutcome, DbError>>,
+        result: Result<RecordCutoverSignOffOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1882,6 +1992,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::RecordWorktreeGcExecutedIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::ImportV1ProjectsIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::RecordCutoverSignOffIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -2149,6 +2265,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::RecordWorktreeGcExecutedIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::ImportV1ProjectsIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::RecordCutoverSignOffIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -4328,6 +4458,106 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn import_v1_projects_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        entries: Vec<V1ProjectImportCommitEntry>,
+        pre_skipped_count: u32,
+        ts_ms: i64,
+    ) -> Result<ImportV1ProjectsOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::ImportV1ProjectsIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            entries,
+            pre_skipped_count,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn get_cutover_signoff(&self) -> Result<Option<StoredCutoverSignOffRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT value_json FROM host_settings WHERE key = 'cutover_signoff'",
+                )
+                .map_err(map_rusqlite_error)?;
+            let raw: rusqlite::Result<String> = stmt.query_row([], |r| r.get(0));
+            match raw {
+                Ok(json) => {
+                    let record: StoredCutoverSignOffRecord = serde_json::from_str(&json)
+                        .map_err(|e| DbError::WriteFailed(format!("decode cutover_signoff: {e}")))?;
+                    Ok(Some(record))
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(map_rusqlite_error(e)),
+            }
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_cutover_signoff join: {e}")))?
+    }
+
+    async fn record_cutover_signoff_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        checklist_digest_blake3: String,
+        note: Option<String>,
+        ts_ms: i64,
+    ) -> Result<RecordCutoverSignOffOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::RecordCutoverSignOffIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            checklist_digest_blake3,
+            note,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    fn sqlite_busy_count(&self) -> usize {
+        self.busy_count()
+    }
+
+    async fn event_log_integrity_summary(&self) -> Result<(u64, u64), DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let (count_i64, max_seq_i64): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(MAX(event_seq), 0) FROM event_log",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(map_rusqlite_error)?;
+            let count = u64::try_from(count_i64.max(0)).unwrap_or(0);
+            let max_seq = u64::try_from(max_seq_i64.max(0)).unwrap_or(0);
+            let gaps = max_seq.saturating_sub(count);
+            Ok((count, gaps))
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("event_log_integrity_summary join: {e}")))?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -5533,6 +5763,50 @@ fn execute_live_write_batch(
                 }
                 pending_replies
                     .push(PendingReply::RecordWorktreeGcExecutedIdempotent { reply, result });
+            }
+            WriterCommand::ImportV1ProjectsIdempotent {
+                cmd_id,
+                client_pubkey,
+                entries,
+                pre_skipped_count,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_import_v1_projects_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    entries,
+                    pre_skipped_count,
+                    ts_ms,
+                );
+                if matches!(result, Ok(ImportV1ProjectsOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::ImportV1ProjectsIdempotent { reply, result });
+            }
+            WriterCommand::RecordCutoverSignOffIdempotent {
+                cmd_id,
+                client_pubkey,
+                checklist_digest_blake3,
+                note,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_record_cutover_signoff_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    checklist_digest_blake3,
+                    note,
+                    ts_ms,
+                );
+                if matches!(result, Ok(RecordCutoverSignOffOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::RecordCutoverSignOffIdempotent { reply, result });
             }
             _ => {}
         }
@@ -10825,6 +11099,208 @@ fn execute_record_worktree_gc_executed_idempotent_tx(
     })
 }
 
+fn execute_import_v1_projects_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    entries: Vec<V1ProjectImportCommitEntry>,
+    pre_skipped_count: u32,
+    ts_ms: i64,
+) -> Result<ImportV1ProjectsOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![&cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(ImportV1ProjectsOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let mut imported_projects = Vec::new();
+    let mut envelopes = Vec::new();
+    let mut skipped_count = pre_skipped_count;
+
+    for entry in entries {
+        let already_exists: bool = sp
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE repo_path = ?1)",
+                params![&entry.repo_path],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(map_rusqlite_error)?
+            != 0;
+        if already_exists {
+            skipped_count = skipped_count.saturating_add(1);
+            continue;
+        }
+
+        let safe_json = serde_json::to_string(&entry.safe_commands)
+            .map_err(|e| DbError::WriteFailed(format!("encode safe_commands: {e}")))?;
+        let fallback_json = serde_json::to_string(&entry.fallback_chain)
+            .map_err(|e| DbError::WriteFailed(format!("encode fallback_chain: {e}")))?;
+        sp.execute(
+            "INSERT INTO projects(project_id, name, repo_path, github_repo, default_branch, safe_commands_json, fallback_chain_json, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &entry.project_id,
+                &entry.name,
+                &entry.repo_path,
+                &entry.github_repo,
+                &entry.default_branch,
+                safe_json,
+                fallback_json,
+                ts_ms
+            ],
+        )
+        .map_err(map_rusqlite_error)?;
+
+        let summary = ProjectSummary {
+            project_id: entry.project_id.clone(),
+            name: entry.name,
+            repo_path: entry.repo_path,
+            github_repo: entry.github_repo,
+            default_branch: entry.default_branch,
+            safe_commands: entry.safe_commands,
+            deploy_command: None,
+            max_concurrent: 3,
+            fallback_chain: entry.fallback_chain,
+            created_at_ms: ts_ms,
+        };
+        let reg_env = insert_event_row(
+            &sp,
+            host_id,
+            Some(summary.project_id.clone()),
+            None,
+            None,
+            ts_ms,
+            Some(cmd_id),
+            DomainEvent::ProjectRegistered {
+                project: summary.clone(),
+            },
+        )?;
+        envelopes.push(reg_env);
+        imported_projects.push(summary);
+    }
+
+    let imported_count = u32::try_from(imported_projects.len()).unwrap_or(u32::MAX);
+    let summary_env = insert_event_row(
+        &sp,
+        host_id,
+        None,
+        None,
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::V1ProjectsImported {
+            imported_count,
+            skipped_count,
+        },
+    )?;
+    let seq_i64 = i64::try_from(summary_env.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    envelopes.push(summary_env);
+
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(ImportV1ProjectsOutcome::Applied {
+        imported_projects,
+        imported_count,
+        skipped_count,
+        envelopes,
+    })
+}
+
+fn execute_record_cutover_signoff_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    checklist_digest_blake3: String,
+    note: Option<String>,
+    ts_ms: i64,
+) -> Result<RecordCutoverSignOffOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![&cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(RecordCutoverSignOffOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let record = StoredCutoverSignOffRecord {
+        signed_off_at_ms: ts_ms,
+        checklist_digest_blake3: checklist_digest_blake3.clone(),
+        note: note.clone(),
+        signed_by_client_pubkey: Some(client_pubkey.to_owned()),
+    };
+    let encoded = serde_json::to_string(&record)
+        .map_err(|e| DbError::WriteFailed(format!("encode cutover_signoff: {e}")))?;
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    sp.execute(
+        "INSERT INTO host_settings(key, value_json, updated_at_ms)
+         VALUES ('cutover_signoff', ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET
+           value_json = excluded.value_json,
+           updated_at_ms = excluded.updated_at_ms",
+        params![encoded, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let envelope = insert_event_row(
+        &sp,
+        host_id,
+        None,
+        None,
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::CutoverSignOffUpdated {
+            signed_off_at_ms: ts_ms,
+            checklist_digest_blake3,
+            note,
+        },
+    )?;
+
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    sp.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+
+    Ok(RecordCutoverSignOffOutcome::Applied {
+        record,
+        envelope: Box::new(envelope),
+    })
+}
+
 fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
     match cmd {
         WriterCommand::CommitIdempotent { reply, .. } => {
@@ -10933,6 +11409,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::RecordWorktreeGcExecutedIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::ImportV1ProjectsIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::RecordCutoverSignOffIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

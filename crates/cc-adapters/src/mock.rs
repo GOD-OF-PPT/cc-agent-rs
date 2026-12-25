@@ -897,7 +897,18 @@ impl ScriptedMockHarness {
             }
             DomainEvent::TaskMuteUpdated { .. }
             | DomainEvent::TaskArchived { .. }
-            | DomainEvent::WorktreeGcExecuted { .. } => {}
+            | DomainEvent::WorktreeGcExecuted { .. }
+            | DomainEvent::V1ProjectsImported { .. } => {}
+            DomainEvent::CutoverSignOffUpdated {
+                checklist_digest_blake3,
+                note,
+                ..
+            } => {
+                *checklist_digest_blake3 = self.redact(checklist_digest_blake3);
+                if let Some(n) = note {
+                    *n = self.redact(n);
+                }
+            }
             DomainEvent::SecurityPostureUpdated { report } => {
                 report.host_id = self.redact(&report.host_id);
                 report.data_dir_path = self.redact(&report.data_dir_path);

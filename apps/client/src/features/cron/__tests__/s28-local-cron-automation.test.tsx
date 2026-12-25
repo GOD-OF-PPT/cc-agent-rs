@@ -113,6 +113,8 @@ function makeMockBridge(overrides: Partial<ClientBridge> = {}): ClientBridge {
     listHosts: vi.fn(async () => [makeHost()]),
     getHostDoctor: vi.fn(),
     getSecurityPosture: vi.fn(),
+    previewV1ProjectImport: vi.fn(),
+    getBurnInCutoverReport: vi.fn(),
     getEffectiveSettings: vi.fn(),
     getTaskDetail: vi.fn(),
     listTasks: vi.fn(async () => []),

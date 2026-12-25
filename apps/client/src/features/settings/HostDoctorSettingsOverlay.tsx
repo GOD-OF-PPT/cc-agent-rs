@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
+  BurnInCutoverReport,
   DisposalPolicy,
   EffectiveSettings,
   EffortLevel,
@@ -45,6 +46,7 @@ import {
   type BiometricLockConfig,
 } from '../security';
 import { SecurityPostureSection } from './SecurityPostureSection';
+import { CutoverReadinessPanel } from '../cutover';
 import {
   buildHostSettingsPatch,
   effectiveSettingsToForm,
@@ -56,7 +58,7 @@ import {
 } from './settingsValidation';
 import './HostDoctorSettings.css';
 
-export type SettingsTabKey = 'doctor' | 'security' | 'settings' | 'team_templates';
+export type SettingsTabKey = 'doctor' | 'security' | 'cutover' | 'settings' | 'team_templates';
 
 export interface HostDoctorSettingsOverlayProps {
   open: boolean;
@@ -89,6 +91,16 @@ export interface HostDoctorSettingsOverlayProps {
   onTightenDataDirPermissions?: () => Promise<SecurityPostureReport | void>;
   onOpenAuthorizedDevices?: () => void;
   onOpenUpgradeGuide?: () => void;
+  /** Optional S-34 Shadow Burn-In Telemetry, Cutover Sign-Off & Read-Only v1 Import (`S-34` §五). */
+  burnInReport?: BurnInCutoverReport | null;
+  burnInLoading?: boolean;
+  burnInError?: AppError | null;
+  onRefreshBurnInReport?: () => Promise<BurnInCutoverReport | void>;
+  onRecordCutoverSignOff?: (
+    checklistDigestBlake3: string,
+    note: string | null,
+  ) => Promise<BurnInCutoverReport | void>;
+  onOpenV1Import?: () => void;
   /** Optional S-32 Client-Local biometric lock settings wiring (falls back to localStorage if omitted). */
   biometricConfig?: BiometricLockConfig;
   onChangeBiometricConfig?: (next: BiometricLockConfig) => void;
@@ -294,6 +306,12 @@ export function HostDoctorSettingsOverlay({
   onTightenDataDirPermissions,
   onOpenAuthorizedDevices,
   onOpenUpgradeGuide,
+  burnInReport = null,
+  burnInLoading = false,
+  burnInError = null,
+  onRefreshBurnInReport,
+  onRecordCutoverSignOff,
+  onOpenV1Import,
   biometricConfig: externalBiometricConfig,
   onChangeBiometricConfig,
   onTriggerBiometricLockNow,
@@ -1030,7 +1048,13 @@ export function HostDoctorSettingsOverlay({
           role="tablist"
           aria-label="设置分区"
           onKeyDown={(e) => {
-            const order: SettingsTabKey[] = ['doctor', 'security', 'settings', 'team_templates'];
+            const order: SettingsTabKey[] = [
+              'doctor',
+              'security',
+              'cutover',
+              'settings',
+              'team_templates',
+            ];
             const idx = order.indexOf(activeTab);
             let nextIdx: number | null = null;
             if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length;
@@ -1044,6 +1068,7 @@ export function HostDoctorSettingsOverlay({
             const testIds: Record<SettingsTabKey, string> = {
               doctor: 'settings-tab-doctor',
               security: 'settings-tab-security',
+              cutover: 'settings-tab-cutover',
               settings: 'settings-tab-general',
               team_templates: 'settings-tab-team-templates',
             };
@@ -1074,6 +1099,17 @@ export function HostDoctorSettingsOverlay({
             data-testid="settings-tab-security"
           >
             安全基线
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            role="tab"
+            aria-selected={activeTab === 'cutover'}
+            className={activeTab === 'cutover' ? 'cc-settings-tab-btn--active' : undefined}
+            onClick={() => setActiveTab('cutover')}
+            data-testid="settings-tab-cutover"
+          >
+            影子压测与切流
           </Button>
           <Button
             variant="secondary"
@@ -1110,6 +1146,20 @@ export function HostDoctorSettingsOverlay({
               onRunAudit={onRunSecurityAudit ?? (async () => {})}
               onTightenPermissions={onTightenDataDirPermissions ?? (async () => {})}
               onOpenAuthorizedDevices={onOpenAuthorizedDevices}
+              onOpenUpgradeGuide={onOpenUpgradeGuide}
+            />
+          </div>
+        ) : activeTab === 'cutover' ? (
+          <div className="cc-settings-stack" role="tabpanel" data-testid="cutover-tabpanel">
+            <CutoverReadinessPanel
+              host={host}
+              snapshot={snapshot}
+              report={burnInReport}
+              loading={burnInLoading}
+              error={burnInError}
+              onRefreshReport={onRefreshBurnInReport ?? (async () => {})}
+              onRecordCutoverSignOff={onRecordCutoverSignOff ?? (async () => {})}
+              onOpenV1Import={onOpenV1Import}
               onOpenUpgradeGuide={onOpenUpgradeGuide}
             />
           </div>
