@@ -6,7 +6,8 @@ use cc_protocol::{
     CronTriggerKind, DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy,
     DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple,
     ExternalPreviewEntry, ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind, HostDoctorReport,
-    PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus, ProjectSummary,
+    PendingApprovalSummary, PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus,
+    ProjectSummary,
     QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding,
     RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, SubtaskDispatchSummary,
     SupervisorEscalationDto, SupervisorStatusSnapshot, SupervisorTrigger, TaskAssetSummary,
@@ -248,6 +249,38 @@ pub struct StoredApprovalRecord {
     pub decided_by_client: Option<String>,
     pub created_at_ms: i64,
     pub resolved_at_ms: Option<i64>,
+}
+
+impl StoredApprovalRecord {
+    /// Converts a persisted Host approval row into the canonical protocol DTO (`S-29` §五 / `CS-09`).
+    pub fn to_pending_summary(&self) -> PendingApprovalSummary {
+        PendingApprovalSummary {
+            approval_id: self.approval_id.clone(),
+            task_id: self.task_id.clone(),
+            session_id: self.session_id.clone(),
+            risk: self.risk_level,
+            tool_name: self.tool_name.clone(),
+            input_json: self.input_json.clone(),
+            supports_updated_input: self.supports_rewrite,
+            session_trust_prefix: self.session_trust_prefix.clone(),
+            hibernated: self.hibernated,
+            created_at_ms: self.created_at_ms,
+        }
+    }
+}
+
+/// Structured outcome for `HostStore::set_task_mute_idempotent` (`S-29` §一 #3 / `B-07`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SetTaskMuteOutcome {
+    Applied {
+        envelope: Box<EventEnvelope>,
+        muted_until_ms: Option<i64>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    TaskNotFound,
+    TaskTerminal,
 }
 
 /// Durable private Git tree checkpoint record stored in existing `turn_checkpoints` (`S-16`, zero migration).
@@ -1263,6 +1296,16 @@ pub trait HostStore: Send + Sync + 'static {
         next_fire_at_ms: Option<i64>,
         ts_ms: i64,
     ) -> impl Future<Output = Result<Option<EventEnvelope>, DbError>> + Send;
+
+    /// Idempotently updates `tasks.muted_until_ms` and appends `DomainEvent::TaskMuteUpdated` (`S-29` §一 #3).
+    fn set_task_mute_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        muted_until_ms: Option<i64>,
+        ts_ms: i64,
+    ) -> impl Future<Output = Result<SetTaskMuteOutcome, DbError>> + Send;
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
@@ -1486,6 +1529,14 @@ enum WriterCommand {
         ts_ms: i64,
         reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
     },
+    SetTaskMuteIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        task_id: String,
+        muted_until_ms: Option<i64>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<SetTaskMuteOutcome, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1636,6 +1687,10 @@ enum PendingReply {
         reply: oneshot::Sender<Result<Option<EventEnvelope>, DbError>>,
         result: Result<Option<EventEnvelope>, DbError>,
     },
+    SetTaskMuteIdempotent {
+        reply: oneshot::Sender<Result<SetTaskMuteOutcome, DbError>>,
+        result: Result<SetTaskMuteOutcome, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1744,6 +1799,9 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::AdvanceCronJobSchedule { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::SetTaskMuteIdempotent { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -1990,6 +2048,13 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::AdvanceCronJobSchedule { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::SetTaskMuteIdempotent { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -2717,7 +2782,7 @@ impl HostStore for SqliteHostStore {
             if let Some(pid) = project_filter {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
                      FROM tasks
                      WHERE project_id = ?1
                      ORDER BY created_at_ms DESC, task_id DESC",
@@ -2732,7 +2797,7 @@ impl HostStore for SqliteHostStore {
             } else {
                 let mut stmt = conn
                     .prepare_cached(
-                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
+                        "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
                      FROM tasks
                      ORDER BY created_at_ms DESC, task_id DESC",
                     )
@@ -2763,7 +2828,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
                  FROM tasks
                  WHERE task_id = ?1",
                 )
@@ -2794,7 +2859,7 @@ impl HostStore for SqliteHostStore {
             let conn = inner.acquire_reader()?;
             let mut stmt = conn
                 .prepare_cached(
-                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json
+                "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms
                  FROM tasks
                  WHERE project_id = ?1
                    AND work_mode = 'main_dir'
@@ -4102,6 +4167,27 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn set_task_mute_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: &str,
+        muted_until_ms: Option<i64>,
+        ts_ms: i64,
+    ) -> Result<SetTaskMuteOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::SetTaskMuteIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            task_id: task_id.to_owned(),
+            muted_until_ms,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -4408,6 +4494,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         .and_then(|raw| serde_json::from_str::<GoalStateSnapshot>(raw).ok())
         .map(Box::new);
     let team_template_json: Option<String> = row.get(19)?;
+    let muted_until_ms: Option<i64> = row.get(20)?;
     let orch = parse_orchestration_state(team_template_json.as_deref());
     let active_plan = orch.active_plan.clone().map(Box::new);
     let team_topology = orch.to_topology_snapshot().map(Box::new);
@@ -4434,6 +4521,7 @@ fn parse_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::Result<Ta
         goal_state,
         active_plan,
         team_topology,
+        muted_until_ms,
         created_at_ms: row.get(14)?,
         updated_at_ms: row.get(15)?,
     })
@@ -5200,6 +5288,28 @@ fn execute_live_write_batch(
                     appended_any = true;
                 }
                 pending_replies.push(PendingReply::AdvanceCronJobSchedule { reply, result });
+            }
+            WriterCommand::SetTaskMuteIdempotent {
+                cmd_id,
+                client_pubkey,
+                task_id,
+                muted_until_ms,
+                ts_ms,
+                reply,
+            } => {
+                let result = execute_set_task_mute_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &task_id,
+                    muted_until_ms,
+                    ts_ms,
+                );
+                if matches!(result, Ok(SetTaskMuteOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::SetTaskMuteIdempotent { reply, result });
             }
             _ => {}
         }
@@ -10249,6 +10359,86 @@ fn execute_advance_cron_job_schedule_tx(
     Ok(Some(envelope))
 }
 
+fn execute_set_task_mute_idempotent_tx(
+    tx: &mut rusqlite::Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    task_id: &str,
+    muted_until_ms: Option<i64>,
+    ts_ms: i64,
+) -> Result<SetTaskMuteOutcome, DbError> {
+    let cmd_id_str = cmd_id.to_string();
+    {
+        let mut stmt = tx
+            .prepare_cached("SELECT result_seq FROM cmd_dedup_log WHERE client_cmd_id = ?1")
+            .map_err(map_rusqlite_error)?;
+        match stmt.query_row(params![&cmd_id_str], |r| r.get::<_, i64>(0)) {
+            Ok(seq) => {
+                return Ok(SetTaskMuteOutcome::Duplicate {
+                    result_seq: seq.max(0) as u64,
+                });
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+    }
+
+    let (project_id, status_s): (String, String) = match tx.query_row(
+        "SELECT project_id, status FROM tasks WHERE task_id = ?1",
+        params![task_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ) {
+        Ok(row) => row,
+        Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(SetTaskMuteOutcome::TaskNotFound),
+        Err(e) => return Err(map_rusqlite_error(e)),
+    };
+
+    let status = parse_task_status(&status_s);
+    if matches!(status, TaskStatus::Completed | TaskStatus::Cancelled) {
+        return Ok(SetTaskMuteOutcome::TaskTerminal);
+    }
+
+    let normalized_mute = match muted_until_ms {
+        Some(-1) => Some(-1),
+        Some(until) if until > 0 => Some(until),
+        _ => None,
+    };
+
+    tx.execute(
+        "UPDATE tasks SET muted_until_ms = ?2, updated_at_ms = ?3 WHERE task_id = ?1",
+        params![task_id, normalized_mute, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    let envelope = insert_event_row(
+        tx,
+        host_id,
+        Some(project_id),
+        Some(task_id.to_owned()),
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::TaskMuteUpdated {
+            muted_until_ms: normalized_mute,
+        },
+    )?;
+
+    let seq_i64 = i64::try_from(envelope.event_seq)
+        .map_err(|_| DbError::InvalidArgument("event_seq exceeded i64::MAX".into()))?;
+    tx.execute(
+        "INSERT INTO cmd_dedup_log(client_cmd_id, client_pubkey_hex, result_seq, applied_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![cmd_id_str, client_pubkey, seq_i64, ts_ms],
+    )
+    .map_err(map_rusqlite_error)?;
+
+    Ok(SetTaskMuteOutcome::Applied {
+        envelope: Box::new(envelope),
+        muted_until_ms: normalized_mute,
+    })
+}
+
 fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
     match cmd {
         WriterCommand::CommitIdempotent { reply, .. } => {
@@ -10348,6 +10538,9 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::AdvanceCronJobSchedule { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::SetTaskMuteIdempotent { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

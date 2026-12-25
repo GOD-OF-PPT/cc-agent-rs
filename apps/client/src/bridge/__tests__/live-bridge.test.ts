@@ -335,4 +335,33 @@ describe('live-bridge PWA /ws/e2ee RelayPacket framing & signed MailboxRevoke (S
       summaryLabel: '恢复挂起轮次',
     });
   });
+
+  it('closes multi-host WebSockets only when neither wildcard nor per-host subscribers remain (S-29)', () => {
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    seedHostAndQueue();
+
+    const wasm: PwaWasmCryptoRuntime = {
+      createSessionCipher: () => ({
+        decode_relay_packet_and_open_event: vi.fn(() => JSON.stringify({ kind: 'noop' })),
+      }),
+      encode_relay_subscribe_client: vi.fn(() => new Uint8Array([0x01])),
+      encode_relay_mailbox_revoke: vi.fn(() => new Uint8Array([0x02])),
+      decode_relay_revoke_ack_json: vi.fn(() => '{}'),
+    };
+
+    const bridge = createLiveClientBridge(wasm);
+    const unsubAll = bridge.subscribeEvents('*', () => {});
+    const unsubOne = bridge.subscribeEvents('host-pwa-01', () => {});
+    expect(MockWebSocket.instances).toHaveLength(1);
+    const ws = MockWebSocket.instances[0]!;
+    expect(ws.closed).toBe(false);
+
+    // Unsubscribing per-host listener MUST NOT close socket while wildcard '*' is still active
+    unsubOne();
+    expect(ws.closed).toBe(false);
+
+    // Unsubscribing wildcard '*' MUST close sockets that have no remaining per-host listener
+    unsubAll();
+    expect(ws.closed).toBe(true);
+  });
 });

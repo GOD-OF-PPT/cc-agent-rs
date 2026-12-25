@@ -260,6 +260,7 @@ async fn seed_project_and_task(
         goal_state: None,
         active_plan: None,
         team_topology: None,
+        muted_until_ms: None,
         created_at_ms: now_ms + 2,
         updated_at_ms: now_ms + 2,
     };

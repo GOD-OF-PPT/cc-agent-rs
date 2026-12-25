@@ -213,6 +213,7 @@ while True:
             goal_state: None,
             active_plan: None,
             team_topology: None,
+            muted_until_ms: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };

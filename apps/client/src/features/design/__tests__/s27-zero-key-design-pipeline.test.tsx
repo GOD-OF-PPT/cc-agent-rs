@@ -121,6 +121,8 @@ function makeMockBridge(overrides: Partial<ClientBridge> = {}): ClientBridge {
     listTasks: vi.fn(async () => []),
     listTaskAssets: vi.fn(async () => []),
     listCronJobs: vi.fn(async () => []),
+    listPendingApprovals: vi.fn(async () => []),
+    listUnifiedInbox: vi.fn(async () => []),
     previewCronSchedule: vi.fn(async () => ({
       valid: true,
       errorReason: null,

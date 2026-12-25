@@ -1107,6 +1107,9 @@ pub struct TaskDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub team_topology: Option<Box<TaskTeamTopologySnapshot>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub muted_until_ms: Option<i64>,
     #[serde(default)]
     pub created_at_ms: i64,
     #[serde(default)]
@@ -1602,4 +1605,85 @@ pub enum ConnectionHostEvent {
     OfflineCommandSkipped {
         notice: OfflineSkippedNotice,
     },
+}
+
+/// Single-sourced pending tool approval summary exposed across desktop & mobile clients (`S-29` §五 / `CS-09`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalSummary {
+    pub approval_id: String,
+    pub task_id: String,
+    pub session_id: String,
+    pub risk: RiskLevel,
+    pub tool_name: String,
+    pub input_json: String,
+    pub supports_updated_input: bool,
+    #[serde(default)]
+    pub session_trust_prefix: Option<String>,
+    #[serde(default)]
+    pub hibernated: bool,
+    pub created_at_ms: i64,
+}
+
+/// Category of an actionable cross-host pending item in the Unified Inbox (`S-29` §五).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum UnifiedInboxKind {
+    SupervisorEscalation,
+    Approval,
+    Plan,
+    AgentsMdSync,
+    DesignAsset,
+}
+
+/// Returns the deterministic urgency sort rank for a `UnifiedInboxKind` (`S-29` §一 / `UC-16`).
+pub const fn urgency_rank_for_inbox_kind(kind: UnifiedInboxKind) -> u8 {
+    match kind {
+        UnifiedInboxKind::SupervisorEscalation => 0,
+        UnifiedInboxKind::Approval => 1,
+        UnifiedInboxKind::Plan => 2,
+        UnifiedInboxKind::AgentsMdSync => 3,
+        UnifiedInboxKind::DesignAsset => 4,
+    }
+}
+
+/// Evaluates whether a `tasks.muted_until_ms` value actively suppresses VAPID alerts at `now_ms` (`S-29` §一 #3 / `B-07`).
+/// `-1` means permanently muted; `> 0` is an expiration epoch in milliseconds (`muted_until_ms > now_ms`).
+pub const fn is_muted_until_active(muted_until_ms: Option<i64>, now_ms: i64) -> bool {
+    match muted_until_ms {
+        Some(-1) => true,
+        Some(until) if until > now_ms => true,
+        _ => false,
+    }
+}
+
+/// Read-only client-synthesized cross-host pending item (`S-29` §五 / `DG-3`).
+/// Strongly carries the concrete entity ID required to execute inline decisions directly against `host_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct UnifiedInboxItem {
+    pub item_id: String,
+    pub host_id: String,
+    pub host_alias: String,
+    pub project_id: String,
+    pub task_id: String,
+    pub task_title: String,
+    pub kind: UnifiedInboxKind,
+    pub urgency_rank: u8,
+    pub summary: String,
+    pub muted: bool,
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
+    #[serde(default)]
+    pub proposal_id: Option<String>,
+    #[serde(default)]
+    pub asset_blake3_hex: Option<String>,
+    #[serde(default)]
+    pub escalation_id: Option<String>,
 }

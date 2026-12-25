@@ -502,10 +502,17 @@ pub enum VapidEscalationOutcome {
         task_id: String,
         ts_ms: i64,
     },
+    SuppressedTaskMuted {
+        host_id: String,
+        task_id: String,
+        muted_until_ms: i64,
+        ts_ms: i64,
+    },
 }
 
-/// Host-side VAPID escalation notification seam enforcing `S-05` `15 s` burst coalescing
-/// and global DND window suppression with zero plaintext task content (`B-07` / `S-26`).
+/// Host-side VAPID escalation notification seam enforcing `S-05` `15 s` burst coalescing,
+/// per-task mute suppression (`B-07` / `S-29`), and global DND window suppression with zero
+/// plaintext task content (`B-07` / `S-26`).
 pub trait VapidEscalationNotifier: Send + Sync + 'static {
     fn notify_escalation(
         &self,
@@ -515,6 +522,26 @@ pub trait VapidEscalationNotifier: Send + Sync + 'static {
         active_subscriptions: &[(String, String)],
         now_ms: i64,
     ) -> VapidEscalationOutcome;
+
+    fn notify_task_wakeup(
+        &self,
+        host_id: &str,
+        task_id: &str,
+        task_muted_until_ms: Option<i64>,
+        settings: &EffectiveSettings,
+        active_subscriptions: &[(String, String)],
+        now_ms: i64,
+    ) -> VapidEscalationOutcome {
+        if cc_protocol::is_muted_until_active(task_muted_until_ms, now_ms) {
+            return VapidEscalationOutcome::SuppressedTaskMuted {
+                host_id: host_id.to_owned(),
+                task_id: task_id.to_owned(),
+                muted_until_ms: task_muted_until_ms.unwrap_or(-1),
+                ts_ms: now_ms,
+            };
+        }
+        self.notify_escalation(host_id, task_id, settings, active_subscriptions, now_ms)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -557,6 +584,28 @@ impl CoalescingVapidEscalationNotifier {
 }
 
 impl VapidEscalationNotifier for CoalescingVapidEscalationNotifier {
+    fn notify_task_wakeup(
+        &self,
+        host_id: &str,
+        task_id: &str,
+        task_muted_until_ms: Option<i64>,
+        settings: &EffectiveSettings,
+        active_subscriptions: &[(String, String)],
+        now_ms: i64,
+    ) -> VapidEscalationOutcome {
+        if cc_protocol::is_muted_until_active(task_muted_until_ms, now_ms) {
+            let out = VapidEscalationOutcome::SuppressedTaskMuted {
+                host_id: host_id.to_owned(),
+                task_id: task_id.to_owned(),
+                muted_until_ms: task_muted_until_ms.unwrap_or(-1),
+                ts_ms: now_ms,
+            };
+            self.record_history(out.clone());
+            return out;
+        }
+        self.notify_escalation(host_id, task_id, settings, active_subscriptions, now_ms)
+    }
+
     fn notify_escalation(
         &self,
         host_id: &str,
@@ -741,6 +790,7 @@ mod tests {
             goal_state: None,
             active_plan: None,
             team_topology: None,
+            muted_until_ms: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         };
@@ -843,6 +893,7 @@ mod tests {
             goal_state: None,
             active_plan: None,
             team_topology: None,
+            muted_until_ms: None,
             created_at_ms: 1_000,
             updated_at_ms: 1_000,
         };

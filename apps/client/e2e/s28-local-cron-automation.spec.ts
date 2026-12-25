@@ -74,14 +74,10 @@ async function assertZeroOverflow(page: Page) {
 }
 
 async function assertM3MilestoneExitZeroFutureStubs(page: Page) {
-  // CS-02 Zero-Stub redline for M3 6/6 exit:
-  // M4 Multi-Host Unified Inbox, 7-Column Global Kanban, Global Quota Dashboard,
-  // Archive/Worktree GC Panel, and Cmd+K FTS5 palette MUST be 0% rendered!
+  // CS-02 Zero-Stub redline: S-30..S-34 future surfaces MUST remain 0% rendered!
   const forbiddenTexts = [
     '全局看板',
     '全局额度大盘',
-    '统一收件箱',
-    '统一待办收件箱',
     '归档与清理',
     'Worktree 清理',
     '全局检索',

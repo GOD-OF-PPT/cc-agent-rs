@@ -3,16 +3,17 @@ use crate::fts::{build_snippet, escape_fts5_phrase, escape_like_contains};
 use crate::host_store::{
     MAX_BEFORE_LIMIT, SHORT_QUERY_SCAN_LIMIT, SUPPORTED_USER_VERSION, StoredQuotaSnapshotRecord,
     client_form_str, disposal_policy_str, parse_client_form, parse_disposal_policy,
-    parse_harness_kind, parse_permission_level, parse_quota_health, parse_task_status,
-    parse_work_mode, permission_level_str, sanitize_usage_pct, task_status_str, work_mode_str,
+    parse_harness_kind, parse_permission_level, parse_quota_health, parse_risk_level,
+    parse_task_status, parse_work_mode, permission_level_str, sanitize_usage_pct, task_status_str,
+    work_mode_str,
 };
 use cc_protocol::{
     ApprovalResolution, AssetState, AuthorizedClientSummary, CronJobSummary, DiffCommentItem,
     DomainEvent, EffortLevel, EventEnvelope, ExecutorTriple, ExternalTakeoverInfo, HarnessKind,
-    HostSummary, PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, ProjectSummary, QuotaHealth,
-    RiskLevel, RoleSlot, SearchHit, SupervisorNoteEntry, SupervisorStatusSnapshot,
-    TaskAssetSummary, TaskDetail, TaskTeamTopologySnapshot, TeamTemplateDto,
-    builtin_team_templates,
+    HostSummary, PendingApprovalSummary, PlanDagSnapshot, PlanDecisionStatus, PlanStepNode,
+    ProjectSummary, QuotaHealth, RiskLevel, RoleSlot, SearchHit, SupervisorNoteEntry,
+    SupervisorStatusSnapshot, TaskAssetSummary, TaskDetail, TaskTeamTopologySnapshot,
+    TeamTemplateDto, builtin_team_templates,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use std::future::Future;
@@ -122,6 +123,11 @@ pub trait ClientReplicaStore: Send + Sync + 'static {
         host_id: &str,
         project_id: Option<&str>,
     ) -> impl Future<Output = Result<Vec<CronJobSummary>, DbError>> + Send;
+
+    fn list_pending_approvals(
+        &self,
+        host_id: &str,
+    ) -> impl Future<Output = Result<Vec<PendingApprovalSummary>, DbError>> + Send;
 
     fn remove_host(&self, host_id: &str) -> impl Future<Output = Result<(), DbError>> + Send;
 }
@@ -1179,6 +1185,90 @@ impl ClientReplicaStore for SqliteClientReplicaStore {
         .map_err(|e| DbError::WriteFailed(format!("replica list_cron_jobs join: {e}")))?
     }
 
+    async fn list_pending_approvals(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<PendingApprovalSummary>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let hid = host_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT approval_id, task_id, risk_level, tool_name, input_json, created_at_ms
+                     FROM replica_approvals
+                     WHERE host_id = ?1 AND status = 'pending'
+                     ORDER BY created_at_ms ASC, approval_id ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+            let mut ev_stmt = conn
+                .prepare_cached(
+                    "SELECT session_id, payload_rmp
+                     FROM replica_events
+                     WHERE host_id = ?1 AND task_id = ?2
+                       AND kind IN ('approval_requested', 'approval_hibernated')
+                     ORDER BY event_seq ASC",
+                )
+                .map_err(map_rusqlite_error)?;
+
+            let mut out = Vec::new();
+            let rows = stmt
+                .query_map(params![&hid], |r| {
+                    let risk_s: String = r.get(2)?;
+                    Ok(PendingApprovalSummary {
+                        approval_id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        session_id: String::new(),
+                        risk: parse_risk_level(&risk_s),
+                        tool_name: r.get(3)?,
+                        input_json: r.get(4)?,
+                        supports_updated_input: false,
+                        session_trust_prefix: None,
+                        hibernated: false,
+                        created_at_ms: r.get(5)?,
+                    })
+                })
+                .map_err(map_rusqlite_error)?;
+            for row in rows {
+                let mut item = row.map_err(map_rusqlite_error)?;
+                let ev_rows = ev_stmt
+                    .query_map(params![&hid, &item.task_id], |r| {
+                        Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                    })
+                    .map_err(map_rusqlite_error)?;
+                for ev_row in ev_rows {
+                    let (sess_opt, blob) = ev_row.map_err(map_rusqlite_error)?;
+                    match rmp_serde::from_slice::<DomainEvent>(&blob) {
+                        Ok(DomainEvent::ApprovalRequested {
+                            approval_id,
+                            supports_updated_input,
+                            session_trust_prefix,
+                            hibernated,
+                            ..
+                        }) if approval_id == item.approval_id => {
+                            if let Some(sess) = sess_opt {
+                                item.session_id = sess;
+                            }
+                            item.supports_updated_input = supports_updated_input;
+                            item.session_trust_prefix = session_trust_prefix;
+                            item.hibernated = hibernated;
+                        }
+                        Ok(DomainEvent::ApprovalHibernated { approval_id })
+                            if approval_id == item.approval_id =>
+                        {
+                            item.hibernated = true;
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(item);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("replica list_pending_approvals join: {e}")))?
+    }
+
     async fn remove_host(&self, host_id: &str) -> Result<(), DbError> {
         let (tx, rx) = oneshot::channel();
         self.send_cmd(ReplicaCmd::RemoveHost {
@@ -1227,6 +1317,7 @@ fn parse_replica_task_row(host_id: &str, row: &rusqlite::Row<'_>) -> rusqlite::R
         goal_state: None,
         active_plan: None,
         team_topology: None,
+        muted_until_ms: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
     })
@@ -1349,6 +1440,15 @@ fn enrich_replica_tasks_from_events(
              ORDER BY event_seq ASC",
         )
         .map_err(map_rusqlite_error)?;
+    let mut mute_stmt = conn
+        .prepare_cached(
+            "SELECT payload_rmp
+             FROM replica_events
+             WHERE host_id = ?1 AND task_id = ?2 AND kind = 'task_mute_updated'
+             ORDER BY event_seq DESC
+             LIMIT 1",
+        )
+        .map_err(map_rusqlite_error)?;
 
     for task in tasks {
         match detail_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
@@ -1370,7 +1470,20 @@ fn enrich_replica_tasks_from_events(
                     task.goal_state = created.goal_state;
                     task.active_plan = created.active_plan;
                     task.team_topology = created.team_topology;
+                    task.muted_until_ms = created.muted_until_ms;
                     task.created_at_ms = created.created_at_ms;
+                }
+            }
+            Err(rusqlite::Error::QueryReturnedNoRows) => {}
+            Err(e) => return Err(map_rusqlite_error(e)),
+        }
+
+        match mute_stmt.query_row(params![host_id, task.task_id], |r| r.get::<_, Vec<u8>>(0)) {
+            Ok(blob) => {
+                if let Ok(DomainEvent::TaskMuteUpdated { muted_until_ms }) =
+                    rmp_serde::from_slice::<DomainEvent>(&blob)
+                {
+                    task.muted_until_ms = muted_until_ms;
                 }
             }
             Err(rusqlite::Error::QueryReturnedNoRows) => {}
@@ -1558,32 +1671,42 @@ fn enrich_replica_tasks_from_events(
             Err(e) => return Err(map_rusqlite_error(e)),
         }
 
-        if let Some(topo) = task.team_topology.as_deref_mut() {
-            let prop_rows = agents_prop_stmt
-                .query_map(params![host_id, task.task_id], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })
-                .map_err(map_rusqlite_error)?;
-            for prop_row in prop_rows {
-                let (seq, blob) = prop_row.map_err(map_rusqlite_error)?;
-                if seq <= topo_seq {
-                    continue;
-                }
-                if let Ok(DomainEvent::AgentsMdSyncProposed { proposal }) =
-                    rmp_serde::from_slice::<DomainEvent>(&blob)
+        let prop_rows = agents_prop_stmt
+            .query_map(params![host_id, task.task_id], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .map_err(map_rusqlite_error)?;
+        for prop_row in prop_rows {
+            let (seq, blob) = prop_row.map_err(map_rusqlite_error)?;
+            if seq <= topo_seq {
+                continue;
+            }
+            if let Ok(DomainEvent::AgentsMdSyncProposed { proposal }) =
+                rmp_serde::from_slice::<DomainEvent>(&blob)
+            {
+                let topo = task.team_topology.get_or_insert_with(|| {
+                    Box::new(TaskTeamTopologySnapshot {
+                        template_id: cc_protocol::BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID.to_owned(),
+                        template_name: "旗舰 5 角色团队".to_owned(),
+                        roles: Vec::new(),
+                        subtasks: Vec::new(),
+                        agents_md_proposals: Vec::new(),
+                        supervisor: None,
+                    })
+                });
+                if let Some(existing) = topo
+                    .agents_md_proposals
+                    .iter_mut()
+                    .find(|p| p.proposal_id == proposal.proposal_id)
                 {
-                    if let Some(existing) = topo
-                        .agents_md_proposals
-                        .iter_mut()
-                        .find(|p| p.proposal_id == proposal.proposal_id)
-                    {
-                        *existing = *proposal;
-                    } else {
-                        topo.agents_md_proposals.push(*proposal);
-                    }
+                    *existing = *proposal;
+                } else {
+                    topo.agents_md_proposals.push(*proposal);
                 }
             }
+        }
 
+        if let Some(topo) = task.team_topology.as_deref_mut() {
             let dec_rows = agents_dec_stmt
                 .query_map(params![host_id, task.task_id], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
@@ -2469,6 +2592,17 @@ fn apply_replica_projection(
                         asset_state_str(*state),
                         env.ts_ms
                     ],
+                )
+                .map_err(map_rusqlite_error)?;
+            }
+        }
+        DomainEvent::TaskMuteUpdated { .. } => {
+            if let Some(task_id) = env.task_id.as_deref() {
+                tx.execute(
+                    "UPDATE replica_tasks
+                     SET updated_at_ms = ?3
+                     WHERE host_id = ?1 AND task_id = ?2",
+                    params![host_id, task_id, env.ts_ms],
                 )
                 .map_err(map_rusqlite_error)?;
             }

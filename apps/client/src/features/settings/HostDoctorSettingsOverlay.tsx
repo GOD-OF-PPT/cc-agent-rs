@@ -62,6 +62,8 @@ export interface HostDoctorSettingsOverlayProps {
   settingsLoading: boolean;
   settingsLoadError?: AppError | null;
   initialTab?: SettingsTabKey;
+  initialFocusSection?: 'dnd' | null;
+  focusSectionSeq?: number;
   onRunDoctor: () => Promise<void>;
   onRetryLoadDoctor?: () => void;
   onRetryLoadSettings?: () => void;
@@ -256,6 +258,8 @@ export function HostDoctorSettingsOverlay({
   settingsLoading,
   settingsLoadError = null,
   initialTab = 'doctor',
+  initialFocusSection = null,
+  focusSectionSeq = 0,
   onRunDoctor,
   onRetryLoadDoctor,
   onRetryLoadSettings,
@@ -337,6 +341,7 @@ export function HostDoctorSettingsOverlay({
   const dndStartInputRef = useRef<HTMLInputElement | null>(null);
   const dndEndInputRef = useRef<HTMLInputElement | null>(null);
   const dndTimezoneInputRef = useRef<HTMLInputElement | null>(null);
+  const dndSectionRef = useRef<HTMLDivElement | null>(null);
   const quotaWarningInputRef = useRef<HTMLInputElement | null>(null);
 
   // S-20 custom EquivalenceGroup inline add-member draft controls (reset on host switch & close)
@@ -367,6 +372,20 @@ export function HostDoctorSettingsOverlay({
       setManualCopyFallback(null);
     }
   }, [open, initialTab, host?.hostId]);
+
+  // S-29: Scroll/locate the global DND section when opened from Unified Inbox `[调整全局免打扰]`
+  useEffect(() => {
+    if (!open || activeTab !== 'settings' || settingsLoading || initialFocusSection !== 'dnd') {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      dndSectionRef.current?.scrollIntoView?.({ block: 'center' });
+      if (!isMobile) {
+        dndStartInputRef.current?.focus();
+      }
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [open, activeTab, settingsLoading, initialFocusSection, focusSectionSeq, isMobile]);
 
   useEffect(() => {
     return () => {
@@ -1582,7 +1601,11 @@ export function HostDoctorSettingsOverlay({
                     </div>
                   </div>
 
-                  <div className="cc-settings-group">
+                  <div
+                    className="cc-settings-group"
+                    ref={dndSectionRef}
+                    data-testid="settings-dnd-section"
+                  >
                     <div className="cc-settings-dnd-head">
                       <span className="cc-settings-group-label">
                         全局 VAPID 通知免打扰时段（支持跨夜如 23:00–08:00）

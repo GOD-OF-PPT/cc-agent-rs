@@ -295,6 +295,18 @@ pub fn evaluate_stale_causality(
             }
             CausalityVerdict::Fresh
         }
+        ClientCommand::SetTaskMute { task_id, .. } => {
+            if let Some(&(status, _)) = world.tasks.get(task_id)
+                && matches!(status, TaskStatus::Completed | TaskStatus::Cancelled)
+            {
+                return CausalityVerdict::Stale {
+                    reason: OfflineSkipReason::TaskTerminal,
+                    restored_draft: None,
+                    task_id: Some(task_id.clone()),
+                };
+            }
+            CausalityVerdict::Fresh
+        }
         _ => CausalityVerdict::Fresh,
     }
 }

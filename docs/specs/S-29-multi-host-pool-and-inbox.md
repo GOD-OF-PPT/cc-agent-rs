@@ -6,7 +6,7 @@
 - **切片类型（`Q5` 门禁）**：`UI-Visible`（需呈交 Playwright 四象限实机截图与双轴 `/review` 签收单）
 - **所属里程碑**：`M4`（1/4，闭环 **`DG-3` 跨机 0 脑裂多 Host 池与统一待办收件箱**）
 - **前置依赖切片**：`S-04`, `S-05`, `S-13`, `S-24`, `S-25`, `S-26`, `S-27`, `S-28`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off`
 - **预计代码增量**：`~1,250 LoC`（`crates/cc-client-core/src/pool.rs`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/{stream_pump.rs,supervisor_scheduler.rs,offline_guard.rs}`、`apps/client/src/features/inbox/`、`apps/client/e2e/s29-multi-host-pool-and-inbox.spec.ts`）
 - **涉及包与目录**：`crates/cc-protocol/src/{domain.rs,envelope.rs,lib.rs}`、`crates/cc-db/src/{host_store.rs,replica_store.rs}`、`crates/cc-engine/src/{stream_pump.rs,supervisor_scheduler.rs,offline_guard.rs}`、`crates/cc-client-core/src/{pool.rs,connection.rs,lib.rs}`、`crates/cc-client-wasm/src/lib.rs`、`crates/cc-adapters/src/{claude.rs,mock.rs}`、`apps/client/src/bridge/`、`apps/client/src/features/{inbox,pairing,projects,tasks}/`、`apps/client/e2e/s29-multi-host-pool-and-inbox.spec.ts`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -101,22 +101,22 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11`）
 
 ### 6.1 确定性剧本（注册于 `ScriptedMockHarness` / `PlaywrightFixtureBridge`）
-- [ ] `scenario-29-dual-host-pool-zero-split-brain`：同时挂载 `MacBook-Pro`（在线 IPC）与 `Win11-Workstation`（在线 P2P → 中途断网离线）两台宿主机，验证切换宿主机 `< 2 ms`、`Win11` 离线不阻塞 `MacBook-Pro` 流式输出，且 `hostId + taskId` 草稿 100% 隔离；
-- [ ] `scenario-29-unified-inbox-cross-host-decision-and-jump`：双机并发产生审批、DAG 计划、监督升级与设计稿待采用项 → 在「统一待办收件箱」原地批准 `Win11` 审批、跳转 `MacBook-Pro` 计划任务、他端并发裁决 `< 100 ms` 自动消解、离线机决策入离线信箱并可撤回；
-- [ ] `scenario-29-task-mute-and-dnd-suppression`：对活跃任务设置 `静音 1 小时` / `永久静音` → 断言宿主机 VAPID 推送抑制生效、收件箱默认归入静音筛选并支持一键恢复通知。
+- [x] `scenario-29-dual-host-pool-zero-split-brain`：同时挂载 `MacBook-Pro`（在线 IPC）与 `Win11-Workstation`（在线 P2P → 中途断网离线）两台宿主机，验证切换宿主机 `< 2 ms`、`Win11` 离线不阻塞 `MacBook-Pro` 流式输出，且 `hostId + taskId` 草稿 100% 隔离；
+- [x] `scenario-29-unified-inbox-cross-host-decision-and-jump`：双机并发产生审批、DAG 计划、监督升级与设计稿待采用项 → 在「统一待办收件箱」原地批准 `Win11` 审批、跳转 `MacBook-Pro` 计划任务、他端并发裁决 `< 100 ms` 自动消解、离线机决策入离线信箱并可撤回；
+- [x] `scenario-29-task-mute-and-dnd-suppression`：对活跃任务设置 `静音 1 小时` / `永久静音` → 断言宿主机 VAPID 推送抑制生效、收件箱默认归入静音筛选并支持一键恢复通知。
 
 ### 6.2 自动化验收命令与断言
-- [ ] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `cc-client-core` 多 Host 连接池并发事件合并与离线隔离测试、`cc-engine` `SetTaskMute` + VAPID 抑制 + 离线终态守卫测试）
-- [ ] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
-  - [ ] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（放行/拒绝主钮 `>= 48px`）、输入字号 `>= 16px`
-  - [ ] Zero-Stub 断言：`S-30`–`S-34` 未来 UI（`全局看板`、`全局额度大盘`、`归档与清理`、`⌘K` 面板、`str0m`、`Face ID`、`导入 v1`）**0% 渲染**
+- [x] Rust 垂直 TDD：`cargo test --workspace -- --test-threads=2` 100% 通过（含 `cc-client-core` 多 Host 连接池并发事件合并与离线隔离测试、`cc-engine` `SetTaskMute` + VAPID 抑制 + 离线终态守卫测试）
+- [x] 静态合规：`cargo clippy --workspace --all-targets -- -D warnings` + `scripts/check-ui-standards.mjs`（0 违规）+ `ts-rs` 零漂移 + `cc-client-wasm` `gzip -9 < 409,600 B`（实测 `385,554 B`）+ `ZERO_BANNED_CRATES_PASS`
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）：
+  - [x] 零横向溢出、零 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS`、iOS 热区 `>= 44×44px`（放行/拒绝主钮 `>= 48px`）、输入字号 `>= 16px`
+  - [x] Zero-Stub 断言：`S-30`–`S-34` 未来 UI（`全局看板`、`全局额度大盘`、`归档与清理`、`⌘K` 面板、`str0m`、`Face ID`、`导入 v1`）**0% 渲染**
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`7544cfc`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（R4 独立核验 `0` 缺陷，覆盖 `UC-16`/`B-04`/`B-07`/`DG-3`/`FD-1`/`FD-6.2`/`FD-7`/`domain-spec.md` §1.1 & §1.3）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（R4 独立核验 `0` 违规，`check-ui-standards.mjs` 0 违规、81/81 CSS 类 0 死样式、全量生命周期与连接清理 0 泄漏）
+- **视觉截图抽检结论（4 象限）**：`PASS`（高清抽检 12 张 `@2x` 截图：`s29-{multi-host-inbox,offline-host-isolation,task-mute-dnd}-{desktop-dark,desktop-light,ios-dark,ios-light}.png`，深浅双色、双机胶囊、统一收件箱、离线隔离排队与单任务静音底部表单 0 溢出 0 裁剪 0 未来空壳）

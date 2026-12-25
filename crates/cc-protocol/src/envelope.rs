@@ -587,6 +587,10 @@ pub enum DomainEvent {
         cron_id: String,
         run: crate::domain::CronRunRecord,
     },
+    TaskMuteUpdated {
+        #[serde(default)]
+        muted_until_ms: Option<i64>,
+    },
 }
 
 impl DomainEvent {
@@ -638,6 +642,7 @@ impl DomainEvent {
             Self::TaskDisposed { .. } => "task_disposed",
             Self::CronJobsUpdated { .. } => "cron_jobs_updated",
             Self::CronJobFired { .. } => "cron_job_fired",
+            Self::TaskMuteUpdated { .. } => "task_mute_updated",
         }
     }
 

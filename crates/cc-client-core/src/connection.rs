@@ -5,7 +5,8 @@ use cc_crypto::DeviceIdentity;
 use cc_db::ClientReplicaStore;
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope, HostCapabilities,
-    HostConnectionSnapshot, OfflineSkippedNotice, ProjectSummary, QuotaSnapshotDto, TaskDetail,
+    HostConnectionSnapshot, OfflineSkippedNotice, PendingApprovalSummary, ProjectSummary,
+    QuotaSnapshotDto, TaskDetail,
 };
 use cc_transport::{CommandAck, HostTransport, TransportError};
 use uuid::Uuid;
@@ -99,6 +100,14 @@ impl<R: ClientReplicaStore, T: HostTransport> DesktopConnectionController<R, T> 
             .list_quotas(&self.host_id)
             .await
             .map(|rows| rows.into_iter().map(QuotaSnapshotDto::from).collect())
+            .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
+    }
+
+    /// Reads pending tool approvals from `replica_approvals` enriched with `replica_events` (`S-29` §五).
+    pub async fn list_pending_approvals(&self) -> Result<Vec<PendingApprovalSummary>, AppError> {
+        self.replica
+            .list_pending_approvals(&self.host_id)
+            .await
             .map_err(|e| e.to_app_error(Some(self.host_alias.clone())))
     }
 

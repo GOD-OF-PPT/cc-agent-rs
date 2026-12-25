@@ -485,6 +485,7 @@ async fn chunked_256kib_image_upload_validation_dual_track_claude_stdin_and_new_
                         goal_state: None,
                         active_plan: None,
                         team_topology: None,
+                        muted_until_ms: None,
                         created_at_ms: 1_760_000_000_001,
                         updated_at_ms: 1_760_000_000_001,
                     },

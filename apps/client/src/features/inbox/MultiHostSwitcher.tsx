@@ -1,0 +1,137 @@
+import type { HostConnectionSnapshot, HostSummary } from '../../bridge/generated';
+import { Badge, Button, MiddleTruncate } from '../../design-system';
+import { formatHostOsBadge, formatRouteTierCompact } from './inboxModel';
+import './Inbox.css';
+
+export interface MultiHostSwitcherProps {
+  hosts: readonly HostSummary[];
+  activeHostId: string | null;
+  snapshotsByHost: Readonly<Record<string, HostConnectionSnapshot>>;
+  unmutedCountByHost: Readonly<Record<string, number>>;
+  onSelectHost: (hostId: string) => void;
+  onOpenDiagnostics: () => void;
+  onPairNewHost: () => void;
+  isMobile?: boolean;
+}
+
+function formatRttCompact(
+  snap: HostConnectionSnapshot | undefined,
+  host: HostSummary,
+): string {
+  const online =
+    snap !== undefined
+      ? snap.phase === 'ready' || snap.phase === 'syncing'
+      : host.online;
+  if (!online) return '离线';
+  if (snap?.rttUs !== null && snap?.rttUs !== undefined) {
+    if (snap.rttUs < 1_000) return `${(snap.rttUs / 1_000).toFixed(1)}ms`;
+    return `${Math.round(snap.rttUs / 1_000)}ms`;
+  }
+  if (host.rttMs !== null && host.rttMs !== undefined) {
+    return `${host.rttMs}ms`;
+  }
+  return '在线';
+}
+
+export function MultiHostSwitcher({
+  hosts,
+  activeHostId,
+  snapshotsByHost,
+  unmutedCountByHost,
+  onSelectHost,
+  onOpenDiagnostics,
+  onPairNewHost,
+  isMobile = false,
+}: MultiHostSwitcherProps) {
+  return (
+    <div
+      className={`cc-multi-host-switcher${isMobile ? ' cc-multi-host-switcher--mobile' : ''}`}
+      role="group"
+      aria-label="多宿主机切换与状态条"
+      data-testid="multi-host-switcher"
+    >
+      {hosts.map((host) => {
+        const snap = snapshotsByHost[host.hostId];
+        const isActive = host.hostId === activeHostId;
+        const isIncompatible = snap?.phase === 'incompatible_major';
+        const online =
+          snap !== undefined
+            ? snap.phase === 'ready' || snap.phase === 'syncing'
+            : host.online;
+        const tierLabel = isIncompatible
+          ? '版本不兼容'
+          : formatRouteTierCompact(snap?.routeTier ?? host.routeTier, online);
+        const rttLabel = isIncompatible ? '' : formatRttCompact(snap, host);
+        const unmutedCount = unmutedCountByHost[host.hostId] ?? 0;
+
+        return (
+          <span
+            key={host.hostId}
+            className="cc-multi-host-pill-slot"
+            data-testid={!isMobile && isActive ? 'host-switcher-btn' : undefined}
+          >
+            <Button
+              variant={isActive ? 'secondary' : 'ghost'}
+              size={isMobile ? 'md' : 'sm'}
+              aria-pressed={isActive}
+              className={`cc-multi-host-pill${isActive ? ' cc-multi-host-pill--active' : ''}${!online ? ' cc-multi-host-pill--offline' : ''}`}
+              onClick={() => {
+                if (isActive) {
+                  onOpenDiagnostics();
+                } else {
+                  onSelectHost(host.hostId);
+                }
+              }}
+              data-testid={`multi-host-pill-${host.hostId}`}
+            >
+              <span
+                className="cc-multi-host-pill-inner"
+                data-online={online ? 'true' : 'false'}
+                data-active={isActive ? 'true' : 'false'}
+              >
+                <span
+                  className={`cc-multi-host-dot${
+                    isIncompatible
+                      ? ' cc-multi-host-dot--danger'
+                      : online
+                        ? ' cc-multi-host-dot--online'
+                        : ' cc-multi-host-dot--offline'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span className="cc-multi-host-os" translate="no">
+                  {formatHostOsBadge(host.osKind)}
+                </span>
+                <span className="cc-multi-host-alias" translate="no">
+                  <MiddleTruncate text={host.alias} />
+                </span>
+                <span className="cc-multi-host-meta cc-tabular">
+                  {online ? `${tierLabel} · ${rttLabel}` : tierLabel}
+                </span>
+                {unmutedCount > 0 ? (
+                  <Badge
+                    tone="warning"
+                    numeric
+                    data-testid={`multi-host-pill-badge-${host.hostId}`}
+                  >
+                    {unmutedCount}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
+          </span>
+        );
+      })}
+
+      <Button
+        variant="ghost"
+        size={isMobile ? 'md' : 'sm'}
+        className="cc-multi-host-pair-btn"
+        onClick={onPairNewHost}
+        data-testid="multi-host-pair-new-btn"
+      >
+        + 配对新宿主机
+      </Button>
+    </div>
+  );
+}

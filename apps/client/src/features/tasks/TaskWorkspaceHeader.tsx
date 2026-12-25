@@ -5,6 +5,7 @@ import type {
   ExecutorTriple,
   HarnessKind,
   HostDoctorReport,
+  OfflineQueueItem,
   ProjectSummary,
   QuotaSnapshotDto,
   TaskDetail,
@@ -12,6 +13,7 @@ import type {
 import { Badge, Button, ErrorBanner, Kbd, MiddleTruncate, ResponsiveOverlay } from '../../design-system';
 import { SessionTrustOverlay } from '../approvals';
 import { ExecutorHandoffOverlay } from '../handoff';
+import { TaskMuteControl } from '../inbox';
 import '../external-sessions/ExternalSessions.css';
 import {
   LAB_MOCK_ENABLED,
@@ -92,6 +94,16 @@ export interface TaskWorkspaceHeaderProps {
   }) => Promise<{ queuedOffline: boolean }>;
   onOpenTerminalRelogin?: (commandText: string) => void;
   onOpenGoalContract?: () => void;
+  isIncompatibleMajor?: boolean;
+  offlineQueueItems?: readonly OfflineQueueItem[];
+  onSetTaskMute?: (
+    hostId: string,
+    taskId: string,
+    mutedUntilMs: number | null,
+    options?: { preferOfflineMailbox?: boolean },
+  ) => Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+  onRevokeOfflineCommand?: (hostId: string, cmdId: string) => Promise<void>;
+  onBackToMobileRoot?: () => void;
 }
 
 export function TaskWorkspaceHeader({
@@ -132,6 +144,11 @@ export function TaskWorkspaceHeader({
   onSyncExternalSessionDelta,
   onOpenTerminalRelogin,
   onOpenGoalContract,
+  isIncompatibleMajor = false,
+  offlineQueueItems = [],
+  onSetTaskMute,
+  onRevokeOfflineCommand,
+  onBackToMobileRoot,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
   const [uncontrolledHandoffOpen, setUncontrolledHandoffOpen] = useState(false);
@@ -536,6 +553,16 @@ export function TaskWorkspaceHeader({
       <div className="cc-task-header-main">
         <div className="cc-task-header-info">
           <div className="cc-task-header-title-row">
+            {isMobile && onBackToMobileRoot ? (
+              <Button
+                variant="ghost"
+                size="md"
+                onClick={onBackToMobileRoot}
+                data-testid="task-header-mobile-back-btn"
+              >
+                ← 会话列表
+              </Button>
+            ) : null}
             <h1 className="cc-task-header-title" data-testid="task-header-title">
               {task.title}
             </h1>
@@ -742,6 +769,23 @@ export function TaskWorkspaceHeader({
             >
               同步外部增量
             </Button>
+          ) : null}
+          {onSetTaskMute ? (
+            <TaskMuteControl
+              hostId={task.hostId}
+              hostAlias={hostAlias}
+              taskId={task.taskId}
+              taskStatus={task.status}
+              mutedUntilMs={task.mutedUntilMs}
+              isOffline={isOffline}
+              isIncompatibleMajor={isIncompatibleMajor}
+              offlineQueueItems={offlineQueueItems}
+              onSetTaskMute={onSetTaskMute}
+              onRevokeOfflineCommand={onRevokeOfflineCommand}
+              onOpenOfflineQueue={onOpenOfflineQueue}
+              isMobile={isMobile}
+              testIdPrefix="task-header-mute"
+            />
           ) : null}
           {task.status !== 'cancelled' && onOpenDisposeTask ? (
             <Button

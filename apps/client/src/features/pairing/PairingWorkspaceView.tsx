@@ -14,12 +14,15 @@ import type {
   OfflineQueueItem,
   OfflineSkippedNotice,
   PairingRevokedNotice,
+  PendingApprovalSummary,
   ProjectPathPreflight,
   ProjectSummary,
   QuotaSnapshotDto,
   TaskAssetSummary,
   TaskDetail,
+  TaskTeamTopologySnapshot,
   TeamTemplateDto,
+  UnifiedInboxItem,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
 import {
@@ -87,6 +90,16 @@ import {
   CronAutomationOverlay,
   sortCronJobsForDisplay,
 } from '../cron';
+import {
+  MobileRootTabBar,
+  MobileSessionsRootView,
+  MultiHostSwitcher,
+  UnifiedInboxOverlay,
+  buildInlineDecisionCommand,
+  countUnmutedInboxItemsByHost,
+  synthesizeUnifiedInboxItems,
+  type MobileRootTab,
+} from '../inbox';
 import { AuthorizedDevicesOverlay } from './AuthorizedDevicesOverlay';
 import { PairingWizardOverlay } from './PairingWizardOverlay';
 import './PairingWorkspaceView.css';
@@ -247,6 +260,8 @@ export function PairingWorkspaceView() {
   const [devicesOpen, setDevicesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTabKey>('doctor');
+  const [settingsFocusSection, setSettingsFocusSection] = useState<'dnd' | null>(null);
+  const [settingsFocusSeq, setSettingsFocusSeq] = useState(0);
   const [hostPopoverOpen, setHostPopoverOpen] = useState(false);
   const [mailboxOpen, setMailboxOpen] = useState(false);
   const [upgradeGuideOpen, setUpgradeGuideOpen] = useState(false);
@@ -256,6 +271,15 @@ export function PairingWorkspaceView() {
   const [cronOverlayOpen, setCronOverlayOpen] = useState(false);
   const [cronJobsByHost, setCronJobsByHost] = useState<Record<string, CronJobSummary[]>>({});
   const [cronJobsLoading, setCronJobsLoading] = useState(false);
+  const [pendingApprovalsByHost, setPendingApprovalsByHost] = useState<
+    Record<string, PendingApprovalSummary[]>
+  >({});
+  const [bridgeInboxItems, setBridgeInboxItems] = useState<UnifiedInboxItem[]>([]);
+  const [inboxOverlayOpen, setInboxOverlayOpen] = useState(false);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const [inboxLoadError, setInboxLoadError] = useState<AppError | null>(null);
+  const [mobileRootTab, setMobileRootTab] = useState<MobileRootTab>('sessions');
+  const [mobileTaskDetailOpen, setMobileTaskDetailOpen] = useState(false);
   const [restoredGoalDraftJson, setRestoredGoalDraftJson] = useState<string | null>(null);
   const [activeStreamRunning, setActiveStreamRunning] = useState(false);
   const [autoSubmitTurnInjection, setAutoSubmitTurnInjection] =
@@ -284,6 +308,10 @@ export function PairingWorkspaceView() {
   const selectedHostIdRef = useRef<string | null>(null);
   const activeTaskIdRef = useRef<string | null>(null);
   const hostLoadSeqRef = useRef(0);
+  const inboxRefreshSeqRef = useRef(0);
+  const bridgeInboxSeqRef = useRef(0);
+  const unknownHostRefreshSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
   const liveSnapshotVerRef = useRef<Record<string, number>>({});
   const liveQueueVerRef = useRef<Record<string, number>>({});
   const liveDoctorVerRef = useRef<Record<string, number>>({});
@@ -291,8 +319,11 @@ export function PairingWorkspaceView() {
   const liveQuotasVerRef = useRef<Record<string, number>>({});
   const liveTeamTemplatesVerRef = useRef<Record<string, number>>({});
   const liveCronJobsVerRef = useRef<Record<string, number>>({});
+  const liveApprovalsVerRef = useRef<Record<string, number>>({});
   const liveProjectsVerRef = useRef<Record<string, number>>({});
   const liveTasksVerRef = useRef<Record<string, number>>({});
+  const hostsRef = useRef<HostSummary[]>([]);
+  hostsRef.current = hosts;
   const externalScanSeqRef = useRef(0);
   const externalScanInlineTimerRef = useRef<number | null>(null);
   const externalScanStalledTimerRef = useRef<number | null>(null);
@@ -324,6 +355,7 @@ export function PairingWorkspaceView() {
       disposalOpen ||
       handoffOverlayOpen ||
       cronOverlayOpen ||
+      inboxOverlayOpen ||
       Boolean(previewExternalSession),
   );
   const isMobileRef = useRef(isMobile);
@@ -449,6 +481,182 @@ export function PairingWorkspaceView() {
     : [];
   const showDoctorWarningDot = hasDoctorEnvironmentWarning(activeDoctor);
 
+  const unifiedInboxItems = useMemo(() => {
+    const synthesized = synthesizeUnifiedInboxItems({
+      hosts,
+      tasksByHost,
+      pendingApprovalsByHost,
+      taskAssetsByScope,
+    });
+    if (bridgeInboxItems.length === 0) return synthesized;
+    const hostIds = new Set(hosts.map((h) => h.hostId));
+    const mergedById = new Map<string, UnifiedInboxItem>();
+    for (const item of synthesized) {
+      mergedById.set(item.itemId, item);
+    }
+    for (const item of bridgeInboxItems) {
+      if (!hostIds.has(item.hostId) || mergedById.has(item.itemId)) continue;
+      // Preserve Tauri SQLite / bridge-sourced items when the corresponding in-memory slice
+      // is not yet hydrated, while never resurrecting items whose loaded slice already resolved them.
+      if (item.kind === 'approval' && Object.prototype.hasOwnProperty.call(pendingApprovalsByHost, item.hostId)) {
+        continue;
+      }
+      if (item.kind === 'design_asset') {
+        const scope = `${item.hostId}:${item.taskId}`;
+        if (Object.prototype.hasOwnProperty.call(taskAssetsByScope, scope)) {
+          continue;
+        }
+      }
+      if (
+        (item.kind === 'plan' ||
+          item.kind === 'agents_md_sync' ||
+          item.kind === 'supervisor_escalation') &&
+        Object.prototype.hasOwnProperty.call(tasksByHost, item.hostId)
+      ) {
+        continue;
+      }
+      mergedById.set(item.itemId, item);
+    }
+    return Array.from(mergedById.values()).sort((a, b) => {
+      if (a.urgencyRank !== b.urgencyRank) return a.urgencyRank - b.urgencyRank;
+      if (a.createdAtMs !== b.createdAtMs) return a.createdAtMs - b.createdAtMs;
+      const hostCmp = a.hostId.localeCompare(b.hostId);
+      if (hostCmp !== 0) return hostCmp;
+      return a.itemId.localeCompare(b.itemId);
+    });
+  }, [hosts, tasksByHost, pendingApprovalsByHost, taskAssetsByScope, bridgeInboxItems]);
+  const unmutedInboxByHost = useMemo(
+    () => countUnmutedInboxItemsByHost(unifiedInboxItems),
+    [unifiedInboxItems],
+  );
+  const totalUnmutedInboxCount = useMemo(
+    () => unifiedInboxItems.filter((item) => !item.muted).length,
+    [unifiedInboxItems],
+  );
+
+  const hydrateHostTaskAssets = useCallback(
+    async (
+      hostId: string,
+      tasks: readonly TaskDetail[],
+      strict = false,
+      shouldCommit?: () => boolean,
+    ) => {
+      const canCommit = () => !unmountedRef.current && (shouldCommit ? shouldCommit() : true);
+      const activeNonTerminal = tasks.filter(
+        (t) => t.status !== 'completed' && t.status !== 'cancelled',
+      );
+      await Promise.all(
+        activeNonTerminal.map(async (t) => {
+          const scope = `${hostId}:${t.taskId}`;
+          const assetVerBefore = liveTaskAssetsVerRef.current[scope] ?? 0;
+          const assets = strict
+            ? await bridge.listTaskAssets(hostId, t.taskId)
+            : await bridge.listTaskAssets(hostId, t.taskId).catch(() => null);
+          if (
+            assets &&
+            canCommit() &&
+            (liveTaskAssetsVerRef.current[scope] ?? 0) === assetVerBefore
+          ) {
+            setTaskAssetsByScope((prev) => ({ ...prev, [scope]: assets }));
+          }
+        }),
+      );
+    },
+    [bridge],
+  );
+
+  const refreshBridgeUnifiedInbox = useCallback(async () => {
+    const seq = ++bridgeInboxSeqRef.current;
+    try {
+      const directItems = await bridge.listUnifiedInbox();
+      if (!unmountedRef.current && bridgeInboxSeqRef.current === seq) {
+        setBridgeInboxItems(directItems);
+      }
+    } catch {
+      // Non-fatal background refresh; live client state stays intact
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      inboxRefreshSeqRef.current += 1;
+      bridgeInboxSeqRef.current += 1;
+      unknownHostRefreshSeqRef.current += 1;
+    };
+  }, []);
+
+  const hydrateBackgroundHostSummary = useCallback(
+    async (hostId: string, options?: { strict?: boolean; shouldCommit?: () => boolean }) => {
+      const strict = Boolean(options?.strict);
+      const canCommit = () =>
+        !unmountedRef.current && (options?.shouldCommit ? options.shouldCommit() : true);
+      const snapVerBefore = liveSnapshotVerRef.current[hostId] ?? 0;
+      const queueVerBefore = liveQueueVerRef.current[hostId] ?? 0;
+      const settingsVerBefore = liveSettingsVerRef.current[hostId] ?? 0;
+      const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
+      const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
+      const approvalsVerBefore = liveApprovalsVerRef.current[hostId] ?? 0;
+      const run = async () => {
+        const [nextSnap, nextQueue, nextSettings, nextProjects, nextTasks, nextApprovals] =
+          await Promise.all([
+            bridge.getConnectionSnapshot(hostId).catch(() => null),
+            bridge.listOfflineQueue(hostId).catch(() => null),
+            bridge.getEffectiveSettings(hostId).catch(() => null),
+            strict ? bridge.listProjects(hostId) : bridge.listProjects(hostId).catch(() => null),
+            strict ? bridge.listTasks(hostId) : bridge.listTasks(hostId).catch(() => null),
+            strict
+              ? bridge.listPendingApprovals(hostId)
+              : bridge.listPendingApprovals(hostId).catch(() => null),
+          ]);
+        if (!canCommit()) return;
+        if (nextSnap && (liveSnapshotVerRef.current[hostId] ?? 0) === snapVerBefore) {
+          setSnapshotsByHost((prev) => ({ ...prev, [hostId]: nextSnap }));
+        }
+        if (nextQueue && (liveQueueVerRef.current[hostId] ?? 0) === queueVerBefore) {
+          setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
+          reconcilePendingOfflineTasks(hostId, nextQueue);
+        }
+        if (nextSettings && (liveSettingsVerRef.current[hostId] ?? 0) === settingsVerBefore) {
+          setSettingsByHost((prev) => ({ ...prev, [hostId]: nextSettings }));
+        }
+        if (nextProjects && (liveProjectsVerRef.current[hostId] ?? 0) === projectsVerBefore) {
+          setProjectsByHost((prev) => ({ ...prev, [hostId]: nextProjects }));
+          setActiveProjectIdByHost((prev) => {
+            const cur = prev[hostId];
+            if (cur && nextProjects.some((p) => p.projectId === cur)) return prev;
+            return { ...prev, [hostId]: nextProjects[0]?.projectId ?? null };
+          });
+        }
+        if (nextTasks && (liveTasksVerRef.current[hostId] ?? 0) === tasksVerBefore) {
+          setTasksByHost((prev) => ({ ...prev, [hostId]: nextTasks }));
+          setActiveTaskIdByHost((prev) => {
+            const cur = prev[hostId];
+            if (cur && nextTasks.some((t) => t.taskId === cur)) return prev;
+            return { ...prev, [hostId]: nextTasks[0]?.taskId ?? null };
+          });
+          // Hydrate pending design assets for ALL non-terminal tasks so Unified Inbox sees all 5 kinds across Hosts
+          await hydrateHostTaskAssets(hostId, nextTasks, strict, canCommit);
+        }
+        if (!canCommit()) return;
+        if (nextApprovals && (liveApprovalsVerRef.current[hostId] ?? 0) === approvalsVerBefore) {
+          setPendingApprovalsByHost((prev) => ({ ...prev, [hostId]: nextApprovals }));
+        }
+      };
+      if (strict) {
+        await run();
+      } else {
+        try {
+          await run();
+        } catch {
+          // Keep cached projections intact on transient background host error
+        }
+      }
+    },
+    [bridge, hydrateHostTaskAssets, reconcilePendingOfflineTasks],
+  );
+
   const loadHostDetails = useCallback(
     async (hostId: string, seq: number) => {
       const snapVerBefore = liveSnapshotVerRef.current[hostId] ?? 0;
@@ -460,6 +668,7 @@ export function PairingWorkspaceView() {
       const projectsVerBefore = liveProjectsVerRef.current[hostId] ?? 0;
       const tasksVerBefore = liveTasksVerRef.current[hostId] ?? 0;
       const cronJobsVerBefore = liveCronJobsVerRef.current[hostId] ?? 0;
+      const approvalsVerBefore = liveApprovalsVerRef.current[hostId] ?? 0;
       setDoctorLoading(true);
       setSettingsLoading(true);
       setProjectsLoading(true);
@@ -481,6 +690,7 @@ export function PairingWorkspaceView() {
           nextTasks,
           nextExternalSessions,
           nextCronJobs,
+          nextPendingApprovals,
         ] = await Promise.all([
           bridge.listAuthorizedClients(hostId),
           bridge.getConnectionSnapshot(hostId),
@@ -508,9 +718,16 @@ export function PairingWorkspaceView() {
           bridge.listTasks(hostId),
           bridge.listExternalSessions(hostId).catch(() => null),
           bridge.listCronJobs(hostId).catch(() => null),
+          bridge.listPendingApprovals(hostId).catch(() => null),
         ]);
         if (hostLoadSeqRef.current !== seq) return;
         setClients(nextClients);
+        if (
+          nextPendingApprovals !== null &&
+          (liveApprovalsVerRef.current[hostId] ?? 0) === approvalsVerBefore
+        ) {
+          setPendingApprovalsByHost((prev) => ({ ...prev, [hostId]: nextPendingApprovals }));
+        }
         if (
           nextCronJobs !== null &&
           (liveCronJobsVerRef.current[hostId] ?? 0) === cronJobsVerBefore
@@ -560,6 +777,7 @@ export function PairingWorkspaceView() {
             if (cur && nextTasks.some((t) => t.taskId === cur)) return prev;
             return { ...prev, [hostId]: nextTasks[0]?.taskId ?? null };
           });
+          void hydrateHostTaskAssets(hostId, nextTasks, false);
         }
       } finally {
         if (hostLoadSeqRef.current === seq) {
@@ -570,7 +788,7 @@ export function PairingWorkspaceView() {
         }
       }
     },
-    [bridge],
+    [bridge, hydrateHostTaskAssets],
   );
 
   const refreshHostState = useCallback(
@@ -588,8 +806,14 @@ export function PairingWorkspaceView() {
         setSelectedHostId(targetId);
         if (targetId) {
           await loadHostDetails(targetId, seq);
+          const siblings = nextHosts.filter((h) => h.hostId !== targetId);
+          if (siblings.length > 0) {
+            void Promise.all(siblings.map((h) => hydrateBackgroundHostSummary(h.hostId)));
+          }
+          void refreshBridgeUnifiedInbox();
         } else {
           setClients([]);
+          setBridgeInboxItems([]);
         }
       } catch (err) {
         if (hostLoadSeqRef.current !== seq) return;
@@ -606,7 +830,7 @@ export function PairingWorkspaceView() {
         );
       }
     },
-    [bridge, loadHostDetails],
+    [bridge, loadHostDetails, hydrateBackgroundHostSummary, refreshBridgeUnifiedInbox],
   );
 
   useEffect(() => {
@@ -759,8 +983,25 @@ export function PairingWorkspaceView() {
         liveSnapshotVerRef.current[snap.hostId] =
           (liveSnapshotVerRef.current[snap.hostId] ?? 0) + 1;
         setSnapshotsByHost((prev) => ({ ...prev, [snap.hostId]: snap }));
-        setHosts((prev) =>
-          prev.map((h) =>
+        const isUnknownHost = !hostsRef.current.some((h) => h.hostId === snap.hostId);
+        setHosts((prev) => {
+          const exists = prev.some((h) => h.hostId === snap.hostId);
+          if (!exists) {
+            return [
+              ...prev,
+              {
+                hostId: snap.hostId,
+                alias: snap.hostAlias,
+                osKind: snap.hostId.toLowerCase().includes('win') ? 'windows' : 'macos',
+                online: snap.phase === 'ready' || snap.phase === 'syncing',
+                rttMs: snap.rttUs === null ? null : Math.max(0, Math.round(snap.rttUs / 1000)),
+                routeTier: snap.routeTier,
+                lastEventSeq: snap.lastEventSeq,
+                authorizedDeviceCount: 1,
+              },
+            ];
+          }
+          return prev.map((h) =>
             h.hostId === snap.hostId
               ? {
                   ...h,
@@ -771,8 +1012,20 @@ export function PairingWorkspaceView() {
                   lastEventSeq: snap.lastEventSeq,
                 }
               : h,
-          ),
-        );
+          );
+        });
+        if (isUnknownHost) {
+          const unknownSeq = ++unknownHostRefreshSeqRef.current;
+          void bridge
+            .listHosts()
+            .then((freshHosts) => {
+              if (unknownHostRefreshSeqRef.current !== unknownSeq) return;
+              setHosts(freshHosts);
+              void hydrateBackgroundHostSummary(snap.hostId);
+              void refreshBridgeUnifiedInbox();
+            })
+            .catch(() => {});
+        }
       } else if (event.type === 'queue_updated') {
         liveQueueVerRef.current[event.hostId] = (liveQueueVerRef.current[event.hostId] ?? 0) + 1;
         setQueueByHost((prev) => ({ ...prev, [event.hostId]: event.items }));
@@ -797,7 +1050,7 @@ export function PairingWorkspaceView() {
         }
       }
     });
-  }, [bridge]);
+  }, [bridge, hydrateBackgroundHostSummary, refreshBridgeUnifiedInbox]);
 
   useEffect(() => {
     return bridge.subscribeEvents('*', (batch) => {
@@ -1119,14 +1372,21 @@ export function PairingWorkspaceView() {
             return {
               ...prev,
               [env.hostId]: list.map((t) => {
-                if (t.taskId !== env.taskId || !t.teamTopology) return t;
-                const rest = t.teamTopology.agentsMdProposals.filter(
+                if (t.taskId !== env.taskId) return t;
+                const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
+                  templateId: 'builtin-flagship-5-role',
+                  templateName: '旗舰 5 角色团队',
+                  roles: [],
+                  subtasks: [],
+                  agentsMdProposals: [],
+                };
+                const rest = baseTopology.agentsMdProposals.filter(
                   (p) => p.proposalId !== proposed.proposalId,
                 );
                 return {
                   ...t,
                   teamTopology: {
-                    ...t.teamTopology,
+                    ...baseTopology,
                     agentsMdProposals: [...rest, proposed],
                   },
                   updatedAtMs: env.tsMs,
@@ -1174,8 +1434,15 @@ export function PairingWorkspaceView() {
             return {
               ...prev,
               [env.hostId]: list.map((t) => {
-                if (t.taskId !== env.taskId || !t.teamTopology) return t;
-                const prevSup = t.teamTopology.supervisor ?? {
+                if (t.taskId !== env.taskId) return t;
+                const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
+                  templateId: 'builtin-flagship-5-role',
+                  templateName: '旗舰 5 角色团队',
+                  roles: [],
+                  subtasks: [],
+                  agentsMdProposals: [],
+                };
+                const prevSup = baseTopology.supervisor ?? {
                   activeFlight: false,
                   zeroResidentProcess: true,
                   lastInspectedEventSeq: env.eventSeq,
@@ -1203,7 +1470,7 @@ export function PairingWorkspaceView() {
                 return {
                   ...t,
                   teamTopology: {
-                    ...t.teamTopology,
+                    ...baseTopology,
                     supervisor: {
                       ...prevSup,
                       lastInspectedEventSeq: Math.max(prevSup.lastInspectedEventSeq, env.eventSeq),
@@ -1375,6 +1642,32 @@ export function PairingWorkspaceView() {
             };
           });
         } else if (env.event.kind === 'approval_requested' && env.taskId) {
+          const apprEv = env.event;
+          const targetTaskId = env.taskId;
+          liveApprovalsVerRef.current[env.hostId] =
+            (liveApprovalsVerRef.current[env.hostId] ?? 0) + 1;
+          setPendingApprovalsByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            const nextSummary: PendingApprovalSummary = {
+              approvalId: apprEv.approval_id,
+              taskId: targetTaskId,
+              sessionId: env.sessionId ?? '',
+              risk: apprEv.risk,
+              toolName: apprEv.tool_name,
+              inputJson: apprEv.input_json,
+              supportsUpdatedInput: apprEv.supports_updated_input,
+              sessionTrustPrefix: apprEv.session_trust_prefix ?? null,
+              hibernated: apprEv.hibernated ?? false,
+              createdAtMs: env.tsMs,
+            };
+            return {
+              ...prev,
+              [env.hostId]: [
+                ...list.filter((a) => a.approvalId !== apprEv.approval_id),
+                nextSummary,
+              ],
+            };
+          });
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
           setTasksByHost((prev) => {
             const list = prev[env.hostId] ?? [];
@@ -1393,7 +1686,30 @@ export function PairingWorkspaceView() {
               }),
             };
           });
+        } else if (env.event.kind === 'approval_hibernated') {
+          const hibId = env.event.approval_id;
+          liveApprovalsVerRef.current[env.hostId] =
+            (liveApprovalsVerRef.current[env.hostId] ?? 0) + 1;
+          setPendingApprovalsByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            return {
+              ...prev,
+              [env.hostId]: list.map((a) =>
+                a.approvalId === hibId ? { ...a, hibernated: true } : a,
+              ),
+            };
+          });
         } else if (env.event.kind === 'approval_resolved' && env.taskId) {
+          const resolvedId = env.event.approval_id;
+          liveApprovalsVerRef.current[env.hostId] =
+            (liveApprovalsVerRef.current[env.hostId] ?? 0) + 1;
+          setPendingApprovalsByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            return {
+              ...prev,
+              [env.hostId]: list.filter((a) => a.approvalId !== resolvedId),
+            };
+          });
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
           setTasksByHost((prev) => {
             const list = prev[env.hostId] ?? [];
@@ -1412,6 +1728,25 @@ export function PairingWorkspaceView() {
                   updatedAtMs: env.tsMs,
                 };
               }),
+            };
+          });
+        } else if (env.event.kind === 'task_mute_updated' && env.taskId) {
+          const mutedUntilMs = env.event.muted_until_ms;
+          liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
+          setTasksByHost((prev) => {
+            const list = prev[env.hostId] ?? [];
+            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            return {
+              ...prev,
+              [env.hostId]: list.map((t) =>
+                t.taskId === env.taskId
+                  ? {
+                      ...t,
+                      mutedUntilMs: mutedUntilMs ?? undefined,
+                      updatedAtMs: env.tsMs,
+                    }
+                  : t,
+              ),
             };
           });
         } else if (env.event.kind === 'session_trust_updated' && env.taskId) {
@@ -1755,6 +2090,7 @@ export function PairingWorkspaceView() {
   const handleOpenDoctorSettings = useCallback(
     (tab: SettingsTabKey = 'doctor') => {
       setSettingsInitialTab(tab);
+      setSettingsFocusSection(null);
       setSettingsOpen(true);
       const hostId = selectedHostIdRef.current;
       if (hostId) {
@@ -2351,6 +2687,8 @@ export function PairingWorkspaceView() {
     setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: projectId }));
     setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: taskId }));
     setCancelTaskError(null);
+    setMobileRootTab('sessions');
+    setMobileTaskDetailOpen(true);
     if (isMobileRef.current) {
       setMobileProjectsOpen(false);
     }
@@ -2415,6 +2753,9 @@ export function PairingWorkspaceView() {
               ...(prev[hostId] ?? []),
             ],
           }));
+        } else {
+          setMobileRootTab('sessions');
+          setMobileTaskDetailOpen(true);
         }
         return { queuedOffline: res.queuedOffline };
       } catch (err) {
@@ -2675,6 +3016,8 @@ export function PairingWorkspaceView() {
     setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: matched.projectId }));
     setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: matched.taskId }));
     setCancelTaskError(null);
+    setMobileRootTab('sessions');
+    setMobileTaskDetailOpen(true);
   }, []);
 
   const handleExternalTakeoverSucceeded = useCallback(
@@ -2755,6 +3098,8 @@ export function PairingWorkspaceView() {
             }));
             setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: matchedFromServer.taskId }));
             setCancelTaskError(null);
+            setMobileRootTab('sessions');
+            setMobileTaskDetailOpen(true);
           }
         }
       });
@@ -2839,6 +3184,160 @@ export function PairingWorkspaceView() {
     },
     [handleSelectTask],
   );
+
+  const handleRefreshUnifiedInbox = useCallback(async () => {
+    const seq = ++inboxRefreshSeqRef.current;
+    const isCurrent = () => !unmountedRef.current && inboxRefreshSeqRef.current === seq;
+    setInboxLoading(true);
+    setInboxLoadError(null);
+    try {
+      const freshHosts = await bridge.listHosts();
+      if (!isCurrent()) return;
+      setHosts(freshHosts);
+      const [, directItems] = await Promise.all([
+        Promise.all(
+          freshHosts.map((h) =>
+            hydrateBackgroundHostSummary(h.hostId, { strict: true, shouldCommit: isCurrent }),
+          ),
+        ),
+        bridge.listUnifiedInbox(),
+      ]);
+      if (!isCurrent()) return;
+      setBridgeInboxItems(directItems);
+    } catch (err) {
+      if (!isCurrent()) return;
+      setInboxLoadError(
+        isStructuredAppError(err)
+          ? err
+          : {
+              code: 'INTERNAL_ERROR',
+              hostId: null,
+              harness: null,
+              summary: '同步跨宿主机待办收件箱失败，请重试',
+              recovery: { kind: 'sync_latest_events', label: '同步最新状态' },
+            },
+      );
+    } finally {
+      if (isCurrent()) {
+        setInboxLoading(false);
+      }
+    }
+  }, [bridge, hydrateBackgroundHostSummary]);
+
+  const handleSetTaskMute = useCallback(
+    async (
+      hostId: string,
+      taskId: string,
+      mutedUntilMs: number | null,
+      options?: { preferOfflineMailbox?: boolean },
+    ) => {
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'set_task_mute',
+          task_id: taskId,
+          muted_until_ms: mutedUntilMs,
+        },
+        options,
+      );
+    },
+    [bridge],
+  );
+
+  const handleDecideInboxItem = useCallback(
+    async (
+      item: UnifiedInboxItem,
+      action: 'approve' | 'reject',
+      options?: { preferOfflineMailbox?: boolean },
+    ) => {
+      const cmd = buildInlineDecisionCommand(item, action);
+      if (!cmd) {
+        throw {
+          code: 'INTERNAL_ERROR',
+          hostId: item.hostAlias,
+          harness: null,
+          summary: '该待办条目缺少实体标识，请同步最新状态后重试',
+          recovery: { kind: 'sync_latest_events', label: '同步最新状态' },
+        } satisfies AppError;
+      }
+      return bridge.sendCommand(item.hostId, cmd, options);
+    },
+    [bridge],
+  );
+
+  const handleRevokeOfflineItemForHost = useCallback(
+    async (hostId: string, clientCmdId: string) => {
+      await bridge.sendCommand(hostId, {
+        type: 'revoke_offline_command',
+        target_cmd_id: clientCmdId,
+      });
+      const nextQueue = await bridge.listOfflineQueue(hostId).catch(() => null);
+      if (nextQueue) {
+        liveQueueVerRef.current[hostId] = (liveQueueVerRef.current[hostId] ?? 0) + 1;
+        setQueueByHost((prev) => ({ ...prev, [hostId]: nextQueue }));
+        reconcilePendingOfflineTasks(hostId, nextQueue);
+      }
+    },
+    [bridge, reconcilePendingOfflineTasks],
+  );
+
+  const handleJumpToInboxTask = useCallback(
+    (hostId: string, projectId: string, taskId: string): boolean => {
+      if (!hostId || !projectId || !taskId) return false;
+      if (!hostsRef.current.some((h) => h.hostId === hostId)) return false;
+      if (Object.prototype.hasOwnProperty.call(tasksByHostRef.current, hostId)) {
+        const hostTasks = tasksByHostRef.current[hostId] ?? [];
+        if (!hostTasks.some((t) => t.taskId === taskId)) {
+          return false;
+        }
+      }
+      setInboxOverlayOpen(false);
+      setMobileProjectsOpen(false);
+      setMobileRootTab('sessions');
+      setMobileTaskDetailOpen(true);
+      setMobileActivePane('stream');
+      if (selectedHostIdRef.current !== hostId) {
+        void handleSelectHost(hostId);
+      }
+      setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: projectId }));
+      setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: taskId }));
+      return true;
+    },
+    [handleSelectHost],
+  );
+
+  const handleOpenDndSettingsForHost = useCallback(
+    (hostId: string) => {
+      setInboxOverlayOpen(false);
+      if (selectedHostIdRef.current !== hostId) {
+        void handleSelectHost(hostId);
+      }
+      setSettingsInitialTab('settings');
+      setSettingsFocusSection('dnd');
+      setSettingsFocusSeq((prev) => prev + 1);
+      setSettingsOpen(true);
+      refreshDoctorForHost(hostId);
+      refreshSettingsForHost(hostId);
+      void refreshTeamTemplatesForHost(hostId);
+    },
+    [
+      handleSelectHost,
+      refreshDoctorForHost,
+      refreshSettingsForHost,
+      refreshTeamTemplatesForHost,
+    ],
+  );
+
+  const handleOpenUnifiedInbox = useCallback(() => {
+    if (isMobileRef.current) {
+      setMobileProjectsOpen(false);
+      setMobileTaskDetailOpen(false);
+      setMobileRootTab('inbox');
+    } else {
+      setInboxOverlayOpen(true);
+    }
+    void handleRefreshUnifiedInbox();
+  }, [handleRefreshUnifiedInbox]);
 
   const projectSidebarNode = activeHost ? (
     <ProjectSidebar
@@ -3673,6 +4172,18 @@ export function PairingWorkspaceView() {
             }}
             onOpenTerminalRelogin={handleOpenTerminalRelogin}
             onOpenGoalContract={() => setGoalOverlayOpen(true)}
+            isIncompatibleMajor={activeSnapshot?.phase === 'incompatible_major'}
+            offlineQueueItems={activeQueue}
+            onSetTaskMute={handleSetTaskMute}
+            onRevokeOfflineCommand={handleRevokeOfflineItemForHost}
+            onBackToMobileRoot={
+              isMobile
+                ? () => {
+                    setMobileTaskDetailOpen(false);
+                    setMobileRootTab('sessions');
+                  }
+                : undefined
+            }
           />
           {isMobile && effectiveMobileActivePane === 'diff' ? (
             <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
@@ -3814,11 +4325,38 @@ export function PairingWorkspaceView() {
             >
               <span aria-hidden="true">☰</span>
             </IconButton>
-            <HostConnectionPill
-              host={activeHost}
-              snapshot={activeSnapshot}
-              onClick={() => setHostPopoverOpen(true)}
-            />
+            {!isMobile && hosts.length >= 2 ? (
+              <MultiHostSwitcher
+                hosts={hosts}
+                activeHostId={activeHost.hostId}
+                snapshotsByHost={snapshotsByHost}
+                unmutedCountByHost={unmutedInboxByHost}
+                onSelectHost={(hostId) => {
+                  void handleSelectHost(hostId);
+                }}
+                onOpenDiagnostics={() => setHostPopoverOpen(true)}
+                onPairNewHost={() => setWizardOpen(true)}
+              />
+            ) : (
+              <>
+                <HostConnectionPill
+                  host={activeHost}
+                  snapshot={activeSnapshot}
+                  onClick={() => setHostPopoverOpen(true)}
+                />
+                {!isMobile ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="cc-multi-host-pair-btn"
+                    onClick={() => setWizardOpen(true)}
+                    data-testid="multi-host-pair-new-btn"
+                  >
+                    + 配对新宿主机
+                  </Button>
+                ) : null}
+              </>
+            )}
             {activeProject ? (
               <Badge tone="neutral" data-testid="topbar-active-project-badge">
                 <span className="cc-topbar-project-badge-inner">
@@ -3833,6 +4371,27 @@ export function PairingWorkspaceView() {
           </div>
 
           <div className="cc-pairing-topbar-actions">
+            <Button
+              variant={
+                (isMobile ? mobileRootTab === 'inbox' : inboxOverlayOpen) ? 'primary' : 'secondary'
+              }
+              size="md"
+              onClick={handleOpenUnifiedInbox}
+              data-testid="topbar-unified-inbox-btn"
+            >
+              <span className="cc-topbar-inbox-btn-inner">
+                <span>收件箱</span>
+                {totalUnmutedInboxCount > 0 ? (
+                  <Badge
+                    tone="warning"
+                    numeric
+                    data-testid="topbar-unified-inbox-badge"
+                  >
+                    {totalUnmutedInboxCount}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
             <Button
               variant="secondary"
               size="md"
@@ -3880,7 +4439,77 @@ export function PairingWorkspaceView() {
       >
         {activeHost ? (
           isMobile ? (
-            streamWorkspaceColumn
+            mobileRootTab === 'inbox' ? (
+              <div className="cc-workspace-stream-col" data-testid="mobile-inbox-root-view">
+                {hosts.length >= 1 ? (
+                  <div className="cc-mobile-drawer-host-bar">
+                    <MultiHostSwitcher
+                      hosts={hosts}
+                      activeHostId={activeHost.hostId}
+                      snapshotsByHost={snapshotsByHost}
+                      unmutedCountByHost={unmutedInboxByHost}
+                      onSelectHost={(hostId) => {
+                        void handleSelectHost(hostId);
+                      }}
+                      onOpenDiagnostics={() => setHostPopoverOpen(true)}
+                      onPairNewHost={() => setWizardOpen(true)}
+                      isMobile
+                    />
+                  </div>
+                ) : null}
+                <UnifiedInboxOverlay
+                  open
+                  mode="embedded"
+                  onClose={() => {
+                    setMobileTaskDetailOpen(false);
+                    setMobileRootTab('sessions');
+                  }}
+                  hosts={hosts}
+                  activeHostId={activeHost.hostId}
+                  snapshotsByHost={snapshotsByHost}
+                  settingsByHost={settingsByHost}
+                  items={unifiedInboxItems}
+                  tasksByHost={tasksByHost}
+                  offlineQueueByHost={queueByHost}
+                  loading={inboxLoading}
+                  loadError={inboxLoadError}
+                  onRefreshInbox={handleRefreshUnifiedInbox}
+                  onDecideItem={handleDecideInboxItem}
+                  onSetTaskMute={handleSetTaskMute}
+                  onRevokeOfflineCommand={handleRevokeOfflineItemForHost}
+                  onJumpToTask={handleJumpToInboxTask}
+                  onOpenDndSettings={handleOpenDndSettingsForHost}
+                  onOpenOfflineQueue={(hostId) => {
+                    if (selectedHostIdRef.current !== hostId) {
+                      void handleSelectHost(hostId);
+                    }
+                    setMailboxOpen(true);
+                  }}
+                  isMobile
+                />
+              </div>
+            ) : activeTask && !mobileTaskDetailOpen ? (
+              <MobileSessionsRootView
+                hosts={hosts}
+                activeHost={activeHost}
+                snapshotsByHost={snapshotsByHost}
+                unmutedCountByHost={unmutedInboxByHost}
+                projects={activeProjects}
+                tasks={activeTasks}
+                activeProjectId={activeProjectId}
+                activeTaskId={activeTask.taskId}
+                onSelectHost={(hostId) => {
+                  void handleSelectHost(hostId);
+                }}
+                onOpenDiagnostics={() => setHostPopoverOpen(true)}
+                onPairNewHost={() => setWizardOpen(true)}
+                onSelectTask={handleSelectTask}
+                onOpenProjectsDrawer={() => setMobileProjectsOpen(true)}
+                onOpenCreateTask={handleOpenCreateTask}
+              />
+            ) : (
+              streamWorkspaceColumn
+            )
           ) : (
             <SplitPane
               storageKey="cc-agent-left-sidebar-w"
@@ -3939,6 +4568,20 @@ export function PairingWorkspaceView() {
 
       <QuietContactFooter />
 
+      {isMobile && activeHost && (mobileRootTab === 'inbox' || !activeTask || !mobileTaskDetailOpen) ? (
+        <MobileRootTabBar
+          activeTab={mobileRootTab}
+          unmutedInboxCount={totalUnmutedInboxCount}
+          onSelectTab={(tab) => {
+            setMobileTaskDetailOpen(false);
+            setMobileRootTab(tab);
+            if (tab === 'inbox') {
+              void handleRefreshUnifiedInbox();
+            }
+          }}
+        />
+      ) : null}
+
       {isMobile ? (
         <ResponsiveOverlay
           open={mobileProjectsOpen && Boolean(activeHost)}
@@ -3948,6 +4591,28 @@ export function PairingWorkspaceView() {
           desktopVariant="modal"
           data-testid="mobile-projects-drawer"
         >
+          {activeHost && hosts.length >= 1 ? (
+            <div className="cc-mobile-drawer-host-bar">
+              <MultiHostSwitcher
+                hosts={hosts}
+                activeHostId={activeHost.hostId}
+                snapshotsByHost={snapshotsByHost}
+                unmutedCountByHost={unmutedInboxByHost}
+                onSelectHost={(hostId) => {
+                  void handleSelectHost(hostId);
+                }}
+                onOpenDiagnostics={() => {
+                  setMobileProjectsOpen(false);
+                  setHostPopoverOpen(true);
+                }}
+                onPairNewHost={() => {
+                  setMobileProjectsOpen(false);
+                  setWizardOpen(true);
+                }}
+                isMobile
+              />
+            </div>
+          ) : null}
           {projectSidebarNode}
         </ResponsiveOverlay>
       ) : null}
@@ -4199,6 +4864,8 @@ export function PairingWorkspaceView() {
         settingsLoading={settingsLoading}
         settingsLoadError={settingsLoadError}
         initialTab={settingsInitialTab}
+        initialFocusSection={settingsFocusSection}
+        focusSectionSeq={settingsFocusSeq}
         onRunDoctor={handleRunHostDoctor}
         onRetryLoadDoctor={() => {
           if (activeHost) refreshDoctorForHost(activeHost.hostId);
@@ -4239,6 +4906,35 @@ export function PairingWorkspaceView() {
         onRefreshCronJobs={handleRefreshCronJobs}
         onRevokeOfflineCommand={handleRevokeOfflineItem}
         onJumpToTask={handleJumpToCronTask}
+      />
+
+      <UnifiedInboxOverlay
+        open={inboxOverlayOpen && !isMobile && Boolean(activeHost)}
+        mode="modal"
+        onClose={() => setInboxOverlayOpen(false)}
+        hosts={hosts}
+        activeHostId={activeHost?.hostId ?? null}
+        snapshotsByHost={snapshotsByHost}
+        settingsByHost={settingsByHost}
+        items={unifiedInboxItems}
+        tasksByHost={tasksByHost}
+        offlineQueueByHost={queueByHost}
+        loading={inboxLoading}
+        loadError={inboxLoadError}
+        onRefreshInbox={handleRefreshUnifiedInbox}
+        onDecideItem={handleDecideInboxItem}
+        onSetTaskMute={handleSetTaskMute}
+        onRevokeOfflineCommand={handleRevokeOfflineItemForHost}
+        onJumpToTask={handleJumpToInboxTask}
+        onOpenDndSettings={handleOpenDndSettingsForHost}
+        onOpenOfflineQueue={(hostId) => {
+          setInboxOverlayOpen(false);
+          if (selectedHostIdRef.current !== hostId) {
+            void handleSelectHost(hostId);
+          }
+          setMailboxOpen(true);
+        }}
+        isMobile={false}
       />
     </div>
   );

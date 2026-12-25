@@ -350,6 +350,7 @@ fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(&mut run.cron_id, redactor);
             redact_in_place(&mut run.task_id, redactor);
         }
+        DomainEvent::TaskMuteUpdated { .. } => {}
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

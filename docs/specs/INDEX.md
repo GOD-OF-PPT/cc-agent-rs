@@ -1,6 +1,6 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
 
-- **文档版本**：v3.6（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6` 全部签收收官 + `M4`–`M5` 全套 6 张微规格卡 `S-29`–`S-34` 整批审定锁版，按序推进 `S-29` → `S-34`）
+- **文档版本**：v3.7（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6` 全部签收收官 + `M4` `1/4`（`S-29`）已签收收官，持续按序推进 `S-30` → `S-34`）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
@@ -123,7 +123,7 @@ flowchart TD
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-29`** | [S-29-multi-host-pool-and-inbox.md](S-29-multi-host-pool-and-inbox.md) | **跨 Win11 + Mac 多 Host 并发连接池、统一待办收件箱（审批/计划/采用/监督告警跨机置顶聚合）与单任务静音/全局免打扰控制** | `UC-16` / `B-04`, `B-07` | `UI-Visible` | `DG-3` 跨机 0 脑裂 | ✅ 规格卡已审定 (`M4 1/4` 待实施) |
+| **`S-29`** | [S-29-multi-host-pool-and-inbox.md](S-29-multi-host-pool-and-inbox.md) | **跨 Win11 + Mac 多 Host 并发连接池、统一待办收件箱（审批/计划/采用/监督告警跨机置顶聚合）与单任务静音/全局免打扰控制** | `UC-16` / `B-04`, `B-07` | `UI-Visible` | `DG-3` 跨机 0 脑裂 | ✅ 已签收收官 (`M4 1/4` · Auto `/goal` · `DG-3`) |
 | **`S-30`** | [S-30-global-kanban-and-archive-gc.md](S-30-global-kanban-and-archive-gc.md) | **跨机 7 列全局看板与全局额度大盘（缓存切换 `<2 ms`）+ 已完成任务归档与过期 Worktree/大附件安全垃圾回收面板（未合并脏改动默认排除保护）** | `UC-16` / `B-07` | `UI-Visible` | 脏 Worktree 0 误删 | ✅ 规格卡已审定 (`M4 2/4` 待实施) |
 | **`S-31`** | [S-31-cmdk-fts5-native-shell.md](S-31-cmdk-fts5-native-shell.md) | `⌘/Ctrl+K` 全局命令与 FTS5 `trigram` `< 10 ms` 检索面板 + 桌面 OS Vibrancy/Mica、系统托盘实时角标与全局悬浮审批窗 | `UC-16` / `B-01` | `UI-Visible` | `SR-04` `<10ms`, `D2-11` | ✅ 规格卡已审定 (`M4 3/4` 待实施) |
 | **`S-32`** | [S-32-ios-str0m-lan-webauthn.md](S-32-ios-str0m-lan-webauthn.md) | iOS 主屏幕 PWA 家庭 Wi-Fi 下自动升级 `str0m` WebRTC DataChannel 局域网直连（失败无感维持 WSS）+ WebAuthn / Face ID 本地解锁门禁 | `UC-16` / `B-06`, `B-07` | `UI-Visible` | `SR-03` 局域网零 VPS 流量 | ✅ 规格卡已审定 (`M4 4/4` 待实施) |

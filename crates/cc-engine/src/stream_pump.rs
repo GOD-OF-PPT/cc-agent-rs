@@ -83,15 +83,16 @@ use cc_db::{
     DesignAssetCommitOutcome, GoalControlCommit, HostMutation, HostStore, NewHostEvent,
     PlanDecisionCommit, PlanDecisionOutcome, RecordCronFiredCommit, RecordCronFiredOutcome,
     ResolveSupervisorEscalationCommit, ResolveSupervisorEscalationOutcome, SetCronEnabledOutcome,
-    StoredSessionRecord, StoredTurnCheckpointRecord, SupervisorPatrolCommit, TeamTopologyCommit,
-    UpsertCronJobOutcome,
+    SetTaskMuteOutcome, StoredSessionRecord, StoredTurnCheckpointRecord, SupervisorPatrolCommit,
+    TeamTopologyCommit, UpsertCronJobOutcome,
 };
 use cc_protocol::{
     AppError, ApprovalResolution, AssetState, ClientCommand, ClientCommandEnvelope, ContextMention,
     CronJobSummary, CronRunRecord, CronSchedulePreview, CronTriggerKind, DiffCommentItem, DiffSide,
     DisposalPolicy, DomainEvent, EffortLevel, ErrorCode, EventEnvelope, ExecutorTriple,
     ExternalSessionPreview, ExternalSessionSummary, GoalControlAction, GoalRunStatus,
-    GoalStateSnapshot, HarnessKind, OfflineSkipReason, PermissionLevel, PlanDecisionStatus,
+    GoalStateSnapshot, HarnessKind, OfflineSkipReason, PendingApprovalSummary, PermissionLevel,
+    PlanDecisionStatus,
     PlanStepStatus, QuotaHealth, QuotaSnapshotDto, RoleSessionRuntimeSummary, RoleSlot,
     RollbackStrategy, SafeSwitchbackState, SubtaskDispatchSummary, SupervisorEscalationDto,
     SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, TaskAssetSummary, TaskDetail,
@@ -276,6 +277,11 @@ pub enum StreamCommandOutcome {
         run: CronRunRecord,
         task: Box<TaskDetail>,
         queued_for_slot: bool,
+        event_seq: u64,
+    },
+    TaskMuteUpdated {
+        task_id: String,
+        muted_until_ms: Option<i64>,
         event_seq: u64,
     },
 }
@@ -574,6 +580,65 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             redact_cron_job_summary(job, &self.redactor);
         }
         Ok(jobs)
+    }
+
+    /// Lists pending approvals on this Host (optionally scoped to `task_id`, `S-29` §五),
+    /// applying defense-in-depth outbound `SecretRedactor` scrubbing (`CS-10`).
+    pub async fn list_pending_approvals(
+        &self,
+        task_id: Option<&str>,
+    ) -> Result<Vec<PendingApprovalSummary>, AppError> {
+        let rows = self
+            .store
+            .list_pending_approvals(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let mut summary = r.to_pending_summary();
+                redact_in_place(&mut summary.tool_name, &self.redactor);
+                redact_in_place(&mut summary.input_json, &self.redactor);
+                if let Some(prefix) = &mut summary.session_trust_prefix {
+                    redact_in_place(prefix, &self.redactor);
+                }
+                summary
+            })
+            .collect())
+    }
+
+    /// Evaluates per-task mute (`B-07`) + global DND + `15 s` burst coalescing for a Host VAPID
+    /// content-free wakeup (`S-29` §一 #3).
+    pub async fn dispatch_task_vapid_wakeup(
+        &self,
+        task_id: &str,
+        now_ms: i64,
+    ) -> VapidEscalationOutcome {
+        let task_muted_until_ms = self
+            .store
+            .get_task(task_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|t| t.muted_until_ms);
+        let settings = self
+            .store
+            .get_effective_settings()
+            .await
+            .unwrap_or_else(|_| fallback_effective_settings(&self.host_id));
+        let subs = self
+            .store
+            .list_active_vapid_subscriptions()
+            .await
+            .unwrap_or_default();
+        self.vapid_notifier.notify_task_wakeup(
+            &self.host_id,
+            task_id,
+            task_muted_until_ms,
+            &settings,
+            &subs,
+            now_ms,
+        )
     }
 
     /// Returns total stateless wakeups executed for `RoleSlot::Supervisor` on `task_id` (`S-26`).
@@ -1545,6 +1610,19 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     env.client_cmd_id,
                     &env.client_pubkey_hex,
                     cron_id,
+                    now_ms,
+                )
+                .await
+            }
+            ClientCommand::SetTaskMute {
+                task_id,
+                muted_until_ms,
+            } => {
+                self.handle_set_task_mute(
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    task_id,
+                    muted_until_ms,
                     now_ms,
                 )
                 .await
@@ -9270,7 +9348,14 @@ impl<S: HostStore, A: HarnessAdapter> TeamMcpRuntimeBridge for MinimalTaskStream
                 let _ = self.broadcast_tx.send(env);
             }
 
-            // Trigger `S-05` 15s burst-coalesced + DND-aware content-free VAPID wakeup (`B-07`).
+            // Trigger `S-05`/`S-29` per-task mute + DND-aware + 15s burst-coalesced content-free VAPID wakeup (`B-07`).
+            let task_muted_until_ms = self
+                .store
+                .get_task(&req.task_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|t| t.muted_until_ms);
             let settings = self
                 .store
                 .get_effective_settings()
@@ -9281,9 +9366,10 @@ impl<S: HostStore, A: HarnessAdapter> TeamMcpRuntimeBridge for MinimalTaskStream
                 .list_active_vapid_subscriptions()
                 .await
                 .unwrap_or_default();
-            let vapid_out = self.vapid_notifier.notify_escalation(
+            let vapid_out = self.vapid_notifier.notify_task_wakeup(
                 &self.host_id,
                 &req.task_id,
+                task_muted_until_ms,
                 &settings,
                 &subs,
                 now_ms,
@@ -9292,6 +9378,9 @@ impl<S: HostStore, A: HarnessAdapter> TeamMcpRuntimeBridge for MinimalTaskStream
                 VapidEscalationOutcome::Dispatched { .. } => "dispatched".to_owned(),
                 VapidEscalationOutcome::Coalesced { .. } => "coalesced_15s".to_owned(),
                 VapidEscalationOutcome::SuppressedDnd { .. } => "suppressed_dnd".to_owned(),
+                VapidEscalationOutcome::SuppressedTaskMuted { .. } => {
+                    "suppressed_task_muted".to_owned()
+                }
             };
 
             Ok(McpEscalateToUserReply {
@@ -10094,6 +10183,60 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
         }
     }
 
+    async fn handle_set_task_mute(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        task_id: String,
+        muted_until_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<StreamCommandOutcome, AppError> {
+        if let Some(result_seq) = self
+            .store
+            .find_dedup_seq(cmd_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            return Ok(StreamCommandOutcome::DuplicateIgnored { result_seq });
+        }
+
+        match self
+            .store
+            .set_task_mute_idempotent(cmd_id, client_pubkey, &task_id, muted_until_ms, now_ms)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?
+        {
+            SetTaskMuteOutcome::Applied {
+                mut envelope,
+                muted_until_ms,
+            } => {
+                redact_stream_event(&mut envelope.event, &self.redactor);
+                let event_seq = envelope.event_seq;
+                let _ = self.broadcast_tx.send(*envelope);
+                Ok(StreamCommandOutcome::TaskMuteUpdated {
+                    task_id,
+                    muted_until_ms,
+                    event_seq,
+                })
+            }
+            SetTaskMuteOutcome::Duplicate { result_seq } => {
+                Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+            }
+            SetTaskMuteOutcome::TaskNotFound => Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("目标任务不存在或已被移除，请刷新任务列表")),
+            SetTaskMuteOutcome::TaskTerminal => Err(AppError::from_code(
+                ErrorCode::TaskAlreadyIdle,
+                Some(self.host_id.clone()),
+                None,
+            )
+            .with_summary("已完结任务无需设置通知静音")),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_cron_job_fire(
         &self,
@@ -10575,6 +10718,7 @@ fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             redact_in_place(&mut run.cron_id, redactor);
             redact_in_place(&mut run.task_id, redactor);
         }
+        DomainEvent::TaskMuteUpdated { .. } => {}
         DomainEvent::GoalIterated {
             verify_output_excerpt,
             goal_state,

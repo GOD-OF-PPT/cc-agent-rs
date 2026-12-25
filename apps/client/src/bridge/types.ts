@@ -35,6 +35,7 @@ import type {
   PairingChallenge,
   PairingHostEvent,
   PairingRevokedNotice,
+  PendingApprovalSummary,
   PlanDagSnapshot,
   PlanDecisionStatus,
   PlanStepNode,
@@ -54,6 +55,8 @@ import type {
   TaskDetail,
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
+  UnifiedInboxItem,
+  UnifiedInboxKind,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
@@ -82,6 +85,7 @@ export type {
   OfflineSkippedNotice,
   PairingHostEvent,
   PairingRevokedNotice,
+  PendingApprovalSummary,
   PlanDagSnapshot,
   PlanDecisionStatus,
   PlanStepNode,
@@ -97,6 +101,8 @@ export type {
   SubtaskDispatchSummary,
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
+  UnifiedInboxItem,
+  UnifiedInboxKind,
 };
 
 /**
@@ -249,6 +255,11 @@ export interface ClientBridge {
   listCronJobs(hostId: string, projectId?: string): Promise<CronJobSummary[]>;
   /** 200ms inline 5-field Cron syntax check & next-3 fire timestamps preview (`S-28` §五). */
   previewCronSchedule(hostId: string, scheduleExpr: string): Promise<CronSchedulePreview>;
+
+  /** Lists persisted pending tool approvals for a Host (`S-29` §五, offline-first `< 2 ms`). */
+  listPendingApprovals(hostId: string): Promise<PendingApprovalSummary[]>;
+  /** Read-only cross-Host Unified Pending Inbox synthesis (`S-29` §五 / `DG-3`). */
+  listUnifiedInbox(hostId?: string): Promise<UnifiedInboxItem[]>;
 
   /** Restricted read-only `.agents/task/` redacted artifact reader (`S-21` §三/§五). */
   readTaskArtifact(hostId: string, taskId: string, relPath: string): Promise<string>;

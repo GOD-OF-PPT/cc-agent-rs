@@ -9,6 +9,7 @@ import {
   evaluateLocalFiveFieldCronPreview,
   sortCronJobsForDisplay,
 } from '../features/cron/cronValidation';
+import { synthesizeUnifiedInboxItems } from '../features/inbox/inboxModel';
 import { IosThreeTableStorage } from './wasm-worker/ios-storage';
 import type {
   AppError,
@@ -32,6 +33,7 @@ import type {
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
+  PendingApprovalSummary,
   ProjectPathPreflight,
   ProjectSummary,
   PtyControlFrame,
@@ -40,7 +42,9 @@ import type {
   SlashCommandItem,
   TaskAssetSummary,
   TaskDetail,
+  TaskTeamTopologySnapshot,
   TeamTemplateDto,
+  UnifiedInboxItem,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
@@ -445,6 +449,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveQuotas = new Map<string, QuotaSnapshotDto[]>();
   const liveTeamTemplates = new Map<string, TeamTemplateDto[]>();
   const liveCronJobs = new Map<string, CronJobSummary[]>();
+  const livePendingApprovals = new Map<string, PendingApprovalSummary[]>();
 
   function readStoredCronJobs(hostId: string): CronJobSummary[] {
     if (typeof localStorage === 'undefined') return [];
@@ -616,8 +621,16 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     if (opts?.forceReconnect) {
       closeHostSocket(hostId);
     } else if (activeSockets.has(hostId)) {
-      const existing = liveSnapshots.get(hostId);
-      if (existing) return Promise.resolve(existing);
+      return Promise.resolve(
+        liveSnapshots.get(hostId) ??
+          buildSnapshot(hostId, hostAlias, queue, {
+            online: rec.summary.online,
+            relayReachable: true,
+            rttUs: rec.summary.rttMs === null ? null : rec.summary.rttMs * 1000,
+            lastEventSeq: rec.lastEventSeq,
+            statusError: null,
+          }),
+      );
     }
 
     const wsUrl = rec.relayWsUrl;
@@ -858,6 +871,24 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                   }),
                 );
               } else if (ev.event.kind === 'approval_requested' && ev.taskId) {
+                const apprEv = ev.event;
+                const prevApprovals = livePendingApprovals.get(hostId) ?? [];
+                const nextSummary: PendingApprovalSummary = {
+                  approvalId: apprEv.approval_id,
+                  taskId: ev.taskId,
+                  sessionId: ev.sessionId ?? '',
+                  risk: apprEv.risk,
+                  toolName: apprEv.tool_name,
+                  inputJson: apprEv.input_json,
+                  supportsUpdatedInput: apprEv.supports_updated_input,
+                  sessionTrustPrefix: apprEv.session_trust_prefix ?? null,
+                  hibernated: apprEv.hibernated ?? false,
+                  createdAtMs: ev.tsMs,
+                };
+                livePendingApprovals.set(hostId, [
+                  ...prevApprovals.filter((a) => a.approvalId !== apprEv.approval_id),
+                  nextSummary,
+                ]);
                 const prevList = liveTasks.get(hostId) ?? [];
                 liveTasks.set(
                   hostId,
@@ -872,7 +903,22 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     };
                   }),
                 );
+              } else if (ev.event.kind === 'approval_hibernated') {
+                const hibId = ev.event.approval_id;
+                const prevApprovals = livePendingApprovals.get(hostId) ?? [];
+                livePendingApprovals.set(
+                  hostId,
+                  prevApprovals.map((a) =>
+                    a.approvalId === hibId ? { ...a, hibernated: true } : a,
+                  ),
+                );
               } else if (ev.event.kind === 'approval_resolved' && ev.taskId) {
+                const resolvedId = ev.event.approval_id;
+                const prevApprovals = livePendingApprovals.get(hostId) ?? [];
+                livePendingApprovals.set(
+                  hostId,
+                  prevApprovals.filter((a) => a.approvalId !== resolvedId),
+                );
                 const prevList = liveTasks.get(hostId) ?? [];
                 liveTasks.set(
                   hostId,
@@ -889,6 +935,21 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                       updatedAtMs: ev.tsMs,
                     };
                   }),
+                );
+              } else if (ev.event.kind === 'task_mute_updated' && ev.taskId) {
+                const mutedUntilMs = ev.event.muted_until_ms;
+                const prevList = liveTasks.get(hostId) ?? [];
+                liveTasks.set(
+                  hostId,
+                  prevList.map((t) =>
+                    t.taskId === ev.taskId
+                      ? {
+                          ...t,
+                          mutedUntilMs: mutedUntilMs ?? undefined,
+                          updatedAtMs: ev.tsMs,
+                        }
+                      : t,
+                  ),
                 );
               } else if (ev.event.kind === 'session_trust_updated' && ev.taskId) {
                 const nextRules = ev.event.rules;
@@ -1028,14 +1089,21 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 liveTasks.set(
                   hostId,
                   prevList.map((t) => {
-                    if (t.taskId !== ev.taskId || !t.teamTopology) return t;
-                    const rest = t.teamTopology.agentsMdProposals.filter(
+                    if (t.taskId !== ev.taskId) return t;
+                    const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
+                      templateId: 'builtin-flagship-5-role',
+                      templateName: '旗舰 5 角色团队',
+                      roles: [],
+                      subtasks: [],
+                      agentsMdProposals: [],
+                    };
+                    const rest = baseTopology.agentsMdProposals.filter(
                       (p) => p.proposalId !== proposed.proposalId,
                     );
                     return {
                       ...t,
                       teamTopology: {
-                        ...t.teamTopology,
+                        ...baseTopology,
                         agentsMdProposals: [...rest, proposed],
                       },
                       updatedAtMs: ev.tsMs,
@@ -1075,8 +1143,15 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 liveTasks.set(
                   hostId,
                   prevList.map((t) => {
-                    if (t.taskId !== ev.taskId || !t.teamTopology) return t;
-                    const prevSup = t.teamTopology.supervisor ?? {
+                    if (t.taskId !== ev.taskId) return t;
+                    const baseTopology: TaskTeamTopologySnapshot = t.teamTopology ?? {
+                      templateId: 'builtin-flagship-5-role',
+                      templateName: '旗舰 5 角色团队',
+                      roles: [],
+                      subtasks: [],
+                      agentsMdProposals: [],
+                    };
+                    const prevSup = baseTopology.supervisor ?? {
                       activeFlight: false,
                       zeroResidentProcess: true,
                       lastInspectedEventSeq: ev.eventSeq,
@@ -1104,7 +1179,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                     return {
                       ...t,
                       teamTopology: {
-                        ...t.teamTopology,
+                        ...baseTopology,
                         supervisor: {
                           ...prevSup,
                           lastInspectedEventSeq: Math.max(
@@ -1684,6 +1759,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'set_cron_job_enabled' ||
         command.type === 'trigger_cron_now' ||
         command.type === 'delete_cron_job' ||
+        command.type === 'set_task_mute' ||
         command.type === 'resolve_approval' ||
         command.type === 'revoke_session_trust' ||
         command.type === 'add_diff_comment' ||
@@ -1808,6 +1884,12 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                                         ? `立即试跑本地定时任务（${command.cron_id}）`
                                                         : command.type === 'delete_cron_job'
                                                           ? `删除本地定时任务（${command.cron_id}）`
+                                                          : command.type === 'set_task_mute'
+                                                            ? command.muted_until_ms === null
+                                                              ? '恢复任务通知'
+                                                              : command.muted_until_ms === -1
+                                                                ? '设置任务永久静音'
+                                                                : '设置任务定时静音'
                                       : command.type === 'resolve_approval'
                                 ? `审批裁决：${
                                     command.decision === 'reject'
@@ -1846,6 +1928,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 command.type === 'decide_agents_md_sync' ||
                 command.type === 'resolve_supervisor_escalation' ||
                 command.type === 'adopt_asset' ||
+                command.type === 'set_task_mute' ||
                 command.type === 'revoke_session_trust' ||
                 command.type === 'add_diff_comment' ||
                 command.type === 'update_diff_comment' ||
@@ -1897,7 +1980,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         eventSubscribers.set(hostId, bucket);
       }
       bucket.add(onBatch);
-      if (hostId !== '*') {
+      if (hostId === '*') {
+        for (const rec of readStoredHosts()) {
+          void connectBrowserRelayStream(rec);
+        }
+      } else {
         const rec = findStoredHost(hostId);
         if (rec) {
           void connectBrowserRelayStream(rec);
@@ -1909,7 +1996,13 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         set.delete(onBatch);
         if (set.size === 0) {
           eventSubscribers.delete(hostId);
-          if (hostId !== '*') {
+          if (hostId === '*') {
+            for (const openHostId of Array.from(activeSockets.keys())) {
+              if (!eventSubscribers.has(openHostId)) {
+                closeHostSocket(openHostId);
+              }
+            }
+          } else if (!eventSubscribers.has('*')) {
             closeHostSocket(hostId);
           }
         }
@@ -2254,6 +2347,58 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       }
       const filtered = projectId ? cached.filter((j) => j.projectId === projectId) : cached;
       return sortCronJobsForDisplay(filtered);
+    },
+    async listPendingApprovals(hostId: string): Promise<PendingApprovalSummary[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          const rows = await tauriInvoke<PendingApprovalSummary[]>('cc_list_pending_approvals', {
+            hostId,
+          });
+          if (Array.isArray(rows)) {
+            livePendingApprovals.set(hostId, rows);
+            return rows;
+          }
+        } catch {
+          // Fall back cleanly to local cached projection (`< 2 ms`)
+        }
+      }
+      return [...(livePendingApprovals.get(hostId) ?? [])];
+    },
+    async listUnifiedInbox(hostId?: string): Promise<UnifiedInboxItem[]> {
+      const tauriInvoke = getTauriInvoke();
+      if (tauriInvoke) {
+        try {
+          const rows = await tauriInvoke<UnifiedInboxItem[]>('cc_list_unified_inbox', {
+            hostId: hostId ?? null,
+          });
+          if (Array.isArray(rows)) {
+            return rows;
+          }
+        } catch {
+          // Fall back cleanly to local client-synthesized read-only view (`DG-3`)
+        }
+      }
+      const hosts = readStoredHosts().map((r) => r.summary);
+      const tasksByHostObj: Record<string, TaskDetail[]> = {};
+      for (const [hid, list] of liveTasks.entries()) {
+        tasksByHostObj[hid] = list;
+      }
+      const approvalsByHostObj: Record<string, PendingApprovalSummary[]> = {};
+      for (const [hid, list] of livePendingApprovals.entries()) {
+        approvalsByHostObj[hid] = list;
+      }
+      const assetsByScopeObj: Record<string, TaskAssetSummary[]> = {};
+      for (const [scope, list] of liveTaskAssets.entries()) {
+        assetsByScopeObj[scope] = list;
+      }
+      return synthesizeUnifiedInboxItems({
+        hosts,
+        tasksByHost: tasksByHostObj,
+        pendingApprovalsByHost: approvalsByHostObj,
+        taskAssetsByScope: assetsByScopeObj,
+        hostFilter: hostId ?? null,
+      });
     },
     async previewCronSchedule(hostId: string, scheduleExpr: string): Promise<CronSchedulePreview> {
       const snap = liveSnapshots.get(hostId);

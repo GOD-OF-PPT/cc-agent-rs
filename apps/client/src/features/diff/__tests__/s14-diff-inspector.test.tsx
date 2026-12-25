@@ -253,6 +253,8 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
     resolveAssetUrl: vi.fn(async () => ''),
     listTaskAssets: vi.fn(async () => []),
     listCronJobs: vi.fn(async () => []),
+    listPendingApprovals: vi.fn(async () => []),
+    listUnifiedInbox: vi.fn(async () => []),
     previewCronSchedule: vi.fn(async () => ({
       valid: true,
       errorReason: null,

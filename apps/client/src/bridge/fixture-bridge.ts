@@ -49,6 +49,7 @@ import {
   findNextLocalCronFireMs,
   sortCronJobsForDisplay,
 } from '../features/cron/cronValidation';
+import { synthesizeUnifiedInboxItems } from '../features/inbox/inboxModel';
 import { S06StreamScenarioEngine, type StreamFixtureController } from './fixture';
 import type {
   AgentsMdSyncProposalDto,
@@ -85,6 +86,7 @@ import type {
   OfflineQueueItem,
   PairingChallenge,
   PairingHostEvent,
+  PendingApprovalSummary,
   PlanDagSnapshot,
   PlanStepNode,
   ProjectPathPreflight,
@@ -103,6 +105,7 @@ import type {
   TaskDetail,
   TaskTeamTopologySnapshot,
   TeamTemplateDto,
+  UnifiedInboxItem,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
@@ -311,6 +314,15 @@ export interface PairingFixtureController {
     hostId?: string;
   }): void;
   runScenarioS28M3MilestoneExitAudit(hostId?: string, taskId?: string): void;
+  // S-29 Multi-Host Concurrent Pool, Unified Pending Inbox & Per-Task Mute (`M4 1/4`)
+  setHostOfflineForHost(hostId: string, offline: boolean): void;
+  setInboxDecisionLatencyMs(ms: number): void;
+  setFailNextInboxCommand(code: AppError['code'] | null): void;
+  simulateRemoteInboxItemResolved(itemId: string, decidedBy?: string): void;
+  seedManyInboxItems(count: number, hostId?: string): void;
+  runScenarioS29DualHostPoolZeroSplitBrain(opts?: { win11Offline?: boolean }): void;
+  runScenarioS29UnifiedInboxCrossHostDecisionAndJump(): void;
+  runScenarioS29TaskMuteAndDndSuppression(hostId?: string): void;
 }
 
 interface PendingPairingState {
@@ -791,6 +803,11 @@ export function createFixtureBridge(): ClientBridge {
   let cronSaveLatencyMs = 35;
   let failNextCronCommand: AppError['code'] | null = null;
   let cronSeqCounter = 1;
+  const pendingApprovalsByHost = new Map<string, PendingApprovalSummary[]>();
+  const fixtureOwnedApprovalIds = new Set<string>();
+  let inboxDecisionLatencyMs = 30;
+  let failNextInboxCommand: AppError['code'] | null = null;
+  let inboxSeqCounter = 1;
 
   const buildStudioDesignSvgUrl = (
     title: string,
@@ -1027,6 +1044,40 @@ export function createFixtureBridge(): ClientBridge {
           hostId,
           idx >= 0 ? prevQuotas.map((q, i) => (i === idx ? nextRow : q)) : [...prevQuotas, nextRow],
         );
+      } else if (ev.event.kind === 'approval_requested' && ev.taskId) {
+        const apprEv = ev.event;
+        const prevApprovals = pendingApprovalsByHost.get(hostId) ?? [];
+        const nextAppr: PendingApprovalSummary = {
+          approvalId: apprEv.approval_id,
+          taskId: ev.taskId,
+          sessionId: ev.sessionId ?? '',
+          risk: apprEv.risk,
+          toolName: apprEv.tool_name,
+          inputJson: apprEv.input_json,
+          supportsUpdatedInput: apprEv.supports_updated_input,
+          sessionTrustPrefix: apprEv.session_trust_prefix ?? null,
+          hibernated: apprEv.hibernated ?? false,
+          createdAtMs: ev.tsMs,
+        };
+        pendingApprovalsByHost.set(hostId, [
+          ...prevApprovals.filter((a) => a.approvalId !== apprEv.approval_id),
+          nextAppr,
+        ]);
+      } else if (ev.event.kind === 'approval_hibernated') {
+        const hibId = ev.event.approval_id;
+        const prevApprovals = pendingApprovalsByHost.get(hostId) ?? [];
+        pendingApprovalsByHost.set(
+          hostId,
+          prevApprovals.map((a) => (a.approvalId === hibId ? { ...a, hibernated: true } : a)),
+        );
+      } else if (ev.event.kind === 'approval_resolved') {
+        const resolvedId = ev.event.approval_id;
+        const prevApprovals = pendingApprovalsByHost.get(hostId) ?? [];
+        pendingApprovalsByHost.set(
+          hostId,
+          prevApprovals.filter((a) => a.approvalId !== resolvedId),
+        );
+        fixtureOwnedApprovalIds.delete(resolvedId);
       }
     }
     // Keep fixture task projection synchronized with streaming turn lifecycle events (`S-09`)
@@ -1097,6 +1148,13 @@ export function createFixtureBridge(): ClientBridge {
             next = {
               ...next,
               sessionTrustRules: ev.event.rules,
+              updatedAtMs: ev.tsMs,
+            };
+            mutated = true;
+          } else if (ev.event.kind === 'task_mute_updated') {
+            next = {
+              ...next,
+              mutedUntilMs: ev.event.muted_until_ms ?? undefined,
               updatedAtMs: ev.tsMs,
             };
             mutated = true;
@@ -5872,6 +5930,237 @@ export function createFixtureBridge(): ClientBridge {
         return { clientCmdId, queuedOffline: false };
       }
 
+      if (command.type === 'set_task_mute') {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const isOfflineNow = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+        if (isOfflineNow || options?.preferOfflineMailbox) {
+          const existingQ = queueByHost.get(hostId) ?? [];
+          const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+          if (currentUsed + 512 > MAILBOX_QUOTA_BYTES) {
+            throw makeError(
+              'MAILBOX_QUOTA_EXCEEDED',
+              '离线密文信箱容量已达 8 MiB 上限，请先清理部分离线指令后再试',
+              'manage_offline_queue',
+              '管理离线队列',
+              hostAlias,
+            );
+          }
+          const clientCmdId = nextCmdId();
+          const now = Date.now();
+          const summaryLabel =
+            command.muted_until_ms === null
+              ? '恢复任务通知'
+              : command.muted_until_ms === -1
+                ? '设置任务永久静音'
+                : '设置任务定时静音';
+          const item: OfflineQueueItem = {
+            clientCmdId,
+            hostId,
+            summaryLabel,
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: command.task_id,
+          };
+          const nextQueue = [...existingQ, item];
+          queueByHost.set(hostId, nextQueue);
+          if (snap) {
+            putSnapshot({
+              ...snap,
+              phase: isOfflineNow ? 'offline' : snap.phase,
+              routeTier: isOfflineNow ? 'offline' : snap.routeTier,
+              rttUs: isOfflineNow ? null : snap.rttUs,
+              offlineQueuedCount: nextQueue.length,
+              offlineUsedBytes: currentUsed + 512,
+            });
+          }
+          emitConnectionEvent({
+            type: 'queue_updated',
+            hostId,
+            items: nextQueue.map((i) => ({ ...i })),
+          });
+          return { clientCmdId, queuedOffline: true };
+        }
+
+        await delay(inboxDecisionLatencyMs);
+        if (failNextInboxCommand) {
+          const code = failNextInboxCommand;
+          failNextInboxCommand = null;
+          throw makeError(
+            code,
+            '更新任务静音状态失败，请重试',
+            'retry_operation',
+            '重试操作',
+            hostAlias,
+          );
+        }
+
+        const existingTasks = tasksByHost.get(hostId) ?? [];
+        const target = existingTasks.find((t) => t.taskId === command.task_id);
+        if (!target) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '目标任务不存在或已被移除，请刷新任务列表',
+            'retry_operation',
+            '刷新状态',
+            hostAlias,
+          );
+        }
+        if (target.status === 'completed' || target.status === 'cancelled') {
+          throw makeError(
+            'TASK_ALREADY_IDLE',
+            '已完结任务无需设置通知静音',
+            'retry_operation',
+            '我知道了',
+            hostAlias,
+          );
+        }
+        const normalizedMute =
+          command.muted_until_ms === -1
+            ? -1
+            : command.muted_until_ms !== null && command.muted_until_ms > 0
+              ? command.muted_until_ms
+              : null;
+        const now = Date.now();
+        const clientCmdId = nextCmdId();
+        tasksByHost.set(
+          hostId,
+          existingTasks.map((t) =>
+            t.taskId === target.taskId
+              ? { ...t, mutedUntilMs: normalizedMute ?? undefined, updatedAtMs: now }
+              : t,
+          ),
+        );
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: target.projectId,
+            taskId: target.taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: clientCmdId,
+            event: {
+              kind: 'task_mute_updated',
+              muted_until_ms: normalizedMute,
+            },
+          },
+        ]);
+        return { clientCmdId, queuedOffline: false };
+      }
+
+      if (
+        command.type === 'resolve_approval' &&
+        (fixtureOwnedApprovalIds.has(command.approval_id) ||
+          (pendingApprovalsByHost.get(hostId) ?? []).some(
+            (a) => a.approvalId === command.approval_id,
+          ))
+      ) {
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const existingPending = (pendingApprovalsByHost.get(hostId) ?? []).find(
+          (a) => a.approvalId === command.approval_id,
+        );
+        if (fixtureOwnedApprovalIds.has(command.approval_id) || existingPending) {
+          const isOfflineNow = snap?.routeTier === 'offline' || snap?.phase === 'offline';
+          if (isOfflineNow || options?.preferOfflineMailbox) {
+            const existingQ = queueByHost.get(hostId) ?? [];
+            const currentUsed = existingQ.reduce((sum, item) => sum + item.byteLen, 0);
+            if (currentUsed + 512 > MAILBOX_QUOTA_BYTES) {
+              throw makeError(
+                'MAILBOX_QUOTA_EXCEEDED',
+                '离线密文信箱容量已达 8 MiB 上限，请先清理部分离线指令后再试',
+                'manage_offline_queue',
+                '管理离线队列',
+                hostAlias,
+              );
+            }
+            const clientCmdId = nextCmdId();
+            const now = Date.now();
+            const summaryLabel = `${hostAlias} · 审批${command.decision === 'reject' ? '拒绝' : '批准'}（${existingPending?.toolName ?? command.approval_id}）`;
+            const item: OfflineQueueItem = {
+              clientCmdId,
+              hostId,
+              summaryLabel,
+              byteLen: 512,
+              createdAtMs: now,
+              expiresAtMs: now + MAILBOX_TTL_MS,
+              taskId: existingPending?.taskId ?? null,
+            };
+            const nextQueue = [...existingQ, item];
+            queueByHost.set(hostId, nextQueue);
+            if (snap) {
+              putSnapshot({
+                ...snap,
+                phase: isOfflineNow ? 'offline' : snap.phase,
+                routeTier: isOfflineNow ? 'offline' : snap.routeTier,
+                rttUs: isOfflineNow ? null : snap.rttUs,
+                offlineQueuedCount: nextQueue.length,
+                offlineUsedBytes: currentUsed + 512,
+              });
+            }
+            emitConnectionEvent({
+              type: 'queue_updated',
+              hostId,
+              items: nextQueue.map((i) => ({ ...i })),
+            });
+            return { clientCmdId, queuedOffline: true };
+          }
+
+          if (fixtureOwnedApprovalIds.has(command.approval_id)) {
+            await delay(inboxDecisionLatencyMs);
+            if (failNextInboxCommand) {
+              const code = failNextInboxCommand;
+              failNextInboxCommand = null;
+              throw makeError(
+                code,
+                code === 'APPROVAL_ALREADY_RESOLVED'
+                  ? '该审批已由其他设备处理，收件箱将自动刷新最新状态'
+                  : '提交审批决策失败，请重试',
+                code === 'APPROVAL_ALREADY_RESOLVED' ? 'sync_latest_events' : 'retry_operation',
+                code === 'APPROVAL_ALREADY_RESOLVED' ? '同步最新状态' : '重试操作',
+                hostAlias,
+              );
+            }
+            const currentPending = (pendingApprovalsByHost.get(hostId) ?? []).find(
+              (a) => a.approvalId === command.approval_id,
+            );
+            if (!currentPending) {
+              throw makeError(
+                'APPROVAL_ALREADY_RESOLVED',
+                '该审批已由其他设备处理，收件箱将自动刷新最新状态',
+                'sync_latest_events',
+                '同步最新状态',
+                hostAlias,
+              );
+            }
+            const owningTask = (tasksByHost.get(hostId) ?? []).find(
+              (t) => t.taskId === currentPending.taskId,
+            );
+            const now = Date.now();
+            const clientCmdId = nextCmdId();
+            emitEventBatch(hostId, [
+              {
+                hostId,
+                eventSeq: ++doctorEventSeq,
+                projectId: owningTask?.projectId ?? null,
+                taskId: currentPending.taskId,
+                sessionId: currentPending.sessionId || null,
+                tsMs: now,
+                causalityCmdId: clientCmdId,
+                event: {
+                  kind: 'approval_resolved',
+                  approval_id: currentPending.approvalId,
+                  decision: command.decision,
+                  decided_by: '当前客户端',
+                  updated_input_json: command.updated_input_json,
+                },
+              },
+            ]);
+            return { clientCmdId, queuedOffline: false };
+          }
+        }
+      }
+
       if (command.type === 'cancel_task') {
         const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
         await delay(taskCancelLatencyMs);
@@ -6259,6 +6548,32 @@ export function createFixtureBridge(): ClientBridge {
       return sortCronJobsForDisplay(filtered);
     },
 
+    async listPendingApprovals(hostId: string): Promise<PendingApprovalSummary[]> {
+      return [...(pendingApprovalsByHost.get(hostId) ?? [])];
+    },
+
+    async listUnifiedInbox(hostId?: string): Promise<UnifiedInboxItem[]> {
+      const tasksObj: Record<string, TaskDetail[]> = {};
+      for (const [hid, list] of tasksByHost.entries()) {
+        tasksObj[hid] = list;
+      }
+      const approvalsObj: Record<string, PendingApprovalSummary[]> = {};
+      for (const [hid, list] of pendingApprovalsByHost.entries()) {
+        approvalsObj[hid] = list;
+      }
+      const assetsObj: Record<string, TaskAssetSummary[]> = {};
+      for (const [scope, list] of taskAssetsByScope.entries()) {
+        assetsObj[scope] = list;
+      }
+      return synthesizeUnifiedInboxItems({
+        hosts,
+        tasksByHost: tasksObj,
+        pendingApprovalsByHost: approvalsObj,
+        taskAssetsByScope: assetsObj,
+        hostFilter: hostId ?? null,
+      });
+    },
+
     async previewCronSchedule(hostId: string, scheduleExpr: string): Promise<CronSchedulePreview> {
       const snap = snapshotsByHost.get(hostId);
       const isOffline = snap?.routeTier === 'offline' || snap?.phase === 'offline';
@@ -6611,6 +6926,11 @@ export function createFixtureBridge(): ClientBridge {
       cronSaveLatencyMs = 35;
       failNextCronCommand = null;
       cronSeqCounter = 1;
+      pendingApprovalsByHost.clear();
+      fixtureOwnedApprovalIds.clear();
+      inboxDecisionLatencyMs = 30;
+      failNextInboxCommand = null;
+      inboxSeqCounter = 1;
       failNextDoctorWithTimeout = false;
       doctorRecheckResolvesHealthy = true;
       harnessAuthOverrideByHost.clear();
@@ -9176,6 +9496,610 @@ export function createFixtureBridge(): ClientBridge {
           seedScrollableTurns: false,
         });
       }
+    },
+
+    setHostOfflineForHost(hostId: string, offline: boolean) {
+      const target = hosts.find((h) => h.hostId === hostId);
+      const alias = target?.alias ?? (hostId === WIN11_HOST_ID ? 'Win11-Workstation' : DEFAULT_HOST_ALIAS);
+      const osKind = target?.osKind ?? (hostId === WIN11_HOST_ID ? 'windows' : 'macos');
+      ensureHostPresent(hostId, alias, osKind);
+      const prev = snapshotsByHost.get(hostId) ?? makeHealthySnapshot(hostId, alias);
+      if (offline) {
+        putSnapshot({
+          ...prev,
+          phase: 'offline',
+          routeTier: 'offline',
+          rttUs: null,
+          relayReachable: true,
+          statusError: null,
+        });
+      } else {
+        const tier = hostId === WIN11_HOST_ID ? 'tier2_p2p_quic' : 'tier0_ipc';
+        const rttUs = hostId === WIN11_HOST_ID ? 18_000 : 100;
+        putSnapshot({
+          ...prev,
+          phase: 'ready',
+          routeTier: tier,
+          rttUs,
+          relayReachable: true,
+          statusError: null,
+        });
+      }
+    },
+
+    setInboxDecisionLatencyMs(ms: number) {
+      inboxDecisionLatencyMs = Math.max(0, ms);
+    },
+
+    setFailNextInboxCommand(code: AppError['code'] | null) {
+      failNextInboxCommand = code;
+    },
+
+    simulateRemoteInboxItemResolved(itemId: string, decidedBy = 'MacBook-Pro-M4') {
+      const now = Date.now();
+      for (const host of hosts) {
+        const hid = host.hostId;
+        const approvals = pendingApprovalsByHost.get(hid) ?? [];
+        const matchAppr = approvals.find((a) => `${hid}:approval:${a.approvalId}` === itemId);
+        if (matchAppr) {
+          const owningTask = (tasksByHost.get(hid) ?? []).find(
+            (t) => t.taskId === matchAppr.taskId,
+          );
+          emitEventBatch(hid, [
+            {
+              hostId: hid,
+              eventSeq: ++doctorEventSeq,
+              projectId: owningTask?.projectId ?? null,
+              taskId: matchAppr.taskId,
+              sessionId: matchAppr.sessionId || null,
+              tsMs: now,
+              causalityCmdId: null,
+              event: {
+                kind: 'approval_resolved',
+                approval_id: matchAppr.approvalId,
+                decision: 'allow_once',
+                decided_by: decidedBy,
+                updated_input_json: null,
+              },
+            },
+          ]);
+          return;
+        }
+        const hostTasks = tasksByHost.get(hid) ?? [];
+        for (const task of hostTasks) {
+          if (task.activePlan && `${hid}:plan:${task.activePlan.planId}` === itemId) {
+            const planId = task.activePlan.planId;
+            tasksByHost.set(
+              hid,
+              hostTasks.map((t) =>
+                t.taskId === task.taskId && t.activePlan
+                  ? {
+                      ...t,
+                      status: 'running',
+                      activePlan: {
+                        ...t.activePlan,
+                        status: 'approved',
+                        decidedBy,
+                        decidedAtMs: now,
+                      },
+                      updatedAtMs: now,
+                    }
+                  : t,
+              ),
+            );
+            emitEventBatch(hid, [
+              {
+                hostId: hid,
+                eventSeq: ++doctorEventSeq,
+                projectId: task.projectId,
+                taskId: task.taskId,
+                sessionId: null,
+                tsMs: now,
+                causalityCmdId: null,
+                event: {
+                  kind: 'plan_decided',
+                  plan_id: planId,
+                  approved: true,
+                  feedback: null,
+                  decided_by: decidedBy,
+                },
+              },
+            ]);
+            return;
+          }
+          const esc = task.teamTopology?.supervisor?.activeEscalation;
+          if (esc && `${hid}:escalation:${esc.escalationId}` === itemId && task.teamTopology?.supervisor) {
+            const nextTopology: TaskTeamTopologySnapshot = {
+              ...task.teamTopology,
+              supervisor: {
+                ...task.teamTopology.supervisor,
+                activeEscalation: { ...esc, acknowledged: true },
+              },
+            };
+            tasksByHost.set(
+              hid,
+              hostTasks.map((t) =>
+                t.taskId === task.taskId ? { ...t, teamTopology: nextTopology, updatedAtMs: now } : t,
+              ),
+            );
+            emitEventBatch(hid, [
+              {
+                hostId: hid,
+                eventSeq: ++doctorEventSeq,
+                projectId: task.projectId,
+                taskId: task.taskId,
+                sessionId: null,
+                tsMs: now,
+                causalityCmdId: null,
+                event: { kind: 'team_topology_updated', topology: nextTopology },
+              },
+            ]);
+            return;
+          }
+        }
+      }
+    },
+
+    seedManyInboxItems(count: number, hostId?: string) {
+      const targetHostId = hostId ?? hosts[0]?.hostId ?? DEFAULT_HOST_ID;
+      ensureHostPresent(
+        targetHostId,
+        targetHostId === WIN11_HOST_ID ? 'Win11-Workstation' : DEFAULT_HOST_ALIAS,
+        targetHostId === WIN11_HOST_ID ? 'windows' : 'macos',
+      );
+      const hostProjects = projectsByHost.get(targetHostId) ?? [];
+      const projectId = hostProjects[0]?.projectId ?? 'proj-s29-mac';
+      const hostTasks = tasksByHost.get(targetHostId) ?? [];
+      const taskId = hostTasks[0]?.taskId ?? 'task-s29-mac-01';
+      const now = Date.now();
+      const batch: EventEnvelope[] = [];
+      for (let i = 0; i < count; i += 1) {
+        const apprId = `appr-bulk-${inboxSeqCounter++}`;
+        fixtureOwnedApprovalIds.add(apprId);
+        batch.push({
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId,
+          taskId,
+          sessionId: `sess-${taskId}`,
+          tsMs: now - (count - i) * 15_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'approval_requested',
+            approval_id: apprId,
+            risk: i % 5 === 0 ? 'high' : 'medium',
+            tool_name: 'Bash',
+            input_json: JSON.stringify({ command: `cargo test --package cc-engine test_case_${i + 1}` }),
+            supports_updated_input: true,
+            session_trust_prefix: 'cargo test',
+            hibernated: false,
+          },
+        });
+      }
+      emitEventBatch(targetHostId, batch);
+    },
+
+    runScenarioS29DualHostPoolZeroSplitBrain(opts?: { win11Offline?: boolean }) {
+      const now = Date.now();
+      ensureHostPresent(WIN11_HOST_ID, 'Win11-Workstation', 'windows');
+      ensureHostPresent(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'macos');
+
+      const macSnap = makeHealthySnapshot(DEFAULT_HOST_ID, DEFAULT_HOST_ALIAS, 'tier0_ipc', 100);
+      putSnapshot(macSnap);
+      const winSnap = makeHealthySnapshot(
+        WIN11_HOST_ID,
+        'Win11-Workstation',
+        opts?.win11Offline ? 'offline' : 'tier2_p2p_quic',
+        opts?.win11Offline ? null : 18_000,
+      );
+      if (opts?.win11Offline) {
+        winSnap.phase = 'offline';
+        winSnap.routeTier = 'offline';
+        winSnap.rttUs = null;
+      }
+      putSnapshot(winSnap);
+
+      const macProject: ProjectSummary = {
+        projectId: 'proj-s29-mac',
+        name: 'cc-agent-rs',
+        repoPath: '/Users/gordon/githome/cc-agent-rs',
+        githubRepo: 'GOD-OF-PPT/cc-agent-rs',
+        defaultBranch: 'main',
+        safeCommands: ['cargo test', 'npm run typecheck'],
+        deployCommand: null,
+        maxConcurrent: 4,
+        fallbackChain: cloneDefaultProjectFallbackChain(),
+        createdAtMs: now - 86_400_000,
+      };
+      const winProject: ProjectSummary = {
+        projectId: 'proj-s29-win11',
+        name: 'gpu-inference-rs',
+        repoPath: 'D:\\workspace\\gpu-inference-rs',
+        githubRepo: 'GOD-OF-PPT/gpu-inference-rs',
+        defaultBranch: 'main',
+        safeCommands: ['cargo test --workspace'],
+        deployCommand: null,
+        maxConcurrent: 4,
+        fallbackChain: cloneDefaultProjectFallbackChain(),
+        createdAtMs: now - 72_000_000,
+      };
+      projectsByHost.set(DEFAULT_HOST_ID, [macProject]);
+      projectsByHost.set(WIN11_HOST_ID, [winProject]);
+
+      const macSettings: EffectiveSettings = {
+        ...makeDefaultEffectiveSettings(DEFAULT_HOST_ID),
+        dndStartHhmm: '23:00',
+        dndEndHhmm: '08:00',
+        dndTimezone: 'Asia/Shanghai',
+      };
+      const winSettings: EffectiveSettings = {
+        ...makeDefaultEffectiveSettings(WIN11_HOST_ID),
+        dndStartHhmm: '23:30',
+        dndEndHhmm: '07:30',
+        dndTimezone: 'Asia/Shanghai',
+      };
+      settingsByHost.set(DEFAULT_HOST_ID, macSettings);
+      settingsByHost.set(WIN11_HOST_ID, winSettings);
+
+      const macTask: TaskDetail = {
+        hostId: DEFAULT_HOST_ID,
+        taskId: 'task-s29-mac-01',
+        projectId: macProject.projectId,
+        title: 'MacBook 并发连接池与本地缓存切换',
+        workMode: 'worktree',
+        status: 'running',
+        lastTurnSeq: 2,
+        permissionLevel: 'supervised',
+        defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+        channelId: 'default',
+        disposalPolicy: 'create_pr',
+        branchName: 'cc/s29-multi-host-pool',
+        baseBranch: 'main',
+        worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s29-mac/task-s29-mac-01',
+        pendingApprovalCount: 0,
+        sessionTrustRules: [],
+        createdAtMs: now - 300_000,
+        updatedAtMs: now - 5_000,
+      };
+      const winTask: TaskDetail = {
+        hostId: WIN11_HOST_ID,
+        taskId: 'task-s29-win-01',
+        projectId: winProject.projectId,
+        title: 'Win11 CUDA 算子构建与回归测试',
+        workMode: 'worktree',
+        status: 'awaiting_approval',
+        lastTurnSeq: 3,
+        permissionLevel: 'supervised',
+        defaultTriple: { harness: 'codex', modelId: 'gpt-6.2-sol', effort: 'high' },
+        channelId: 'default',
+        disposalPolicy: 'create_pr',
+        branchName: 'cc/s29-win11-cuda',
+        baseBranch: 'main',
+        worktreePath: 'D:\\.cc-agent-rs\\worktrees\\proj-s29-win11\\task-s29-win-01',
+        pendingApprovalCount: 1,
+        sessionTrustRules: [],
+        createdAtMs: now - 420_000,
+        updatedAtMs: now - 12_000,
+      };
+      tasksByHost.set(DEFAULT_HOST_ID, [macTask]);
+      tasksByHost.set(WIN11_HOST_ID, [winTask]);
+      pendingApprovalsByHost.set(DEFAULT_HOST_ID, []);
+      pendingApprovalsByHost.set(WIN11_HOST_ID, []);
+
+      const winApprId = 'appr-s29-win-01';
+      fixtureOwnedApprovalIds.add(winApprId);
+
+      emitEventBatch(DEFAULT_HOST_ID, [
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now - 40_000,
+          causalityCmdId: null,
+          event: { kind: 'host_settings_updated', settings: macSettings },
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: macProject.projectId,
+          taskId: null,
+          sessionId: null,
+          tsMs: now - 30_000,
+          causalityCmdId: null,
+          event: { kind: 'project_registered', project: macProject },
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: macProject.projectId,
+          taskId: macTask.taskId,
+          sessionId: null,
+          tsMs: now - 20_000,
+          causalityCmdId: null,
+          event: { kind: 'task_created', task: macTask },
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: macProject.projectId,
+          taskId: macTask.taskId,
+          sessionId: 'sess-s29-mac-01',
+          tsMs: now - 5_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'message_completed',
+            full_text: 'MacBook-Pro-M4 本地 IPC 流式输出持续运行，Win11 离线不影响当前任务。',
+            tps: 84.2,
+          },
+        },
+      ]);
+
+      emitEventBatch(WIN11_HOST_ID, [
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: null,
+          taskId: null,
+          sessionId: null,
+          tsMs: now - 40_000,
+          causalityCmdId: null,
+          event: { kind: 'host_settings_updated', settings: winSettings },
+        },
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: winProject.projectId,
+          taskId: null,
+          sessionId: null,
+          tsMs: now - 30_000,
+          causalityCmdId: null,
+          event: { kind: 'project_registered', project: winProject },
+        },
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: winProject.projectId,
+          taskId: winTask.taskId,
+          sessionId: null,
+          tsMs: now - 20_000,
+          causalityCmdId: null,
+          event: { kind: 'task_created', task: winTask },
+        },
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: winProject.projectId,
+          taskId: winTask.taskId,
+          sessionId: 'sess-s29-win-01',
+          tsMs: now - 120_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'approval_requested',
+            approval_id: winApprId,
+            risk: 'medium',
+            tool_name: 'Bash',
+            input_json: JSON.stringify({ command: 'cargo test -p gpu-kernel --release' }),
+            supports_updated_input: true,
+            session_trust_prefix: 'cargo test',
+            hibernated: false,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS29UnifiedInboxCrossHostDecisionAndJump() {
+      controller.runScenarioS29DualHostPoolZeroSplitBrain({ win11Offline: false });
+      const now = Date.now();
+      const macTaskList = tasksByHost.get(DEFAULT_HOST_ID) ?? [];
+      const winTaskList = tasksByHost.get(WIN11_HOST_ID) ?? [];
+      const macTask = macTaskList[0];
+      const winTask = winTaskList[0];
+      if (!macTask || !winTask) return;
+
+      const plan: PlanDagSnapshot = {
+        planId: 'plan-s29-mac-01',
+        taskId: macTask.taskId,
+        summary: '4 步跨宿主机收件箱与多机隔离实施计划',
+        steps: [
+          {
+            stepNo: 1,
+            title: '落地 MultiHostConnectionPool 并发连接池',
+            role: 'implementer',
+            goal: '隔离每台宿主机的 sync_cursors 与事件流',
+            dependsOn: [],
+            designArtifactId: null,
+            status: 'pending',
+          },
+          {
+            stepNo: 2,
+            title: '实现统一待办收件箱与单任务静音控制',
+            role: 'implementer',
+            goal: '跨机原地决策与 < 16ms 跨机跳转',
+            dependsOn: [1],
+            designArtifactId: null,
+            status: 'pending',
+          },
+        ],
+        status: 'pending_approval',
+        feedback: null,
+        decidedBy: null,
+        createdAtMs: now - 180_000,
+        decidedAtMs: null,
+      };
+
+      const esc: SupervisorEscalationDto = {
+        escalationId: 'esc-s29-win-01',
+        taskId: winTask.taskId,
+        raisedBy: 'supervisor',
+        trigger: 'stall20m',
+        severity: 'critical',
+        summary: 'Win11 构建容器连续 20 分钟无进展，建议确认是否切至备用通道',
+        suggestedAction: '确认继续并注入恢复指令',
+        acknowledged: false,
+        createdAtMs: now - 300_000,
+      };
+      const proposal: AgentsMdSyncProposalDto = {
+        proposalId: 'prop-s29-win-01',
+        taskId: winTask.taskId,
+        proposedBy: 'orchestrator',
+        rationale: '补充 Win11 构建线程与零 CMake 规则至 AGENTS.md',
+        baselineBlake3: 'a'.repeat(64),
+        unifiedDiff: '+ - Win11 严禁引入 cmake/libgit2 依赖',
+        proposedContent: '- Win11 严禁引入 cmake/libgit2 依赖',
+        status: 'pending_approval',
+        decidedBy: null,
+        createdAtMs: now - 90_000,
+      };
+      const winTopology: TaskTeamTopologySnapshot = {
+        templateId: BUILTIN_FLAGSHIP_TEAM_TEMPLATE_ID,
+        templateName: '旗舰 5 角色全栈团队（默认）',
+        roles: [],
+        subtasks: [],
+        agentsMdProposals: [proposal],
+        supervisor: {
+          activeFlight: false,
+          zeroResidentProcess: true,
+          lastInspectedEventSeq: doctorEventSeq,
+          lastWakeupAtMs: now - 300_000,
+          nextPeriodicCheckAtMs: now + 600_000,
+          stallDeadlineAtMs: null,
+          sharedQuotaThrottled: false,
+          coalescedPendingTriggers: 0,
+          activeEscalation: esc,
+          recentNotes: [
+            {
+              noteId: 'sn-s29-01',
+              trigger: 'stall20m',
+              summary: esc.summary,
+              escalated: true,
+              createdAtMs: now - 300_000,
+            },
+          ],
+        },
+      };
+
+      const macAssetHash = 'd9e8c7b6a5f4039281706f5e4d3c2b1a0987654321fedcba0123456789abcdef';
+      const macAsset: TaskAssetSummary = {
+        taskId: macTask.taskId,
+        blake3Hex: macAssetHash,
+        kind: 'design_mockup',
+        mime: 'image/png',
+        relPath: `.agents/task/assets/${macAssetHash}.png`,
+        byteLen: 148_200,
+        width: 1440,
+        height: 900,
+        role: 'designer',
+        state: 'pending',
+        prompt: '暗色线性工坊风格统一待办收件箱界面视觉稿',
+        createdAtMs: now - 60_000,
+      };
+      upsertFixtureTaskAsset(DEFAULT_HOST_ID, macTask.taskId, macAsset);
+      fixtureAssetUrls.set(
+        `${DEFAULT_HOST_ID}:${macAssetHash}`,
+        buildStudioDesignSvgUrl('统一待办收件箱视觉稿', 'MacBook-Pro-M4 · Designer Mockup'),
+      );
+
+      tasksByHost.set(
+        DEFAULT_HOST_ID,
+        macTaskList.map((t) =>
+          t.taskId === macTask.taskId ? { ...t, activePlan: plan, updatedAtMs: now } : t,
+        ),
+      );
+      tasksByHost.set(
+        WIN11_HOST_ID,
+        winTaskList.map((t) =>
+          t.taskId === winTask.taskId ? { ...t, teamTopology: winTopology, updatedAtMs: now } : t,
+        ),
+      );
+
+      emitEventBatch(DEFAULT_HOST_ID, [
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: macTask.projectId,
+          taskId: macTask.taskId,
+          sessionId: null,
+          tsMs: now - 180_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'plan_submitted',
+            plan_id: plan.planId,
+            steps_json: JSON.stringify(plan.steps),
+            summary: plan.summary,
+            plan,
+          },
+        },
+        {
+          hostId: DEFAULT_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: macTask.projectId,
+          taskId: macTask.taskId,
+          sessionId: null,
+          tsMs: now - 60_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'asset_produced',
+            blake3_hex: macAsset.blake3Hex,
+            mime: macAsset.mime,
+            width: macAsset.width,
+            height: macAsset.height,
+            role: macAsset.role,
+            state: macAsset.state,
+            rel_path: macAsset.relPath,
+            byte_len: macAsset.byteLen,
+            prompt: macAsset.prompt,
+          },
+        },
+      ]);
+
+      emitEventBatch(WIN11_HOST_ID, [
+        {
+          hostId: WIN11_HOST_ID,
+          eventSeq: ++doctorEventSeq,
+          projectId: winTask.projectId,
+          taskId: winTask.taskId,
+          sessionId: null,
+          tsMs: now - 90_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'team_topology_updated',
+            topology: winTopology,
+          },
+        },
+      ]);
+    },
+
+    runScenarioS29TaskMuteAndDndSuppression(hostId?: string) {
+      controller.runScenarioS29UnifiedInboxCrossHostDecisionAndJump();
+      const targetHostId = hostId ?? DEFAULT_HOST_ID;
+      const now = Date.now();
+      const targetTasks = tasksByHost.get(targetHostId) ?? [];
+      const firstTask = targetTasks[0];
+      if (!firstTask) return;
+      const mutedUntil = now + 3_600_000;
+      tasksByHost.set(
+        targetHostId,
+        targetTasks.map((t) =>
+          t.taskId === firstTask.taskId ? { ...t, mutedUntilMs: mutedUntil, updatedAtMs: now } : t,
+        ),
+      );
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: firstTask.projectId,
+          taskId: firstTask.taskId,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: {
+            kind: 'task_mute_updated',
+            muted_until_ms: mutedUntil,
+          },
+        },
+      ]);
     },
   };
 

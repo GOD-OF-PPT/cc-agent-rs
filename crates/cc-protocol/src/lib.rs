@@ -22,17 +22,18 @@ pub use domain::{
     HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary, HostToolAuthState,
     HostToolKind, HostToolProbeItem, OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
     OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
-    PairingOfferV2, PairingRevokedNotice, PermissionLevel, PinnedDraft, PlanDagSnapshot,
-    PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight, ProjectSummary,
-    QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel, RoleSessionRuntimeSummary,
-    RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier, SafeSwitchbackState, SearchHit,
-    SessionTrustRule, SlashCommandItem, SteerMode, SubtaskDispatchSummary,
-    SupervisorEscalationDto, SupervisorEscalationSeverity, SupervisorNoteEntry,
-    SupervisorStatusSnapshot, SupervisorTrigger, SyntaxTokenKind, TaskAssetSummary, TaskDetail,
-    TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
-    ToolCategory, TurnCheckpointSummary, TurnErrorCategory, WorkMode, WorkspaceFileMatch,
-    WorktreeGcCandidate, builtin_equivalence_groups, builtin_project_fallback_chain,
-    builtin_team_templates, default_goal_completion_promise, default_quota_warning_pct,
+    PairingOfferV2, PairingRevokedNotice, PendingApprovalSummary, PermissionLevel, PinnedDraft,
+    PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight,
+    ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel,
+    RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier,
+    SafeSwitchbackState, SearchHit, SessionTrustRule, SlashCommandItem, SteerMode,
+    SubtaskDispatchSummary, SupervisorEscalationDto, SupervisorEscalationSeverity,
+    SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, SyntaxTokenKind,
+    TaskAssetSummary, TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
+    ToolCategory, TurnCheckpointSummary, TurnErrorCategory, UnifiedInboxItem, UnifiedInboxKind,
+    WorkMode, WorkspaceFileMatch, WorktreeGcCandidate, builtin_equivalence_groups,
+    builtin_project_fallback_chain, builtin_team_templates, default_goal_completion_promise,
+    default_quota_warning_pct, is_muted_until_active, urgency_rank_for_inbox_kind,
 };
 pub use envelope::{ClientCommand, ClientCommandEnvelope, DomainEvent, EventEnvelope};
 pub use error::{AppError, ErrorCode, RecoveryAction};
@@ -259,6 +260,7 @@ mod tests {
         PairingHostEvent::export_all(&cfg).expect("export PairingHostEvent");
         PairingOfferV2::export_all(&cfg).expect("export PairingOfferV2");
         PairingRevokedNotice::export_all(&cfg).expect("export PairingRevokedNotice");
+        PendingApprovalSummary::export_all(&cfg).expect("export PendingApprovalSummary");
         PinnedDraft::export_all(&cfg).expect("export PinnedDraft");
         PlanDagSnapshot::export_all(&cfg).expect("export PlanDagSnapshot");
         PlanDecisionStatus::export_all(&cfg).expect("export PlanDecisionStatus");
@@ -289,6 +291,8 @@ mod tests {
         TaskTeamTopologySnapshot::export_all(&cfg).expect("export TaskTeamTopologySnapshot");
         TeamTemplateDto::export_all(&cfg).expect("export TeamTemplateDto");
         TurnCheckpointSummary::export_all(&cfg).expect("export TurnCheckpointSummary");
+        UnifiedInboxItem::export_all(&cfg).expect("export UnifiedInboxItem");
+        UnifiedInboxKind::export_all(&cfg).expect("export UnifiedInboxKind");
         WorkspaceFileMatch::export_all(&cfg).expect("export WorkspaceFileMatch");
         WorktreeGcCandidate::export_all(&cfg).expect("export WorktreeGcCandidate");
 
@@ -488,6 +492,7 @@ mod tests {
             goal_state: None,
             active_plan: None,
             team_topology: None,
+            muted_until_ms: None,
             created_at_ms: 1_760_000_000_000,
             updated_at_ms: 1_760_000_000_000,
         };
@@ -1645,5 +1650,123 @@ mod tests {
         assert_eq!(err_invalid.code, ErrorCode::InvalidCronSchedule);
         let err_missing = AppError::from_code(ErrorCode::CronJobNotFound, None, None);
         assert_eq!(err_missing.code, ErrorCode::CronJobNotFound);
+    }
+
+    #[test]
+    fn s29_multi_host_inbox_and_task_mute_protocol_roundtrip_and_compat() {
+        assert_eq!(
+            urgency_rank_for_inbox_kind(UnifiedInboxKind::SupervisorEscalation),
+            0
+        );
+        assert_eq!(urgency_rank_for_inbox_kind(UnifiedInboxKind::Approval), 1);
+        assert_eq!(urgency_rank_for_inbox_kind(UnifiedInboxKind::Plan), 2);
+        assert_eq!(
+            urgency_rank_for_inbox_kind(UnifiedInboxKind::AgentsMdSync),
+            3
+        );
+        assert_eq!(
+            urgency_rank_for_inbox_kind(UnifiedInboxKind::DesignAsset),
+            4
+        );
+
+        assert!(!is_muted_until_active(None, 1_000));
+        assert!(is_muted_until_active(Some(-1), 1_000));
+        assert!(is_muted_until_active(Some(2_000), 1_000));
+        assert!(!is_muted_until_active(Some(1_000), 1_000));
+        assert!(!is_muted_until_active(Some(500), 1_000));
+
+        let approval = PendingApprovalSummary {
+            approval_id: "appr-win11-01".into(),
+            task_id: "task-win11-01".into(),
+            session_id: "sess-win11-01".into(),
+            risk: RiskLevel::Medium,
+            tool_name: "Bash".into(),
+            input_json: r#"{"command":"cargo test --workspace"}"#.into(),
+            supports_updated_input: true,
+            session_trust_prefix: Some("cargo test".into()),
+            hibernated: false,
+            created_at_ms: 1_760_000_123_000,
+        };
+        let (ap_bytes, ap_comp) = FrameCodec::encode_named(&approval).expect("encode approval");
+        let ap_dec: PendingApprovalSummary =
+            FrameCodec::decode_named(&ap_bytes, ap_comp).expect("decode approval");
+        assert_eq!(ap_dec, approval);
+
+        let inbox_item = UnifiedInboxItem {
+            item_id: "host-win11:approval:appr-win11-01".into(),
+            host_id: "host-win11".into(),
+            host_alias: "Win11-Workstation".into(),
+            project_id: "proj-win11".into(),
+            task_id: "task-win11-01".into(),
+            task_title: "并发测试修复".into(),
+            kind: UnifiedInboxKind::Approval,
+            urgency_rank: urgency_rank_for_inbox_kind(UnifiedInboxKind::Approval),
+            summary: "Bash · cargo test --workspace".into(),
+            muted: false,
+            created_at_ms: 1_760_000_123_000,
+            approval_id: Some("appr-win11-01".into()),
+            plan_id: None,
+            proposal_id: None,
+            asset_blake3_hex: None,
+            escalation_id: None,
+        };
+        let (in_bytes, in_comp) = FrameCodec::encode_named(&inbox_item).expect("encode inbox item");
+        let in_dec: UnifiedInboxItem =
+            FrameCodec::decode_named(&in_bytes, in_comp).expect("decode inbox item");
+        assert_eq!(in_dec, inbox_item);
+
+        // Backward compat: minimal UnifiedInboxItem JSON without optional IDs decodes cleanly
+        let legacy_inbox: UnifiedInboxItem = serde_json::from_str(
+            r#"{"itemId":"h1:plan:p1","hostId":"h1","hostAlias":"Mac","projectId":"pr1","taskId":"t1","taskTitle":"T","kind":"plan","urgencyRank":2,"summary":"4步计划","muted":true,"createdAtMs":100}"#,
+        )
+        .expect("decode minimal UnifiedInboxItem");
+        assert_eq!(legacy_inbox.kind, UnifiedInboxKind::Plan);
+        assert!(legacy_inbox.muted);
+        assert!(legacy_inbox.approval_id.is_none());
+
+        for cmd in [
+            ClientCommand::SetTaskMute {
+                task_id: "task-win11-01".into(),
+                muted_until_ms: Some(1_760_003_723_000),
+            },
+            ClientCommand::SetTaskMute {
+                task_id: "task-win11-01".into(),
+                muted_until_ms: Some(-1),
+            },
+            ClientCommand::SetTaskMute {
+                task_id: "task-win11-01".into(),
+                muted_until_ms: None,
+            },
+        ] {
+            let (c_bytes, c_comp) = FrameCodec::encode_named(&cmd).expect("encode mute cmd");
+            let c_dec: ClientCommand =
+                FrameCodec::decode_named(&c_bytes, c_comp).expect("decode mute cmd");
+            assert_eq!(c_dec, cmd);
+        }
+
+        for ev in [
+            DomainEvent::TaskMuteUpdated {
+                muted_until_ms: Some(-1),
+            },
+            DomainEvent::TaskMuteUpdated {
+                muted_until_ms: None,
+            },
+        ] {
+            assert_eq!(ev.kind_name(), "task_mute_updated");
+            assert!(ev.searchable_text().is_none());
+            let (e_bytes, e_comp) = FrameCodec::encode_named(&ev).expect("encode mute ev");
+            let e_dec: DomainEvent =
+                FrameCodec::decode_named(&e_bytes, e_comp).expect("decode mute ev");
+            assert_eq!(e_dec, ev);
+        }
+
+        let legacy_mute: DomainEvent = serde_json::from_str(r#"{"kind":"task_mute_updated"}"#)
+            .expect("decode legacy task_mute_updated");
+        assert_eq!(
+            legacy_mute,
+            DomainEvent::TaskMuteUpdated {
+                muted_until_ms: None
+            }
+        );
     }
 }
