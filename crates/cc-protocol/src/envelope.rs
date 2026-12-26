@@ -338,6 +338,25 @@ pub enum ClientCommand {
         #[serde(default)]
         project_id: Option<String>,
     },
+    /// Initializes (built-in `cc-agent-rs` full-stack tree or third-party auto-synthesis) a hard-capped 3-level Feature Tree (`S-40` / `FD-9 §9.1`).
+    InitOptimizationFeatureTree {
+        project_id: String,
+    },
+    /// Updates project-scoped System 2 self-optimization scheduler & model config (`S-40` / `FD-9`).
+    UpdateOptimizationConfig {
+        config: Box<crate::domain::ProjectOptimizationConfigDto>,
+    },
+    /// Submits user `/feedback` into a project's System 2 `Findings Backlog` with redaction & Jaccard dedup (`S-40` / `FD-9 §9.2`).
+    SubmitOptimizationFeedback {
+        project_id: String,
+        #[serde(default)]
+        node_key: Option<String>,
+        #[serde(default)]
+        file_path: Option<String>,
+        #[serde(default)]
+        severity: Option<crate::domain::OptimizationFindingSeverity>,
+        body: String,
+    },
 }
 
 /// Complete v2.0 normalized domain event primitives (`roadmap-rs.md` §2.1 & `domain-spec.md` §1.4).
@@ -695,6 +714,17 @@ pub enum DomainEvent {
     MemoryDistillationCompleted {
         summary: Box<crate::domain::DistillationRunSummaryDto>,
     },
+    OptimizationFeatureTreeUpdated {
+        project_id: String,
+        node_count: u32,
+    },
+    OptimizationConfigUpdated {
+        config: Box<crate::domain::ProjectOptimizationConfigDto>,
+    },
+    OptimizationFindingUpserted {
+        finding: Box<crate::domain::OptimizationFindingDto>,
+        deduplicated: bool,
+    },
 }
 
 impl DomainEvent {
@@ -759,6 +789,9 @@ impl DomainEvent {
             Self::SelfEvolutionConfigUpdated { .. } => "self_evolution_config_updated",
             Self::MemoryDistillationStarted { .. } => "memory_distillation_started",
             Self::MemoryDistillationCompleted { .. } => "memory_distillation_completed",
+            Self::OptimizationFeatureTreeUpdated { .. } => "optimization_feature_tree_updated",
+            Self::OptimizationConfigUpdated { .. } => "optimization_config_updated",
+            Self::OptimizationFindingUpserted { .. } => "optimization_finding_upserted",
         }
     }
 
@@ -1005,11 +1038,17 @@ impl DomainEvent {
             | Self::LearningRevisionRolledBack { item, .. } => {
                 Some(format!("{} {} {}", item.slug, item.title, item.content))
             }
+            Self::OptimizationFindingUpserted { finding, .. } => Some(format!(
+                "{} {} {}",
+                finding.file_path, finding.title, finding.evidence
+            )),
             Self::LearningEpisodeCaptured { .. }
             | Self::LearningItemDeleted { .. }
             | Self::SelfEvolutionConfigUpdated { .. }
             | Self::MemoryDistillationStarted { .. }
             | Self::MemoryDistillationCompleted { .. }
+            | Self::OptimizationFeatureTreeUpdated { .. }
+            | Self::OptimizationConfigUpdated { .. }
             | Self::SecurityPostureUpdated { .. }
             | Self::V1ProjectsImported { .. }
             | Self::CutoverSignOffUpdated { .. } => None,

@@ -11,6 +11,15 @@ use crate::memory_store::{
     rollback_learning_revision_idempotent_tx, sync_global_memory_bundle_idempotent_tx,
     update_self_evolution_config_idempotent_tx, upsert_learning_item_idempotent_tx,
 };
+use crate::optimizer_store::{
+    FeatureNodeScheduleOutcomeUpdate, ReplaceFeatureTreeOutcome, SettleFindingsOutcome,
+    StoredOptimizationRunRecord, UpdateOptimizationConfigOutcome, UpsertOptimizationFindingOutcome,
+    claim_findings_for_node_tx, get_project_optimization_config_conn,
+    list_optimization_findings_conn, list_optimization_runs_conn, list_project_feature_nodes_conn,
+    replace_project_feature_tree_idempotent_tx, settle_claimed_findings_for_run_tx,
+    update_feature_node_schedule_outcome_tx, update_project_optimization_config_idempotent_tx,
+    upsert_optimization_finding_idempotent_tx, upsert_optimization_run_tx,
+};
 use cc_protocol::{
     AgentsMdSyncProposalDto, AppError, ApprovalResolution, AssetState, AuthorizedClientSummary,
     ClientForm, ContextMention, CronJobPayload, CronJobSummary, CronMissedPolicy, CronRunRecord,
@@ -19,8 +28,9 @@ use cc_protocol::{
     ExternalPreviewEntry, ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind,
     HarnessRoutingPriorDto, HostDoctorReport, LearningEpisodeDto, LearningEpisodeStatus,
     LearningItemDto, LearningItemUpsertInput, LearningRevisionDto, LearningScope,
+    OptimizationFindingDto, OptimizationFindingStatus,
     PendingApprovalSummary, PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus,
-    ProjectSummary,
+    ProjectFeatureNodeDto, ProjectOptimizationConfigDto, ProjectSummary,
     QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding,
     RollbackStrategy, SafeSwitchbackState, SearchHit, SelfEvolutionConfigDto,
     SessionLearningAttributionDto, SessionTrustRule, SubtaskDispatchSummary,
@@ -1641,6 +1651,118 @@ pub trait HostStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), DbError>> + Send {
         async { Ok(()) }
     }
+
+    // =========================================================================
+    // System 2: Multi-Project 6-Role Self-Optimization Foundation (`S-40`–`S-41`)
+    // =========================================================================
+
+    /// Atomically replaces a project's hard-capped 3-level Feature Tree (`S-40`).
+    fn replace_project_feature_tree_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _project_id: &str,
+        _nodes: Vec<ProjectFeatureNodeDto>,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<ReplaceFeatureTreeOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Lists a project's 3-level Feature Tree nodes (`S-40`).
+    fn list_project_feature_nodes(
+        &self,
+        _project_id: &str,
+    ) -> impl Future<Output = Result<Vec<ProjectFeatureNodeDto>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Updates schedule & cooldown state on an L3 feature node after run settlement (`S-40`).
+    fn update_feature_node_schedule_outcome(
+        &self,
+        _update: FeatureNodeScheduleOutcomeUpdate,
+    ) -> impl Future<Output = Result<(), DbError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Reads project-scoped System 2 optimization configuration (falling back to safe defaults, `S-40`).
+    fn get_project_optimization_config(
+        &self,
+        _project_id: &str,
+    ) -> impl Future<Output = Result<ProjectOptimizationConfigDto, DbError>> + Send {
+        async { Ok(ProjectOptimizationConfigDto::default_for_project(_project_id)) }
+    }
+
+    /// Idempotently persists project-scoped System 2 optimization configuration (`S-40`).
+    fn update_project_optimization_config_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _config: ProjectOptimizationConfigDto,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<UpdateOptimizationConfigOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Idempotently inserts or deduplicates (fingerprint / Jaccard >= 0.62) a Findings Backlog entry (`S-40`).
+    fn upsert_optimization_finding_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _finding: OptimizationFindingDto,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<UpsertOptimizationFindingOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Lists project Findings Backlog entries with optional status & `node_key` filters (`S-40`).
+    fn list_optimization_findings(
+        &self,
+        _project_id: &str,
+        _status: Option<OptimizationFindingStatus>,
+        _node_key: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<OptimizationFindingDto>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Claims open non-poison-pill findings scoped to an L3 `node_key` for an active run (`S-40`).
+    fn claim_findings_for_node(
+        &self,
+        _project_id: &str,
+        _node_key: &str,
+        _run_id: &str,
+        _limit: usize,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<Vec<OptimizationFindingDto>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Settles claimed findings on run completion or failure (`touched_paths` intersection + poison-pill skip, `S-40`).
+    fn settle_claimed_findings_for_run(
+        &self,
+        _run_id: &str,
+        _touched_paths: Vec<String>,
+        _failed_increment_attempt: bool,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<SettleFindingsOutcome, DbError>> + Send {
+        async { Ok(SettleFindingsOutcome::default()) }
+    }
+
+    /// Upserts a `project_optimization_runs` row (`S-40` anti-collision & `S-41` 6-role pipeline).
+    fn upsert_optimization_run(
+        &self,
+        _run: StoredOptimizationRunRecord,
+    ) -> impl Future<Output = Result<(), DbError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Lists recent `project_optimization_runs` rows for a project (`S-40`–`S-42`).
+    fn list_optimization_runs(
+        &self,
+        _project_id: &str,
+        _limit: usize,
+    ) -> impl Future<Output = Result<Vec<StoredOptimizationRunRecord>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
@@ -1980,6 +2102,51 @@ enum WriterCommand {
         next_status: LearningEpisodeStatus,
         reply: oneshot::Sender<Result<u32, DbError>>,
     },
+    ReplaceProjectFeatureTreeIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        project_id: String,
+        nodes: Vec<ProjectFeatureNodeDto>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<ReplaceFeatureTreeOutcome, DbError>>,
+    },
+    UpdateFeatureNodeScheduleOutcome {
+        update: Box<FeatureNodeScheduleOutcomeUpdate>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    UpdateProjectOptimizationConfigIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        config: Box<ProjectOptimizationConfigDto>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<UpdateOptimizationConfigOutcome, DbError>>,
+    },
+    UpsertOptimizationFindingIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        finding: Box<OptimizationFindingDto>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<UpsertOptimizationFindingOutcome, DbError>>,
+    },
+    ClaimFindingsForNode {
+        project_id: String,
+        node_key: String,
+        run_id: String,
+        limit: usize,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<Vec<OptimizationFindingDto>, DbError>>,
+    },
+    SettleClaimedFindingsForRun {
+        run_id: String,
+        touched_paths: Vec<String>,
+        failed_increment_attempt: bool,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<SettleFindingsOutcome, DbError>>,
+    },
+    UpsertOptimizationRun {
+        run: Box<StoredOptimizationRunRecord>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -2198,6 +2365,34 @@ enum PendingReply {
         reply: oneshot::Sender<Result<u32, DbError>>,
         result: Result<u32, DbError>,
     },
+    ReplaceProjectFeatureTreeIdempotent {
+        reply: oneshot::Sender<Result<ReplaceFeatureTreeOutcome, DbError>>,
+        result: Result<ReplaceFeatureTreeOutcome, DbError>,
+    },
+    UpdateFeatureNodeScheduleOutcome {
+        reply: oneshot::Sender<Result<(), DbError>>,
+        result: Result<(), DbError>,
+    },
+    UpdateProjectOptimizationConfigIdempotent {
+        reply: oneshot::Sender<Result<UpdateOptimizationConfigOutcome, DbError>>,
+        result: Result<UpdateOptimizationConfigOutcome, DbError>,
+    },
+    UpsertOptimizationFindingIdempotent {
+        reply: oneshot::Sender<Result<UpsertOptimizationFindingOutcome, DbError>>,
+        result: Result<UpsertOptimizationFindingOutcome, DbError>,
+    },
+    ClaimFindingsForNode {
+        reply: oneshot::Sender<Result<Vec<OptimizationFindingDto>, DbError>>,
+        result: Result<Vec<OptimizationFindingDto>, DbError>,
+    },
+    SettleClaimedFindingsForRun {
+        reply: oneshot::Sender<Result<SettleFindingsOutcome, DbError>>,
+        result: Result<SettleFindingsOutcome, DbError>,
+    },
+    UpsertOptimizationRun {
+        reply: oneshot::Sender<Result<(), DbError>>,
+        result: Result<(), DbError>,
+    },
 }
 
 impl PendingReply {
@@ -2357,6 +2552,27 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::MarkLearningEpisodesStatus { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::ReplaceProjectFeatureTreeIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpdateFeatureNodeScheduleOutcome { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpdateProjectOptimizationConfigIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertOptimizationFindingIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::ClaimFindingsForNode { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::SettleClaimedFindingsForRun { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertOptimizationRun { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -2722,6 +2938,55 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::MarkLearningEpisodesStatus { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::ReplaceProjectFeatureTreeIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpdateFeatureNodeScheduleOutcome { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpdateProjectOptimizationConfigIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpsertOptimizationFindingIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::ClaimFindingsForNode { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::SettleClaimedFindingsForRun { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpsertOptimizationRun { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -5325,6 +5590,191 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn replace_project_feature_tree_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        project_id: &str,
+        nodes: Vec<ProjectFeatureNodeDto>,
+        ts_ms: i64,
+    ) -> Result<ReplaceFeatureTreeOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::ReplaceProjectFeatureTreeIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            project_id: project_id.to_owned(),
+            nodes,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_project_feature_nodes(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<ProjectFeatureNodeDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let pid = project_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            list_project_feature_nodes_conn(&conn, &pid)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_project_feature_nodes join: {e}")))?
+    }
+
+    async fn update_feature_node_schedule_outcome(
+        &self,
+        update: FeatureNodeScheduleOutcomeUpdate,
+    ) -> Result<(), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpdateFeatureNodeScheduleOutcome {
+            update: Box::new(update),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn get_project_optimization_config(
+        &self,
+        project_id: &str,
+    ) -> Result<ProjectOptimizationConfigDto, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let pid = project_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            get_project_optimization_config_conn(&conn, &pid)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_project_optimization_config join: {e}")))?
+    }
+
+    async fn update_project_optimization_config_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        config: ProjectOptimizationConfigDto,
+        ts_ms: i64,
+    ) -> Result<UpdateOptimizationConfigOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpdateProjectOptimizationConfigIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            config: Box::new(config),
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn upsert_optimization_finding_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        finding: OptimizationFindingDto,
+        ts_ms: i64,
+    ) -> Result<UpsertOptimizationFindingOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertOptimizationFindingIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            finding: Box::new(finding),
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_optimization_findings(
+        &self,
+        project_id: &str,
+        status: Option<OptimizationFindingStatus>,
+        node_key: Option<&str>,
+    ) -> Result<Vec<OptimizationFindingDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let pid = project_id.to_owned();
+        let nk = node_key.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            list_optimization_findings_conn(&conn, &pid, status, nk.as_deref())
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_optimization_findings join: {e}")))?
+    }
+
+    async fn claim_findings_for_node(
+        &self,
+        project_id: &str,
+        node_key: &str,
+        run_id: &str,
+        limit: usize,
+        ts_ms: i64,
+    ) -> Result<Vec<OptimizationFindingDto>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::ClaimFindingsForNode {
+            project_id: project_id.to_owned(),
+            node_key: node_key.to_owned(),
+            run_id: run_id.to_owned(),
+            limit,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn settle_claimed_findings_for_run(
+        &self,
+        run_id: &str,
+        touched_paths: Vec<String>,
+        failed_increment_attempt: bool,
+        ts_ms: i64,
+    ) -> Result<SettleFindingsOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::SettleClaimedFindingsForRun {
+            run_id: run_id.to_owned(),
+            touched_paths,
+            failed_increment_attempt,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn upsert_optimization_run(
+        &self,
+        run: StoredOptimizationRunRecord,
+    ) -> Result<(), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertOptimizationRun {
+            run: Box::new(run),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_optimization_runs(
+        &self,
+        project_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredOptimizationRunRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let pid = project_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            list_optimization_runs_conn(&conn, &pid, limit)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_optimization_runs join: {e}")))?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -6761,6 +7211,122 @@ fn execute_live_write_batch(
             } => {
                 let result = mark_learning_episodes_status_tx(&mut tx, &episode_ids, next_status);
                 pending_replies.push(PendingReply::MarkLearningEpisodesStatus { reply, result });
+            }
+            WriterCommand::ReplaceProjectFeatureTreeIdempotent {
+                cmd_id,
+                client_pubkey,
+                project_id,
+                nodes,
+                ts_ms,
+                reply,
+            } => {
+                let result = replace_project_feature_tree_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &project_id,
+                    nodes,
+                    ts_ms,
+                );
+                if matches!(result, Ok(ReplaceFeatureTreeOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::ReplaceProjectFeatureTreeIdempotent {
+                    reply,
+                    result,
+                });
+            }
+            WriterCommand::UpdateFeatureNodeScheduleOutcome { update, reply } => {
+                let result = update_feature_node_schedule_outcome_tx(&mut tx, &update);
+                pending_replies.push(PendingReply::UpdateFeatureNodeScheduleOutcome {
+                    reply,
+                    result,
+                });
+            }
+            WriterCommand::UpdateProjectOptimizationConfigIdempotent {
+                cmd_id,
+                client_pubkey,
+                config,
+                ts_ms,
+                reply,
+            } => {
+                let result = update_project_optimization_config_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *config,
+                    ts_ms,
+                );
+                if matches!(result, Ok(UpdateOptimizationConfigOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::UpdateProjectOptimizationConfigIdempotent {
+                    reply,
+                    result,
+                });
+            }
+            WriterCommand::UpsertOptimizationFindingIdempotent {
+                cmd_id,
+                client_pubkey,
+                finding,
+                ts_ms,
+                reply,
+            } => {
+                let result = upsert_optimization_finding_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *finding,
+                    ts_ms,
+                );
+                if matches!(result, Ok(UpsertOptimizationFindingOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::UpsertOptimizationFindingIdempotent {
+                    reply,
+                    result,
+                });
+            }
+            WriterCommand::ClaimFindingsForNode {
+                project_id,
+                node_key,
+                run_id,
+                limit,
+                ts_ms,
+                reply,
+            } => {
+                let result = claim_findings_for_node_tx(
+                    &mut tx,
+                    &project_id,
+                    &node_key,
+                    &run_id,
+                    limit,
+                    ts_ms,
+                );
+                pending_replies.push(PendingReply::ClaimFindingsForNode { reply, result });
+            }
+            WriterCommand::SettleClaimedFindingsForRun {
+                run_id,
+                touched_paths,
+                failed_increment_attempt,
+                ts_ms,
+                reply,
+            } => {
+                let result = settle_claimed_findings_for_run_tx(
+                    &mut tx,
+                    &run_id,
+                    &touched_paths,
+                    failed_increment_attempt,
+                    ts_ms,
+                );
+                pending_replies.push(PendingReply::SettleClaimedFindingsForRun { reply, result });
+            }
+            WriterCommand::UpsertOptimizationRun { run, reply } => {
+                let result = upsert_optimization_run_tx(&mut tx, &run);
+                pending_replies.push(PendingReply::UpsertOptimizationRun { reply, result });
             }
             _ => {}
         }
@@ -12416,6 +12982,27 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::MarkLearningEpisodesStatus { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::ReplaceProjectFeatureTreeIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpdateFeatureNodeScheduleOutcome { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpdateProjectOptimizationConfigIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpsertOptimizationFindingIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::ClaimFindingsForNode { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::SettleClaimedFindingsForRun { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpsertOptimizationRun { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

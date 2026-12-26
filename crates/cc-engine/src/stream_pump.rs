@@ -331,6 +331,9 @@ pub enum StreamCommandOutcome {
         summary: Box<cc_protocol::DistillationRunSummaryDto>,
         event_seq: Option<u64>,
     },
+    OptimizationMutated {
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2413,6 +2416,84 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     summary: Box::new(summary),
                     event_seq,
                 })
+            }
+            ClientCommand::InitOptimizationFeatureTree { project_id } => {
+                match crate::optimizer_scheduler::execute_init_optimization_feature_tree(
+                    self.store.as_ref(),
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &project_id,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::ReplaceFeatureTreeOutcome::Applied { mut envelope, .. } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq })
+                    }
+                    cc_db::ReplaceFeatureTreeOutcome::Duplicate { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::UpdateOptimizationConfig { config } => {
+                match crate::optimizer_scheduler::execute_update_optimization_config(
+                    self.store.as_ref(),
+                    self.redactor.as_ref(),
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    *config,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::UpdateOptimizationConfigOutcome::Applied { mut envelope, .. } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq })
+                    }
+                    cc_db::UpdateOptimizationConfigOutcome::Duplicate { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::SubmitOptimizationFeedback {
+                project_id,
+                node_key,
+                file_path,
+                severity,
+                body,
+            } => {
+                match crate::optimizer_scheduler::execute_submit_optimization_feedback(
+                    self.store.as_ref(),
+                    self.redactor.as_ref(),
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &project_id,
+                    node_key.as_deref(),
+                    file_path.as_deref(),
+                    severity,
+                    &body,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::UpsertOptimizationFindingOutcome::Applied { mut envelope, .. } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq })
+                    }
+                    cc_db::UpsertOptimizationFindingOutcome::Duplicate { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
             }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
@@ -11715,6 +11796,11 @@ pub fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         | DomainEvent::MemoryDistillationStarted { .. }
         | DomainEvent::MemoryDistillationCompleted { .. } => {
             crate::memory_distiller::redact_distillation_event(event, redactor);
+        }
+        DomainEvent::OptimizationFeatureTreeUpdated { .. }
+        | DomainEvent::OptimizationConfigUpdated { .. }
+        | DomainEvent::OptimizationFindingUpserted { .. } => {
+            crate::optimizer_scheduler::redact_optimization_event(event, redactor);
         }
         DomainEvent::CutoverSignOffUpdated {
             checklist_digest_blake3,

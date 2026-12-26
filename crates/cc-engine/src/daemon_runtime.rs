@@ -309,7 +309,8 @@ fn outcome_result_seq(outcome: &StreamCommandOutcome) -> Option<u64> {
         | StreamCommandOutcome::V1ProjectsImported { event_seq, .. }
         | StreamCommandOutcome::CutoverSignOffUpdated { event_seq, .. }
         | StreamCommandOutcome::LearningMutated { event_seq }
-        | StreamCommandOutcome::SelfEvolutionConfigUpdated { event_seq } => Some(*event_seq),
+        | StreamCommandOutcome::SelfEvolutionConfigUpdated { event_seq }
+        | StreamCommandOutcome::OptimizationMutated { event_seq } => Some(*event_seq),
         StreamCommandOutcome::MemoryDistillationFinished { event_seq, .. } => *event_seq,
         StreamCommandOutcome::DuplicateIgnored { result_seq } => Some(*result_seq),
         StreamCommandOutcome::Steered { .. } | StreamCommandOutcome::Interrupted { .. } => None,

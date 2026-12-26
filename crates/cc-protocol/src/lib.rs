@@ -18,7 +18,8 @@ pub use domain::{
     DiffSyntaxSpan, DiffViewport, DisposalPolicy, DistillationRunStatus, DistillationRunSummaryDto,
     DistillationTriggerKind, DriftConflictDetail, EffectiveSettings,
     EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry, ExternalSessionPreview,
-    ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
+    ExternalSessionSummary, ExternalTakeoverInfo, FeatureMicroSpecCardDto,
+    FoundationBridgeSummaryDto, GeneratedDeviceIdentity,
     GoalAcceptanceCriterion, GoalContractDto, GoalControlAction, GoalRunStatus, GoalStateSnapshot,
     GoldenScenarioSignoff,
     HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HarnessRoutingPriorDto,
@@ -33,15 +34,21 @@ pub use domain::{
     LEARNING_TURN1_MAX_TOTAL_SLOTS, LearningCategory, LearningEpisodeDto, LearningEpisodeSignal,
     LearningEpisodeStatus, LearningItemDto, LearningItemUpsertInput, LearningMountTier,
     LearningRevisionDto, LearningRevisionOp, LearningScope, MgmRoutingSuggestionDto,
-    NativeTrayBadgeState,
-    OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
-    OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
+    NativeTrayBadgeState, OPTIMIZER_ARCH_CONSOLIDATION_THRESHOLD, OPTIMIZER_DEFAULT_CRON_EXPR,
+    OPTIMIZER_DEFAULT_FAILURE_COOLDOWN_HOURS, OPTIMIZER_DEFAULT_HEALTHY_COOLDOWN_HOURS,
+    OPTIMIZER_FINDING_JACCARD_THRESHOLD, OPTIMIZER_MAX_FAILURE_COOLDOWN_HOURS,
+    OPTIMIZER_MAX_TREE_LEVEL, OPTIMIZER_MIN_FAILURE_COOLDOWN_HOURS, OPTIMIZER_POISON_PILL_ATTEMPTS,
+    OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason, OfflineSkippedNotice,
+    OptimizationFindingDto, OptimizationFindingSeverity, OptimizationFindingSource,
+    OptimizationFindingStatus, OptimizationRole, OptimizationRoleOverrideDto,
+    OptimizationRunDisposition, OptimizationSurfaceKind, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
     PairingOfferV2, PairingRevokedNotice, PendingApprovalSummary, PermissionLevel, PinnedDraft,
     PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProactiveGuardrailTrigger,
-    ProjectPathPreflight,
-    ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel,
+    ProjectFeatureNodeDto, ProjectOptimizationConfigDto, ProjectPathPreflight,
+    ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RemoteBaselineState,
+    RiskLevel,
     RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier,
-    SafeSwitchbackState, SearchHit, SecurityCheckItem, SecurityCheckStatus,
+    SafeSwitchbackState, ScheduleSelectionDto, SearchHit, SecurityCheckItem, SecurityCheckStatus,
     SecurityPostureReport, SelfEvolutionConfigDto, SelfEvolutionSnapshotDto,
     SessionLearningAttributionDto,
     SessionTrustRule, SlashCommandItem, SteerMode,
@@ -349,6 +356,21 @@ mod tests {
         V1ProjectImportPreview::export_all(&cfg).expect("export V1ProjectImportPreview");
         WorkspaceFileMatch::export_all(&cfg).expect("export WorkspaceFileMatch");
         WorktreeGcCandidate::export_all(&cfg).expect("export WorktreeGcCandidate");
+        OptimizationSurfaceKind::export_all(&cfg).expect("export OptimizationSurfaceKind");
+        RemoteBaselineState::export_all(&cfg).expect("export RemoteBaselineState");
+        OptimizationFindingStatus::export_all(&cfg).expect("export OptimizationFindingStatus");
+        OptimizationFindingSeverity::export_all(&cfg).expect("export OptimizationFindingSeverity");
+        OptimizationFindingSource::export_all(&cfg).expect("export OptimizationFindingSource");
+        OptimizationRunDisposition::export_all(&cfg).expect("export OptimizationRunDisposition");
+        OptimizationRole::export_all(&cfg).expect("export OptimizationRole");
+        FeatureMicroSpecCardDto::export_all(&cfg).expect("export FeatureMicroSpecCardDto");
+        ProjectFeatureNodeDto::export_all(&cfg).expect("export ProjectFeatureNodeDto");
+        OptimizationRoleOverrideDto::export_all(&cfg).expect("export OptimizationRoleOverrideDto");
+        ProjectOptimizationConfigDto::export_all(&cfg)
+            .expect("export ProjectOptimizationConfigDto");
+        OptimizationFindingDto::export_all(&cfg).expect("export OptimizationFindingDto");
+        FoundationBridgeSummaryDto::export_all(&cfg).expect("export FoundationBridgeSummaryDto");
+        ScheduleSelectionDto::export_all(&cfg).expect("export ScheduleSelectionDto");
 
         // Dynamically discover every generated `.ts` declaration so barrel index never drifts.
         let mut names: Vec<String> = std::fs::read_dir(&export_dir)
@@ -2326,5 +2348,61 @@ mod tests {
         let (db, dc) = FrameCodec::encode_named(&ev_done).expect("encode s39 ev");
         let dd: DomainEvent = FrameCodec::decode_named(&db, dc).expect("decode s39 ev");
         assert_eq!(dd, ev_done);
+
+        // 5. S-40 OptimizerNodeInCooldown & System 2 Feature Tree / Findings protocol round-trip.
+        let err_cd = AppError::from_code(ErrorCode::OptimizerNodeInCooldown, None, None);
+        assert_eq!(err_cd.code, ErrorCode::OptimizerNodeInCooldown);
+        assert_eq!(
+            err_cd.summary,
+            "该功能切片当前处于退避冷却期，避免重复空转消耗额度"
+        );
+        assert_eq!(err_cd.recovery.label, "切换冷区切片");
+
+        let opt_cfg = ProjectOptimizationConfigDto::default_for_project("proj-s40");
+        for cmd in [
+            ClientCommand::InitOptimizationFeatureTree {
+                project_id: "proj-s40".into(),
+            },
+            ClientCommand::UpdateOptimizationConfig {
+                config: Box::new(opt_cfg.clone()),
+            },
+            ClientCommand::SubmitOptimizationFeedback {
+                project_id: "proj-s40".into(),
+                node_key: Some("l3-stream-pump".into()),
+                file_path: Some("crates/cc-engine/src/stream_pump.rs".into()),
+                severity: Some(OptimizationFindingSeverity::High),
+                body: "调度器需支持两级失败退避".into(),
+            },
+        ] {
+            let (cb, cc) = FrameCodec::encode_named(&cmd).expect("encode s40 cmd");
+            let cd: ClientCommand = FrameCodec::decode_named(&cb, cc).expect("decode s40 cmd");
+            assert_eq!(cd, cmd);
+        }
+
+        let finding = OptimizationFindingDto {
+            finding_id: "find-1".into(),
+            project_id: "proj-s40".into(),
+            node_key: "l3-stream-pump".into(),
+            file_path: "crates/cc-engine/src/stream_pump.rs".into(),
+            fingerprint: "fp-1".into(),
+            severity: OptimizationFindingSeverity::High,
+            source: OptimizationFindingSource::UserFeedback,
+            title: "调度器需支持两级失败退避".into(),
+            evidence: "连续失败未进入退避期".into(),
+            status: OptimizationFindingStatus::Open,
+            claimed_by_run_id: None,
+            attempt_count: 0,
+            created_at_ms: 1_760_700_000_000,
+            updated_at_ms: 1_760_700_000_000,
+        };
+        let ev_find = DomainEvent::OptimizationFindingUpserted {
+            finding: Box::new(finding),
+            deduplicated: false,
+        };
+        assert_eq!(ev_find.kind_name(), "optimization_finding_upserted");
+        assert!(ev_find.searchable_text().unwrap().contains("两级失败退避"));
+        let (fb, fc) = FrameCodec::encode_named(&ev_find).expect("encode s40 ev");
+        let fd: DomainEvent = FrameCodec::decode_named(&fb, fc).expect("decode s40 ev");
+        assert_eq!(fd, ev_find);
     }
 }

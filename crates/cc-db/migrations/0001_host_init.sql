@@ -292,3 +292,88 @@ CREATE TABLE IF NOT EXISTS self_evolution_config (
     config_json     TEXT NOT NULL,
     updated_at_ms   INTEGER NOT NULL
 );
+
+-- ============================================================================
+-- System 2: Multi-Project 6-Role Self-Optimization Foundation (`S-40`–`S-41` / `FD-9`)
+-- Zero synchronous FTS5 triggers on event_log (`CS-10`).
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS project_feature_nodes (
+    project_id                TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    node_key                  TEXT NOT NULL,
+    parent_key                TEXT,
+    level                     INTEGER NOT NULL CHECK (level BETWEEN 1 AND 3),
+    title                     TEXT NOT NULL,
+    summary                   TEXT NOT NULL,
+    surface_kind              TEXT NOT NULL,
+    allowed_paths_json        TEXT NOT NULL DEFAULT '[]',
+    micro_specs_json          TEXT NOT NULL DEFAULT '[]',
+    coverage_runs             INTEGER NOT NULL DEFAULT 0,
+    consecutive_local_patches INTEGER NOT NULL DEFAULT 0,
+    consecutive_gate_failures INTEGER NOT NULL DEFAULT 0,
+    failure_blacklist_json    TEXT NOT NULL DEFAULT '[]',
+    healthy_cooldown_until_ms INTEGER,
+    failure_cooldown_until_ms INTEGER,
+    last_run_at_ms            INTEGER,
+    updated_at_ms             INTEGER NOT NULL,
+    PRIMARY KEY (project_id, node_key)
+);
+CREATE INDEX IF NOT EXISTS idx_feature_nodes_project_level
+    ON project_feature_nodes(project_id, level, parent_key);
+
+CREATE TABLE IF NOT EXISTS project_optimization_configs (
+    project_id    TEXT PRIMARY KEY REFERENCES projects(project_id) ON DELETE CASCADE,
+    config_json   TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_optimization_findings (
+    finding_id        TEXT PRIMARY KEY,
+    project_id        TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    node_key          TEXT NOT NULL,
+    file_path         TEXT NOT NULL,
+    fingerprint       TEXT NOT NULL,
+    severity          TEXT NOT NULL,
+    source            TEXT NOT NULL,
+    title             TEXT NOT NULL,
+    evidence          TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'open',
+    claimed_by_run_id TEXT,
+    attempt_count     INTEGER NOT NULL DEFAULT 0,
+    created_at_ms     INTEGER NOT NULL,
+    updated_at_ms     INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_opt_findings_proj_status
+    ON project_optimization_findings(project_id, status, node_key);
+CREATE INDEX IF NOT EXISTS idx_opt_findings_proj_file
+    ON project_optimization_findings(project_id, file_path);
+
+CREATE TABLE IF NOT EXISTS project_optimization_runs (
+    run_id                   TEXT PRIMARY KEY,
+    project_id               TEXT NOT NULL REFERENCES projects(project_id) ON DELETE CASCADE,
+    node_key                 TEXT NOT NULL,
+    parent_l2_key            TEXT,
+    parent_l1_key            TEXT,
+    surface_kind             TEXT NOT NULL,
+    arch_consolidation       INTEGER NOT NULL DEFAULT 0,
+    baseline_state           TEXT NOT NULL,
+    base_commit_sha          TEXT,
+    worktree_branch          TEXT,
+    worktree_path            TEXT,
+    disposition              TEXT NOT NULL,
+    current_role             TEXT,
+    rework_round             INTEGER NOT NULL DEFAULT 0,
+    claimed_finding_ids_json TEXT NOT NULL DEFAULT '[]',
+    touched_paths_json       TEXT NOT NULL DEFAULT '[]',
+    role_receipts_json       TEXT NOT NULL DEFAULT '[]',
+    gate_eval_json           TEXT,
+    diff_snapshot            TEXT,
+    merge_commit_sha         TEXT,
+    pending_approval_id      TEXT,
+    root_cause_excerpt       TEXT,
+    last_heartbeat_ms        INTEGER NOT NULL,
+    started_at_ms            INTEGER NOT NULL,
+    completed_at_ms          INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_opt_runs_proj_disp
+    ON project_optimization_runs(project_id, disposition, started_at_ms DESC);

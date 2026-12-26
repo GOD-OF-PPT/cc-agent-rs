@@ -5,6 +5,7 @@ pub mod error;
 pub mod fts;
 pub mod host_store;
 pub mod memory_store;
+pub mod optimizer_store;
 pub mod replica_store;
 
 pub use error::DbError;
@@ -13,6 +14,11 @@ pub use memory_store::{
     DeleteLearningItemOutcome, RollbackLearningRevisionOutcome, SyncGlobalMemoryBundleOutcome,
     UpdateSelfEvolutionConfigOutcome, UpsertLearningItemOutcome, compute_semantic_similarity,
     strip_project_specific_paths,
+};
+pub use optimizer_store::{
+    FeatureNodeScheduleOutcomeUpdate, ReplaceFeatureTreeOutcome, SettleFindingsOutcome,
+    StoredOptimizationRunRecord, UpdateOptimizationConfigOutcome, UpsertOptimizationFindingOutcome,
+    validate_feature_tree_nodes,
 };
 pub use host_store::{
     AdoptAssetCommitOutcome, AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome,

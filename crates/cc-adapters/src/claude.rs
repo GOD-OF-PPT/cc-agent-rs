@@ -1698,6 +1698,31 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
             }
             redact_in_place(&mut summary.stage_label, redactor);
         }
+        DomainEvent::OptimizationFeatureTreeUpdated { project_id, .. } => {
+            redact_in_place(project_id, redactor);
+        }
+        DomainEvent::OptimizationConfigUpdated { config } => {
+            redact_in_place(&mut config.project_id, redactor);
+            redact_in_place(&mut config.cron_expr, redactor);
+            for ro in &mut config.role_overrides {
+                redact_in_place(&mut ro.triple.model_id, redactor);
+            }
+            for fb in &mut config.fallback_triples {
+                redact_in_place(&mut fb.model_id, redactor);
+            }
+        }
+        DomainEvent::OptimizationFindingUpserted { finding, .. } => {
+            redact_in_place(&mut finding.finding_id, redactor);
+            redact_in_place(&mut finding.project_id, redactor);
+            redact_in_place(&mut finding.node_key, redactor);
+            redact_in_place(&mut finding.file_path, redactor);
+            redact_in_place(&mut finding.fingerprint, redactor);
+            redact_in_place(&mut finding.title, redactor);
+            redact_in_place(&mut finding.evidence, redactor);
+            if let Some(run_id) = &mut finding.claimed_by_run_id {
+                redact_in_place(run_id, redactor);
+            }
+        }
         DomainEvent::CutoverSignOffUpdated {
             checklist_digest_blake3,
             note,

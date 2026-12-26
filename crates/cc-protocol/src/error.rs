@@ -75,6 +75,7 @@ pub enum ErrorCode {
     DaemonIpcUnreachable,
     LearningPathOutsideWhitelist,
     DistillationAllModelsExhausted,
+    OptimizerNodeInCooldown,
     InternalError,
 }
 
@@ -144,6 +145,7 @@ const ERROR_CODE_PAIRS: &[(ErrorCode, &str)] = &[
     (ErrorCode::DaemonIpcUnreachable, "DAEMON_IPC_UNREACHABLE"),
     (ErrorCode::LearningPathOutsideWhitelist, "LEARNING_PATH_OUTSIDE_WHITELIST"),
     (ErrorCode::DistillationAllModelsExhausted, "DISTILLATION_ALL_MODELS_EXHAUSTED"),
+    (ErrorCode::OptimizerNodeInCooldown, "OPTIMIZER_NODE_IN_COOLDOWN"),
     (ErrorCode::InternalError, "INTERNAL_ERROR"),
 ];
 
@@ -216,6 +218,7 @@ impl ErrorCode {
             Self::DaemonIpcUnreachable => "DAEMON_IPC_UNREACHABLE",
             Self::LearningPathOutsideWhitelist => "LEARNING_PATH_OUTSIDE_WHITELIST",
             Self::DistillationAllModelsExhausted => "DISTILLATION_ALL_MODELS_EXHAUSTED",
+            Self::OptimizerNodeInCooldown => "OPTIMIZER_NODE_IN_COOLDOWN",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -622,6 +625,11 @@ impl AppError {
                 "自进化洗炼主备模型额度均已耗尽，待处理物料已无损保留",
                 "configure_distiller_chain",
                 "配置轮转备选链",
+            ),
+            ErrorCode::OptimizerNodeInCooldown => (
+                "该功能切片当前处于退避冷却期，避免重复空转消耗额度",
+                "switch_cold_optimization_node",
+                "切换冷区切片",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

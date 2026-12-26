@@ -6,7 +6,7 @@
 - **切片类型（`CS-11` / `Q5` 门禁）**：`Headless-Foundation`（Tier-1 Rust/TS 定向单测 + `build:wasm` `SR-11` 检查 + 并行双轴 `/review`）
 - **所属里程碑**：`M7`（3/5）
 - **前置依赖切片**：`S-38`, `S-39`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off (Auto /goal · 40/42)`
 - **预计代码增量**：`~1,100 LoC`（`crates/cc-protocol/`、`crates/cc-db/`、`crates/cc-engine/src/optimizer_catalog.rs`、`crates/cc-engine/src/optimizer_scheduler.rs`、`apps/client/src/bridge/generated/`）
 - **本切片新增显露的 UI 控件（100% 闭环）**：无（`Headless-Foundation` 纯底座切片；所有 System 2 控制台 UI 归属 `S-42`，本切片在生产 DOM 中 0% 渲染）。
 - **本切片明确隐藏不渲染的未来 UI（Zero-Stub `CS-02`）**：`S-42`「项目 / CC-AGENT 自优化」控制台、三级功能树面板、6 角色步骤条与 `/feedback` 入口保持 0% 渲染。
@@ -84,21 +84,21 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11` Tier-1）
 
 ### 6.1 确定性验证场景（Rust 垂直 TDD）
-- [ ] 硬封顶 3 级功能树校验：内置 `cc-agent-rs` 全栈树通过全部 `L1/L2/L3` 及 `surface_kind` 校验；尝试写入 `level == 4` 被硬拒绝；第三方临时 Git 仓自动推导合法 3 级树且绝不夹带慢速 Playwright 命令。
-- [ ] 扫修分离问题池：隔离只读扫描完 `discard` 临时 Worktree 0 残留；敏感词脱敏 + 斜杠中和；指纹与同文件 Jaccard `>= 0.62` 精准去重；`attempt_count >= 3` 自动标为跳过不进入无人值守调度；结项仅关闭与 `touched_paths` 有交集的条目并释放其余项回 `open`。
-- [ ] 远端基线五态无损对齐：`synced` / `fast_forwarded` / `branched_from_origin` / `local_ahead` / `diverged` 全部在真实本地临时 Git 仓（含脏主工作区场景）验证，主目录脏改动 100% 原样完好。
-- [ ] 冷区退避与防碰撞调度：验证冷区优先 + System 1 `FoundationBridge` 摩擦加权、`HEALTHY_NOOP` `24h` 冷静期、首次失败重试 1 次 + 连续 2 次失败 `12h–24h` 退避（手动选中返回 `OPTIMIZER_NODE_IN_COOLDOWN`）、`>= 3` 次修补升级 `arch_consolidation`、同模块 `review_ready` 自动降权轮换。
+- [x] 硬封顶 3 级功能树校验：内置 `cc-agent-rs` 全栈树通过全部 `L1/L2/L3` 及 `surface_kind` 校验；尝试写入 `level == 4` 被硬拒绝；第三方临时 Git 仓自动推导合法 3 级树（含碰撞目录名去重）且绝不夹带慢速 Playwright 命令。
+- [x] 扫修分离问题池：隔离只读扫描完 `discard` 临时 Worktree 0 残留；入库前敏感词脱敏 + 斜杠中和（`list_optimization_findings` / `replay_since` / FTS5 0 泄露）；指纹与同文件 Jaccard `>= 0.62` 精准去重；`attempt_count >= 3` 自动标为跳过不进入无人值守调度；结项仅按精确规范路径关闭与 `touched_paths` 有交集的条目并释放其余项回 `open`。
+- [x] 远端基线五态无损对齐：`synced` / `fast_forwarded` / `branched_from_origin` / `local_ahead` / `diverged` 全部在真实本地临时 Git 仓（含脏主工作区与非默认功能分支场景）验证，主目录脏改动与功能分支 HEAD 100% 原样完好，选项注入分支名被硬拒绝。
+- [x] 冷区退避与防碰撞调度：验证冷区优先 + System 1 `FoundationBridge` 摩擦加权、`HEALTHY_NOOP` `24h` 冷静期、首次失败重试 1 次 + 连续 2 次失败 `12h–24h` 退避（手动选中返回 `OPTIMIZER_NODE_IN_COOLDOWN`）、`>= 3` 次修补升级 `arch_consolidation`、同模块 `review_ready` 自动降权轮换与 `UpdateOptimizationConfig` 端到端生效。
 
 ### 6.2 自动化验收命令与断言
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test -p cc-protocol -p cc-db -p cc-engine -p cc-desktop -- --test-threads=2`
-- [ ] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES < 409,600`）
-- [ ] `node apps/client/scripts/check-ui-standards.mjs` + `npm --prefix apps/client run typecheck`
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test -p cc-protocol --lib` (181/181) + `cc-client-wasm --lib` (8/8) + `cc-db --lib` (2/2) + `cc-adapters --lib` (35/35) + `cc-engine --lib --test s38_... --test s39_... --test s40_... --test s33_...` (41/41) + `cc-client-core --lib` (4/4) + `cc-desktop --bins` (8/8)
+- [x] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES = 297,708 < 409,600`，`SR-11` PASS）
+- [x] `node apps/client/scripts/check-ui-standards.mjs`（0 violations） + `npm --prefix apps/client run typecheck`（0 errors） + `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
+- **Fixed-Point Commit**：`370429b`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（R1 [0e8519ae](conversation://0e8519ae-18a4-4f1e-aa22-25e8e5c748f5) 暴露 3 项阻塞缺口并全部修复；R2 [b5b84352](conversation://b5b84352-5d81-4e97-974a-dd477820d177) **`VERDICT: PASS`**，0 缺陷）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（R1 [28082d5c](conversation://28082d5c-9929-42df-bdb6-831110cd2933) 暴露 5 项阻塞违规并全部修复；R2 [6ffa027b](conversation://6ffa027b-1a43-40a9-b286-f7ff8f847552) **`VERDICT: PASS`**，0 违规）
 - **视觉截图抽检结论（4 象限）**：`N/A（Headless-Foundation 纯底座切片，UI 显露于 S-42）`

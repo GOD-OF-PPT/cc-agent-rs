@@ -2251,3 +2251,265 @@ pub struct SelfEvolutionSnapshotDto {
     #[serde(default)]
     pub mgm_suggestion: Option<MgmRoutingSuggestionDto>,
 }
+
+// ============================================================================
+// System 2: Multi-Project 6-Role Self-Optimization Foundation (`S-40` / `FD-9`)
+// ============================================================================
+
+/// Hard maximum depth of System 2 feature trees (`L1 -> L2 -> L3`; 4+ levels rejected, `FD-9 §9.1`).
+pub const OPTIMIZER_MAX_TREE_LEVEL: u8 = 3;
+/// Default System 2 healthy-noop cooldown duration in hours (`FD-9 §9.2`).
+pub const OPTIMIZER_DEFAULT_HEALTHY_COOLDOWN_HOURS: u32 = 24;
+/// Default System 2 two-tier consecutive failure backoff cooldown in hours (`12..=24`, `FD-9 §9.2`).
+pub const OPTIMIZER_DEFAULT_FAILURE_COOLDOWN_HOURS: u32 = 18;
+/// Minimum allowed failure cooldown duration in hours (`FD-9 §9.2`).
+pub const OPTIMIZER_MIN_FAILURE_COOLDOWN_HOURS: u32 = 12;
+/// Maximum allowed failure cooldown duration in hours (`FD-9 §9.2`).
+pub const OPTIMIZER_MAX_FAILURE_COOLDOWN_HOURS: u32 = 24;
+/// Consecutive local patches on the same L3 slice before escalating to `arch_consolidation` (`FD-9 §9.2`).
+pub const OPTIMIZER_ARCH_CONSOLIDATION_THRESHOLD: u32 = 3;
+/// Poison-pill finding attempt cap: findings with `attempt_count >= 3` skip unattended polling (`FD-9 §9.2`).
+pub const OPTIMIZER_POISON_PILL_ATTEMPTS: u32 = 3;
+/// Same-file Jaccard token similarity threshold for atomic Findings Backlog deduplication (`FD-9 §9.2`).
+pub const OPTIMIZER_FINDING_JACCARD_THRESHOLD: f64 = 0.62;
+/// Default System 2 cron schedule (`0 3 * * *` local daily off-peak patrol).
+pub const OPTIMIZER_DEFAULT_CRON_EXPR: &str = "0 3 * * *";
+
+/// Surface classification declared per L3 micro-spec to eliminate Catch-22 Gate 2 deadlocks (`FD-9 §9.1/9.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationSurfaceKind {
+    UiUx,
+    BackendState,
+    HostRuntime,
+}
+
+/// Non-destructive 5-state remote Git baseline alignment classification (`FD-9 §9.3` / `S-40`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteBaselineState {
+    Synced,
+    FastForwarded,
+    BranchedFromOrigin,
+    LocalAhead,
+    Diverged,
+}
+
+/// Lifecycle state of a Findings Backlog entry (`FD-9 §9.2` / `S-40`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationFindingStatus {
+    Open,
+    Claimed,
+    Resolved,
+    SkippedPoisonPill,
+}
+
+/// Severity priority for a Findings Backlog entry (`S-40`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationFindingSeverity {
+    Low,
+    Medium,
+    High,
+}
+
+/// Discovery source of a Findings Backlog entry (`S-40` / `FD-9 §9.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationFindingSource {
+    BroadScan,
+    UserFeedback,
+    DeferredOrthogonal,
+}
+
+/// Lifecycle disposition of a System 2 6-role optimization run (`S-40`–`S-42` / `FD-9 §9.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationRunDisposition {
+    Preparing,
+    Running,
+    HealthyNoop,
+    AutoMerged,
+    ReviewReady,
+    Merged,
+    Discarded,
+    GateFailed,
+    ReadonlyMutated,
+}
+
+/// One of the 6 isolated separation-of-concerns roles inside a System 2 pipeline run (`FD-9 §9.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationRole {
+    Scanner,
+    Architect,
+    Implementer,
+    Reviewer,
+    Tester,
+    Evolver,
+}
+
+/// One batched 7-state Zero-Stub micro-spec card anchored on an L2 node (1:1 mapped to an L3 slice, `FD-9 §9.1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureMicroSpecCardDto {
+    pub card_id: String,
+    pub l3_node_key: String,
+    pub title: String,
+    pub surface_kind: OptimizationSurfaceKind,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    #[serde(default)]
+    pub neighbor_invariants: Vec<String>,
+    #[serde(default)]
+    pub fast_verify_commands: Vec<String>,
+}
+
+/// One node in the hard-capped 3-level System 2 Feature Tree (`L1 -> L2 -> L3`, `S-40 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectFeatureNodeDto {
+    pub project_id: String,
+    pub node_key: String,
+    #[serde(default)]
+    pub parent_key: Option<String>,
+    pub level: u8,
+    pub title: String,
+    pub summary: String,
+    pub surface_kind: OptimizationSurfaceKind,
+    #[serde(default)]
+    pub allowed_paths: Vec<String>,
+    #[serde(default)]
+    pub micro_specs: Vec<FeatureMicroSpecCardDto>,
+    #[serde(default)]
+    pub coverage_runs: u32,
+    #[serde(default)]
+    pub consecutive_local_patches: u32,
+    #[serde(default)]
+    pub consecutive_gate_failures: u32,
+    #[serde(default)]
+    pub failure_blacklist: Vec<String>,
+    #[serde(default)]
+    pub healthy_cooldown_until_ms: Option<i64>,
+    #[serde(default)]
+    pub failure_cooldown_until_ms: Option<i64>,
+    #[serde(default)]
+    pub last_run_at_ms: Option<i64>,
+    pub updated_at_ms: i64,
+}
+
+/// Per-role `ExecutorTriple` override binding for System 2 pipelines (`S-40`–`S-42`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationRoleOverrideDto {
+    pub role: OptimizationRole,
+    pub triple: ExecutorTriple,
+}
+
+/// Project-scoped System 2 self-optimization configuration persisted in `Host SSoT` (`S-40 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOptimizationConfigDto {
+    pub project_id: String,
+    pub enabled: bool,
+    pub cron_expr: String,
+    pub auto_merge_low_risk: bool,
+    pub healthy_cooldown_hours: u32,
+    pub failure_cooldown_hours: u32,
+    pub max_rework_rounds: u8,
+    #[serde(default)]
+    pub role_overrides: Vec<OptimizationRoleOverrideDto>,
+    #[serde(default)]
+    pub fallback_triples: Vec<ExecutorTriple>,
+    pub allow_host_spare_pool: bool,
+    pub updated_at_ms: i64,
+}
+
+impl ProjectOptimizationConfigDto {
+    /// Returns the safe default System 2 configuration for a project (`FD-9`).
+    pub fn default_for_project(project_id: &str) -> Self {
+        Self {
+            project_id: project_id.to_owned(),
+            enabled: true,
+            cron_expr: OPTIMIZER_DEFAULT_CRON_EXPR.to_owned(),
+            auto_merge_low_risk: false,
+            healthy_cooldown_hours: OPTIMIZER_DEFAULT_HEALTHY_COOLDOWN_HOURS,
+            failure_cooldown_hours: OPTIMIZER_DEFAULT_FAILURE_COOLDOWN_HOURS,
+            max_rework_rounds: 2,
+            role_overrides: Vec::new(),
+            fallback_triples: Vec::new(),
+            allow_host_spare_pool: true,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+/// One redacted & deduplicated finding in the System 2 `Findings Backlog` (`S-40 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationFindingDto {
+    pub finding_id: String,
+    pub project_id: String,
+    pub node_key: String,
+    pub file_path: String,
+    pub fingerprint: String,
+    pub severity: OptimizationFindingSeverity,
+    pub source: OptimizationFindingSource,
+    pub title: String,
+    pub evidence: String,
+    pub status: OptimizationFindingStatus,
+    #[serde(default)]
+    pub claimed_by_run_id: Option<String>,
+    #[serde(default)]
+    pub attempt_count: u32,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Read-only bridge summary feeding System 1 personal memory & friction weights into System 2 (`UC-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct FoundationBridgeSummaryDto {
+    pub global_persona_count: u32,
+    pub expression_defect_count: u32,
+    pub guardrail_count: u32,
+    pub project_rule_count: u32,
+    pub project_friction_weight: u32,
+    #[serde(default)]
+    pub top_guardrail_hints: Vec<String>,
+}
+
+/// Deterministic candidate slice selected by the Cold-Zone + 2-Tier Cooldown + Anti-Collision Scheduler (`S-40 §五`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSelectionDto {
+    pub project_id: String,
+    pub node_key: String,
+    pub surface_kind: OptimizationSurfaceKind,
+    pub baseline_state: RemoteBaselineState,
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
+    pub arch_consolidation: bool,
+    pub score: f64,
+    pub rationale: String,
+    #[serde(default)]
+    pub claimed_finding_ids: Vec<String>,
+    #[serde(default)]
+    pub failure_blacklist: Vec<String>,
+    pub foundation_bridge: FoundationBridgeSummaryDto,
+}

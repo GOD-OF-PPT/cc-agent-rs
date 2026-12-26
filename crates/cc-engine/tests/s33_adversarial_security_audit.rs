@@ -1300,6 +1300,47 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
                 completed_at_ms: Some(1_760_700_001_000),
             }),
         },
+        DomainEvent::OptimizationFeatureTreeUpdated {
+            project_id: format!("proj-{poison}"),
+            node_count: 12,
+        },
+        DomainEvent::OptimizationConfigUpdated {
+            config: Box::new(cc_protocol::ProjectOptimizationConfigDto {
+                project_id: format!("proj-{poison}"),
+                enabled: true,
+                cron_expr: format!("0 3 * * * {poison}"),
+                auto_merge_low_risk: false,
+                healthy_cooldown_hours: 24,
+                failure_cooldown_hours: 18,
+                max_rework_rounds: 2,
+                role_overrides: vec![cc_protocol::OptimizationRoleOverrideDto {
+                    role: cc_protocol::OptimizationRole::Architect,
+                    triple: poisoned_triple.clone(),
+                }],
+                fallback_triples: vec![poisoned_triple],
+                allow_host_spare_pool: true,
+                updated_at_ms: 1_760_700_000_000,
+            }),
+        },
+        DomainEvent::OptimizationFindingUpserted {
+            finding: Box::new(cc_protocol::OptimizationFindingDto {
+                finding_id: format!("find-{poison}"),
+                project_id: format!("proj-{poison}"),
+                node_key: format!("l3-{poison}"),
+                file_path: format!("src/{poison}.rs"),
+                fingerprint: format!("fp-{poison}"),
+                severity: cc_protocol::OptimizationFindingSeverity::High,
+                source: cc_protocol::OptimizationFindingSource::BroadScan,
+                title: format!("title {poison}"),
+                evidence: format!("evidence {poison}"),
+                status: cc_protocol::OptimizationFindingStatus::Open,
+                claimed_by_run_id: Some(format!("run-{poison}")),
+                attempt_count: 0,
+                created_at_ms: 1_760_700_000_000,
+                updated_at_ms: 1_760_700_000_000,
+            }),
+            deduplicated: false,
+        },
     ];
 
     // Compile-time exhaustive match asserting our vector covers 100% of DomainEvent variants!
@@ -1364,10 +1405,13 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
             DomainEvent::SelfEvolutionConfigUpdated { .. } => "SelfEvolutionConfigUpdated",
             DomainEvent::MemoryDistillationStarted { .. } => "MemoryDistillationStarted",
             DomainEvent::MemoryDistillationCompleted { .. } => "MemoryDistillationCompleted",
+            DomainEvent::OptimizationFeatureTreeUpdated { .. } => "OptimizationFeatureTreeUpdated",
+            DomainEvent::OptimizationConfigUpdated { .. } => "OptimizationConfigUpdated",
+            DomainEvent::OptimizationFindingUpserted { .. } => "OptimizationFindingUpserted",
         };
         assert!(seen_kinds.insert(tag), "duplicate variant in test vector: {tag}");
     }
-    assert_eq!(seen_kinds.len(), 58);
+    assert_eq!(seen_kinds.len(), 61);
 
     let store = Arc::new(SqliteHostStore::open_in_memory("host-s33-redact").expect("mem db"));
 

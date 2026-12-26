@@ -931,6 +931,31 @@ impl ScriptedMockHarness {
                 }
                 summary.stage_label = self.redact(&summary.stage_label);
             }
+            DomainEvent::OptimizationFeatureTreeUpdated { project_id, .. } => {
+                *project_id = self.redact(project_id);
+            }
+            DomainEvent::OptimizationConfigUpdated { config } => {
+                config.project_id = self.redact(&config.project_id);
+                config.cron_expr = self.redact(&config.cron_expr);
+                for ro in &mut config.role_overrides {
+                    ro.triple.model_id = self.redact(&ro.triple.model_id);
+                }
+                for fb in &mut config.fallback_triples {
+                    fb.model_id = self.redact(&fb.model_id);
+                }
+            }
+            DomainEvent::OptimizationFindingUpserted { finding, .. } => {
+                finding.finding_id = self.redact(&finding.finding_id);
+                finding.project_id = self.redact(&finding.project_id);
+                finding.node_key = self.redact(&finding.node_key);
+                finding.file_path = self.redact(&finding.file_path);
+                finding.fingerprint = self.redact(&finding.fingerprint);
+                finding.title = self.redact(&finding.title);
+                finding.evidence = self.redact(&finding.evidence);
+                if let Some(run_id) = &mut finding.claimed_by_run_id {
+                    *run_id = self.redact(run_id);
+                }
+            }
             DomainEvent::CutoverSignOffUpdated {
                 checklist_digest_blake3,
                 note,

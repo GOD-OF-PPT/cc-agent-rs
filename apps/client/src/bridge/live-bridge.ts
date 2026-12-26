@@ -3773,7 +3773,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'upsert_learning_item' ||
         command.type === 'rollback_learning_revision' ||
         command.type === 'delete_learning_item' ||
-        command.type === 'sync_global_memory_bundle'
+        command.type === 'sync_global_memory_bundle' ||
+        command.type === 'init_optimization_feature_tree' ||
+        command.type === 'update_optimization_config' ||
+        command.type === 'submit_optimization_feedback'
       ) {
         const rec = findStoredHost(hostId);
         if (rec) {
@@ -4001,7 +4004,13 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                                   ? '删除个人记忆条目'
                                                   : command.type === 'sync_global_memory_bundle'
                                                     ? `跨主机 E2EE 同步 ${command.items.length} 条全局记忆`
-                                                    : `打包发送 ${command.comment_ids.length} 条审阅意见返工`;
+                                                    : command.type === 'init_optimization_feature_tree'
+                                                      ? '初始化项目三级功能树'
+                                                      : command.type === 'update_optimization_config'
+                                                        ? '更新项目自优化配置'
+                                                        : command.type === 'submit_optimization_feedback'
+                                                          ? '提交项目自优化问题反馈'
+                                                          : `打包发送 ${command.comment_ids.length} 条审阅意见返工`;
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,

@@ -18,6 +18,8 @@ pub mod mcp_server;
 pub mod memory_distiller;
 pub mod memory_kernel;
 pub mod offline_guard;
+pub mod optimizer_catalog;
+pub mod optimizer_scheduler;
 pub mod pairing;
 pub mod plan_manager;
 pub mod project_manager;
@@ -118,6 +120,20 @@ pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseMan
 pub use mcp_server::{
     LocalScopedMcpServerHandle, ScopedMcpMetrics, ScopedMcpServerConfig, TaskRoleScopedMcpHandler,
     bridge_io_to_local_mcp_endpoint, run_mcp_stdio_bridge, spawn_local_scoped_mcp_server,
+};
+pub use optimizer_catalog::{
+    build_cc_agent_rs_feature_tree, build_feature_tree_for_project, is_cc_agent_rs_repo,
+    match_file_to_l3_node, synthesize_third_party_feature_tree,
+};
+pub use optimizer_scheduler::{
+    BroadScanObserver, BroadScanSummary, DefaultReadonlyStaticScanner, RawBroadScanFinding,
+    RemoteBaselineAlignment, align_remote_baseline_non_destructive,
+    build_foundation_bridge_summary, build_gate_failure_node_update,
+    build_healthy_noop_node_update, build_patch_landed_node_update, compute_finding_fingerprint,
+    execute_init_optimization_feature_tree, execute_submit_optimization_feedback,
+    execute_update_optimization_config, is_node_in_cooldown, redact_optimization_event,
+    run_isolated_readonly_broad_scan, sanitize_optimizer_text, select_next_optimization_node,
+    validate_optimization_config, validate_repo_relative_path,
 };
 pub use memory_distiller::{
     DISTILLATION_PRIMARY_QUOTA_CEILING_PCT, DISTILLATION_SPARE_QUOTA_CEILING_PCT,
