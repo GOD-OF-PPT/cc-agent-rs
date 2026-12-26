@@ -10,12 +10,11 @@ use cc_protocol::{
     ClientForm, CronJobSummary, CronSchedulePreview, DiffCommentItem, DiffViewport,
     EffectiveSettings, EventEnvelope, ExternalSessionPreview, ExternalSessionSummary, HarnessKind,
     HostConnectionSnapshot, HostDoctorReport, HostSummary, LearningRevisionDto,
-    NativeTrayBadgeState, OfflineQueueItem,
-    PairingChallenge, PendingApprovalSummary, ProjectPathPreflight, ProjectSummary,
-    QuotaSnapshotDto, SecurityPostureReport, SelfEvolutionSnapshotDto, SlashCommandItem,
-    TaskAssetSummary, TaskDetail,
-    TeamTemplateDto, UnifiedInboxItem, V1ProjectImportPreview, WorkspaceFileMatch,
-    WorktreeGcCandidate,
+    NativeTrayBadgeState, OfflineQueueItem, OptimizationConsoleSnapshotDto,
+    OptimizationDiffResultDto, PairingChallenge, PendingApprovalSummary, ProjectPathPreflight,
+    ProjectSummary, QuotaSnapshotDto, SecurityPostureReport, SelfEvolutionSnapshotDto,
+    SlashCommandItem, TaskAssetSummary, TaskDetail, TeamTemplateDto, UnifiedInboxItem,
+    V1ProjectImportPreview, WorkspaceFileMatch, WorktreeGcCandidate,
 };
 use std::sync::Arc;
 use tauri::ipc::Channel;
@@ -118,6 +117,26 @@ pub async fn cc_list_learning_revisions(
     item_id: String,
 ) -> Result<Vec<LearningRevisionDto>, AppError> {
     state.list_learning_revisions(&host_id, &item_id).await
+}
+
+#[tauri::command]
+pub async fn cc_get_optimization_console_snapshot(
+    state: DesktopState<'_>,
+    host_id: String,
+    project_id: String,
+) -> Result<OptimizationConsoleSnapshotDto, AppError> {
+    state
+        .get_optimization_console_snapshot(&host_id, &project_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn cc_get_optimization_diff(
+    state: DesktopState<'_>,
+    host_id: String,
+    run_id: String,
+) -> Result<OptimizationDiffResultDto, AppError> {
+    state.get_optimization_diff(&host_id, &run_id).await
 }
 
 #[tauri::command]

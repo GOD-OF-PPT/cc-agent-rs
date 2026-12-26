@@ -6,7 +6,7 @@
 - **切片类型（`CS-11` / `Q5` 门禁）**：`UI-Visible`（**`M7` 里程碑 Tier-3 总检 & 全项目 `42/42` 总收官**：全量 Rust 工作区测试 + Vitest + 四象限 Playwright 回归与高清 `@2x` 视觉抽检 + 刷新版 `scripts/package-macos-app.sh` 实机打包验收 + 并行双轴 `/review`）
 - **所属里程碑**：`M7`（5/5，全项目 `42/42` 最终收官）
 - **前置依赖切片**：`S-38`, `S-39`, `S-40`, `S-41`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off (Auto /goal · 42/42 · M7 Tier-3 Exit)`
 - **预计代码增量**：`~1,400 LoC`（`apps/client/src-tauri/`、`apps/client/src/bridge/`、`apps/client/src/features/optimizer/`、`apps/client/src/features/inbox/`、`apps/client/src/features/pairing/PairingWorkspaceView.tsx`、`apps/client/e2e/s42-m7-self-evolution-and-optimizer.spec.ts`）
 - **本切片新增显露的 UI 控件（100% 闭环）**：
   - 顶栏/移动导航新增「自优化」控制台入口（与「自进化记忆」清晰区分定位，顶部明确展示 `已桥接 System 1 个人自进化记忆底座` 状态胶囊）；
@@ -95,20 +95,20 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11` `M7` Tier-3 总检）
 
 ### 6.1 确定性剧本与端到端回归
-- [ ] `s42-m7-self-evolution-and-optimizer.spec.ts`：四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）完整覆盖 System 1「自进化记忆」控制台（`14` 槽预算、五类记忆、版本树回滚、三层轮转链、Composer *MGM* 胶囊）与 System 2「项目自优化」控制台（`FoundationBridge` 徽标、三级功能树 + L2 微规格卡 Deck、6 角色实时步骤条、扫修问题池、三级离线 Diff、内联沙箱审批、`review_ready` 收件箱合入提案、`/feedback` 指令、`OPTIMIZER_GATE_FAILED` / `OPTIMIZER_NODE_IN_COOLDOWN` 错误恢复），零横向溢出、iOS 触控热区 `>= 44×44px`、零 `console.error` / `pageerror`。
-- [ ] `scripts/package-macos-app.sh` 刷新版实机打包验收：产出包含 `M0`–`M7` 完整 `42/42` 能力的 `CC-AGENT-RS.app`（`codesign --verify` 通过、`--self-check` `idleRssBytes < 83,886,080`）与 `CC-AGENT-RS-0.1.0-macos.dmg`（`hdiutil verify` 通过）。
+- [x] `s42-m7-self-evolution-and-optimizer.spec.ts`：四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）完整覆盖 System 1「自进化记忆」控制台（`14` 槽预算、五类记忆、版本树回滚、三层轮转链、Composer *MGM* 胶囊）与 System 2「项目自优化」控制台（`FoundationBridge` 徽标、三级功能树 + L2 微规格卡 Deck、6 角色实时步骤条、扫修问题池、三级离线 Diff、内联沙箱审批、`review_ready` 收件箱合入提案、`/feedback` 指令、`OPTIMIZER_GATE_FAILED` / `OPTIMIZER_NODE_IN_COOLDOWN` 错误恢复），零横向溢出、iOS 触控热区 `>= 44×44px`、零 `console.error` / `pageerror`。
+- [x] `scripts/package-macos-app.sh` 刷新版实机打包验收：产出包含 `M0`–`M7` 完整 `42/42` 能力的 `CC-AGENT-RS.app`（`51M`，`codesign --verify --deep --strict` 通过、`--self-check` `idleRssBytes=30,482,432 < 83,886,080` = `29.1 MiB`）与 `CC-AGENT-RS-0.1.0-macos.dmg`（`25M`，`hdiutil verify` 通过）。
 
 ### 6.2 `M7` Tier-3 全量自动化验收门禁
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `cargo test --workspace -- --test-threads=2`（100% 通过）
-- [ ] `ZERO_BANNED_CRATES_PASS` + `WASM_GZIP_BYTES < 409,600` (`SR-11`) + `ZERO_SECRET_PREFIX_PASS` + `ZERO_PROD_LEAK_PASS`
-- [ ] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck` + `(cd apps/client && npx vitest run --maxWorkers=4)`（100% 通过）
-- [ ] Playwright 四象限回归（含 `s42-m7-self-evolution-and-optimizer.spec.ts`、`s37-desktop-local-attach.spec.ts`、`s36-pwa-live-wasm.spec.ts`）+ 高清 `@2x` 四象限视觉抽检通过
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `cargo test --workspace -- --test-threads=1`（`464/464` 100% 通过）
+- [x] `ZERO_BANNED_CRATES_PASS` + `WASM_GZIP_BYTES=300109 < 409,600` (`SR-11`) + `ZERO_SECRET_PREFIX_PASS` + `ZERO_PROD_LEAK_PASS`
+- [x] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck`（0 错误）+ Vitest 全量 `39/39` 文件（`100%` 通过，含 `s42` 11/11 与 `live-bridge` 10/10）
+- [x] Playwright 四象限回归（`s42-m7-self-evolution-and-optimizer.spec.ts` 4/4、`s37-desktop-local-attach.spec.ts` 4/4、`s36-pwa-live-wasm.spec.ts` 1/1）+ 高清 `@2x` 四象限 10 张视觉截图抽检通过
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`aca0b0ee79f8280a1485ed14c6b5568937e7f49b` (`aca0b0e`)
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（`S-42 Spec Reviewer R5` · `06736b3c-0b5d-47b5-86b5-f040491c2180`，0 缺失、0 越界、0 实现偏差）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（`S-42 Standards Reviewer R5` · `5c8015ee-346f-4a60-9e6c-2fc629518b15`，0 硬违规）
+- **视觉截图抽检结论（4 象限）**：`PASS`（桌面 `1440×900` 深/浅 + iOS `390×844` 深/浅共 10 张 `@2x` 截图零横向溢出、WCAG AA 对比度达标、iOS 分段栏 `>= 44px` 与内联审批/收件箱提案主按钮 `>= 48px`）

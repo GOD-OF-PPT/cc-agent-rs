@@ -1,6 +1,6 @@
 # CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-42`）
 
-- **文档版本**：v5.0（`M0`–`M5` `34/34` 100% 签收收官；新增下一阶段双里程碑工作范围：**`M6` `S-35`–`S-37` 真机守护装配与桌面/PWA 客户端打包交付** + **`M7` `S-38`–`S-42` 个人自进化记忆底座 System 1 与多项目 6 角色自优化系统 System 2**，共 `42` 张场景驱动微切片）
+- **文档版本**：v5.1（**`M0`–`M7` 全部 `42/42` 100% 签收收官**；涵盖 `M0`–`M5` `34/34` 核心架构闭环、**`M6` `S-35`–`S-37` 真机守护装配与桌面/PWA 客户端打包交付**，以及 **`M7` `S-38`–`S-42` 个人自进化记忆底座 System 1 与多项目 6 角色自优化系统 System 2**，全量刷新版 macOS `.app`/`.dmg` 打包验收通过）
 - **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12` · v1.2 三级低延迟验证）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-19` & `B-01`–`B-10`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-9` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
@@ -162,7 +162,7 @@ flowchart TD
 | **`S-39`** | [S-39-distillation-rotation-and-memory-ui.md](S-39-distillation-rotation-and-memory-ui.md) | **System 1 洗炼与双端控制台**：隐形载体任务、独立三层模型额度轮转兜底链 + `0` 写回零丢弃守卫、`>= 8` 轮自动交接、跨项目共性晋升、Composer *MGM* 路由推荐胶囊与「自进化记忆」双端管理面板（含人类表达缺陷转译、槽位预算条与版本树一键回滚） | `UC-18` / `B-08` | `UI-Visible`（Tier-1 快内环） | `FD-8` `0` 写回零误删物料 | ✅ 已签收收官 (`M7 2/5` · Auto `/goal` · `39/42`) |
 | **`S-40`** | [S-40-feature-tree-and-findings-backlog.md](S-40-feature-tree-and-findings-backlog.md) | **System 2 功能树与扫修分离引擎**：硬封顶 3 级功能树（`cc-agent-rs` 内置全栈树 + L2 整批七态微规格卡 + 第三方仓自动推导）、隔离只读广度扫描 `Findings Backlog`（Jaccard 去重 + 防毒丸跳过）、运行前远端基线五态无损对齐与冷区/两级退避/防碰撞调度器 | `UC-19` / `B-09` | `Headless-Foundation` | `FD-9` 两级冷却零空转 | ✅ 已签收收官 (`M7 3/5` · Auto `/goal` · `40/42`) |
 | **`S-41`** | [S-41-six-role-pipeline-and-four-gates.md](S-41-six-role-pipeline-and-four-gates.md) | **System 2 六角色流水线与四重门禁内核**：单隔离 Worktree 6 角色编排（`Scanner → Architect → Implementer ⇄ Reviewer ⇄ Tester → Evolver`）、按角色独立 `ExecutorTriple` 与轮转、只读角色 `BLAKE3` 零修改校验、`<= 4` 文件白名单、增量复审防移动球门、活动心跳超时、`surface_kind` 防死锁四重门禁（含根因日志摘录）与双轨合入/三级离线 Diff 快照 | `UC-19` / `B-09` | `Headless-Foundation` | `FD-9` `BackendState` 零死锁 | ✅ 已签收收官 (`M7 4/5` · Auto `/goal` · `41/42`) |
-| **`S-42`** | [S-42-self-optimization-console-and-release.md](S-42-self-optimization-console-and-release.md) | **System 2 双端自优化控制台与里程碑总收官**：「项目 / CC-AGENT 自优化」双端独立控制台（底座连接态、三级功能树与整批微规格卡 Deck、6 角色实时步骤条与角色模型覆盖抽屉、扫修分离问题池、三级 Diff 回看、内联沙箱权限审批、`review_ready` 待办收件箱合入提案卡与 `/feedback` 常驻入口）+ `M7` 四象限回归与客户端安装包刷新 | `UC-19` / `B-09` | `UI-Visible`（**`M7` 里程碑 Tier-3 总检**） | 全链路沙箱 0 污染合入 | ✅ 规格卡已审定 (`M7 5/5` 待实施) |
+| **`S-42`** | [S-42-self-optimization-console-and-release.md](S-42-self-optimization-console-and-release.md) | **System 2 双端自优化控制台与里程碑总收官**：「项目 / CC-AGENT 自优化」双端独立控制台（底座连接态、三级功能树与整批微规格卡 Deck、6 角色实时步骤条与角色模型覆盖抽屉、扫修分离问题池、三级 Diff 回看、内联沙箱权限审批、`review_ready` 待办收件箱合入提案卡与 `/feedback` 常驻入口）+ `M7` 四象限回归与客户端安装包刷新 | `UC-19` / `B-09` | `UI-Visible`（**`M7` 里程碑 Tier-3 总检**） | 全链路沙箱 0 污染合入 | ✅ 已签收收官 (`M7 5/5` · Auto `/goal` · `42/42` · `M7` Tier-3 Exit) |
 
 ---
 

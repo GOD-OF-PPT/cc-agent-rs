@@ -90,6 +90,29 @@ import type {
   V1ProjectImportPreview,
   WorkspaceFileMatch,
   WorktreeGcCandidate,
+  FeatureMicroSpecCardDto,
+  FoundationBridgeSummaryDto,
+  FourGateEvaluationDto,
+  OptimizationConsoleSnapshotDto,
+  OptimizationDiffResultDto,
+  OptimizationDiffTier,
+  OptimizationFindingDto,
+  OptimizationFindingSeverity,
+  OptimizationFindingSource,
+  OptimizationFindingStatus,
+  OptimizationRole,
+  OptimizationRoleOverrideDto,
+  OptimizationRoleReceiptDto,
+  OptimizationRoleStatus,
+  OptimizationRunDisposition,
+  OptimizationRunDto,
+  OptimizationSurfaceKind,
+  ProjectFeatureNodeDto,
+  ProjectOptimizationConfigDto,
+  RemoteBaselineState,
+  ScheduleSelectionDto,
+  SingleGateCheckDto,
+  StartOptimizationRunInput,
 } from './generated';
 
 export type {
@@ -166,6 +189,29 @@ export type {
   V1ImportCandidateStatus,
   V1ProjectImportCandidate,
   V1ProjectImportPreview,
+  FeatureMicroSpecCardDto,
+  FoundationBridgeSummaryDto,
+  FourGateEvaluationDto,
+  OptimizationConsoleSnapshotDto,
+  OptimizationDiffResultDto,
+  OptimizationDiffTier,
+  OptimizationFindingDto,
+  OptimizationFindingSeverity,
+  OptimizationFindingSource,
+  OptimizationFindingStatus,
+  OptimizationRole,
+  OptimizationRoleOverrideDto,
+  OptimizationRoleReceiptDto,
+  OptimizationRoleStatus,
+  OptimizationRunDisposition,
+  OptimizationRunDto,
+  OptimizationSurfaceKind,
+  ProjectFeatureNodeDto,
+  ProjectOptimizationConfigDto,
+  RemoteBaselineState,
+  ScheduleSelectionDto,
+  SingleGateCheckDto,
+  StartOptimizationRunInput,
 };
 
 /**
@@ -243,6 +289,51 @@ export interface ClientBridge {
   ): Promise<SelfEvolutionSnapshotDto>;
   /** Lists RSI revision history for a System 1 learning item (`S-39` §五). */
   listLearningRevisions(hostId: string, itemId: string): Promise<LearningRevisionDto[]>;
+
+  /** System 2 project self-optimization console snapshot & 3-tier diff / lifecycle commands (`S-42` §五). */
+  getOptimizationConsoleSnapshot(
+    hostId: string,
+    projectId: string,
+  ): Promise<OptimizationConsoleSnapshotDto>;
+  initOptimizationFeatureTree(
+    hostId: string,
+    projectId: string,
+    options?: { preferOfflineMailbox?: boolean },
+  ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+  updateOptimizationConfig(
+    hostId: string,
+    config: ProjectOptimizationConfigDto,
+    options?: { preferOfflineMailbox?: boolean },
+  ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+  startOptimizationRun(
+    hostId: string,
+    input: StartOptimizationRunInput,
+    options?: { preferOfflineMailbox?: boolean },
+  ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+  getOptimizationDiff(hostId: string, runId: string): Promise<OptimizationDiffResultDto>;
+  approveOptimizationMerge(
+    hostId: string,
+    runId: string,
+    options?: { projectId?: string; preferOfflineMailbox?: boolean },
+  ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+  discardOptimizationRun(
+    hostId: string,
+    runId: string,
+    reason?: string,
+    options?: { projectId?: string; preferOfflineMailbox?: boolean },
+  ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+  submitOptimizationFeedback(
+    hostId: string,
+    projectId: string,
+    body: string,
+    options?: {
+      nodeKey?: string | null;
+      filePath?: string | null;
+      severity?: OptimizationFindingSeverity | null;
+      preferOfflineMailbox?: boolean;
+    },
+  ): Promise<{ clientCmdId: string; queuedOffline: boolean }>;
+
   getEffectiveSettings(
     hostId: string,
     projectId?: string,

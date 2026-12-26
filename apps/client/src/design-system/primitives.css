@@ -434,7 +434,7 @@
 }
 
 @media (min-width: 768px) and (pointer: fine) {
-  .cc-overlay-root--palette:not(.cc-overlay-root--sheet) {
+  .cc-overlay-root--palette:not(.cc-overlay-root--sheet):not(.cc-overlay-root--drawer) {
     align-items: flex-start;
     padding-top: 10vh;
   }
@@ -585,6 +585,7 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
+  flex-shrink: 0;
   padding: var(--space-3) var(--space-4);
   border-top: 1px solid var(--status-warning-border);
   background-color: var(--status-warning-tint);

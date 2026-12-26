@@ -43,6 +43,8 @@ import type {
   ExecutorTriple,
   ExternalSessionPreview,
   ExternalSessionSummary,
+  FeatureMicroSpecCardDto,
+  FoundationBridgeSummaryDto,
   GeneratedDeviceIdentity,
   HarnessKind,
   HostConnectionSnapshot,
@@ -52,18 +54,26 @@ import type {
   LearningRevisionDto,
   NativeTrayBadgeState,
   OfflineQueueItem,
+  OptimizationConsoleSnapshotDto,
+  OptimizationDiffResultDto,
+  OptimizationFindingSeverity,
+  OptimizationRunDto,
   PairingChallenge,
   PairingHostEvent,
   PendingApprovalSummary,
+  ProjectFeatureNodeDto,
+  ProjectOptimizationConfigDto,
   ProjectPathPreflight,
   ProjectSummary,
   PtyControlFrame,
   QuotaSnapshotDto,
   RtcSignalFrame,
+  ScheduleSelectionDto,
   SearchHit,
   SecurityPostureReport,
   SelfEvolutionSnapshotDto,
   SlashCommandItem,
+  StartOptimizationRunInput,
   TaskAssetSummary,
   TaskDetail,
   TaskTeamTopologySnapshot,
@@ -1018,6 +1028,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveBurnInReports = new Map<string, BurnInCutoverReport>();
   const liveSelfEvolution = new Map<string, SelfEvolutionSnapshotDto>();
   const liveLearningRevisions = new Map<string, LearningRevisionDto[]>();
+  const liveOptimizationSnapshots = new Map<string, OptimizationConsoleSnapshotDto>();
+  const liveOptimizationRunProjects = new Map<string, string>();
+  const liveOptimizationDiffs = new Map<string, OptimizationDiffResultDto>();
   const liveRoutingPriors = new Map<
     string,
     Map<
@@ -1529,6 +1542,152 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         };
         compactSelfEvolutionForMobileBudget(hostId, nextSnap, liveLearningRevisions);
         liveSelfEvolution.set(hostId, nextSnap);
+      } else if (ev.event.kind === 'optimization_feature_tree_updated') {
+        const pid = ev.event.project_id;
+        const cur = getOrCreateLiveOptimizationSnapshot(hostId, pid, liveOptimizationSnapshots);
+        const nextNodes =
+          cur.featureNodes.length === 0 && ev.event.node_count > 0
+            ? synthesizeLiveProjectedFeatureTree(pid, ev.tsMs)
+            : cur.featureNodes;
+        const se = liveSelfEvolution.get(hostId);
+        const foundationBridge = se
+          ? computeLiveFoundationBridge(se, pid)
+          : cur.foundationBridge;
+        const nextSnap: OptimizationConsoleSnapshotDto = {
+          ...cur,
+          featureNodes: nextNodes,
+          foundationBridge,
+          nextCandidate: computeLiveNextCandidate(nextNodes, foundationBridge, ev.tsMs),
+        };
+        compactOptimizationForMobileBudget(nextSnap);
+        liveOptimizationSnapshots.set(`${hostId}:${pid}`, nextSnap);
+      } else if (ev.event.kind === 'optimization_config_updated') {
+        const cfg = ev.event.config;
+        const cur = getOrCreateLiveOptimizationSnapshot(
+          hostId,
+          cfg.projectId,
+          liveOptimizationSnapshots,
+        );
+        const nextSnap: OptimizationConsoleSnapshotDto = { ...cur, config: cfg };
+        compactOptimizationForMobileBudget(nextSnap);
+        liveOptimizationSnapshots.set(`${hostId}:${cfg.projectId}`, nextSnap);
+      } else if (ev.event.kind === 'optimization_finding_upserted') {
+        const finding = {
+          ...ev.event.finding,
+          title: truncateMobileSummary(ev.event.finding.title, 240),
+          evidence: truncateMobileSummary(ev.event.finding.evidence, 480),
+        };
+        const cur = getOrCreateLiveOptimizationSnapshot(
+          hostId,
+          finding.projectId,
+          liveOptimizationSnapshots,
+        );
+        const nextFindings = [
+          finding,
+          ...cur.findings.filter((f) => f.findingId !== finding.findingId),
+        ].slice(0, 60);
+        const nextSnap: OptimizationConsoleSnapshotDto = { ...cur, findings: nextFindings };
+        compactOptimizationForMobileBudget(nextSnap);
+        liveOptimizationSnapshots.set(`${hostId}:${finding.projectId}`, nextSnap);
+      } else if (ev.event.kind === 'optimization_run_updated') {
+        const run = ev.event.run;
+        liveOptimizationRunProjects.set(`${hostId}:${run.runId}`, run.projectId);
+        const cur = getOrCreateLiveOptimizationSnapshot(
+          hostId,
+          run.projectId,
+          liveOptimizationSnapshots,
+        );
+        const nextRuns = [
+          run,
+          ...cur.recentRuns.filter((r) => r.runId !== run.runId),
+        ].slice(0, 20);
+        const settledMerged =
+          run.disposition === 'merged' || run.disposition === 'auto_merged';
+        const settledHealthyNoop = run.disposition === 'healthy_noop';
+        const settledRelease =
+          settledHealthyNoop ||
+          run.disposition === 'discarded' ||
+          run.disposition === 'gate_failed' ||
+          run.disposition === 'readonly_mutated';
+        const normalizedTouched = new Set(
+          run.touchedPaths.map((p) => normalizeOptimizerRelPath(p)).filter((s) => s.length > 0),
+        );
+        const nextFindings =
+          settledMerged || settledRelease
+            ? cur.findings.map((f) => {
+                if (!run.claimedFindingIds.includes(f.findingId)) return f;
+                let nextStatus: 'resolved' | 'open' = 'open';
+                if (settledMerged) {
+                  const normFp = normalizeOptimizerRelPath(f.filePath);
+                  if (normFp.length > 0 && normalizedTouched.has(normFp)) {
+                    nextStatus = 'resolved';
+                  }
+                }
+                return {
+                  ...f,
+                  status: nextStatus,
+                  claimedByRunId: null,
+                  updatedAtMs: ev.tsMs,
+                };
+              })
+            : cur.findings;
+        const nextNodes =
+          settledMerged || settledHealthyNoop || run.disposition === 'gate_failed'
+            ? cur.featureNodes.map((n) => {
+                if (n.nodeKey !== run.nodeKey) return n;
+                if (settledMerged) {
+                  return {
+                    ...n,
+                    coverageRuns: n.coverageRuns + 1,
+                    healthyCooldownUntilMs: null,
+                    consecutiveGateFailures: 0,
+                    failureCooldownUntilMs: null,
+                    lastRunAtMs: ev.tsMs,
+                    updatedAtMs: ev.tsMs,
+                  };
+                }
+                if (settledHealthyNoop) {
+                  return {
+                    ...n,
+                    coverageRuns: n.coverageRuns + 1,
+                    healthyCooldownUntilMs:
+                      ev.tsMs + cur.config.healthyCooldownHours * 3_600_000,
+                    consecutiveGateFailures: 0,
+                    failureCooldownUntilMs: null,
+                    lastRunAtMs: ev.tsMs,
+                    updatedAtMs: ev.tsMs,
+                  };
+                }
+                const nextFailures = n.consecutiveGateFailures + 1;
+                return {
+                  ...n,
+                  consecutiveGateFailures: nextFailures,
+                  failureCooldownUntilMs:
+                    nextFailures >= 2
+                      ? ev.tsMs + cur.config.failureCooldownHours * 3_600_000
+                      : n.failureCooldownUntilMs,
+                  lastRunAtMs: ev.tsMs,
+                  updatedAtMs: ev.tsMs,
+                };
+              })
+            : cur.featureNodes;
+        const se = liveSelfEvolution.get(hostId);
+        const foundationBridge = se
+          ? computeLiveFoundationBridge(se, run.projectId)
+          : cur.foundationBridge;
+        const nextSnap: OptimizationConsoleSnapshotDto = {
+          ...cur,
+          featureNodes: nextNodes,
+          findings: nextFindings,
+          recentRuns: nextRuns,
+          foundationBridge,
+          runInFlight: nextRuns.some(
+            (r) => r.disposition === 'running' || r.disposition === 'preparing',
+          ),
+          nextCandidate: computeLiveNextCandidate(nextNodes, foundationBridge, ev.tsMs),
+        };
+        compactOptimizationForMobileBudget(nextSnap);
+        liveOptimizationSnapshots.set(`${hostId}:${run.projectId}`, nextSnap);
       } else if (ev.event.kind === 'authorized_client_updated') {
         const prevSec = liveSecurityPosture.get(hostId);
         if (prevSec) {
@@ -2686,6 +2845,192 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       }
       return (liveLearningRevisions.get(`${hostId}:${itemId}`) ?? []).map((r) => ({ ...r }));
     },
+    async getOptimizationConsoleSnapshot(
+      hostId: string,
+      projectId: string,
+    ): Promise<OptimizationConsoleSnapshotDto> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        const snap = await invoke<OptimizationConsoleSnapshotDto>(
+          'cc_get_optimization_console_snapshot',
+          { hostId, projectId },
+        );
+        for (const run of snap.recentRuns) {
+          liveOptimizationRunProjects.set(`${hostId}:${run.runId}`, run.projectId);
+        }
+        return snap;
+      }
+      const cur = getOrCreateLiveOptimizationSnapshot(hostId, projectId, liveOptimizationSnapshots);
+      const se = liveSelfEvolution.get(hostId);
+      const foundationBridge = se
+        ? computeLiveFoundationBridge(se, projectId)
+        : cur.foundationBridge;
+      return {
+        ...cur,
+        foundationBridge,
+        featureNodes: cur.featureNodes.map((n) => ({
+          ...n,
+          allowedPaths: [...n.allowedPaths],
+          failureBlacklist: [...n.failureBlacklist],
+          microSpecs: n.microSpecs.map((s) => ({
+            ...s,
+            allowedPaths: [...s.allowedPaths],
+            neighborInvariants: [...s.neighborInvariants],
+            fastVerifyCommands: [...s.fastVerifyCommands],
+          })),
+        })),
+        findings: cur.findings.map((f) => ({ ...f })),
+        recentRuns: cur.recentRuns.map((r) => ({
+          ...r,
+          claimedFindingIds: [...r.claimedFindingIds],
+          touchedPaths: [...r.touchedPaths],
+          roleReceipts: r.roleReceipts.map((rc) => ({ ...rc, triple: { ...rc.triple } })),
+        })),
+        nextCandidate:
+          cur.nextCandidate ??
+          computeLiveNextCandidate(cur.featureNodes, foundationBridge, Date.now()),
+      };
+    },
+    async initOptimizationFeatureTree(
+      hostId: string,
+      projectId: string,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return this.sendCommand(
+        hostId,
+        { type: 'init_optimization_feature_tree', project_id: projectId },
+        options,
+      );
+    },
+    async updateOptimizationConfig(
+      hostId: string,
+      config: ProjectOptimizationConfigDto,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return this.sendCommand(
+        hostId,
+        { type: 'update_optimization_config', config },
+        options,
+      );
+    },
+    async startOptimizationRun(
+      hostId: string,
+      input: StartOptimizationRunInput,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return this.sendCommand(
+        hostId,
+        { type: 'start_optimization_run', input },
+        options,
+      );
+    },
+    async getOptimizationDiff(
+      hostId: string,
+      runId: string,
+    ): Promise<OptimizationDiffResultDto> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<OptimizationDiffResultDto>('cc_get_optimization_diff', { hostId, runId });
+      }
+      const cached = liveOptimizationDiffs.get(`${hostId}:${runId}`);
+      if (cached) return { ...cached };
+      const projectId = liveOptimizationRunProjects.get(`${hostId}:${runId}`) ?? '';
+      const snap = projectId
+        ? liveOptimizationSnapshots.get(`${hostId}:${projectId}`)
+        : undefined;
+      const run = snap?.recentRuns.find((r) => r.runId === runId);
+      if (run) {
+        const diffText = synthesizeLiveProjectedDiff(run);
+        const byteLen = new TextEncoder().encode(diffText).length;
+        return {
+          runId: run.runId,
+          projectId: run.projectId,
+          tier:
+            run.disposition === 'review_ready'
+              ? 'live_worktree'
+              : run.mergeCommitSha
+                ? 'merge_commit_backfill'
+                : 'offline_snapshot',
+          truncated: false,
+          byteLen,
+          unifiedDiff: diffText,
+        };
+      }
+      return {
+        runId,
+        projectId,
+        tier: 'offline_snapshot',
+        truncated: false,
+        byteLen: 0,
+        unifiedDiff: '',
+      };
+    },
+    async approveOptimizationMerge(
+      hostId: string,
+      runId: string,
+      options?: { projectId?: string; preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      const resolvedProjectId =
+        options?.projectId ??
+        liveOptimizationRunProjects.get(`${hostId}:${runId}`) ??
+        (liveProjects.get(hostId) ?? [])[0]?.projectId ??
+        '';
+      return this.sendCommand(
+        hostId,
+        {
+          type: 'approve_optimization_merge',
+          project_id: resolvedProjectId,
+          run_id: runId,
+        },
+        options ? { preferOfflineMailbox: options.preferOfflineMailbox } : undefined,
+      );
+    },
+    async discardOptimizationRun(
+      hostId: string,
+      runId: string,
+      reason?: string,
+      options?: { projectId?: string; preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      const resolvedProjectId =
+        options?.projectId ??
+        liveOptimizationRunProjects.get(`${hostId}:${runId}`) ??
+        (liveProjects.get(hostId) ?? [])[0]?.projectId ??
+        '';
+      return this.sendCommand(
+        hostId,
+        {
+          type: 'discard_optimization_run',
+          project_id: resolvedProjectId,
+          run_id: runId,
+          reason: reason ?? null,
+        },
+        options ? { preferOfflineMailbox: options.preferOfflineMailbox } : undefined,
+      );
+    },
+    async submitOptimizationFeedback(
+      hostId: string,
+      projectId: string,
+      body: string,
+      options?: {
+        nodeKey?: string | null;
+        filePath?: string | null;
+        severity?: OptimizationFindingSeverity | null;
+        preferOfflineMailbox?: boolean;
+      },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return this.sendCommand(
+        hostId,
+        {
+          type: 'submit_optimization_feedback',
+          project_id: projectId,
+          node_key: options?.nodeKey ?? null,
+          file_path: options?.filePath ?? null,
+          severity: options?.severity ?? null,
+          body,
+        },
+        options ? { preferOfflineMailbox: options.preferOfflineMailbox } : undefined,
+      );
+    },
     async getEffectiveSettings(
       hostId: string,
       projectId?: string,
@@ -3389,6 +3734,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       liveBurnInReports.clear();
       liveSelfEvolution.clear();
       liveLearningRevisions.clear();
+      liveOptimizationSnapshots.clear();
+      liveOptimizationRunProjects.clear();
+      liveOptimizationDiffs.clear();
       liveRoutingPriors.clear();
       liveEffectiveSettings.clear();
       liveProjects.clear();
@@ -4227,6 +4575,12 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         description: '挂载或管理 Goal 2.0 自主闭环棘轮契约（锁定 AC + 独立 Verify Gate）',
         scope: 'builtin',
         template: null,
+      });
+      fallbackItems.push({
+        name: '/feedback',
+        description: '将当前工作流缺陷或改进建议沉淀至项目自优化问题池（Findings Backlog）',
+        scope: 'builtin',
+        template: '/feedback ',
       });
       return fallbackItems;
     },
@@ -5685,4 +6039,296 @@ function computeProjectedLiveMgmSuggestion(
     sampleCount: best.sampleCount,
     rationale: `在 ${best.domainKey} 域历史 ${best.sampleCount} 次样本中胜率 ${winRatePct}%，建议一键切换为 ${best.modelId}`,
   };
+}
+
+function getOrCreateLiveOptimizationSnapshot(
+  hostId: string,
+  projectId: string,
+  map: Map<string, OptimizationConsoleSnapshotDto>,
+): OptimizationConsoleSnapshotDto {
+  const key = `${hostId}:${projectId}`;
+  const existing = map.get(key);
+  if (existing) return existing;
+  const created: OptimizationConsoleSnapshotDto = {
+    projectId,
+    config: {
+      projectId,
+      enabled: false,
+      cronExpr: '0 3 * * *',
+      autoMergeLowRisk: false,
+      healthyCooldownHours: 24,
+      failureCooldownHours: 18,
+      maxReworkRounds: 2,
+      roleOverrides: [],
+      fallbackTriples: [],
+      allowHostSparePool: true,
+      updatedAtMs: 0,
+    },
+    foundationBridge: {
+      globalPersonaCount: 0,
+      expressionDefectCount: 0,
+      guardrailCount: 0,
+      projectRuleCount: 0,
+      projectFrictionWeight: 0,
+      topGuardrailHints: [],
+    },
+    featureNodes: [],
+    findings: [],
+    recentRuns: [],
+    nextCandidate: null,
+    runInFlight: false,
+  };
+  map.set(key, created);
+  return created;
+}
+
+function computeLiveFoundationBridge(
+  se: SelfEvolutionSnapshotDto,
+  projectId: string,
+): FoundationBridgeSummaryDto {
+  let globalPersonaCount = 0;
+  let expressionDefectCount = 0;
+  let guardrailCount = 0;
+  let projectRuleCount = 0;
+  const topGuardrailHints: string[] = [];
+  for (const item of se.items) {
+    if (item.scope !== 'global' && item.projectId !== projectId) continue;
+    if (item.category === 'persona_style') globalPersonaCount += 1;
+    else if (item.category === 'expression_defect') expressionDefectCount += 1;
+    else if (item.category === 'defect_guardrail') {
+      guardrailCount += 1;
+      if (topGuardrailHints.length < 4) topGuardrailHints.push(item.title);
+    } else if (item.category === 'project_rule' || item.category === 'project_skill') {
+      projectRuleCount += 1;
+      if (topGuardrailHints.length < 4) topGuardrailHints.push(item.title);
+    }
+  }
+  const projectFrictionWeight = se.recentEpisodes
+    .filter((ep) => ep.projectId === projectId || ep.projectId === null)
+    .reduce((sum, ep) => sum + ep.weight, 0);
+  return {
+    globalPersonaCount,
+    expressionDefectCount,
+    guardrailCount,
+    projectRuleCount,
+    projectFrictionWeight,
+    topGuardrailHints,
+  };
+}
+
+function computeLiveNextCandidate(
+  nodes: ProjectFeatureNodeDto[],
+  foundationBridge: FoundationBridgeSummaryDto,
+  nowMs: number,
+): ScheduleSelectionDto | null {
+  const eligible = nodes
+    .filter(
+      (n) =>
+        n.level === 3 &&
+        !(n.healthyCooldownUntilMs && n.healthyCooldownUntilMs > nowMs) &&
+        !(n.failureCooldownUntilMs && n.failureCooldownUntilMs > nowMs),
+    )
+    .sort((a, b) => a.coverageRuns - b.coverageRuns || (a.lastRunAtMs ?? 0) - (b.lastRunAtMs ?? 0));
+  const best = eligible[0];
+  if (!best) return null;
+  return {
+    projectId: best.projectId,
+    nodeKey: best.nodeKey,
+    surfaceKind: best.surfaceKind,
+    baselineState: 'synced',
+    baseCommitSha: null,
+    archConsolidation: best.consecutiveLocalPatches >= 3,
+    score: 100 / (best.coverageRuns + 1),
+    rationale: `冷区优先：${best.title}（历史覆盖 ${best.coverageRuns} 次，摩擦权重 ${foundationBridge.projectFrictionWeight}）`,
+    claimedFindingIds: [],
+    failureBlacklist: [...best.failureBlacklist],
+    foundationBridge,
+  };
+}
+
+function synthesizeLiveProjectedFeatureTree(
+  projectId: string,
+  nowMs: number,
+): ProjectFeatureNodeDto[] {
+  const mk = (
+    nodeKey: string,
+    parentKey: string | null,
+    level: number,
+    title: string,
+    summary: string,
+    surfaceKind: ProjectFeatureNodeDto['surfaceKind'],
+    allowedPaths: string[],
+    microSpecs: FeatureMicroSpecCardDto[],
+  ): ProjectFeatureNodeDto => ({
+    projectId,
+    nodeKey,
+    parentKey,
+    level,
+    title,
+    summary,
+    surfaceKind,
+    allowedPaths,
+    microSpecs,
+    coverageRuns: 0,
+    consecutiveLocalPatches: 0,
+    consecutiveGateFailures: 0,
+    failureBlacklist: [],
+    healthyCooldownUntilMs: null,
+    failureCooldownUntilMs: null,
+    lastRunAtMs: null,
+    updatedAtMs: nowMs,
+  });
+  return [
+    mk(
+      'l1-core-runtime',
+      null,
+      1,
+      '核心运行时与状态底座',
+      '宿主机守护进程、SQLite SSoT 与零知识加密护栏。',
+      'host_runtime',
+      ['crates/'],
+      [],
+    ),
+    mk(
+      'l2-state-pipeline',
+      'l1-core-runtime',
+      2,
+      '会话流与自优化状态引擎',
+      '6 角色单沙箱流水线与四重门禁闭环。',
+      'backend_state',
+      ['crates/cc-engine/', 'crates/cc-db/'],
+      [
+        {
+          cardId: 'spec-l3-stream-pump',
+          l3NodeKey: 'l3-stream-pump',
+          title: '事件流泵与命令幂等',
+          surfaceKind: 'backend_state',
+          allowedPaths: ['crates/cc-engine/src/stream_pump.rs'],
+          neighborInvariants: ['严禁破坏 cmd_dedup_log 幂等边界'],
+          fastVerifyCommands: ['cargo test -p cc-engine --lib'],
+        },
+      ],
+    ),
+    mk(
+      'l3-stream-pump',
+      'l2-state-pipeline',
+      3,
+      '事件流泵与命令幂等',
+      '单向事件流消费与离线重放收敛。',
+      'backend_state',
+      ['crates/cc-engine/src/stream_pump.rs'],
+      [],
+    ),
+    mk(
+      'l1-dual-viewport-ui',
+      null,
+      1,
+      '双端控制台与交互界面',
+      '桌面 Tauri 与 iOS PWA 统一设计原语与双端交互闭环。',
+      'ui_ux',
+      ['apps/client/src/'],
+      [],
+    ),
+    mk(
+      'l2-optimizer-console',
+      'l1-dual-viewport-ui',
+      2,
+      '自优化控制台与收件箱联动',
+      '三级功能树、三级离线 Diff 回看与统一待办收件箱提案。',
+      'ui_ux',
+      ['apps/client/src/features/optimizer/', 'apps/client/src/features/inbox/'],
+      [
+        {
+          cardId: 'spec-l3-inbox-merge',
+          l3NodeKey: 'l3-inbox-merge',
+          title: '收件箱合入提案与多端竞态',
+          surfaceKind: 'ui_ux',
+          allowedPaths: ['apps/client/src/features/inbox/UnifiedInboxOverlay.tsx'],
+          neighborInvariants: ['iOS 按钮高度 >= 48px 且多端已处置零报错'],
+          fastVerifyCommands: ['npm --prefix apps/client run typecheck'],
+        },
+      ],
+    ),
+    mk(
+      'l3-inbox-merge',
+      'l2-optimizer-console',
+      3,
+      '收件箱合入提案与多端竞态',
+      '跨机 review_ready 提案聚合与 Arm-to-Confirm 安全合入。',
+      'ui_ux',
+      ['apps/client/src/features/inbox/UnifiedInboxOverlay.tsx'],
+      [],
+    ),
+  ];
+}
+
+function synthesizeLiveProjectedDiff(run: OptimizationRunDto): string {
+  const lines = [
+    `# 轮次 ${run.runId} · 节点 ${run.nodeKey}（状态：${run.disposition}）`,
+    ...(run.mergeCommitSha ? [`# 合并提交：${run.mergeCommitSha}`] : []),
+  ];
+  if (run.touchedPaths.length === 0) {
+    lines.push('# 本轮暂无文件改动摘要');
+  } else {
+    for (const p of run.touchedPaths) {
+      lines.push(`diff --git a/${p} b/${p}`, `--- a/${p}`, `+++ b/${p}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function normalizeOptimizerRelPath(path: string): string {
+  return path.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+}
+
+function truncateField(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}…`;
+}
+
+function compactOptimizationForMobileBudget(snap: OptimizationConsoleSnapshotDto): void {
+  const MAX_BUDGET = 240 * 1024;
+  if (snap.findings.length > 60) snap.findings.length = 60;
+  if (snap.recentRuns.length > 20) snap.recentRuns.length = 20;
+  const encoder = new TextEncoder();
+  let encodedLen = encoder.encode(JSON.stringify(snap)).length;
+  while (encodedLen > MAX_BUDGET && snap.recentRuns.length > 4) {
+    snap.recentRuns.pop();
+    encodedLen = encoder.encode(JSON.stringify(snap)).length;
+  }
+  while (encodedLen > MAX_BUDGET && snap.findings.length > 10) {
+    snap.findings.pop();
+    encodedLen = encoder.encode(JSON.stringify(snap)).length;
+  }
+  if (encodedLen > MAX_BUDGET) {
+    for (const run of snap.recentRuns) {
+      if (run.rootCauseExcerpt) run.rootCauseExcerpt = truncateField(run.rootCauseExcerpt, 512);
+      for (const receipt of run.roleReceipts) {
+        receipt.summary = truncateField(receipt.summary, 256);
+      }
+      if (run.gateEvaluation) {
+        if (run.gateEvaluation.rootCauseExcerpt) {
+          run.gateEvaluation.rootCauseExcerpt = truncateField(
+            run.gateEvaluation.rootCauseExcerpt,
+            512,
+          );
+        }
+        for (const chk of run.gateEvaluation.checks) {
+          chk.detail = truncateField(chk.detail, 256);
+        }
+      }
+    }
+    for (const f of snap.findings) {
+      f.evidence = truncateField(f.evidence, 256);
+    }
+    encodedLen = encoder.encode(JSON.stringify(snap)).length;
+  }
+  while (encodedLen > MAX_BUDGET && snap.recentRuns.length > 1) {
+    snap.recentRuns.pop();
+    encodedLen = encoder.encode(JSON.stringify(snap)).length;
+  }
+  while (encodedLen > MAX_BUDGET && snap.findings.length > 0) {
+    snap.findings.pop();
+    encodedLen = encoder.encode(JSON.stringify(snap)).length;
+  }
 }

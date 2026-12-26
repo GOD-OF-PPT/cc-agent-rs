@@ -1,10 +1,11 @@
-//! Two-level strictly scoped `/` slash command catalog (`S-12` / `S-16` / `S-21` / `S-23` & `FD-2` §2.4 / `CS-02`).
+//! Two-level strictly scoped `/` slash command catalog (`S-12` / `S-16` / `S-21` / `S-23` / `S-42` & `FD-2` §2.4 / `CS-02`).
 //!
 //! - **Group 1 (`scope = "builtin"`)**: ONLY platform built-ins that are 100% closed-loop:
 //!   `/doctor` (Host Doctor & Settings), `/new` (reset session thread in same Worktree),
 //!   `/undo` (rollback last turn checkpoint & restore prompt, unlocked in `S-16`),
-//!   `/handoff` (lossless cross-harness handoff & Safe-Point Switchback, unlocked in `S-21`), and
-//!   `/goal` (Goal Mode 2.0 ratchet contract & independent Verify Gate, unlocked in `S-23`).
+//!   `/handoff` (lossless cross-harness handoff & Safe-Point Switchback, unlocked in `S-21`),
+//!   `/goal` (Goal Mode 2.0 ratchet contract & independent Verify Gate, unlocked in `S-23`), and
+//!   `/feedback` (capture workflow feedback directly into System 2 `Findings Backlog`, unlocked in `S-42`).
 //! - **Group 2 (`scope = "skill"` & `scope = "harness"`)**:
 //!   - Workspace universal skills from `.agents/skills/*/SKILL.md` (`scope = "skill"`)
 //!   - Active-Harness-ONLY commands (`scope = "harness"`):
@@ -58,6 +59,13 @@ pub fn list_scoped_slash_commands(
                 .to_owned(),
             scope: "builtin".to_owned(),
             template: None,
+        },
+        SlashCommandItem {
+            name: "/feedback".to_owned(),
+            description: "将当前工作流缺陷或改进建议沉淀至项目自优化问题池（Findings Backlog）"
+                .to_owned(),
+            scope: "builtin".to_owned(),
+            template: Some("/feedback ".to_owned()),
         },
     ];
 

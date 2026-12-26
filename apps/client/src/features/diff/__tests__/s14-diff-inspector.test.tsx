@@ -218,6 +218,14 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
     })),
     getSelfEvolutionSnapshot: vi.fn(),
     listLearningRevisions: vi.fn(async () => []),
+    getOptimizationConsoleSnapshot: vi.fn(),
+    initOptimizationFeatureTree: vi.fn(async () => ({ clientCmdId: 'cmd-opt-init', queuedOffline: false })),
+    updateOptimizationConfig: vi.fn(async () => ({ clientCmdId: 'cmd-opt-cfg', queuedOffline: false })),
+    startOptimizationRun: vi.fn(async () => ({ clientCmdId: 'cmd-opt-run', queuedOffline: false })),
+    getOptimizationDiff: vi.fn(),
+    approveOptimizationMerge: vi.fn(async () => ({ clientCmdId: 'cmd-opt-approve', queuedOffline: false })),
+    discardOptimizationRun: vi.fn(async () => ({ clientCmdId: 'cmd-opt-discard', queuedOffline: false })),
+    submitOptimizationFeedback: vi.fn(async () => ({ clientCmdId: 'cmd-opt-fb', queuedOffline: false })),
     getEffectiveSettings: vi.fn(
       async (): Promise<EffectiveSettings> => ({
         hostId: 'host-mac-studio',

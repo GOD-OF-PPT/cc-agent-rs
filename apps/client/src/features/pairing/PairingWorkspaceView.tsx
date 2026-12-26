@@ -15,6 +15,7 @@ import type {
   HostSummary,
   OfflineQueueItem,
   OfflineSkippedNotice,
+  OptimizationConsoleSnapshotDto,
   PairingRevokedNotice,
   PendingApprovalSummary,
   ProjectPathPreflight,
@@ -113,6 +114,11 @@ import {
   sortCronJobsForDisplay,
 } from '../cron';
 import { MgmRoutingPill, SelfEvolutionMemoryOverlay } from '../memory';
+import {
+  ProjectOptimizationOverlay,
+  collectReviewReadyProposals,
+  type OptimizationSettledPeerNotice,
+} from '../optimizer';
 import {
   MobileRootTabBar,
   MobileSessionsRootView,
@@ -317,6 +323,20 @@ export function PairingWorkspaceView() {
   const [goalOverlayOpen, setGoalOverlayOpen] = useState(false);
   const [cronOverlayOpen, setCronOverlayOpen] = useState(false);
   const [memoryOverlayOpen, setMemoryOverlayOpen] = useState(false);
+  const [optimizerOverlayOpen, setOptimizerOverlayOpen] = useState(false);
+  const [optimizerFocusTarget, setOptimizerFocusTarget] = useState<{
+    projectId: string | null;
+    runId: string | null;
+  }>({ projectId: null, runId: null });
+  const [optimizationByHostProject, setOptimizationByHostProject] = useState<
+    Record<string, OptimizationConsoleSnapshotDto>
+  >({});
+  const [settledOptimizationNotices, setSettledOptimizationNotices] = useState<
+    OptimizationSettledPeerNotice[]
+  >([]);
+  const localOptimizerActionRunIdsRef = useRef<Set<string>>(new Set());
+  const optimizationByHostProjectRef = useRef(optimizationByHostProject);
+  optimizationByHostProjectRef.current = optimizationByHostProject;
   const [selfEvolutionByHost, setSelfEvolutionByHost] = useState<
     Record<string, SelfEvolutionSnapshotDto>
   >({});
@@ -463,6 +483,7 @@ export function PairingWorkspaceView() {
       handoffOverlayOpen ||
       cronOverlayOpen ||
       memoryOverlayOpen ||
+      optimizerOverlayOpen ||
       inboxOverlayOpen ||
       globalQuotaOpen ||
       worktreeGcOpen ||
@@ -647,13 +668,64 @@ export function PairingWorkspaceView() {
       return a.itemId.localeCompare(b.itemId);
     });
   }, [hosts, tasksByHost, pendingApprovalsByHost, taskAssetsByScope, bridgeInboxItems]);
-  const unmutedInboxByHost = useMemo(
-    () => countUnmutedInboxItemsByHost(unifiedInboxItems),
-    [unifiedInboxItems],
+  const hostAliasById = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const h of hosts) map[h.hostId] = h.alias;
+    return map;
+  }, [hosts]);
+
+  const projectNameByHostProject = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [hid, projs] of Object.entries(projectsByHost)) {
+      for (const p of projs) {
+        map[`${hid}:${p.projectId}`] = p.name;
+      }
+    }
+    return map;
+  }, [projectsByHost]);
+
+  const optimizationProposals = useMemo(
+    () =>
+      collectReviewReadyProposals(
+        optimizationByHostProject,
+        hostAliasById,
+        projectNameByHostProject,
+      ),
+    [optimizationByHostProject, hostAliasById, projectNameByHostProject],
   );
+
+  const activeHostOptimizerAlertCount = useMemo(() => {
+    if (!selectedHostId) return 0;
+    const prefix = `${selectedHostId}:`;
+    let count = 0;
+    for (const [k, snap] of Object.entries(optimizationByHostProject)) {
+      if (!k.startsWith(prefix)) continue;
+      for (const r of snap.recentRuns) {
+        if (
+          r.disposition === 'review_ready' ||
+          (Boolean(r.pendingApprovalId) &&
+            (r.disposition === 'running' || r.disposition === 'preparing'))
+        ) {
+          count += 1;
+        }
+      }
+    }
+    return count;
+  }, [selectedHostId, optimizationByHostProject]);
+
+  const unmutedInboxByHost = useMemo(() => {
+    const base = countUnmutedInboxItemsByHost(unifiedInboxItems);
+    const next = { ...base };
+    for (const prop of optimizationProposals) {
+      next[prop.hostId] = (next[prop.hostId] ?? 0) + 1;
+    }
+    return next;
+  }, [unifiedInboxItems, optimizationProposals]);
+
   const totalUnmutedInboxCount = useMemo(
-    () => unifiedInboxItems.filter((item) => !item.muted).length,
-    [unifiedInboxItems],
+    () =>
+      unifiedInboxItems.filter((item) => !item.muted).length + optimizationProposals.length,
+    [unifiedInboxItems, optimizationProposals],
   );
 
   const hydrateHostTaskAssets = useCallback(
@@ -1440,6 +1512,7 @@ export function PairingWorkspaceView() {
         setLockedBackgroundUpdates((prev) => prev + batch.length);
       }
       const selfEvolutionRefreshHosts = new Set<string>();
+      const optimizerRefreshScopes = new Set<string>();
       for (const env of batch) {
         if (
           env.event.kind === 'memory_distillation_completed' ||
@@ -1454,6 +1527,75 @@ export function PairingWorkspaceView() {
         ) {
           selfEvolutionRefreshHosts.add(env.hostId);
         }
+        if (env.event.kind === 'optimization_feature_tree_updated') {
+          optimizerRefreshScopes.add(`${env.hostId}:${env.event.project_id}`);
+        } else if (env.event.kind === 'optimization_config_updated') {
+          optimizerRefreshScopes.add(`${env.hostId}:${env.event.config.projectId}`);
+        } else if (env.event.kind === 'optimization_finding_upserted') {
+          optimizerRefreshScopes.add(`${env.hostId}:${env.event.finding.projectId}`);
+        } else if (env.event.kind === 'optimization_run_updated') {
+          const run = env.event.run;
+          const scopeKey = `${env.hostId}:${run.projectId}`;
+          optimizerRefreshScopes.add(scopeKey);
+          if (
+            run.disposition === 'merged' ||
+            run.disposition === 'auto_merged' ||
+            run.disposition === 'discarded'
+          ) {
+            const prevSnap = optimizationByHostProjectRef.current[scopeKey];
+            const wasReviewReady = prevSnap?.recentRuns.some(
+              (r) => r.runId === run.runId && r.disposition === 'review_ready',
+            );
+            if (wasReviewReady) {
+              if (localOptimizerActionRunIdsRef.current.has(run.runId)) {
+                localOptimizerActionRunIdsRef.current.delete(run.runId);
+              } else {
+                const actorMatch = run.rootCauseExcerpt?.match(/已由\s+(.+?)\s+(?:批准合入|丢弃提案)/);
+                const actorLabel = actorMatch?.[1]?.trim() || '其他设备';
+                const hostAlias =
+                  hostsRef.current.find((h) => h.hostId === env.hostId)?.alias ?? env.hostId;
+                const projectName =
+                  (projectsByHostRef.current[env.hostId] ?? []).find(
+                    (p) => p.projectId === run.projectId,
+                  )?.name ?? run.projectId;
+                setSettledOptimizationNotices((prev) => [
+                  {
+                    runId: run.runId,
+                    hostId: env.hostId,
+                    hostAlias,
+                    projectName,
+                    nodeKey: run.nodeKey,
+                    disposition:
+                      run.disposition === 'discarded'
+                        ? 'discarded'
+                        : run.disposition === 'auto_merged'
+                          ? 'auto_merged'
+                          : 'merged',
+                    actorLabel,
+                    settledAtMs: env.tsMs,
+                  },
+                  ...prev.filter((n) => n.runId !== run.runId),
+                ]);
+              }
+            }
+          }
+        }
+      }
+      for (const scopeKey of optimizerRefreshScopes) {
+        const sep = scopeKey.indexOf(':');
+        if (sep <= 0) continue;
+        const targetHostId = scopeKey.slice(0, sep);
+        const targetProjectId = scopeKey.slice(sep + 1);
+        void bridge
+          .getOptimizationConsoleSnapshot(targetHostId, targetProjectId)
+          .then((snap) => {
+            if (snap) {
+              setOptimizationByHostProject((prev) => ({ ...prev, [scopeKey]: snap }));
+            }
+          })
+          .catch(() => {
+            // ignore background refresh error
+          });
       }
       for (const targetHostId of selfEvolutionRefreshHosts) {
         const isCurrent = selectedHostIdRef.current === targetHostId;
@@ -4789,6 +4931,10 @@ export function PairingWorkspaceView() {
         case 'open_worktree_gc':
           handleOpenWorktreeGc();
           break;
+        case 'open_optimizer':
+          setOptimizerFocusTarget({ projectId: activeProjectIdRef.current ?? null, runId: null });
+          setOptimizerOverlayOpen(true);
+          break;
         case 'open_settings':
           handleOpenDoctorSettings('doctor');
           break;
@@ -4946,6 +5092,150 @@ export function PairingWorkspaceView() {
       setSelfEvolutionByHost((prev) => ({ ...prev, [hostId]: snap }));
     },
     [],
+  );
+
+  // Hydrate System 2 optimization snapshots for paired host projects so Unified Inbox
+  // `review_ready` proposals & topbar badge stay accurate on launch.
+  useEffect(() => {
+    const pairs: Array<{ hostId: string; projectId: string }> = [];
+    for (const h of hosts) {
+      const hostProjs = projectsByHost[h.hostId] ?? [];
+      for (const p of hostProjs.slice(0, 4)) {
+        pairs.push({ hostId: h.hostId, projectId: p.projectId });
+      }
+    }
+    if (pairs.length === 0) return;
+    let cancelled = false;
+    void Promise.all(
+      pairs.map(async ({ hostId, projectId }) => {
+        try {
+          const snap = await bridge.getOptimizationConsoleSnapshot(hostId, projectId);
+          if (!cancelled && snap) {
+            setOptimizationByHostProject((prev) => ({
+              ...prev,
+              [`${hostId}:${projectId}`]: snap,
+            }));
+          }
+        } catch {
+          // Best-effort hydration on partial mock bridges
+        }
+      }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, hosts, projectsByHost]);
+
+  const handleOptimizationSnapshotChange = useCallback(
+    (hostId: string, projectId: string, snap: OptimizationConsoleSnapshotDto) => {
+      setOptimizationByHostProject((prev) => ({
+        ...prev,
+        [`${hostId}:${projectId}`]: snap,
+      }));
+    },
+    [],
+  );
+
+  const handleApproveOptimizationProposal = useCallback(
+    async (
+      hostId: string,
+      projectId: string,
+      runId: string,
+      options?: { preferOfflineMailbox?: boolean },
+    ) => {
+      localOptimizerActionRunIdsRef.current.add(runId);
+      try {
+        const res = await bridge.approveOptimizationMerge(hostId, runId, {
+          projectId,
+          preferOfflineMailbox: options?.preferOfflineMailbox,
+        });
+        if (res.queuedOffline) {
+          localOptimizerActionRunIdsRef.current.delete(runId);
+          void bridge
+            .listOfflineQueue(hostId)
+            .then((queue) => {
+              setQueueByHost((prev) => ({ ...prev, [hostId]: queue }));
+            })
+            .catch(() => {});
+        }
+        void bridge
+          .getOptimizationConsoleSnapshot(hostId, projectId)
+          .then((snap) => {
+            if (snap) {
+              setOptimizationByHostProject((prev) => ({
+                ...prev,
+                [`${hostId}:${projectId}`]: snap,
+              }));
+            }
+          })
+          .catch(() => {});
+        return res;
+      } catch (err) {
+        localOptimizerActionRunIdsRef.current.delete(runId);
+        throw err;
+      }
+    },
+    [bridge],
+  );
+
+  const handleDiscardOptimizationProposal = useCallback(
+    async (
+      hostId: string,
+      projectId: string,
+      runId: string,
+      reason?: string,
+      options?: { preferOfflineMailbox?: boolean },
+    ) => {
+      localOptimizerActionRunIdsRef.current.add(runId);
+      try {
+        const res = await bridge.discardOptimizationRun(hostId, runId, reason, {
+          projectId,
+          preferOfflineMailbox: options?.preferOfflineMailbox,
+        });
+        if (res.queuedOffline) {
+          localOptimizerActionRunIdsRef.current.delete(runId);
+          void bridge
+            .listOfflineQueue(hostId)
+            .then((queue) => {
+              setQueueByHost((prev) => ({ ...prev, [hostId]: queue }));
+            })
+            .catch(() => {});
+        }
+        void bridge
+          .getOptimizationConsoleSnapshot(hostId, projectId)
+          .then((snap) => {
+            if (snap) {
+              setOptimizationByHostProject((prev) => ({
+                ...prev,
+                [`${hostId}:${projectId}`]: snap,
+              }));
+            }
+          })
+          .catch(() => {});
+        return res;
+      } catch (err) {
+        localOptimizerActionRunIdsRef.current.delete(runId);
+        throw err;
+      }
+    },
+    [bridge],
+  );
+
+  const handleLoadOptimizationDiff = useCallback(
+    (hostId: string, runId: string) => bridge.getOptimizationDiff(hostId, runId),
+    [bridge],
+  );
+
+  const handleOpenOptimizerFromInbox = useCallback(
+    (hostId: string, projectId: string, runId: string) => {
+      setInboxOverlayOpen(false);
+      if (selectedHostIdRef.current !== hostId) {
+        void handleSelectHost(hostId);
+      }
+      setOptimizerFocusTarget({ projectId, runId });
+      setOptimizerOverlayOpen(true);
+    },
+    [handleSelectHost],
   );
 
   const activeSelfEvolution = activeHost
@@ -6217,6 +6507,31 @@ export function PairingWorkspaceView() {
               自进化记忆
             </Button>
             <Button
+              variant={optimizerOverlayOpen ? 'primary' : 'secondary'}
+              size="md"
+              onClick={() => {
+                setOptimizerFocusTarget({
+                  projectId: activeProject?.projectId ?? activeProjects[0]?.projectId ?? null,
+                  runId: null,
+                });
+                setOptimizerOverlayOpen(true);
+              }}
+              data-testid="topbar-project-optimizer-btn"
+            >
+              <span className="cc-topbar-inbox-btn-inner">
+                <span>自优化</span>
+                {activeHostOptimizerAlertCount > 0 ? (
+                  <Badge
+                    tone="warning"
+                    numeric
+                    data-testid="topbar-project-optimizer-badge"
+                  >
+                    {activeHostOptimizerAlertCount}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
+            <Button
               variant={
                 (isMobile ? mobileRootTab === 'inbox' : inboxOverlayOpen) ? 'primary' : 'secondary'
               }
@@ -6341,6 +6656,17 @@ export function PairingWorkspaceView() {
                     }
                     setMailboxOpen(true);
                   }}
+                  optimizationProposals={optimizationProposals}
+                  settledOptimizationNotices={settledOptimizationNotices}
+                  onDismissSettledOptimizationNotice={(runId) =>
+                    setSettledOptimizationNotices((prev) =>
+                      prev.filter((n) => n.runId !== runId),
+                    )
+                  }
+                  onApproveOptimizationProposal={handleApproveOptimizationProposal}
+                  onDiscardOptimizationProposal={handleDiscardOptimizationProposal}
+                  onLoadOptimizationDiff={handleLoadOptimizationDiff}
+                  onOpenOptimizerConsole={handleOpenOptimizerFromInbox}
                   isMobile
                 />
               </div>
@@ -7021,6 +7347,31 @@ export function PairingWorkspaceView() {
         onSnapshotChange={handleSelfEvolutionSnapshotChange}
       />
 
+      <ProjectOptimizationOverlay
+        open={optimizerOverlayOpen && Boolean(activeHost)}
+        onClose={() => setOptimizerOverlayOpen(false)}
+        bridge={bridge}
+        host={activeHost}
+        projects={activeProjects}
+        initialProjectId={
+          optimizerFocusTarget.projectId ?? activeProject?.projectId ?? activeProjects[0]?.projectId ?? null
+        }
+        initialRunId={optimizerFocusTarget.runId}
+        connectionSnapshot={activeSnapshot}
+        pendingApprovals={activeHost ? (pendingApprovalsByHost[activeHost.hostId] ?? []) : []}
+        offlineQueueItems={activeQueue}
+        initialSnapshot={
+          activeHost && (optimizerFocusTarget.projectId ?? activeProject?.projectId ?? activeProjects[0]?.projectId)
+            ? (optimizationByHostProject[
+                `${activeHost.hostId}:${optimizerFocusTarget.projectId ?? activeProject?.projectId ?? activeProjects[0]?.projectId}`
+              ] ?? null)
+            : null
+        }
+        onSnapshotChange={handleOptimizationSnapshotChange}
+        onRevokeOfflineCommand={handleRevokeOfflineItem}
+        isMobile={isMobile}
+      />
+
       <UnifiedInboxOverlay
         open={inboxOverlayOpen && !isMobile && Boolean(activeHost)}
         mode="modal"
@@ -7047,6 +7398,15 @@ export function PairingWorkspaceView() {
           }
           setMailboxOpen(true);
         }}
+        optimizationProposals={optimizationProposals}
+        settledOptimizationNotices={settledOptimizationNotices}
+        onDismissSettledOptimizationNotice={(runId) =>
+          setSettledOptimizationNotices((prev) => prev.filter((n) => n.runId !== runId))
+        }
+        onApproveOptimizationProposal={handleApproveOptimizationProposal}
+        onDiscardOptimizationProposal={handleDiscardOptimizationProposal}
+        onLoadOptimizationDiff={handleLoadOptimizationDiff}
+        onOpenOptimizerConsole={handleOpenOptimizerFromInbox}
         isMobile={false}
       />
 

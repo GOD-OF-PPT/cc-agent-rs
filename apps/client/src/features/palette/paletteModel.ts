@@ -20,6 +20,7 @@ export interface PaletteQuickCommand {
     | { kind: 'open_quota_dashboard' }
     | { kind: 'open_cron' }
     | { kind: 'open_worktree_gc' }
+    | { kind: 'open_optimizer' }
     | { kind: 'open_settings' }
     | { kind: 'open_quick_approval' }
     | { kind: 'toggle_theme' };
@@ -242,6 +243,13 @@ export function buildQuickCommands(params: {
       description: '扫描历史终态 Worktree 脏状态并安全回收磁盘空间',
       keywords: ['归档', '空间', '清理', 'gc', 'worktree', 'archive', '磁盘'],
       action: { kind: 'open_worktree_gc' },
+    },
+    {
+      id: 'cmd-open-optimizer',
+      label: '打开项目自优化控制台（System 2）',
+      description: '查看三级功能树、6 角色隔离流水线、扫修问题池与三级离线 Diff 合入提案',
+      keywords: ['自优化', 'optimizer', 'system2', '功能树', '问题池', 'feedback', '提案'],
+      action: { kind: 'open_optimizer' },
     },
     {
       id: 'cmd-open-settings',

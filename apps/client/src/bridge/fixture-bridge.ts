@@ -84,6 +84,9 @@ import type {
   ExternalSessionPreview,
   ExternalSessionSummary,
   ExternalTakeoverInfo,
+  FeatureMicroSpecCardDto,
+  FoundationBridgeSummaryDto,
+  FourGateEvaluationDto,
   GoalContractDto,
   GoalStateSnapshot,
   GoldenScenarioSignoff,
@@ -100,6 +103,15 @@ import type {
   LearningRevisionDto,
   NativeTrayBadgeState,
   OfflineQueueItem,
+  OptimizationConsoleSnapshotDto,
+  OptimizationDiffResultDto,
+  OptimizationFindingDto,
+  OptimizationFindingSeverity,
+  OptimizationRunDto,
+  ProjectFeatureNodeDto,
+  ProjectOptimizationConfigDto,
+  ScheduleSelectionDto,
+  StartOptimizationRunInput,
   PairingChallenge,
   PairingHostEvent,
   PendingApprovalSummary,
@@ -399,6 +411,22 @@ export interface PairingFixtureController {
   setLocalDaemonScenario(
     mode: 'none' | 'ready' | 'unreachable' | 'slow',
     delayMs?: number,
+  ): void;
+  // S-42 System 1 + System 2 M7 Tier-3 E2E deterministic scenarios
+  setOptimizerScenario(
+    mode: 'ready' | 'empty' | 'approval' | 'gate_failed' | 'cooldown' | 'readonly_mutated',
+  ): void;
+  runScenarioS42SeedFullM7Suite(opts?: {
+    emptyFeatureTree?: boolean;
+    withSandboxApproval?: boolean;
+    hostId?: string;
+    projectId?: string;
+  }): void;
+  simulateRemoteOptimizationProposalSettled(
+    runId: string,
+    disposition: 'merged' | 'discarded',
+    decidedBy?: string,
+    hostId?: string,
   ): void;
 }
 
@@ -821,6 +849,724 @@ export function createFixtureBridge(): ClientBridge {
   >();
   const selfEvolutionByHost = new Map<string, SelfEvolutionSnapshotDto>();
   const learningRevisionsByHostItem = new Map<string, LearningRevisionDto[]>();
+  const optimizationByHostProject = new Map<string, OptimizationConsoleSnapshotDto>();
+  const optimizationRunProjectByHostRun = new Map<string, string>();
+  const optimizationDiffByHostRun = new Map<string, OptimizationDiffResultDto>();
+  let optimizerScenarioMode:
+    | 'ready'
+    | 'empty'
+    | 'approval'
+    | 'gate_failed'
+    | 'cooldown'
+    | 'readonly_mutated' = (() => {
+    if (typeof window === 'undefined') return 'ready';
+    const raw = new URLSearchParams(window.location.search).get('opt_state');
+    if (
+      raw === 'empty' ||
+      raw === 'approval' ||
+      raw === 'gate_failed' ||
+      raw === 'cooldown' ||
+      raw === 'readonly_mutated'
+    ) {
+      return raw;
+    }
+    return 'ready';
+  })();
+  let optFindingCounter = 10;
+  let optRunCounter = 10;
+
+  const buildFixtureThreeLevelFeatureTree = (
+    projectId: string,
+    now: number,
+  ): ProjectFeatureNodeDto[] => {
+    const mk = (
+      nodeKey: string,
+      parentKey: string | null,
+      level: number,
+      title: string,
+      summary: string,
+      surfaceKind: ProjectFeatureNodeDto['surfaceKind'],
+      allowedPaths: string[],
+      microSpecs: FeatureMicroSpecCardDto[],
+      extras?: Partial<ProjectFeatureNodeDto>,
+    ): ProjectFeatureNodeDto => ({
+      projectId,
+      nodeKey,
+      parentKey,
+      level,
+      title,
+      summary,
+      surfaceKind,
+      allowedPaths,
+      microSpecs,
+      coverageRuns: 0,
+      consecutiveLocalPatches: 0,
+      consecutiveGateFailures: 0,
+      failureBlacklist: [],
+      healthyCooldownUntilMs: null,
+      failureCooldownUntilMs: null,
+      lastRunAtMs: null,
+      updatedAtMs: now,
+      ...extras,
+    });
+    return [
+      mk(
+        'l1-transport-runtime',
+        null,
+        1,
+        '零知识通信与宿主运行时',
+        'L0 协议单源、ChaCha20-Poly1305 加密通道、四级路由与宿主机隔离守护。',
+        'host_runtime',
+        ['crates/cc-protocol/', 'crates/cc-transport/', 'crates/cc-daemon/'],
+        [],
+      ),
+      mk(
+        'l2-four-tier-transport',
+        'l1-transport-runtime',
+        2,
+        '四级自愈传输与离线密文信箱',
+        'Tier-0 IPC / iroh QUIC / str0m LAN / 盲中继 WSS 与离线撤回闭环。',
+        'host_runtime',
+        ['crates/cc-transport/src/', 'apps/client/src/bridge/'],
+        [
+          {
+            cardId: 'spec-l3-lan-probe',
+            l3NodeKey: 'l3-lan-probe',
+            title: 'LAN 直连探测与 5G 回退',
+            surfaceKind: 'host_runtime',
+            allowedPaths: ['crates/cc-transport/src/router.rs'],
+            neighborInvariants: ['严禁中断活跃 WSS 传输（Make-Before-Break）'],
+            fastVerifyCommands: ['cargo test -p cc-transport --lib'],
+          },
+          {
+            cardId: 'spec-l3-mailbox-revoke',
+            l3NodeKey: 'l3-mailbox-revoke',
+            title: '离线密文信箱 Ed25519 撤回',
+            surfaceKind: 'host_runtime',
+            allowedPaths: ['crates/cc-transport/src/mailbox.rs'],
+            neighborInvariants: ['8 MiB 体积与 72h TTL 不可放宽'],
+            fastVerifyCommands: ['cargo test -p cc-transport --lib'],
+          },
+        ],
+      ),
+      mk(
+        'l3-lan-probe',
+        'l2-four-tier-transport',
+        3,
+        'LAN 直连探测与 5G 回退',
+        '1,500 ms 硬预算内完成局域网直连探测与无感切换。',
+        'host_runtime',
+        ['crates/cc-transport/src/router.rs'],
+        [],
+        { coverageRuns: 0 },
+      ),
+      mk(
+        'l3-mailbox-revoke',
+        'l2-four-tier-transport',
+        3,
+        '离线密文信箱 Ed25519 撤回',
+        '离线密文指令撤回与跨机已消费平滑提示。',
+        'host_runtime',
+        ['crates/cc-transport/src/mailbox.rs'],
+        [],
+        {
+          coverageRuns: 2,
+          healthyCooldownUntilMs: now + 18 * 3_600_000,
+          lastRunAtMs: now - 6 * 3_600_000,
+        },
+      ),
+      mk(
+        'l1-engine-memory',
+        null,
+        1,
+        '自进化记忆与编排状态机',
+        'System 1 14 槽微记忆核、3 层洗炼轮转与 System 2 六角色四门禁流水线。',
+        'backend_state',
+        ['crates/cc-db/', 'crates/cc-engine/'],
+        [],
+      ),
+      mk(
+        'l2-optimizer-pipeline',
+        'l1-engine-memory',
+        2,
+        '单沙箱六角色流水线与四重门禁',
+        'BLAKE3 只读防篡改、增量 hunk 复审与四重确定性门禁验证器。',
+        'backend_state',
+        ['crates/cc-engine/src/optimizer_pipeline.rs', 'crates/cc-engine/src/optimizer_gates.rs'],
+        [
+          {
+            cardId: 'spec-l3-four-gates',
+            l3NodeKey: 'l3-four-gates',
+            title: '四重门禁与防死锁快速验证',
+            surfaceKind: 'backend_state',
+            allowedPaths: ['crates/cc-engine/src/optimizer_gates.rs'],
+            neighborInvariants: ['Gate 2 严禁放行敏感密钥前缀与危险命令'],
+            fastVerifyCommands: ['cargo test -p cc-engine --test s41_six_role_pipeline_and_gates'],
+          },
+          {
+            cardId: 'spec-l3-diff-three-tier',
+            l3NodeKey: 'l3-diff-three-tier',
+            title: '三级离线 Diff 回看与缓存回填',
+            surfaceKind: 'backend_state',
+            allowedPaths: ['crates/cc-engine/src/optimizer_pipeline.rs'],
+            neighborInvariants: ['脱敏快照上限 <= 256 KiB 且先脱敏后截断'],
+            fastVerifyCommands: ['cargo test -p cc-engine --test s41_six_role_pipeline_and_gates'],
+          },
+        ],
+      ),
+      mk(
+        'l3-four-gates',
+        'l2-optimizer-pipeline',
+        3,
+        '四重门禁与防死锁快速验证',
+        '白名单、安全扫描、变更体积上限与确定性快检闭环。',
+        'backend_state',
+        ['crates/cc-engine/src/optimizer_gates.rs'],
+        [],
+        { coverageRuns: 1, lastRunAtMs: now - 30 * 3_600_000 },
+      ),
+      mk(
+        'l3-diff-three-tier',
+        'l2-optimizer-pipeline',
+        3,
+        '三级离线 Diff 回看与缓存回填',
+        'Tier 1 实时 Worktree → Tier 2 离线快照 → Tier 3 合并提交回填。',
+        'backend_state',
+        ['crates/cc-engine/src/optimizer_pipeline.rs'],
+        [],
+        { coverageRuns: 1, lastRunAtMs: now - 48 * 3_600_000 },
+      ),
+      mk(
+        'l1-dual-viewport-ui',
+        null,
+        1,
+        '双端控制台与交互体验',
+        '桌面 Tauri 1440×900 与 iOS PWA 390×844 受控设计原语与零空壳闭环。',
+        'ui_ux',
+        ['apps/client/src/features/', 'apps/client/src/design-system/'],
+        [],
+      ),
+      mk(
+        'l2-self-evolution-and-inbox',
+        'l1-dual-viewport-ui',
+        2,
+        '自优化控制台与统一收件箱合入提案',
+        'System 2 控制台、三级 Diff 回看、内联审批与跨机收件箱 Arm-to-Confirm。',
+        'ui_ux',
+        ['apps/client/src/features/optimizer/', 'apps/client/src/features/inbox/'],
+        [
+          {
+            cardId: 'spec-l3-inbox-merge-card',
+            l3NodeKey: 'l3-inbox-merge-card',
+            title: '统一收件箱合入提案与多端竞态',
+            surfaceKind: 'ui_ux',
+            allowedPaths: [
+              'apps/client/src/features/inbox/UnifiedInboxOverlay.tsx',
+              'apps/client/src/features/optimizer/ProjectOptimizationOverlay.tsx',
+            ],
+            neighborInvariants: [
+              'iOS 端主按钮 >= 48px（丢弃居左、批准合入居右）',
+              '多端竞态平滑降级零红框报错',
+            ],
+            fastVerifyCommands: [
+              'node apps/client/scripts/check-ui-standards.mjs',
+              'npm --prefix apps/client run typecheck',
+            ],
+          },
+        ],
+      ),
+      mk(
+        'l3-inbox-merge-card',
+        'l2-self-evolution-and-inbox',
+        3,
+        '统一收件箱合入提案与多端竞态',
+        'review_ready 提案置顶聚合、三级 Diff 内联展开与多端平滑结项。',
+        'ui_ux',
+        ['apps/client/src/features/inbox/UnifiedInboxOverlay.tsx'],
+        [],
+        { coverageRuns: 0 },
+      ),
+    ];
+  };
+
+  const computeFixtureFoundationBridge = (
+    hostId: string,
+    projectId: string,
+  ): FoundationBridgeSummaryDto => {
+    const se = ensureFixtureSelfEvolution(hostId);
+    let globalPersonaCount = 0;
+    let expressionDefectCount = 0;
+    let guardrailCount = 0;
+    let projectRuleCount = 0;
+    const topGuardrailHints: string[] = [];
+    for (const item of se.items) {
+      if (item.scope !== 'global' && item.projectId !== projectId) continue;
+      if (item.category === 'persona_style') globalPersonaCount += 1;
+      else if (item.category === 'expression_defect') expressionDefectCount += 1;
+      else if (item.category === 'defect_guardrail') {
+        guardrailCount += 1;
+        if (topGuardrailHints.length < 4) topGuardrailHints.push(item.title);
+      } else if (item.category === 'project_rule' || item.category === 'project_skill') {
+        projectRuleCount += 1;
+        if (topGuardrailHints.length < 4) topGuardrailHints.push(item.title);
+      }
+    }
+    const projectFrictionWeight = se.recentEpisodes
+      .filter((ep) => ep.projectId === projectId || ep.projectId === null)
+      .reduce((sum, ep) => sum + ep.weight, 0);
+    return {
+      globalPersonaCount: Math.max(globalPersonaCount, 2),
+      expressionDefectCount: Math.max(expressionDefectCount, 1),
+      guardrailCount: Math.max(guardrailCount, 2),
+      projectRuleCount: Math.max(projectRuleCount, 1),
+      projectFrictionWeight: Math.max(projectFrictionWeight, 7),
+      topGuardrailHints:
+        topGuardrailHints.length > 0
+          ? topGuardrailHints
+          : [
+              '严禁在生产构建产物泄露 fixture 调试标识',
+              '所有受控按钮在 iOS 视口保持 >= 44px 触控热区',
+            ],
+    };
+  };
+
+  const computeFixtureNextCandidate = (
+    nodes: ProjectFeatureNodeDto[],
+    foundationBridge: FoundationBridgeSummaryDto,
+    now: number,
+  ): ScheduleSelectionDto | null => {
+    const eligible = nodes
+      .filter(
+        (n) =>
+          n.level === 3 &&
+          !(n.healthyCooldownUntilMs && n.healthyCooldownUntilMs > now) &&
+          !(n.failureCooldownUntilMs && n.failureCooldownUntilMs > now),
+      )
+      .sort(
+        (a, b) => a.coverageRuns - b.coverageRuns || (a.lastRunAtMs ?? 0) - (b.lastRunAtMs ?? 0),
+      );
+    const best = eligible[0];
+    if (!best) return null;
+    return {
+      projectId: best.projectId,
+      nodeKey: best.nodeKey,
+      surfaceKind: best.surfaceKind,
+      baselineState: 'synced',
+      baseCommitSha: 'aca0b0ee79f8',
+      archConsolidation: best.consecutiveLocalPatches >= 3,
+      score: Math.round((100 / (best.coverageRuns + 1)) * 10) / 10,
+      rationale: `冷区优先：${best.title}（历史覆盖 ${best.coverageRuns} 次，System 1 摩擦权重 ${foundationBridge.projectFrictionWeight}）`,
+      claimedFindingIds: [],
+      failureBlacklist: [...best.failureBlacklist],
+      foundationBridge,
+    };
+  };
+
+  const makeAllGreenFourGates = (): FourGateEvaluationDto => ({
+    allPassed: true,
+    productionFilesChanged: 2,
+    testFilesChanged: 1,
+    frontendProdFilesChanged: 2,
+    netProdLoc: 49,
+    totalChangedLoc: 131,
+    checks: [
+      {
+        gateNo: 1,
+        gateName: 'Gate 1 · 路径白名单与敏感文件',
+        passed: true,
+        detail: '全部修改路径严格位于 L3 切片白名单内（2 个文件）',
+      },
+      {
+        gateNo: 2,
+        gateName: 'Gate 2 · 零密钥与安全护栏',
+        passed: true,
+        detail: '零密钥前缀、零危险命令与零越权路径',
+      },
+      {
+        gateNo: 3,
+        gateName: 'Gate 3 · 变更体积与架构收敛上限',
+        passed: true,
+        detail: '生产代码净变更 +49 行（<= 300 行红线），测试代码免计入上限',
+      },
+      {
+        gateNo: 4,
+        gateName: 'Gate 4 · 确定性快速验证',
+        passed: true,
+        detail: 'check-ui-standards (0 违规) & typecheck & Vitest 全部绿灯（2.4s）',
+      },
+    ],
+    rootCauseExcerpt: null,
+  });
+
+  const makeSixRoleGreenReceipts = (now: number): OptimizationRunDto['roleReceipts'] => [
+    {
+      role: 'scanner',
+      status: 'passed',
+      triple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'medium' },
+      tierUsed: 1,
+      reworkRound: 0,
+      incrementalHunksOnly: false,
+      blake3Before: 'b3a100001111',
+      blake3After: 'b3a100001111',
+      outputBytes: 1840,
+      summary: '只读全量扫描完成（BLAKE3 一致），认领 1 条高优问题池条目',
+      startedAtMs: now - 16_420,
+      completedAtMs: now - 15_000,
+    },
+    {
+      role: 'architect',
+      status: 'passed',
+      triple: { harness: 'claude', modelId: 'claude-opus-4-6', effort: 'high' },
+      tierUsed: 1,
+      reworkRound: 0,
+      incrementalHunksOnly: false,
+      blake3Before: 'b3a100001111',
+      blake3After: 'b3a100001111',
+      outputBytes: 2120,
+      summary: '已锁定 2 个受控生产文件修改白名单（<= 4 文件红线）',
+      startedAtMs: now - 14_850,
+      completedAtMs: now - 13_000,
+    },
+    {
+      role: 'implementer',
+      status: 'passed',
+      triple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
+      tierUsed: 1,
+      reworkRound: 0,
+      incrementalHunksOnly: false,
+      blake3Before: 'b3a100001111',
+      blake3After: 'b3a299998888',
+      outputBytes: 4210,
+      summary: '在隔离 Worktree 内实现多端竞态平滑收敛与 Diff 滚动保活',
+      startedAtMs: now - 13_010,
+      completedAtMs: now - 8_800,
+    },
+    {
+      role: 'reviewer',
+      status: 'passed',
+      triple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+      tierUsed: 1,
+      reworkRound: 0,
+      incrementalHunksOnly: false,
+      blake3Before: 'b3a299998888',
+      blake3After: 'b3a299998888',
+      outputBytes: 1640,
+      summary: '只读审阅通过（BLAKE3 一致），零编码规范与交互边界违例',
+      startedAtMs: now - 8_740,
+      completedAtMs: now - 7_100,
+    },
+    {
+      role: 'tester',
+      status: 'passed',
+      triple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'medium' },
+      tierUsed: 1,
+      reworkRound: 0,
+      incrementalHunksOnly: false,
+      blake3Before: 'b3a299998888',
+      blake3After: 'b3a377776666',
+      outputBytes: 2980,
+      summary: '补齐边界回归单测，四重门禁确定性快检 100% 绿灯',
+      startedAtMs: now - 7_080,
+      completedAtMs: now - 4_100,
+    },
+    {
+      role: 'evolver',
+      status: 'passed',
+      triple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'medium' },
+      tierUsed: 1,
+      reworkRound: 0,
+      incrementalHunksOnly: false,
+      blake3Before: 'b3a377776666',
+      blake3After: 'b3a377776666',
+      outputBytes: 920,
+      summary: '已将验证通过的防呆经验回写 System 1 个人自进化记忆底座',
+      startedAtMs: now - 4_020,
+      completedAtMs: now - 3_100,
+    },
+  ];
+
+  const ensureFixtureOptimizationSnapshot = (
+    hostId: string,
+    projectId: string,
+  ): OptimizationConsoleSnapshotDto => {
+    const key = `${hostId}:${projectId}`;
+    const existing = optimizationByHostProject.get(key);
+    if (existing) {
+      return {
+        ...existing,
+        foundationBridge: computeFixtureFoundationBridge(hostId, projectId),
+      };
+    }
+    const now = Date.now();
+    const foundationBridge = computeFixtureFoundationBridge(hostId, projectId);
+    const hostProjects = projectsByHost.get(hostId) ?? [];
+    const isSecondaryProject =
+      hostProjects.length > 1 && hostProjects[0]?.projectId !== projectId;
+    const startEmpty = optimizerScenarioMode === 'empty' || isSecondaryProject;
+
+    const featureNodes = startEmpty ? [] : buildFixtureThreeLevelFeatureTree(projectId, now);
+    const findings: OptimizationFindingDto[] = startEmpty
+      ? []
+      : [
+          {
+            findingId: `find-${projectId}-01`,
+            projectId,
+            nodeKey: 'l3-inbox-merge-card',
+            filePath: 'apps/client/src/features/inbox/UnifiedInboxOverlay.tsx',
+            fingerprint: 'fp-inbox-race-01',
+            severity: 'high',
+            source: 'broad_scan',
+            title: '多端同时审阅 review_ready 提案时应平滑切换为只读已处置态',
+            evidence: '桌面端与 iPhone 并发打开收件箱时，对端已合入的提案不应触发红框错误',
+            status: 'claimed',
+            claimedByRunId: `opt-run-${projectId}-review`,
+            attemptCount: 1,
+            createdAtMs: now - 3_600_000,
+            updatedAtMs: now - 120_000,
+          },
+          {
+            findingId: `find-${projectId}-02`,
+            projectId,
+            nodeKey: 'l3-lan-probe',
+            filePath: 'crates/cc-transport/src/router.rs',
+            fingerprint: 'fp-lan-probe-02',
+            severity: 'medium',
+            source: 'user_feedback',
+            title: 'Wi-Fi 切 5G 瞬间 LAN 探测超时后增加退避抖动',
+            evidence: '用户 /feedback：切出公司 Wi-Fi 瞬间偶发 1 次多余局域网探针日志',
+            status: 'open',
+            claimedByRunId: null,
+            attemptCount: 0,
+            createdAtMs: now - 7_200_000,
+            updatedAtMs: now - 7_200_000,
+          },
+          {
+            findingId: `find-${projectId}-03`,
+            projectId,
+            nodeKey: 'l3-four-gates',
+            filePath: 'crates/cc-engine/src/optimizer_gates.rs',
+            fingerprint: 'fp-gate-03',
+            severity: 'low',
+            source: 'broad_scan',
+            title: 'Gate 3 测试代码免计入上限并保留 3 倍总变更硬顶',
+            evidence: '已合并提交 84e451e9，测试覆盖率与安全边界通过验收',
+            status: 'resolved',
+            claimedByRunId: null,
+            attemptCount: 1,
+            createdAtMs: now - 86_400_000,
+            updatedAtMs: now - 43_200_000,
+          },
+          {
+            findingId: `find-${projectId}-04`,
+            projectId,
+            nodeKey: 'l3-diff-three-tier',
+            filePath: 'crates/cc-engine/src/optimizer_pipeline.rs',
+            fingerprint: 'fp-poison-04',
+            severity: 'high',
+            source: 'deferred_orthogonal',
+            title: '外部二进制大文件差异对比导致超时（已 3 次失败隔离）',
+            evidence: 'attempt_count=3 已自动移入毒丸隔离态，防止阻塞后续冷区调度',
+            status: 'skipped_poison_pill',
+            claimedByRunId: null,
+            attemptCount: 3,
+            createdAtMs: now - 172_800_000,
+            updatedAtMs: now - 86_400_000,
+          },
+        ];
+
+    const reviewRunId = `opt-run-${projectId}-review`;
+    const mergedRunId = `opt-run-${projectId}-merged`;
+    const autoMergedRunId = `opt-run-${projectId}-backfill`;
+    const recentRuns: OptimizationRunDto[] = startEmpty
+      ? []
+      : [
+          {
+            runId: reviewRunId,
+            projectId,
+            nodeKey: 'l3-inbox-merge-card',
+            parentL2Key: 'l2-self-evolution-and-inbox',
+            parentL1Key: 'l1-dual-viewport-ui',
+            surfaceKind: 'ui_ux',
+            archConsolidation: false,
+            baselineState: 'synced',
+            baseCommitSha: 'aca0b0ee79f8',
+            worktreeBranch: 'opt/s42-inbox-merge-card',
+            disposition: 'review_ready',
+            currentRole: null,
+            reworkRound: 0,
+            claimedFindingIds: [`find-${projectId}-01`],
+            touchedPaths: [
+              'apps/client/src/features/inbox/UnifiedInboxOverlay.tsx',
+              'apps/client/src/features/inbox/Inbox.css',
+            ],
+            roleReceipts: makeSixRoleGreenReceipts(now),
+            gateEvaluation: makeAllGreenFourGates(),
+            hasDiffSnapshot: true,
+            mergeCommitSha: null,
+            pendingApprovalId: null,
+            rootCauseExcerpt: null,
+            errorCode: null,
+            lastHeartbeatMs: now - 3_000,
+            startedAtMs: now - 25_000,
+            completedAtMs: now - 3_000,
+          },
+          {
+            runId: mergedRunId,
+            projectId,
+            nodeKey: 'l3-four-gates',
+            parentL2Key: 'l2-optimizer-pipeline',
+            parentL1Key: 'l1-engine-memory',
+            surfaceKind: 'backend_state',
+            archConsolidation: false,
+            baselineState: 'fast_forwarded',
+            baseCommitSha: '045f0a112bc0',
+            worktreeBranch: 'opt/s41-four-gates',
+            disposition: 'merged',
+            currentRole: null,
+            reworkRound: 1,
+            claimedFindingIds: [`find-${projectId}-03`],
+            touchedPaths: ['crates/cc-engine/src/optimizer_gates.rs'],
+            roleReceipts: makeSixRoleGreenReceipts(now - 43_200_000),
+            gateEvaluation: makeAllGreenFourGates(),
+            hasDiffSnapshot: true,
+            mergeCommitSha: 'aca0b0ee79f8',
+            pendingApprovalId: null,
+            rootCauseExcerpt: null,
+            errorCode: null,
+            lastHeartbeatMs: now - 43_200_000,
+            startedAtMs: now - 43_240_000,
+            completedAtMs: now - 43_200_000,
+          },
+          {
+            runId: autoMergedRunId,
+            projectId,
+            nodeKey: 'l3-diff-three-tier',
+            parentL2Key: 'l2-optimizer-pipeline',
+            parentL1Key: 'l1-engine-memory',
+            surfaceKind: 'backend_state',
+            archConsolidation: false,
+            baselineState: 'synced',
+            baseCommitSha: '370429b8a102',
+            worktreeBranch: 'opt/s41-diff-three-tier',
+            disposition: 'auto_merged',
+            currentRole: null,
+            reworkRound: 0,
+            claimedFindingIds: [],
+            touchedPaths: ['crates/cc-engine/src/optimizer_pipeline.rs'],
+            roleReceipts: makeSixRoleGreenReceipts(now - 90_000_000),
+            gateEvaluation: makeAllGreenFourGates(),
+            hasDiffSnapshot: false,
+            mergeCommitSha: '045f0a112bc0',
+            pendingApprovalId: null,
+            rootCauseExcerpt: null,
+            errorCode: null,
+            lastHeartbeatMs: now - 90_000_000,
+            startedAtMs: now - 90_030_000,
+            completedAtMs: now - 90_000_000,
+          },
+        ];
+
+    if (!startEmpty) {
+      optimizationRunProjectByHostRun.set(`${hostId}:${reviewRunId}`, projectId);
+      optimizationRunProjectByHostRun.set(`${hostId}:${mergedRunId}`, projectId);
+      optimizationRunProjectByHostRun.set(`${hostId}:${autoMergedRunId}`, projectId);
+
+      const tier1Diff = [
+        'diff --git a/apps/client/src/features/inbox/UnifiedInboxOverlay.tsx b/apps/client/src/features/inbox/UnifiedInboxOverlay.tsx',
+        '--- a/apps/client/src/features/inbox/UnifiedInboxOverlay.tsx',
+        '+++ b/apps/client/src/features/inbox/UnifiedInboxOverlay.tsx',
+        '@@ -118,6 +118,14 @@ export function UnifiedInboxOverlay({',
+        '+  // Smoothly settle remotely merged/discarded proposals with zero ErrorBanner',
+        '+  const renderSettledProposalBanner = (status: "merged" | "discarded", actor: string) => (',
+        '+    <div className="cc-inbox-proposal-settled" role="status">',
+        '+      {status === "merged" ? `已由 ${actor} 批准合入` : `已由 ${actor} 丢弃提案`}',
+        '+    </div>',
+        '+  );',
+        '   const [hostFilter, setHostFilter] = useState<string>("all");',
+        '-  const legacyRaceError = true;',
+      ].join('\n');
+      optimizationDiffByHostRun.set(`${hostId}:${reviewRunId}`, {
+        runId: reviewRunId,
+        projectId,
+        tier: 'live_worktree',
+        truncated: false,
+        byteLen: new TextEncoder().encode(tier1Diff).length,
+        unifiedDiff: tier1Diff,
+      });
+
+      const tier2Diff = [
+        'diff --git a/crates/cc-engine/src/optimizer_gates.rs b/crates/cc-engine/src/optimizer_gates.rs',
+        '--- a/crates/cc-engine/src/optimizer_gates.rs',
+        '+++ b/crates/cc-engine/src/optimizer_gates.rs',
+        '@@ -214,4 +214,9 @@ pub fn evaluate_four_gates(',
+        '+    // Exempt test LoC from 300-line prod limit while keeping 3x total ceiling',
+        '+    let total_cap = max_prod_lines.saturating_mul(3);',
+        '+    let volume_ok = prod_delta <= max_prod_lines && total_delta <= total_cap;',
+        '     GateResult { passed: volume_ok }',
+      ].join('\n');
+      optimizationDiffByHostRun.set(`${hostId}:${mergedRunId}`, {
+        runId: mergedRunId,
+        projectId,
+        tier: 'offline_snapshot',
+        truncated: false,
+        byteLen: new TextEncoder().encode(tier2Diff).length,
+        unifiedDiff: tier2Diff,
+      });
+
+      const tier3Diff = [
+        'commit 045f0a112bc0 (Tier 3 合并提交回填)',
+        'diff --git a/crates/cc-engine/src/optimizer_pipeline.rs b/crates/cc-engine/src/optimizer_pipeline.rs',
+        '--- a/crates/cc-engine/src/optimizer_pipeline.rs',
+        '+++ b/crates/cc-engine/src/optimizer_pipeline.rs',
+        '@@ -2380,4 +2380,8 @@ pub async fn get_optimization_diff(',
+        '+    // Backfill SQLite diff_snapshot after first-parent merge commit lookup',
+        '+    let _ = store.backfill_optimization_run_diff_snapshot(&run.run_id, unified_diff.clone()).await;',
+        '     Ok(OptimizationDiffResultDto { tier: OptimizationDiffTier::MergeCommitBackfill, .. })',
+      ].join('\n');
+      optimizationDiffByHostRun.set(`${hostId}:${autoMergedRunId}`, {
+        runId: autoMergedRunId,
+        projectId,
+        tier: 'merge_commit_backfill',
+        truncated: false,
+        byteLen: new TextEncoder().encode(tier3Diff).length,
+        unifiedDiff: tier3Diff,
+      });
+    }
+
+    const snap: OptimizationConsoleSnapshotDto = {
+      projectId,
+      config: {
+        projectId,
+        enabled: true,
+        cronExpr: '0 3 * * *',
+        autoMergeLowRisk: false,
+        healthyCooldownHours: 24,
+        failureCooldownHours: 18,
+        maxReworkRounds: 2,
+        roleOverrides: [
+          {
+            role: 'architect',
+            triple: { harness: 'claude', modelId: 'claude-opus-4-6', effort: 'high' },
+          },
+          {
+            role: 'implementer',
+            triple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
+          },
+        ],
+        fallbackTriples: [{ harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'medium' }],
+        allowHostSparePool: true,
+        updatedAtMs: now,
+      },
+      foundationBridge,
+      featureNodes,
+      findings,
+      recentRuns,
+      nextCandidate: computeFixtureNextCandidate(featureNodes, foundationBridge, now),
+      runInFlight: false,
+    };
+    optimizationByHostProject.set(key, snap);
+    return snap;
+  };
 
   const computeFixtureTurn1Bundle = (items: LearningItemDto[]) => {
     const sorted = [...items]
@@ -2613,6 +3359,179 @@ export function createFixtureBridge(): ClientBridge {
       return (learningRevisionsByHostItem.get(`${hostId}:${itemId}`) ?? []).map((r) => ({ ...r }));
     },
 
+    async getOptimizationConsoleSnapshot(
+      hostId: string,
+      projectId: string,
+    ): Promise<OptimizationConsoleSnapshotDto> {
+      const snap = ensureFixtureOptimizationSnapshot(hostId, projectId);
+      return {
+        ...snap,
+        config: {
+          ...snap.config,
+          roleOverrides: snap.config.roleOverrides.map((ro) => ({
+            ...ro,
+            triple: { ...ro.triple },
+          })),
+          fallbackTriples: snap.config.fallbackTriples.map((t) => ({ ...t })),
+        },
+        foundationBridge: {
+          ...snap.foundationBridge,
+          topGuardrailHints: [...snap.foundationBridge.topGuardrailHints],
+        },
+        featureNodes: snap.featureNodes.map((n) => ({
+          ...n,
+          allowedPaths: [...n.allowedPaths],
+          failureBlacklist: [...n.failureBlacklist],
+          microSpecs: n.microSpecs.map((s) => ({
+            ...s,
+            allowedPaths: [...s.allowedPaths],
+            neighborInvariants: [...s.neighborInvariants],
+            fastVerifyCommands: [...s.fastVerifyCommands],
+          })),
+        })),
+        findings: snap.findings.map((f) => ({ ...f })),
+        recentRuns: snap.recentRuns.map((r) => ({
+          ...r,
+          claimedFindingIds: [...r.claimedFindingIds],
+          touchedPaths: [...r.touchedPaths],
+          roleReceipts: r.roleReceipts.map((rc) => ({ ...rc, triple: { ...rc.triple } })),
+        })),
+        nextCandidate: snap.nextCandidate
+          ? {
+              ...snap.nextCandidate,
+              claimedFindingIds: [...snap.nextCandidate.claimedFindingIds],
+              failureBlacklist: [...snap.nextCandidate.failureBlacklist],
+              foundationBridge: {
+                ...snap.nextCandidate.foundationBridge,
+                topGuardrailHints: [...snap.nextCandidate.foundationBridge.topGuardrailHints],
+              },
+            }
+          : null,
+      };
+    },
+
+    async initOptimizationFeatureTree(
+      hostId: string,
+      projectId: string,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return bridge.sendCommand(
+        hostId,
+        { type: 'init_optimization_feature_tree', project_id: projectId },
+        options,
+      );
+    },
+
+    async updateOptimizationConfig(
+      hostId: string,
+      config: ProjectOptimizationConfigDto,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return bridge.sendCommand(
+        hostId,
+        { type: 'update_optimization_config', config },
+        options,
+      );
+    },
+
+    async startOptimizationRun(
+      hostId: string,
+      input: StartOptimizationRunInput,
+      options?: { preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return bridge.sendCommand(
+        hostId,
+        { type: 'start_optimization_run', input },
+        options,
+      );
+    },
+
+    async getOptimizationDiff(
+      hostId: string,
+      runId: string,
+    ): Promise<OptimizationDiffResultDto> {
+      const existing = optimizationDiffByHostRun.get(`${hostId}:${runId}`);
+      if (existing) return { ...existing };
+      const pid = optimizationRunProjectByHostRun.get(`${hostId}:${runId}`) ?? '';
+      return {
+        runId,
+        projectId: pid,
+        tier: 'offline_snapshot',
+        truncated: false,
+        byteLen: 0,
+        unifiedDiff: '',
+      };
+    },
+
+    async approveOptimizationMerge(
+      hostId: string,
+      runId: string,
+      options?: { projectId?: string; preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      const resolvedProjectId =
+        options?.projectId ??
+        optimizationRunProjectByHostRun.get(`${hostId}:${runId}`) ??
+        (projectsByHost.get(hostId) ?? [])[0]?.projectId ??
+        'proj-001';
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'approve_optimization_merge',
+          project_id: resolvedProjectId,
+          run_id: runId,
+        },
+        options ? { preferOfflineMailbox: options.preferOfflineMailbox } : undefined,
+      );
+    },
+
+    async discardOptimizationRun(
+      hostId: string,
+      runId: string,
+      reason?: string,
+      options?: { projectId?: string; preferOfflineMailbox?: boolean },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      const resolvedProjectId =
+        options?.projectId ??
+        optimizationRunProjectByHostRun.get(`${hostId}:${runId}`) ??
+        (projectsByHost.get(hostId) ?? [])[0]?.projectId ??
+        'proj-001';
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'discard_optimization_run',
+          project_id: resolvedProjectId,
+          run_id: runId,
+          reason: reason ?? null,
+        },
+        options ? { preferOfflineMailbox: options.preferOfflineMailbox } : undefined,
+      );
+    },
+
+    async submitOptimizationFeedback(
+      hostId: string,
+      projectId: string,
+      body: string,
+      options?: {
+        nodeKey?: string | null;
+        filePath?: string | null;
+        severity?: OptimizationFindingSeverity | null;
+        preferOfflineMailbox?: boolean;
+      },
+    ): Promise<{ clientCmdId: string; queuedOffline: boolean }> {
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'submit_optimization_feedback',
+          project_id: projectId,
+          node_key: options?.nodeKey ?? null,
+          file_path: options?.filePath ?? null,
+          severity: options?.severity ?? null,
+          body,
+        },
+        options ? { preferOfflineMailbox: options.preferOfflineMailbox } : undefined,
+      );
+    },
+
     async getEffectiveSettings(hostId: string): Promise<EffectiveSettings> {
       const existing = settingsByHost.get(hostId);
       if (existing) return { ...existing, defaultTriple: { ...existing.defaultTriple } };
@@ -3409,6 +4328,709 @@ export function createFixtureBridge(): ClientBridge {
             event: { kind: 'memory_distillation_completed', summary },
           },
         ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'init_optimization_feature_tree') {
+        const now = Date.now();
+        const cmdId = nextCmdId();
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '初始化项目自优化三级功能树',
+            byteLen: 256,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...(queueByHost.get(hostId) ?? []), item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue.map((i) => ({ ...i })) });
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureOptimizationSnapshot(hostId, command.project_id);
+        const nodes = buildFixtureThreeLevelFeatureTree(command.project_id, now);
+        const foundationBridge = computeFixtureFoundationBridge(hostId, command.project_id);
+        const nextSnap: OptimizationConsoleSnapshotDto = {
+          ...cur,
+          featureNodes: nodes,
+          foundationBridge,
+          nextCandidate: computeFixtureNextCandidate(nodes, foundationBridge, now),
+        };
+        optimizationByHostProject.set(`${hostId}:${command.project_id}`, nextSnap);
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: command.project_id,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: {
+              kind: 'optimization_feature_tree_updated',
+              project_id: command.project_id,
+              node_count: nodes.length,
+            },
+          },
+        ]);
+        if (!hostAlias) {
+          // noop keep hostAlias used
+        }
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'update_optimization_config') {
+        const now = Date.now();
+        const cmdId = nextCmdId();
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '更新项目自优化模型与调度配置',
+            byteLen: 384,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...(queueByHost.get(hostId) ?? []), item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue.map((i) => ({ ...i })) });
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cfg = { ...command.config, updatedAtMs: now };
+        const cur = ensureFixtureOptimizationSnapshot(hostId, cfg.projectId);
+        optimizationByHostProject.set(`${hostId}:${cfg.projectId}`, { ...cur, config: cfg });
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: cfg.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: { kind: 'optimization_config_updated', config: cfg },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'submit_optimization_feedback') {
+        const now = Date.now();
+        const cmdId = nextCmdId();
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        if (command.body.trim().length === 0) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '请输入反馈内容后再提交至项目自优化问题池',
+            'retry_operation',
+            '重新填写',
+            hostAlias,
+          );
+        }
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '提交 /feedback 至项目自优化问题池',
+            byteLen: 320,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...(queueByHost.get(hostId) ?? []), item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue.map((i) => ({ ...i })) });
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureOptimizationSnapshot(hostId, command.project_id);
+        const nodeKey =
+          command.node_key ??
+          cur.nextCandidate?.nodeKey ??
+          cur.featureNodes.find((n) => n.level === 3)?.nodeKey ??
+          'l3-inbox-merge-card';
+        const finding: OptimizationFindingDto = {
+          findingId: `find-fb-${optFindingCounter++}`,
+          projectId: command.project_id,
+          nodeKey,
+          filePath: command.file_path?.trim() || 'apps/client/src/features/optimizer/ProjectOptimizationOverlay.tsx',
+          fingerprint: `fp-fb-${now}`,
+          severity: command.severity ?? 'medium',
+          source: 'user_feedback',
+          title: command.body.trim().slice(0, 80),
+          evidence: command.body.trim(),
+          status: 'open',
+          claimedByRunId: null,
+          attemptCount: 0,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+        optimizationByHostProject.set(`${hostId}:${command.project_id}`, {
+          ...cur,
+          findings: [finding, ...cur.findings],
+        });
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: command.project_id,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: {
+              kind: 'optimization_finding_upserted',
+              finding,
+              deduplicated: false,
+            },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'start_optimization_run') {
+        const now = Date.now();
+        const cmdId = nextCmdId();
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        const { projectId, targetNodeKey, force } = command.input;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '启动项目自优化隔离沙箱巡检',
+            byteLen: 320,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...(queueByHost.get(hostId) ?? []), item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue.map((i) => ({ ...i })) });
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureOptimizationSnapshot(hostId, projectId);
+        const chosenNode =
+          (targetNodeKey
+            ? cur.featureNodes.find((n) => n.nodeKey === targetNodeKey)
+            : cur.featureNodes.find((n) => n.nodeKey === cur.nextCandidate?.nodeKey)) ??
+          cur.featureNodes.find((n) => n.level === 3);
+        if (!chosenNode) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            '当前项目尚未建立三级功能树，请先初始化功能树后再启动巡检',
+            'retry_operation',
+            '初始化功能树',
+            hostAlias,
+          );
+        }
+        const inHealthyCd = Boolean(
+          chosenNode.healthyCooldownUntilMs && chosenNode.healthyCooldownUntilMs > now,
+        );
+        const inFailCd = Boolean(
+          chosenNode.failureCooldownUntilMs && chosenNode.failureCooldownUntilMs > now,
+        );
+        if (!force && (inHealthyCd || inFailCd || optimizerScenarioMode === 'cooldown')) {
+          const until = chosenNode.failureCooldownUntilMs ?? chosenNode.healthyCooldownUntilMs ?? now + 18 * 3_600_000;
+          const remainHours = Math.max(1, Math.ceil((until - now) / 3_600_000));
+          throw makeError(
+            'OPTIMIZER_NODE_IN_COOLDOWN',
+            `切片「${chosenNode.title}」处于退避冷却期（剩余 ${remainHours}h），可切换冷区切片或强制立即巡检`,
+            'switch_cold_optimization_slice',
+            '切换冷区切片',
+            hostAlias,
+          );
+        }
+
+        const runId = `opt-run-${projectId}-${optRunCounter++}`;
+        optimizationRunProjectByHostRun.set(`${hostId}:${runId}`, projectId);
+        const parentL2 = cur.featureNodes.find((n) => n.nodeKey === chosenNode.parentKey);
+        const parentL1Key = parentL2?.parentKey ?? null;
+
+        if (optimizerScenarioMode === 'gate_failed') {
+          const rootCause =
+            'Gate 4 确定性快检未通过：error[E0308] mismatched types in crates/cc-engine/src/optimizer_gates.rs:214';
+          const failedRun: OptimizationRunDto = {
+            runId,
+            projectId,
+            nodeKey: chosenNode.nodeKey,
+            parentL2Key: chosenNode.parentKey,
+            parentL1Key,
+            surfaceKind: chosenNode.surfaceKind,
+            archConsolidation: false,
+            baselineState: 'synced',
+            baseCommitSha: 'aca0b0ee79f8',
+            worktreeBranch: `opt/${runId}`,
+            disposition: 'gate_failed',
+            currentRole: 'tester',
+            reworkRound: 2,
+            claimedFindingIds: [],
+            touchedPaths: chosenNode.allowedPaths.slice(0, 1),
+            roleReceipts: makeSixRoleGreenReceipts(now).slice(0, 5).map((r) =>
+              r.role === 'tester'
+                ? { ...r, status: 'failed', summary: 'Gate 4 编译校验失败（已达最大返工 2 轮）' }
+                : r,
+            ),
+            gateEvaluation: {
+              ...makeAllGreenFourGates(),
+              allPassed: false,
+              checks: makeAllGreenFourGates().checks.map((c) =>
+                c.gateNo === 4
+                  ? { ...c, passed: false, detail: `cargo test 失败（exit=101）：${rootCause}` }
+                  : c,
+              ),
+              rootCauseExcerpt: rootCause,
+            },
+            hasDiffSnapshot: true,
+            mergeCommitSha: null,
+            pendingApprovalId: null,
+            rootCauseExcerpt: rootCause,
+            errorCode: 'OPTIMIZER_GATE_FAILED',
+            lastHeartbeatMs: now,
+            startedAtMs: now - 4_500,
+            completedAtMs: now,
+          };
+          optimizationDiffByHostRun.set(`${hostId}:${runId}`, {
+            runId,
+            projectId,
+            tier: 'offline_snapshot',
+            truncated: false,
+            byteLen: 180,
+            unifiedDiff: `diff --git a/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'} b/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'}\n@@ -212,3 +212,4 @@\n- let limit: usize = 300;\n+ let limit: u32 = "300"; // Gate 4 拦截示例`,
+          });
+          optimizationByHostProject.set(`${hostId}:${projectId}`, {
+            ...cur,
+            recentRuns: [failedRun, ...cur.recentRuns].slice(0, 20),
+            runInFlight: false,
+          });
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId,
+              taskId: null,
+              sessionId: null,
+              tsMs: now,
+              causalityCmdId: cmdId,
+              event: { kind: 'optimization_run_updated', run: failedRun },
+            },
+          ]);
+          return { clientCmdId: cmdId, queuedOffline: false };
+        }
+
+        if (optimizerScenarioMode === 'readonly_mutated') {
+          const mutatedRun: OptimizationRunDto = {
+            runId,
+            projectId,
+            nodeKey: chosenNode.nodeKey,
+            parentL2Key: chosenNode.parentKey,
+            parentL1Key,
+            surfaceKind: chosenNode.surfaceKind,
+            archConsolidation: false,
+            baselineState: 'synced',
+            baseCommitSha: 'aca0b0ee79f8',
+            worktreeBranch: `opt/${runId}`,
+            disposition: 'readonly_mutated',
+            currentRole: 'scanner',
+            reworkRound: 0,
+            claimedFindingIds: [],
+            touchedPaths: [],
+            roleReceipts: [
+              {
+                role: 'scanner',
+                status: 'mutated_violation',
+                triple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'medium' },
+                tierUsed: 1,
+                reworkRound: 0,
+                incrementalHunksOnly: false,
+                blake3Before: 'b3a100001111',
+                blake3After: 'b3deadbeef00',
+                outputBytes: 820,
+                summary: '检测到只读角色 Scanner 修改了隔离工作树（BLAKE3 校验不一致），已安全回滚',
+                startedAtMs: now - 900,
+                completedAtMs: now,
+              },
+            ],
+            gateEvaluation: null,
+            hasDiffSnapshot: false,
+            mergeCommitSha: null,
+            pendingApprovalId: null,
+            rootCauseExcerpt: '只读角色 Scanner 发生工作树漂移（BLAKE3 校验失败），已自动重置沙箱',
+            errorCode: 'OPTIMIZER_READONLY_ROLE_MUTATED',
+            lastHeartbeatMs: now,
+            startedAtMs: now - 1_000,
+            completedAtMs: now,
+          };
+          optimizationByHostProject.set(`${hostId}:${projectId}`, {
+            ...cur,
+            recentRuns: [mutatedRun, ...cur.recentRuns].slice(0, 20),
+            runInFlight: false,
+          });
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId,
+              taskId: null,
+              sessionId: null,
+              tsMs: now,
+              causalityCmdId: cmdId,
+              event: { kind: 'optimization_run_updated', run: mutatedRun },
+            },
+          ]);
+          return { clientCmdId: cmdId, queuedOffline: false };
+        }
+
+        if (optimizerScenarioMode === 'approval') {
+          const approvalId = `appr-opt-${optRunCounter}`;
+          const runningWithApproval: OptimizationRunDto = {
+            runId,
+            projectId,
+            nodeKey: chosenNode.nodeKey,
+            parentL2Key: chosenNode.parentKey,
+            parentL1Key,
+            surfaceKind: chosenNode.surfaceKind,
+            archConsolidation: false,
+            baselineState: 'synced',
+            baseCommitSha: 'aca0b0ee79f8',
+            worktreeBranch: `opt/${runId}`,
+            disposition: 'running',
+            currentRole: 'implementer',
+            reworkRound: 0,
+            claimedFindingIds: [],
+            touchedPaths: chosenNode.allowedPaths.slice(0, 1),
+            roleReceipts: makeSixRoleGreenReceipts(now).slice(0, 2),
+            gateEvaluation: null,
+            hasDiffSnapshot: true,
+            mergeCommitSha: null,
+            pendingApprovalId: approvalId,
+            rootCauseExcerpt: null,
+            errorCode: null,
+            lastHeartbeatMs: now,
+            startedAtMs: now - 3_200,
+            completedAtMs: null,
+          };
+          const liveApprovalDiff = Array.from({ length: 40 }, (_, i) =>
+            i === 0
+              ? `diff --git a/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'} b/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'}`
+              : `+ // 隔离沙箱实时变更行 #${i}（审批后应保持当前 Diff 滚动位置不丢失）`,
+          ).join('\n');
+          optimizationDiffByHostRun.set(`${hostId}:${runId}`, {
+            runId,
+            projectId,
+            tier: 'live_worktree',
+            truncated: false,
+            byteLen: new TextEncoder().encode(liveApprovalDiff).length,
+            unifiedDiff: liveApprovalDiff,
+          });
+          fixtureOwnedApprovalIds.add(approvalId);
+          const nextPending: PendingApprovalSummary = {
+            approvalId,
+            taskId: (tasksByHost.get(hostId) ?? [])[0]?.taskId ?? 'task-opt-sandbox',
+            sessionId: 'sess-opt-sandbox',
+            risk: 'medium',
+            toolName: 'Bash(cargo test -p cc-transport --lib)',
+            inputJson: JSON.stringify({
+              command: 'cargo test -p cc-transport --lib',
+              worktree: `opt/${runId}`,
+            }),
+            supportsUpdatedInput: false,
+            sessionTrustPrefix: 'cargo test',
+            hibernated: false,
+            createdAtMs: now,
+          };
+          pendingApprovalsByHost.set(hostId, [
+            nextPending,
+            ...(pendingApprovalsByHost.get(hostId) ?? []).filter((a) => a.approvalId !== approvalId),
+          ]);
+          optimizationByHostProject.set(`${hostId}:${projectId}`, {
+            ...cur,
+            recentRuns: [runningWithApproval, ...cur.recentRuns].slice(0, 20),
+            runInFlight: true,
+          });
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId,
+              taskId: nextPending.taskId,
+              sessionId: nextPending.sessionId,
+              tsMs: now,
+              causalityCmdId: cmdId,
+              event: {
+                kind: 'approval_requested',
+                approval_id: approvalId,
+                risk: 'medium',
+                tool_name: nextPending.toolName,
+                input_json: nextPending.inputJson,
+                supports_updated_input: false,
+                session_trust_prefix: 'cargo test',
+                hibernated: false,
+              },
+            },
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId,
+              taskId: null,
+              sessionId: null,
+              tsMs: now + 1,
+              causalityCmdId: cmdId,
+              event: { kind: 'optimization_run_updated', run: runningWithApproval },
+            },
+          ]);
+          return { clientCmdId: cmdId, queuedOffline: false };
+        }
+
+        // Default happy path: emit completed review_ready run with all 6 roles & 4 gates green
+        const readyRun: OptimizationRunDto = {
+          runId,
+          projectId,
+          nodeKey: chosenNode.nodeKey,
+          parentL2Key: chosenNode.parentKey,
+          parentL1Key,
+          surfaceKind: chosenNode.surfaceKind,
+          archConsolidation: false,
+          baselineState: 'synced',
+          baseCommitSha: 'aca0b0ee79f8',
+          worktreeBranch: `opt/${runId}`,
+          disposition: 'review_ready',
+          currentRole: null,
+          reworkRound: 0,
+          claimedFindingIds: cur.findings
+            .filter((f) => f.status === 'open' && f.nodeKey === chosenNode.nodeKey)
+            .slice(0, 1)
+            .map((f) => f.findingId),
+          touchedPaths: chosenNode.allowedPaths.slice(0, 2),
+          roleReceipts: makeSixRoleGreenReceipts(now),
+          gateEvaluation: makeAllGreenFourGates(),
+          hasDiffSnapshot: true,
+          mergeCommitSha: null,
+          pendingApprovalId: null,
+          rootCauseExcerpt: null,
+          errorCode: null,
+          lastHeartbeatMs: now,
+          startedAtMs: now - 12_000,
+          completedAtMs: now,
+        };
+        const readyDiff = [
+          `diff --git a/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'} b/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'}`,
+          `--- a/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'}`,
+          `+++ b/${chosenNode.allowedPaths[0] ?? 'src/lib.rs'}`,
+          '@@ -42,4 +42,8 @@',
+          `+ // S-42 6 角色自优化切片 ${chosenNode.nodeKey} 确定性修复`,
+          '+ pub fn optimize_backoff_jitter_ms(attempt: u32) -> u64 {',
+          '+     150u64.saturating_mul(u64::from(attempt.min(4)))',
+          '+ }',
+        ].join('\n');
+        optimizationDiffByHostRun.set(`${hostId}:${runId}`, {
+          runId,
+          projectId,
+          tier: 'live_worktree',
+          truncated: false,
+          byteLen: new TextEncoder().encode(readyDiff).length,
+          unifiedDiff: readyDiff,
+        });
+        optimizationByHostProject.set(`${hostId}:${projectId}`, {
+          ...cur,
+          recentRuns: [readyRun, ...cur.recentRuns].slice(0, 20),
+          runInFlight: false,
+        });
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: { kind: 'optimization_run_updated', run: readyRun },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'approve_optimization_merge') {
+        const now = Date.now();
+        const cmdId = nextCmdId();
+        const hostAlias = snap?.hostAlias ?? DEFAULT_HOST_ALIAS;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '批准合入自优化提案',
+            byteLen: 256,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...(queueByHost.get(hostId) ?? []), item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue.map((i) => ({ ...i })) });
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureOptimizationSnapshot(hostId, command.project_id);
+        const existingRun = cur.recentRuns.find((r) => r.runId === command.run_id);
+        if (!existingRun) {
+          throw makeError(
+            'INVALID_PROJECT_CONFIG',
+            `未找到自优化提案 ${command.run_id}`,
+            'retry_operation',
+            '刷新列表',
+            hostAlias,
+          );
+        }
+        const mergedRun: OptimizationRunDto = {
+          ...existingRun,
+          disposition: 'merged',
+          mergeCommitSha: `m7${String(now).slice(-8)}`,
+          pendingApprovalId: null,
+          completedAtMs: now,
+          lastHeartbeatMs: now,
+        };
+        const normalizeRel = (p: string) =>
+          p.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+        const normalizedTouched = new Set(
+          existingRun.touchedPaths.map(normalizeRel).filter((s) => s.length > 0),
+        );
+        const nextFindings = cur.findings.map((f) => {
+          if (!existingRun.claimedFindingIds.includes(f.findingId)) return f;
+          const normFp = normalizeRel(f.filePath);
+          const resolved = normFp.length > 0 && normalizedTouched.has(normFp);
+          return {
+            ...f,
+            status: resolved ? ('resolved' as const) : ('open' as const),
+            claimedByRunId: null,
+            updatedAtMs: now,
+          };
+        });
+        const nextNodes = cur.featureNodes.map((n) =>
+          n.nodeKey === existingRun.nodeKey
+            ? {
+                ...n,
+                coverageRuns: n.coverageRuns + 1,
+                healthyCooldownUntilMs: null,
+                consecutiveGateFailures: 0,
+                failureCooldownUntilMs: null,
+                lastRunAtMs: now,
+                updatedAtMs: now,
+              }
+            : n,
+        );
+        const prevDiff = optimizationDiffByHostRun.get(`${hostId}:${command.run_id}`);
+        if (prevDiff) {
+          optimizationDiffByHostRun.set(`${hostId}:${command.run_id}`, {
+            ...prevDiff,
+            tier: 'offline_snapshot',
+          });
+        }
+        optimizationByHostProject.set(`${hostId}:${command.project_id}`, {
+          ...cur,
+          featureNodes: nextNodes,
+          findings: nextFindings,
+          recentRuns: cur.recentRuns.map((r) => (r.runId === mergedRun.runId ? mergedRun : r)),
+          nextCandidate: computeFixtureNextCandidate(nextNodes, cur.foundationBridge, now),
+        });
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: command.project_id,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: { kind: 'optimization_run_updated', run: mergedRun },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'discard_optimization_run') {
+        const now = Date.now();
+        const cmdId = nextCmdId();
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '丢弃自优化提案并写入负向反馈',
+            byteLen: 256,
+            createdAtMs: now,
+            expiresAtMs: now + MAILBOX_TTL_MS,
+            taskId: null,
+          };
+          const nextQueue = [...(queueByHost.get(hostId) ?? []), item];
+          queueByHost.set(hostId, nextQueue);
+          emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue.map((i) => ({ ...i })) });
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureOptimizationSnapshot(hostId, command.project_id);
+        const existingRun = cur.recentRuns.find((r) => r.runId === command.run_id);
+        if (existingRun) {
+          const discardedRun: OptimizationRunDto = {
+            ...existingRun,
+            disposition: 'discarded',
+            pendingApprovalId: null,
+            completedAtMs: now,
+            lastHeartbeatMs: now,
+            rootCauseExcerpt: command.reason?.trim() || '用户审阅后选择丢弃并回写负向经验',
+          };
+          const nextFindings = cur.findings.map((f) =>
+            existingRun.claimedFindingIds.includes(f.findingId)
+              ? { ...f, status: 'open' as const, claimedByRunId: null, updatedAtMs: now }
+              : f,
+          );
+          optimizationByHostProject.set(`${hostId}:${command.project_id}`, {
+            ...cur,
+            findings: nextFindings,
+            recentRuns: cur.recentRuns.map((r) =>
+              r.runId === discardedRun.runId ? discardedRun : r,
+            ),
+          });
+          // Write negative feedback learning episode into System 1
+          const se = ensureFixtureSelfEvolution(hostId);
+          const ep = {
+            episodeId: `ep-neg-${now}`,
+            projectId: command.project_id,
+            taskId: null,
+            signal: 'user_correction' as const,
+            weight: 3,
+            sanitizedText: `自优化提案 ${existingRun.nodeKey} 被丢弃：${discardedRun.rootCauseExcerpt}`,
+            status: 'pending' as const,
+            createdAtMs: now,
+          };
+          selfEvolutionByHost.set(hostId, {
+            ...se,
+            recentEpisodes: [ep, ...se.recentEpisodes],
+            pendingEpisodeCount: se.pendingEpisodeCount + 1,
+            pendingWeightSum: se.pendingWeightSum + 3,
+          });
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: command.project_id,
+              taskId: null,
+              sessionId: null,
+              tsMs: now,
+              causalityCmdId: cmdId,
+              event: { kind: 'optimization_run_updated', run: discardedRun },
+            },
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: command.project_id,
+              taskId: null,
+              sessionId: null,
+              tsMs: now + 1,
+              causalityCmdId: cmdId,
+              event: { kind: 'learning_episode_captured', episode: ep },
+            },
+          ]);
+        }
         return { clientCmdId: cmdId, queuedOffline: false };
       }
 
@@ -7758,6 +9380,53 @@ export function createFixtureBridge(): ClientBridge {
                 },
               },
             ]);
+            // If this approval belonged to an active System 2 sandbox run, resume or abort it seamlessly!
+            for (const [key, optSnap] of optimizationByHostProject.entries()) {
+              if (!key.startsWith(`${hostId}:`)) continue;
+              const waitingRun = optSnap.recentRuns.find(
+                (r) => r.pendingApprovalId === currentPending.approvalId,
+              );
+              if (!waitingRun) continue;
+              const nextRun: OptimizationRunDto =
+                command.decision === 'reject'
+                  ? {
+                      ...waitingRun,
+                      disposition: 'discarded',
+                      pendingApprovalId: null,
+                      completedAtMs: now,
+                      lastHeartbeatMs: now,
+                      rootCauseExcerpt: '用户拒绝了沙箱工具权限审批，流水线已安全中止',
+                    }
+                  : {
+                      ...waitingRun,
+                      disposition: 'review_ready',
+                      currentRole: null,
+                      pendingApprovalId: null,
+                      roleReceipts: makeSixRoleGreenReceipts(now),
+                      gateEvaluation: makeAllGreenFourGates(),
+                      completedAtMs: now,
+                      lastHeartbeatMs: now,
+                    };
+              optimizationByHostProject.set(key, {
+                ...optSnap,
+                recentRuns: optSnap.recentRuns.map((r) =>
+                  r.runId === nextRun.runId ? nextRun : r,
+                ),
+                runInFlight: false,
+              });
+              emitEventBatch(hostId, [
+                {
+                  hostId,
+                  eventSeq: ++doctorEventSeq,
+                  projectId: nextRun.projectId,
+                  taskId: null,
+                  sessionId: null,
+                  tsMs: now + 1,
+                  causalityCmdId: clientCmdId,
+                  event: { kind: 'optimization_run_updated', run: nextRun },
+                },
+              ]);
+            }
             return { clientCmdId, queuedOffline: false };
           }
         }
@@ -7963,6 +9632,12 @@ export function createFixtureBridge(): ClientBridge {
           description: '启用或管理当前任务 Goal Mode 2.0 自主闭环与验收棘轮',
           scope: 'builtin',
           template: null,
+        },
+        {
+          name: '/feedback',
+          description: '将当前工作流缺陷或改进建议沉淀至项目自优化问题池（Findings Backlog）',
+          scope: 'builtin',
+          template: '/feedback ',
         },
         {
           name: '/tdd',
@@ -13351,6 +15026,383 @@ export function createFixtureBridge(): ClientBridge {
       } else {
         localDaemonAttachDelayMs = mode === 'slow' ? 450 : 40;
       }
+    },
+
+    setOptimizerScenario(
+      mode: 'ready' | 'empty' | 'approval' | 'gate_failed' | 'cooldown' | 'readonly_mutated',
+    ) {
+      optimizerScenarioMode = mode;
+    },
+
+    runScenarioS42SeedFullM7Suite(opts?: {
+      emptyFeatureTree?: boolean;
+      withSandboxApproval?: boolean;
+      hostId?: string;
+      projectId?: string;
+    }) {
+      const targetHostId = opts?.hostId ?? DEFAULT_HOST_ID;
+      const now = Date.now();
+      let existingProjects = projectsByHost.get(targetHostId) ?? [];
+      if (existingProjects.length === 0) {
+        const seededProj: ProjectSummary = {
+          projectId: opts?.projectId ?? 'proj-s42-cc-agent',
+          name: 'cc-agent-rs',
+          repoPath: '/Users/gordon/githome/cc-agent-rs',
+          githubRepo: 'GOD-OF-PPT/cc-agent-rs',
+          defaultBranch: 'main',
+          safeCommands: ['cargo test', 'npm --prefix apps/client run typecheck'],
+          deployCommand: null,
+          maxConcurrent: 3,
+          fallbackChain: [],
+          createdAtMs: now - 3_600_000,
+        };
+        existingProjects = [seededProj];
+        projectsByHost.set(targetHostId, existingProjects);
+        emitEventBatch(targetHostId, [
+          {
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: seededProj.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: null,
+            event: { kind: 'project_registered', project: seededProj },
+          },
+        ]);
+      }
+      const targetProjectId = opts?.projectId ?? existingProjects[0]!.projectId;
+      let existingTasks = tasksByHost.get(targetHostId) ?? [];
+      if (!existingTasks.some((t) => t.projectId === targetProjectId)) {
+        const seededTask: TaskDetail = {
+          hostId: targetHostId,
+          taskId: 'task-s42-m7-active',
+          projectId: targetProjectId,
+          title: 'M7 自进化记忆与双端自优化控制台验收',
+          workMode: 'worktree',
+          status: 'running',
+          lastTurnSeq: 1,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+          channelId: null,
+          disposalPolicy: 'create_pr',
+          branchName: 'feat/m7-s42',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s42-cc-agent/task-s42-m7-active',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 600_000,
+          updatedAtMs: now,
+        };
+        existingTasks = [seededTask, ...existingTasks];
+        tasksByHost.set(targetHostId, existingTasks);
+        emitEventBatch(targetHostId, [
+          {
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetProjectId,
+            taskId: seededTask.taskId,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: null,
+            event: { kind: 'task_created', task: seededTask },
+          },
+        ]);
+      }
+
+      // Seed rich System 1 memories + RSI revision + MGM suggestion so System 1 & FoundationBridge are vivid
+      const seItems: LearningItemDto[] = [
+        {
+          itemId: 'mem-s42-persona',
+          scope: 'global',
+          projectId: null,
+          category: 'persona_style',
+          mountTier: 'core_turn1',
+          slug: 'concise-chinese-first',
+          title: '先结论后明细的中文工程沟通风格',
+          content: '回复优先给结论、关键指标与文件链接，避免空泛套话。',
+          triggerGlobs: [],
+          positiveCount: 9,
+          negativeCount: 0,
+          bayesianUtility: 0.91,
+          currentRevision: 2,
+          sourceProjectIds: [targetProjectId],
+          updatedAtMs: now - 120_000,
+        },
+        {
+          itemId: 'mem-s42-expr',
+          scope: 'global',
+          projectId: null,
+          category: 'expression_defect',
+          mountTier: 'core_turn1',
+          slug: 'avoid-vague-error-copy',
+          title: '报错文案必须带根因与可执行恢复按钮',
+          content: '禁止出现“操作失败请重试”等空洞文案，必须给出结构化恢复动作。',
+          triggerGlobs: [],
+          positiveCount: 6,
+          negativeCount: 0,
+          bayesianUtility: 0.86,
+          currentRevision: 1,
+          sourceProjectIds: [targetProjectId],
+          updatedAtMs: now - 300_000,
+        },
+        {
+          itemId: 'mem-s42-guard',
+          scope: 'global',
+          projectId: null,
+          category: 'defect_guardrail',
+          mountTier: 'core_turn1',
+          slug: 'zero-secret-and-ios-touch',
+          title: '严禁泄露密钥前缀且 iOS 热区 >= 44px',
+          content: '所有外发快照必须经 SecretRedactor 脱敏，移动端所有交互热区 >= 44×44px。',
+          triggerGlobs: [],
+          positiveCount: 11,
+          negativeCount: 0,
+          bayesianUtility: 0.93,
+          currentRevision: 2,
+          sourceProjectIds: [targetProjectId],
+          updatedAtMs: now - 60_000,
+        },
+        {
+          itemId: 'mem-s42-skill',
+          scope: 'global',
+          projectId: null,
+          category: 'portable_skill',
+          mountTier: 'on_demand_skill',
+          slug: 'four-quadrant-visual-audit',
+          title: '四象限双端 2x 截图验收与零溢出巡检',
+          content: '交付 UI 变更时执行桌面 1440x900 与 iOS 390x844 深浅双色 2x 截图及零溢出校验。',
+          triggerGlobs: [],
+          positiveCount: 8,
+          negativeCount: 0,
+          bayesianUtility: 0.9,
+          currentRevision: 1,
+          sourceProjectIds: [targetProjectId],
+          updatedAtMs: now - 90_000,
+        },
+        {
+          itemId: 'mem-s42-proj-arch',
+          scope: 'project',
+          projectId: targetProjectId,
+          category: 'project_rule',
+          mountTier: 'domain_triggered',
+          slug: 'single-worktree-four-gates',
+          title: 'System 2 单 Worktree 四重门禁与三级离线 Diff 规范',
+          content: '同一轮优化复用单个隔离 Worktree，合入前四重门禁全绿并沉淀脱敏 Diff 快照。',
+          triggerGlobs: ['crates/cc-engine/**', 'apps/client/src/features/optimizer/**'],
+          positiveCount: 5,
+          negativeCount: 0,
+          bayesianUtility: 0.88,
+          currentRevision: 1,
+          sourceProjectIds: [targetProjectId],
+          updatedAtMs: now - 180_000,
+        },
+      ];
+      learningRevisionsByHostItem.set(`${targetHostId}:mem-s42-persona`, [
+        {
+          revisionId: 'rev-s42-2',
+          itemId: 'mem-s42-persona',
+          revisionNo: 2,
+          op: 'revise',
+          prevContent: '回复保持简洁中文。',
+          nextContent: '回复优先给结论、关键指标与文件链接，避免空泛套话。',
+          reason: 'distilled_refinement',
+          createdAtMs: now - 120_000,
+        },
+        {
+          revisionId: 'rev-s42-1',
+          itemId: 'mem-s42-persona',
+          revisionNo: 1,
+          op: 'create',
+          prevContent: null,
+          nextContent: '回复保持简洁中文。',
+          reason: 'initial',
+          createdAtMs: now - 3_600_000,
+        },
+      ]);
+      const baseSe = ensureFixtureSelfEvolution(targetHostId);
+      const nextSe: SelfEvolutionSnapshotDto = {
+        ...baseSe,
+        items: seItems,
+        turn1Bundle: computeFixtureTurn1Bundle(seItems),
+        recentEpisodes: [
+          {
+            episodeId: 'ep-s42-1',
+            projectId: targetProjectId,
+            taskId: null,
+            signal: 'user_correction',
+            weight: 4,
+            sanitizedText: '用户纠正：移动端收件箱主按钮高度需 >= 48px',
+            status: 'pending',
+            createdAtMs: now - 600_000,
+          },
+          {
+            episodeId: 'ep-s42-2',
+            projectId: targetProjectId,
+            taskId: null,
+            signal: 'diff_batch_rework',
+            weight: 3,
+            sanitizedText: 'Gate 4 快速验证捕获未转义引号，建议加强 JSON 容错',
+            status: 'pending',
+            createdAtMs: now - 1_200_000,
+          },
+        ],
+        pendingEpisodeCount: 2,
+        pendingWeightSum: 7,
+        mgmSuggestion: {
+          domainKey: 'rust_backend',
+          recommendedTriple: { harness: 'codex', modelId: 'gpt-5.4', effort: 'high' },
+          winRatePct: 92,
+          sampleCount: 12,
+          rationale: '在 Rust 后端切片近 12 次任务中胜率 92%，建议切换至 Codex GPT-5.4',
+        },
+      };
+      selfEvolutionByHost.set(targetHostId, nextSe);
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId: targetProjectId,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: { kind: 'learning_item_upserted', item: seItems[0]!, op: 'revise' },
+        },
+      ]);
+
+      optimizerScenarioMode = opts?.emptyFeatureTree
+        ? 'empty'
+        : opts?.withSandboxApproval
+          ? 'approval'
+          : 'ready';
+      optimizationByHostProject.delete(`${targetHostId}:${targetProjectId}`);
+      const optSnap = ensureFixtureOptimizationSnapshot(targetHostId, targetProjectId);
+      const firstRun = optSnap.recentRuns[0];
+      if (opts?.withSandboxApproval && firstRun) {
+        const approvalId = 'appr-opt-inline-s42';
+        fixtureOwnedApprovalIds.add(approvalId);
+        const approval: PendingApprovalSummary = {
+          approvalId,
+          taskId: (tasksByHost.get(targetHostId) ?? [])[0]?.taskId ?? 'task-opt-s42',
+          sessionId: 'sess-opt-s42',
+          risk: 'medium',
+          toolName: 'Bash(cargo test -p cc-engine --test s41_six_role_pipeline_and_gates)',
+          inputJson: JSON.stringify({ command: 'cargo test -p cc-engine --test s41_six_role_pipeline_and_gates' }),
+          supportsUpdatedInput: false,
+          sessionTrustPrefix: 'cargo test',
+          hibernated: false,
+          createdAtMs: now,
+        };
+        pendingApprovalsByHost.set(targetHostId, [
+          approval,
+          ...(pendingApprovalsByHost.get(targetHostId) ?? []).filter((a) => a.approvalId !== approvalId),
+        ]);
+        const updatedFirst: OptimizationRunDto = {
+          ...firstRun,
+          disposition: 'running',
+          currentRole: 'implementer',
+          pendingApprovalId: approvalId,
+        };
+        const updatedOpt: OptimizationConsoleSnapshotDto = {
+          ...optSnap,
+          recentRuns: [updatedFirst, ...optSnap.recentRuns.slice(1)],
+          runInFlight: true,
+        };
+        optimizationByHostProject.set(`${targetHostId}:${targetProjectId}`, updatedOpt);
+        emitEventBatch(targetHostId, [
+          {
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetProjectId,
+            taskId: approval.taskId,
+            sessionId: approval.sessionId,
+            tsMs: now,
+            causalityCmdId: null,
+            event: {
+              kind: 'approval_requested',
+              approval_id: approvalId,
+              risk: 'medium',
+              tool_name: approval.toolName,
+              input_json: approval.inputJson,
+              supports_updated_input: false,
+              session_trust_prefix: 'cargo test',
+              hibernated: false,
+            },
+          },
+          {
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetProjectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now + 1,
+            causalityCmdId: null,
+            event: { kind: 'optimization_run_updated', run: updatedFirst },
+          },
+        ]);
+      } else {
+        emitEventBatch(targetHostId, [
+          {
+            hostId: targetHostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: targetProjectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: null,
+            event: {
+              kind: 'optimization_feature_tree_updated',
+              project_id: targetProjectId,
+              node_count: optSnap.featureNodes.length,
+            },
+          },
+        ]);
+      }
+    },
+
+    simulateRemoteOptimizationProposalSettled(
+      runId: string,
+      disposition: 'merged' | 'discarded',
+      decidedBy = 'Mac Studio',
+      hostId?: string,
+    ) {
+      const targetHostId = hostId ?? DEFAULT_HOST_ID;
+      const projectId = optimizationRunProjectByHostRun.get(`${targetHostId}:${runId}`);
+      if (!projectId) return;
+      const key = `${targetHostId}:${projectId}`;
+      const cur = optimizationByHostProject.get(key);
+      if (!cur) return;
+      const existing = cur.recentRuns.find((r) => r.runId === runId);
+      if (!existing) return;
+      const now = Date.now();
+      const settledRun: OptimizationRunDto = {
+        ...existing,
+        disposition,
+        mergeCommitSha: disposition === 'merged' ? `peer${String(now).slice(-6)}` : null,
+        rootCauseExcerpt:
+          disposition === 'merged'
+            ? `已由 ${decidedBy} 批准合入`
+            : `已由 ${decidedBy} 丢弃提案`,
+        completedAtMs: now,
+        lastHeartbeatMs: now,
+      };
+      optimizationByHostProject.set(key, {
+        ...cur,
+        recentRuns: cur.recentRuns.map((r) => (r.runId === runId ? settledRun : r)),
+      });
+      emitEventBatch(targetHostId, [
+        {
+          hostId: targetHostId,
+          eventSeq: ++doctorEventSeq,
+          projectId,
+          taskId: null,
+          sessionId: null,
+          tsMs: now,
+          causalityCmdId: null,
+          event: { kind: 'optimization_run_updated', run: settledRun },
+        },
+      ]);
     },
   };
 

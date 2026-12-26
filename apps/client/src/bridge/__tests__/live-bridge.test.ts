@@ -514,4 +514,284 @@ describe('live-bridge PWA /ws/e2ee RelayPacket framing & signed MailboxRevoke (S
     const byteLen = new TextEncoder().encode(JSON.stringify(snap)).length;
     expect(byteLen).toBeLessThan(256 * 1024);
   });
+
+  it('queues System 2 self-optimization commands offline, exposes /feedback builtin, and bounds PWA snapshot < 256 KiB', async () => {
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    seedHostAndQueue();
+
+    const wasm: PwaWasmCryptoRuntime = {
+      createSessionCipher: () => ({
+        decode_relay_packet_and_open_event: () => JSON.stringify({ kind: 'ignored' }),
+      }),
+      encode_relay_subscribe_client: () => new Uint8Array([0x01]),
+      encode_relay_mailbox_revoke: () => new Uint8Array([0x02]),
+      decode_relay_revoke_ack_json: () => JSON.stringify({ removed: true }),
+    };
+
+    const bridge = createLiveClientBridge(wasm);
+    const slashes = await bridge.listSlashCommands('host-pwa-01', 'task-1');
+    expect(slashes.some((s) => s.name === '/feedback' && s.template === '/feedback ')).toBe(true);
+
+    const fbAck = await bridge.submitOptimizationFeedback(
+      'host-pwa-01',
+      'proj-alpha',
+      '移动端 Diff 面板在弱网重连后需保持滚动位置',
+      { preferOfflineMailbox: true },
+    );
+    expect(fbAck.queuedOffline).toBe(true);
+
+    const mergeAck = await bridge.approveOptimizationMerge('host-pwa-01', 'run-review-1', {
+      projectId: 'proj-alpha',
+      preferOfflineMailbox: true,
+    });
+    expect(mergeAck.queuedOffline).toBe(true);
+
+    const queued = await bridge.listOfflineQueue('host-pwa-01');
+    expect(queued.some((q) => q.summaryLabel.includes('自优化'))).toBe(true);
+
+    const snap = await bridge.getOptimizationConsoleSnapshot('host-pwa-01', 'proj-alpha');
+    expect(snap.config.failureCooldownHours).toBe(18);
+    const snapBytes = new TextEncoder().encode(JSON.stringify(snap)).length;
+    expect(snapBytes).toBeLessThan(256 * 1024);
+  });
+
+  it('applies FD-9 two-tier failure cooldown (2nd gate_failed = 18h) and guarantees < 256 KiB budget on huge runs', async () => {
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    seedHostAndQueue();
+
+    const hugeExcerpt = 'E'.repeat(90_000);
+    const eventsQueue: EventEnvelope[] = [
+      {
+        hostId: 'host-pwa-01',
+        eventSeq: 11,
+        projectId: 'proj-huge',
+        taskId: null,
+        sessionId: null,
+        tsMs: 1_760_000_001_000,
+        causalityCmdId: null,
+        event: {
+          kind: 'optimization_feature_tree_updated',
+          project_id: 'proj-huge',
+          node_count: 6,
+        },
+      },
+      ...[1, 2, 3, 4].map(
+        (idx): EventEnvelope => ({
+          hostId: 'host-pwa-01',
+          eventSeq: 11 + idx,
+          projectId: 'proj-huge',
+          taskId: null,
+          sessionId: null,
+          tsMs: 1_760_000_001_000 + idx * 1_000,
+          causalityCmdId: null,
+          event: {
+            kind: 'optimization_run_updated',
+            run: {
+              runId: `run-huge-${idx}`,
+              projectId: 'proj-huge',
+              nodeKey: 'l3-inbox-merge',
+              parentL2Key: 'l2-optimizer-console',
+              parentL1Key: 'l1-dual-viewport-ui',
+              surfaceKind: 'ui_ux',
+              archConsolidation: false,
+              baselineState: 'synced',
+              baseCommitSha: 'aca0b0e',
+              worktreeBranch: `opt/huge-${idx}`,
+              disposition: 'gate_failed',
+              currentRole: 'tester',
+              reworkRound: 2,
+              claimedFindingIds: [],
+              touchedPaths: ['apps/client/src/features/inbox/UnifiedInboxOverlay.tsx'],
+              roleReceipts: [],
+              gateEvaluation: null,
+              hasDiffSnapshot: false,
+              mergeCommitSha: null,
+              pendingApprovalId: null,
+              rootCauseExcerpt: hugeExcerpt,
+              errorCode: 'OPTIMIZER_GATE_FAILED',
+              lastHeartbeatMs: 1_760_000_001_000 + idx * 1_000,
+              startedAtMs: 1_760_000_000_000,
+              completedAtMs: 1_760_000_001_000 + idx * 1_000,
+            },
+          },
+        }),
+      ),
+    ];
+
+    let cursor = 0;
+    const wasm: PwaWasmCryptoRuntime = {
+      createSessionCipher: () => ({
+        decode_relay_packet_and_open_event: () => {
+          const ev = eventsQueue[cursor++];
+          return JSON.stringify(ev ? { kind: 'event', event: ev } : { kind: 'ignored' });
+        },
+      }),
+      encode_relay_subscribe_client: () => new Uint8Array([0x01]),
+      encode_relay_mailbox_revoke: () => new Uint8Array([0x02]),
+      decode_relay_revoke_ack_json: () => JSON.stringify({ removed: true }),
+    };
+
+    const bridge = createLiveClientBridge(wasm);
+    const unsub = bridge.subscribeEvents('host-pwa-01', () => {});
+    const ws = MockWebSocket.instances[0]!;
+    ws.emitOpen();
+
+    // Emit tree init + 1st gate_failed -> consecutiveGateFailures = 1, NO cooldown yet!
+    ws.emitBinary(new Uint8Array([0x01]));
+    ws.emitBinary(new Uint8Array([0x02]));
+    await new Promise((r) => setTimeout(r, 0));
+    const afterFirst = await bridge.getOptimizationConsoleSnapshot('host-pwa-01', 'proj-huge');
+    const nodeAfter1 = afterFirst.featureNodes.find((n) => n.nodeKey === 'l3-inbox-merge');
+    expect(nodeAfter1?.consecutiveGateFailures).toBe(1);
+    expect(nodeAfter1?.failureCooldownUntilMs).toBeNull();
+
+    // Emit 2nd, 3rd, 4th huge gate_failed runs -> cooldown activates at 18h & total size stays < 256 KiB!
+    ws.emitBinary(new Uint8Array([0x03]));
+    await new Promise((r) => setTimeout(r, 0));
+    const afterSecond = await bridge.getOptimizationConsoleSnapshot('host-pwa-01', 'proj-huge');
+    const nodeAfter2 = afterSecond.featureNodes.find((n) => n.nodeKey === 'l3-inbox-merge');
+    expect(nodeAfter2?.consecutiveGateFailures).toBe(2);
+    expect(nodeAfter2?.failureCooldownUntilMs).toBe(1_760_000_003_000 + 18 * 3_600_000);
+
+    ws.emitBinary(new Uint8Array([0x04]));
+    ws.emitBinary(new Uint8Array([0x05]));
+    await new Promise((r) => setTimeout(r, 0));
+    const afterFourHuge = await bridge.getOptimizationConsoleSnapshot('host-pwa-01', 'proj-huge');
+    const totalBytes = new TextEncoder().encode(JSON.stringify(afterFourHuge)).length;
+    expect(totalBytes).toBeLessThan(256 * 1024);
+
+    unsub();
+  });
+
+  it('settles merged findings strictly by touchedPaths intersection (FD-9 §9.2)', async () => {
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    seedHostAndQueue();
+
+    const eventsQueue: EventEnvelope[] = [
+      {
+        hostId: 'host-pwa-01',
+        eventSeq: 21,
+        projectId: 'proj-touch',
+        taskId: null,
+        sessionId: null,
+        tsMs: 1_760_000_010_000,
+        causalityCmdId: null,
+        event: {
+          kind: 'optimization_finding_upserted',
+          deduplicated: false,
+          finding: {
+            findingId: 'f-touched',
+            projectId: 'proj-touch',
+            nodeKey: 'l3-inbox-merge',
+            filePath: 'apps/client/src/a.ts',
+            fingerprint: 'fp-a',
+            severity: 'high',
+            source: 'user_feedback',
+            title: 'Touched finding',
+            evidence: 'a',
+            status: 'claimed',
+            claimedByRunId: 'run-merge-1',
+            attemptCount: 1,
+            createdAtMs: 1_760_000_010_000,
+            updatedAtMs: 1_760_000_010_000,
+          },
+        },
+      },
+      {
+        hostId: 'host-pwa-01',
+        eventSeq: 22,
+        projectId: 'proj-touch',
+        taskId: null,
+        sessionId: null,
+        tsMs: 1_760_000_010_100,
+        causalityCmdId: null,
+        event: {
+          kind: 'optimization_finding_upserted',
+          deduplicated: false,
+          finding: {
+            findingId: 'f-untouched',
+            projectId: 'proj-touch',
+            nodeKey: 'l3-inbox-merge',
+            filePath: 'apps/client/src/b.ts',
+            fingerprint: 'fp-b',
+            severity: 'medium',
+            source: 'broad_scan',
+            title: 'Untouched finding',
+            evidence: 'b',
+            status: 'claimed',
+            claimedByRunId: 'run-merge-1',
+            attemptCount: 1,
+            createdAtMs: 1_760_000_010_100,
+            updatedAtMs: 1_760_000_010_100,
+          },
+        },
+      },
+      {
+        hostId: 'host-pwa-01',
+        eventSeq: 23,
+        projectId: 'proj-touch',
+        taskId: null,
+        sessionId: null,
+        tsMs: 1_760_000_011_000,
+        causalityCmdId: null,
+        event: {
+          kind: 'optimization_run_updated',
+          run: {
+            runId: 'run-merge-1',
+            projectId: 'proj-touch',
+            nodeKey: 'l3-inbox-merge',
+            parentL2Key: null,
+            parentL1Key: null,
+            surfaceKind: 'ui_ux',
+            archConsolidation: false,
+            baselineState: 'synced',
+            baseCommitSha: 'aca0b0e',
+            worktreeBranch: 'opt/merge-1',
+            disposition: 'merged',
+            currentRole: null,
+            reworkRound: 0,
+            claimedFindingIds: ['f-touched', 'f-untouched'],
+            touchedPaths: ['./apps/client/src/a.ts'],
+            roleReceipts: [],
+            gateEvaluation: null,
+            hasDiffSnapshot: false,
+            mergeCommitSha: 'abc1234',
+            pendingApprovalId: null,
+            rootCauseExcerpt: null,
+            errorCode: null,
+            lastHeartbeatMs: 1_760_000_011_000,
+            startedAtMs: 1_760_000_010_000,
+            completedAtMs: 1_760_000_011_000,
+          },
+        },
+      },
+    ];
+
+    let cursor = 0;
+    const wasm: PwaWasmCryptoRuntime = {
+      createSessionCipher: () => ({
+        decode_relay_packet_and_open_event: () => {
+          const ev = eventsQueue[cursor++];
+          return JSON.stringify(ev ? { kind: 'event', event: ev } : { kind: 'ignored' });
+        },
+      }),
+      encode_relay_subscribe_client: () => new Uint8Array([0x01]),
+      encode_relay_mailbox_revoke: () => new Uint8Array([0x02]),
+      decode_relay_revoke_ack_json: () => JSON.stringify({ removed: true }),
+    };
+
+    const bridge = createLiveClientBridge(wasm);
+    const unsub = bridge.subscribeEvents('host-pwa-01', () => {});
+    const ws = MockWebSocket.instances[0]!;
+    ws.emitOpen();
+    ws.emitBinary(new Uint8Array([0x01]));
+    ws.emitBinary(new Uint8Array([0x02]));
+    ws.emitBinary(new Uint8Array([0x03]));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const snap = await bridge.getOptimizationConsoleSnapshot('host-pwa-01', 'proj-touch');
+    expect(snap.findings.find((f) => f.findingId === 'f-touched')?.status).toBe('resolved');
+    expect(snap.findings.find((f) => f.findingId === 'f-untouched')?.status).toBe('open');
+    unsub();
+  });
 });

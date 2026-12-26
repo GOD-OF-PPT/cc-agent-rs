@@ -388,6 +388,10 @@ fn slash_catalog_strictly_isolates_active_harness_and_excludes_future_stubs() {
         claude_names.contains(&"/goal"),
         "S-23 unlocks /goal in Group 1 builtins"
     );
+    assert!(
+        claude_names.contains(&"/feedback"),
+        "S-42 unlocks /feedback in Group 1 builtins"
+    );
 
     let codex_cmds = list_scoped_slash_commands(&tmp, HarnessKind::Codex, &redactor);
     let codex_names: Vec<&str> = codex_cmds.iter().map(|c| c.name.as_str()).collect();

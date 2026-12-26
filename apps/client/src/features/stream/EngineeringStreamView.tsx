@@ -1843,6 +1843,99 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       if (trimmed.length === 0 && outgoingMentions.length === 0 && readyAssetHashes.length === 0) {
         return;
       }
+
+      // System 2 Composer `/feedback <内容>` interception (`S-42` §三 row 7):
+      // Validates non-empty body, submits directly to Findings Backlog under 3-stage envelope,
+      // and restores exact `/feedback <内容>` verbatim on failure!
+      if (trimmed === '/feedback' || /^\/feedback\s+/.test(trimmed)) {
+        const feedbackBody = trimmed.replace(/^\/feedback\s*/, '').trim();
+        if (feedbackBody.length === 0) {
+          setStreamActionError({
+            code: 'INVALID_PROJECT_CONFIG',
+            hostId: host.alias,
+            harness: null,
+            summary: '请在 /feedback 后输入具体缺陷或改进建议，例如：/feedback 离线重连后列表闪烁',
+            recovery: { kind: 'dismiss', label: '继续补充' },
+          });
+          setDraft('/feedback ');
+          return;
+        }
+        const targetProjectId = task?.projectId ?? '';
+        if (!targetProjectId) {
+          setStreamActionError({
+            code: 'INVALID_PROJECT_CONFIG',
+            hostId: host.alias,
+            harness: null,
+            summary: '当前会话尚未关联项目，无法写入项目自优化问题池',
+            recovery: { kind: 'dismiss', label: '我知道了' },
+          });
+          setDraft(promptText);
+          return;
+        }
+        const attemptId = ++sendAttemptIdRef.current;
+        inFlightDraftRef.current = promptText;
+        lastFailedActionRef.current = null;
+        setStreamActionError(null);
+        setSessionResetNotice(null);
+        setActiveTrigger(null);
+        setSubmissionPhase('silent_lock');
+        setPhaseText(undefined);
+        clearSendTimers();
+
+        phaseTimerRef.current = window.setTimeout(() => {
+          if (sendAttemptIdRef.current !== attemptId) return;
+          setSubmissionPhase('phase_progress');
+          setPhaseText('正在写入项目自优化问题池…');
+        }, 150);
+
+        escapeTimerRef.current = window.setTimeout(() => {
+          if (sendAttemptIdRef.current !== attemptId) return;
+          setSubmissionPhase('stalled_escape');
+          setPhaseText('响应较慢（已等待 5s）');
+        }, 5_000);
+
+        try {
+          const ack = await bridge.submitOptimizationFeedback(
+            host.hostId,
+            targetProjectId,
+            feedbackBody,
+          );
+          if (sendAttemptIdRef.current !== attemptId) return;
+          clearSendTimers();
+          setSubmissionPhase('idle');
+          setPhaseText(undefined);
+          if (clearComposerOnAck) {
+            setDraft('');
+            setMentions([]);
+            setAttachments([]);
+          }
+          setSessionResetNotice(
+            ack.queuedOffline
+              ? '宿主机离线，/feedback 已入离线密文信箱等待写入项目自优化问题池'
+              : '已写入项目自优化问题池（Findings Backlog），下一轮自优化巡检将优先认领',
+          );
+        } catch (err) {
+          if (sendAttemptIdRef.current !== attemptId) return;
+          clearSendTimers();
+          setSubmissionPhase('idle');
+          setPhaseText(undefined);
+          // Zero-loss verbatim draft restore (`S-42` §三 row 7)
+          setDraft(promptText);
+          setStreamActionError(
+            isStructuredAppError(err)
+              ? err
+              : {
+                  code: 'INTERNAL_ERROR',
+                  hostId: host.alias,
+                  harness: null,
+                  summary: '写入项目自优化问题池失败，/feedback 草稿已原样保留在输入框中',
+                  recovery: { kind: 'restore_draft', label: '重试提交' },
+                },
+          );
+        }
+        return;
+      }
+
       const effectivePrompt =
         trimmed.length > 0 ? promptText : '请结合所附上下文与截图进行分析。';
 
@@ -2321,7 +2414,11 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const handleComposerSubmit = useCallback(
     (text: string) => {
       if (isTaskCancelled) return;
-      if (stream.running) {
+      const trimmed = text.trim();
+      const isFeedbackSlash = trimmed === '/feedback' || /^\/feedback\s+/.test(trimmed);
+      if (isFeedbackSlash) {
+        void dispatchTurnPrompt(text, true);
+      } else if (stream.running) {
         void dispatchSteer(text);
       } else {
         void dispatchTurnPrompt(text, true);
@@ -2485,6 +2582,58 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     if (promptToQueue.trim().length === 0 && queuedMentions.length === 0 && readyHashes.length === 0) {
       return;
     }
+    const trimmedPrompt = promptToQueue.trim();
+    if (trimmedPrompt === '/feedback' || /^\/feedback\s+/.test(trimmedPrompt)) {
+      const feedbackBody = trimmedPrompt.replace(/^\/feedback\s*/, '').trim();
+      const targetProjectId = task?.projectId ?? '';
+      if (feedbackBody.length === 0 || !targetProjectId) {
+        clearSendTimers();
+        setSubmissionPhase('idle');
+        setPhaseText(undefined);
+        setDraft(promptToQueue);
+        return;
+      }
+      const attemptId = ++sendAttemptIdRef.current;
+      clearSendTimers();
+      setStreamActionError(null);
+      setSubmissionPhase('silent_lock');
+      setPhaseText(undefined);
+      try {
+        await bridge.submitOptimizationFeedback(
+          host.hostId,
+          targetProjectId,
+          feedbackBody,
+          { preferOfflineMailbox: true },
+        );
+        if (sendAttemptIdRef.current !== attemptId) return;
+        setSubmissionPhase('idle');
+        setPhaseText(undefined);
+        setDraft('');
+        setMentions([]);
+        setAttachments([]);
+        setSessionResetNotice(
+          '响应较慢，/feedback 已转入离线密文信箱排队等待写入项目自优化问题池',
+        );
+      } catch (err) {
+        if (sendAttemptIdRef.current !== attemptId) return;
+        setSubmissionPhase('idle');
+        setPhaseText(undefined);
+        setDraft(promptToQueue);
+        setStreamActionError(
+          isStructuredAppError(err)
+            ? err
+            : {
+                code: 'RELAY_UNREACHABLE',
+                hostId: host.alias,
+                harness: null,
+                summary: '/feedback 写入离线密文信箱失败，草稿已原样保留在输入框中',
+                recovery: { kind: 'restore_draft', label: '重试提交' },
+              },
+        );
+      }
+      return;
+    }
+
     const effectivePrompt =
       promptToQueue.trim().length > 0 ? promptToQueue : '请结合所附上下文与截图进行分析。';
 

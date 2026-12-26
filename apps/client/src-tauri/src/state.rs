@@ -7,25 +7,33 @@ use cc_client_core::{
     SR10_IDLE_RSS_LIMIT_BYTES, WarmedSyntaxHighlighter, current_process_rss_bytes,
 };
 use cc_crypto::{DeviceIdentity, SecretRedactor, decode_hex_array, derive_sas_6digit, encode_hex};
-use cc_db::{ClientReplicaStore, SqliteClientReplicaStore};
+use cc_db::{
+    ClientReplicaStore, HostStore, SqliteClientReplicaStore, SqliteHostStore,
+    StoredOptimizationRunRecord,
+};
 use cc_protocol::{
     AppError, AuthorizedClientSummary, BurnInCutoverReport, ChangedFileSummary, ClientCommand,
-    ClientCommandEnvelope, ClientForm, ConnectionHostEvent, ConnectionPhase, CronJobSummary,
-    CronSchedulePreview, DiffCommentItem, DiffViewport, DomainEvent, EffectiveSettings, ErrorCode,
-    EventEnvelope, ExternalSessionPreview, ExternalSessionSummary, HarnessKind,
-    HostConnectionSnapshot, HostDoctorReport, HostSummary, LEARNING_TURN1_MAX_EXPRESSION_SLOTS,
+    ClientForm, ConnectionHostEvent, ConnectionPhase, CronJobSummary, CronSchedulePreview,
+    DiffCommentItem, DiffViewport, DomainEvent, EffectiveSettings, ErrorCode, EventEnvelope,
+    ExternalSessionPreview, ExternalSessionSummary, FeatureMicroSpecCardDto,
+    FoundationBridgeSummaryDto, FourGateEvaluationDto, HarnessKind, HostConnectionSnapshot,
+    HostDoctorReport, HostSummary, LEARNING_TURN1_MAX_EXPRESSION_SLOTS,
     LEARNING_TURN1_MAX_GUARDRAIL_SLOTS, LEARNING_TURN1_MAX_PERSONA_SLOTS,
     LEARNING_TURN1_MAX_PREAMBLE_CHARS, LEARNING_TURN1_MAX_TOTAL_SLOTS, LearningCategory,
     LearningEpisodeStatus, LearningItemDto, LearningMountTier, LearningRevisionDto,
-    LearningRevisionOp, LearningScope, NativeTrayBadgeState, OfflineQueueItem,
-    OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
-    PairingOfferV2,
-    PendingApprovalSummary, ProjectPathPreflight, ProjectSummary, PtyControlFrame,
-    QuotaSnapshotDto, RouteTier, SearchHit, SecurityPostureReport, SelfEvolutionConfigDto,
+    LearningRevisionOp, LearningScope, NativeTrayBadgeState, OPTIMIZER_DIFF_SNAPSHOT_MAX_BYTES,
+    OfflineQueueItem, OfflineSkippedNotice, OptimizationConsoleSnapshotDto,
+    OptimizationDiffResultDto, OptimizationDiffTier, OptimizationFindingStatus,
+    OptimizationRoleReceiptDto, OptimizationRunDisposition, OptimizationRunDto,
+    OptimizationSurfaceKind, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
+    PairingOfferV2, PendingApprovalSummary, ProjectFeatureNodeDto, ProjectOptimizationConfigDto,
+    ProjectPathPreflight, ProjectSummary, PtyControlFrame, QuotaSnapshotDto, RemoteBaselineState,
+    RouteTier, ScheduleSelectionDto, SearchHit, SecurityPostureReport, SelfEvolutionConfigDto,
     SelfEvolutionSnapshotDto, SlashCommandItem, TaskAssetSummary, TaskDetail, TeamTemplateDto,
     Turn1MemoryBundleDto, UnifiedInboxItem, V1ProjectImportPreview, WIRE_PROTOCOL_MAJOR,
     WIRE_PROTOCOL_MINOR, WorkspaceFileMatch, WorktreeGcCandidate,
 };
+use cc_protocol::ClientCommandEnvelope;
 use cc_transport::{
     FourTierConfig, FourTierTransportRouter, HostTransport, TransportError,
     ipc::{open_pty_stream_tier0_ipc, probe_tier0_ipc, send_pairing_handshake_tier0_ipc},
@@ -234,6 +242,9 @@ struct CachedHostProjections {
     routing_priors: HashMap<String, RoutingPriorsMap>,
     quotas: HashMap<String, Vec<QuotaSnapshotDto>>,
     task_triples: HashMap<(String, String), cc_protocol::ExecutorTriple>,
+    optimization_snapshots: HashMap<(String, String), OptimizationConsoleSnapshotDto>,
+    optimization_run_projects: HashMap<(String, String), String>,
+    optimization_diffs: HashMap<(String, String), OptimizationDiffResultDto>,
     changed_files: HashMap<String, Vec<ChangedFileSummary>>,
     offline_queues: HashMap<String, Vec<OfflineQueueItem>>,
 }
@@ -641,6 +652,32 @@ fn summarize_offline_command(command: &ClientCommand) -> (String, Option<String>
         ),
         ClientCommand::SetTaskMute { task_id, .. } => {
             ("更新任务通知静音".to_owned(), Some(task_id.clone()))
+        }
+        ClientCommand::InitOptimizationFeatureTree { .. } => {
+            ("初始化项目自优化三级功能树".to_owned(), None)
+        }
+        ClientCommand::UpdateOptimizationConfig { .. } => {
+            ("更新项目自优化配置与 6 角色覆盖".to_owned(), None)
+        }
+        ClientCommand::StartOptimizationRun { input } => (
+            format!(
+                "触发项目自优化巡检（{}）",
+                input
+                    .target_node_key
+                    .as_deref()
+                    .unwrap_or("智能推荐冷区切片")
+            ),
+            None,
+        ),
+        ClientCommand::ApproveOptimizationMerge { run_id, .. } => {
+            (format!("批准合入自优化提案（{run_id}）"), None)
+        }
+        ClientCommand::DiscardOptimizationRun { run_id, .. } => {
+            (format!("丢弃自优化提案（{run_id}）"), None)
+        }
+        ClientCommand::SubmitOptimizationFeedback { body, .. } => {
+            let preview: String = body.trim().chars().take(36).collect();
+            (format!("/feedback 问题池：{preview}"), None)
         }
         _ => ("离线加密排队指令".to_owned(), None),
     }
@@ -1646,6 +1683,173 @@ impl DesktopAppState {
             rev.reason = sanitize_projected_text(&rev.reason, &redactor);
         }
         Ok(revs)
+    }
+
+    pub async fn get_optimization_console_snapshot(
+        &self,
+        host_id: &str,
+        project_id: &str,
+    ) -> Result<OptimizationConsoleSnapshotDto, AppError> {
+        let project_id = project_id.trim();
+        if project_id.is_empty() {
+            return Err(
+                AppError::from_code(ErrorCode::InvalidProjectConfig, Some(host_id.to_owned()), None)
+                    .with_summary("请选择有效项目后再查看自优化控制台"),
+            );
+        }
+        let redactor = SecretRedactor::new();
+
+        // When attached to same-machine Tier-0 `cc-daemon`, read SSoT directly from `host.db`.
+        let local_db_path = self.local_daemon_host_db_path(host_id).await;
+        if let Some(host_db) = local_db_path
+            && let Ok(store) = SqliteHostStore::open_file(&host_db, host_id)
+            && let Ok(mut snap) =
+                build_local_host_optimization_snapshot(&store, project_id, &redactor).await
+        {
+            // Preserve live in-flight state if a streaming event updated projection faster than commit.
+            let proj_in_flight = {
+                let mut proj = self.projections.write().await;
+                let was_in_flight = proj
+                    .optimization_snapshots
+                    .get(&(host_id.to_owned(), project_id.to_owned()))
+                    .map(|p| p.run_in_flight)
+                    .unwrap_or(false);
+                for run in &snap.recent_runs {
+                    proj.optimization_run_projects
+                        .insert((host_id.to_owned(), run.run_id.clone()), run.project_id.clone());
+                }
+                snap.run_in_flight = snap.run_in_flight || was_in_flight;
+                proj.optimization_snapshots
+                    .insert((host_id.to_owned(), project_id.to_owned()), snap.clone());
+                snap.run_in_flight
+            };
+            snap.run_in_flight = proj_in_flight;
+            redact_optimization_console_snapshot(&mut snap, &redactor);
+            return Ok(snap);
+        }
+
+        let mut snap = {
+            let proj = self.projections.read().await;
+            let mut s = proj
+                .optimization_snapshots
+                .get(&(host_id.to_owned(), project_id.to_owned()))
+                .cloned()
+                .unwrap_or_else(|| empty_optimization_console_snapshot(project_id));
+            if let Some(se) = proj.self_evolution.get(host_id) {
+                s.foundation_bridge = compute_projected_foundation_bridge(se, project_id);
+            }
+            if s.next_candidate.is_none() {
+                s.next_candidate =
+                    compute_projected_next_candidate(&s.feature_nodes, &s.foundation_bridge, now_unix_ms());
+            }
+            s
+        };
+        redact_optimization_console_snapshot(&mut snap, &redactor);
+        Ok(snap)
+    }
+
+    pub async fn get_optimization_diff(
+        &self,
+        host_id: &str,
+        run_id: &str,
+    ) -> Result<OptimizationDiffResultDto, AppError> {
+        let run_id = run_id.trim();
+        if run_id.is_empty() {
+            return Err(
+                AppError::from_code(ErrorCode::InvalidProjectConfig, Some(host_id.to_owned()), None)
+                    .with_summary("无效的自优化轮次标识"),
+            );
+        }
+        let redactor = SecretRedactor::new();
+
+        // When attached to same-machine Tier-0 `cc-daemon`, run full 3-tier fallback against `host.db`.
+        if let Some(host_db) = self.local_daemon_host_db_path(host_id).await
+            && let Ok(store) = SqliteHostStore::open_file(&host_db, host_id)
+            && let Ok(Some(run)) = store.get_optimization_run(run_id).await
+        {
+            let diff = resolve_local_three_tier_optimization_diff(&store, &run, &redactor).await?;
+            self.projections
+                .write()
+                .await
+                .optimization_diffs
+                .insert((host_id.to_owned(), run_id.to_owned()), diff.clone());
+            return Ok(diff);
+        }
+
+        let proj = self.projections.read().await;
+        if let Some(cached) = proj
+            .optimization_diffs
+            .get(&(host_id.to_owned(), run_id.to_owned()))
+            .cloned()
+        {
+            let (unified_diff, truncated) =
+                sanitize_and_cap_diff_text(&cached.unified_diff, &redactor);
+            let byte_len = u32::try_from(unified_diff.len()).unwrap_or(u32::MAX);
+            return Ok(OptimizationDiffResultDto {
+                run_id: cached.run_id,
+                project_id: cached.project_id,
+                tier: cached.tier,
+                truncated: cached.truncated || truncated,
+                byte_len,
+                unified_diff,
+            });
+        }
+
+        if let Some(project_id) = proj
+            .optimization_run_projects
+            .get(&(host_id.to_owned(), run_id.to_owned()))
+            && let Some(snap) = proj
+                .optimization_snapshots
+                .get(&(host_id.to_owned(), project_id.clone()))
+            && let Some(run) = snap.recent_runs.iter().find(|r| r.run_id == run_id)
+        {
+            let summary_diff = synthesize_projected_diff_summary(run);
+            let (unified_diff, truncated) = sanitize_and_cap_diff_text(&summary_diff, &redactor);
+            let byte_len = u32::try_from(unified_diff.len()).unwrap_or(u32::MAX);
+            let tier = if run.disposition == OptimizationRunDisposition::ReviewReady {
+                OptimizationDiffTier::LiveWorktree
+            } else if run.merge_commit_sha.is_some() {
+                OptimizationDiffTier::MergeCommitBackfill
+            } else {
+                OptimizationDiffTier::OfflineSnapshot
+            };
+            return Ok(OptimizationDiffResultDto {
+                run_id: run.run_id.clone(),
+                project_id: run.project_id.clone(),
+                tier,
+                truncated,
+                byte_len,
+                unified_diff,
+            });
+        }
+
+        Ok(OptimizationDiffResultDto {
+            run_id: run_id.to_owned(),
+            project_id: String::new(),
+            tier: OptimizationDiffTier::OfflineSnapshot,
+            truncated: false,
+            byte_len: 0,
+            unified_diff: String::new(),
+        })
+    }
+
+    async fn local_daemon_host_db_path(&self, host_id: &str) -> Option<PathBuf> {
+        let is_local = self
+            .paired_hosts
+            .read()
+            .await
+            .get(host_id)
+            .and_then(|h| h.ipc_socket_path.as_ref())
+            .is_some();
+        if !is_local {
+            return None;
+        }
+        let host_db = self.daemon_data_dir.join("host.db");
+        if host_db.is_file() {
+            Some(host_db)
+        } else {
+            None
+        }
     }
 
     pub async fn get_effective_settings(
@@ -2683,6 +2887,13 @@ impl DesktopAppState {
             scope: "builtin".to_owned(),
             template: None,
         });
+        items.push(SlashCommandItem {
+            name: "/feedback".to_owned(),
+            description: "向项目自优化问题池（Findings Backlog）快速提交缺陷或改进建议"
+                .to_owned(),
+            scope: "builtin".to_owned(),
+            template: Some("/feedback ".to_owned()),
+        });
         items
     }
 
@@ -3054,8 +3265,161 @@ fn apply_event_to_projections(proj: &mut CachedHostProjections, ev: &EventEnvelo
                 entry.3 = ev.ts_ms;
             }
         }
+        DomainEvent::OptimizationFeatureTreeUpdated {
+            project_id,
+            node_count,
+        } => {
+            let entry = proj
+                .optimization_snapshots
+                .entry((ev.host_id.clone(), project_id.clone()))
+                .or_insert_with(|| empty_optimization_console_snapshot(project_id));
+            if entry.feature_nodes.is_empty() && *node_count > 0 {
+                entry.feature_nodes =
+                    synthesize_remote_projected_feature_tree(project_id, ev.ts_ms);
+            }
+            if let Some(se) = proj.self_evolution.get(&ev.host_id) {
+                entry.foundation_bridge = compute_projected_foundation_bridge(se, project_id);
+            }
+            entry.next_candidate = compute_projected_next_candidate(
+                &entry.feature_nodes,
+                &entry.foundation_bridge,
+                ev.ts_ms,
+            );
+        }
+        DomainEvent::OptimizationConfigUpdated { config } => {
+            let project_id = config.project_id.clone();
+            let entry = proj
+                .optimization_snapshots
+                .entry((ev.host_id.clone(), project_id))
+                .or_insert_with(|| empty_optimization_console_snapshot(&config.project_id));
+            entry.config = (**config).clone();
+        }
+        DomainEvent::OptimizationFindingUpserted { finding, .. } => {
+            let project_id = finding.project_id.clone();
+            let entry = proj
+                .optimization_snapshots
+                .entry((ev.host_id.clone(), project_id))
+                .or_insert_with(|| empty_optimization_console_snapshot(&finding.project_id));
+            entry
+                .findings
+                .retain(|f| f.finding_id != finding.finding_id);
+            entry.findings.insert(0, (**finding).clone());
+            entry
+                .findings
+                .sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+            entry.findings.truncate(200);
+        }
+        DomainEvent::OptimizationRunUpdated { run } => {
+            let project_id = run.project_id.clone();
+            proj.optimization_run_projects.insert(
+                (ev.host_id.clone(), run.run_id.clone()),
+                project_id.clone(),
+            );
+            let entry = proj
+                .optimization_snapshots
+                .entry((ev.host_id.clone(), project_id.clone()))
+                .or_insert_with(|| empty_optimization_console_snapshot(&project_id));
+            entry.recent_runs.retain(|r| r.run_id != run.run_id);
+            entry.recent_runs.insert(0, (**run).clone());
+            entry
+                .recent_runs
+                .sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+            entry.recent_runs.truncate(32);
+            entry.run_in_flight = entry.recent_runs.iter().any(|r| {
+                matches!(
+                    r.disposition,
+                    OptimizationRunDisposition::Preparing | OptimizationRunDisposition::Running
+                )
+            });
+
+            // Sync node coverage / cooldown and claimed finding settlement into projected snapshot (`FD-9 §9.2`).
+            let settled_merged = matches!(
+                run.disposition,
+                OptimizationRunDisposition::Merged | OptimizationRunDisposition::AutoMerged
+            );
+            let settled_healthy_noop =
+                run.disposition == OptimizationRunDisposition::HealthyNoop;
+            let settled_released = settled_healthy_noop
+                || matches!(
+                    run.disposition,
+                    OptimizationRunDisposition::Discarded
+                        | OptimizationRunDisposition::GateFailed
+                        | OptimizationRunDisposition::ReadonlyMutated
+                );
+            if settled_merged || settled_released {
+                let normalized_touched: std::collections::HashSet<String> = run
+                    .touched_paths
+                    .iter()
+                    .map(|p| normalize_optimizer_rel_path(p))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for finding in &mut entry.findings {
+                    if run.claimed_finding_ids.contains(&finding.finding_id) {
+                        finding.status = if settled_merged {
+                            let norm_fp = normalize_optimizer_rel_path(&finding.file_path);
+                            if !norm_fp.is_empty() && normalized_touched.contains(&norm_fp) {
+                                OptimizationFindingStatus::Resolved
+                            } else {
+                                OptimizationFindingStatus::Open
+                            }
+                        } else {
+                            OptimizationFindingStatus::Open
+                        };
+                        finding.claimed_by_run_id = None;
+                        finding.updated_at_ms = ev.ts_ms;
+                    }
+                }
+                if let Some(node) = entry
+                    .feature_nodes
+                    .iter_mut()
+                    .find(|n| n.node_key == run.node_key)
+                {
+                    if settled_merged {
+                        node.coverage_runs = node.coverage_runs.saturating_add(1);
+                        node.healthy_cooldown_until_ms = None;
+                        node.consecutive_gate_failures = 0;
+                        node.failure_cooldown_until_ms = None;
+                    } else if settled_healthy_noop {
+                        node.coverage_runs = node.coverage_runs.saturating_add(1);
+                        let cooldown_ms = i64::from(entry.config.healthy_cooldown_hours)
+                            .saturating_mul(3_600_000);
+                        node.healthy_cooldown_until_ms =
+                            Some(ev.ts_ms.saturating_add(cooldown_ms));
+                        node.consecutive_gate_failures = 0;
+                        node.failure_cooldown_until_ms = None;
+                    } else if run.disposition == OptimizationRunDisposition::GateFailed {
+                        node.consecutive_gate_failures =
+                            node.consecutive_gate_failures.saturating_add(1);
+                        if node.consecutive_gate_failures >= 2 {
+                            let cooldown_ms = i64::from(entry.config.failure_cooldown_hours)
+                                .saturating_mul(3_600_000);
+                            node.failure_cooldown_until_ms =
+                                Some(ev.ts_ms.saturating_add(cooldown_ms));
+                        }
+                    }
+                    node.last_run_at_ms = Some(ev.ts_ms);
+                    node.updated_at_ms = ev.ts_ms;
+                }
+            }
+            if let Some(se) = proj.self_evolution.get(&ev.host_id) {
+                entry.foundation_bridge = compute_projected_foundation_bridge(se, &project_id);
+            }
+            entry.next_candidate = compute_projected_next_candidate(
+                &entry.feature_nodes,
+                &entry.foundation_bridge,
+                ev.ts_ms,
+            );
+        }
         _ => {}
     }
+}
+
+fn normalize_optimizer_rel_path(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_owned()
 }
 
 fn empty_self_evolution_snapshot(host_id: &str) -> SelfEvolutionSnapshotDto {
@@ -3322,6 +3686,577 @@ fn redact_self_evolution_snapshot(snap: &mut SelfEvolutionSnapshotDto, redactor:
         mgm.recommended_triple.model_id =
             sanitize_projected_text(&mgm.recommended_triple.model_id, redactor);
         mgm.rationale = sanitize_projected_text(&mgm.rationale, redactor);
+    }
+}
+
+fn empty_optimization_console_snapshot(project_id: &str) -> OptimizationConsoleSnapshotDto {
+    OptimizationConsoleSnapshotDto {
+        project_id: project_id.to_owned(),
+        config: ProjectOptimizationConfigDto::default_for_project(project_id),
+        foundation_bridge: FoundationBridgeSummaryDto {
+            global_persona_count: 0,
+            expression_defect_count: 0,
+            guardrail_count: 0,
+            project_rule_count: 0,
+            project_friction_weight: 0,
+            top_guardrail_hints: Vec::new(),
+        },
+        feature_nodes: Vec::new(),
+        findings: Vec::new(),
+        recent_runs: Vec::new(),
+        next_candidate: None,
+        run_in_flight: false,
+    }
+}
+
+fn compute_projected_foundation_bridge(
+    se: &SelfEvolutionSnapshotDto,
+    project_id: &str,
+) -> FoundationBridgeSummaryDto {
+    let mut global_persona_count = 0u32;
+    let mut expression_defect_count = 0u32;
+    let mut guardrail_count = 0u32;
+    let mut project_rule_count = 0u32;
+    let mut top_guardrail_hints = Vec::new();
+    for item in &se.items {
+        let in_scope = item.scope == LearningScope::Global
+            || item.project_id.as_deref() == Some(project_id);
+        if !in_scope {
+            continue;
+        }
+        match item.category {
+            LearningCategory::PersonaStyle => {
+                global_persona_count = global_persona_count.saturating_add(1);
+            }
+            LearningCategory::ExpressionDefect => {
+                expression_defect_count = expression_defect_count.saturating_add(1);
+            }
+            LearningCategory::DefectGuardrail => {
+                guardrail_count = guardrail_count.saturating_add(1);
+                if top_guardrail_hints.len() < 4 {
+                    top_guardrail_hints.push(item.title.clone());
+                }
+            }
+            LearningCategory::ProjectRule | LearningCategory::ProjectSkill => {
+                project_rule_count = project_rule_count.saturating_add(1);
+                if top_guardrail_hints.len() < 4 {
+                    top_guardrail_hints.push(item.title.clone());
+                }
+            }
+            LearningCategory::PortableSkill => {}
+        }
+    }
+    let project_friction_weight: u32 = se
+        .recent_episodes
+        .iter()
+        .filter(|ep| ep.project_id.as_deref() == Some(project_id) || ep.project_id.is_none())
+        .fold(0u32, |acc, ep| acc.saturating_add(u32::from(ep.weight)));
+    FoundationBridgeSummaryDto {
+        global_persona_count,
+        expression_defect_count,
+        guardrail_count,
+        project_rule_count,
+        project_friction_weight,
+        top_guardrail_hints,
+    }
+}
+
+fn compute_projected_next_candidate(
+    nodes: &[ProjectFeatureNodeDto],
+    foundation_bridge: &FoundationBridgeSummaryDto,
+    now_ms: i64,
+) -> Option<ScheduleSelectionDto> {
+    let candidate = nodes
+        .iter()
+        .filter(|n| n.level == 3)
+        .filter(|n| {
+            let healthy_cd = n.healthy_cooldown_until_ms.is_some_and(|t| t > now_ms);
+            let fail_cd = n.failure_cooldown_until_ms.is_some_and(|t| t > now_ms);
+            !healthy_cd && !fail_cd
+        })
+        .min_by_key(|n| (n.coverage_runs, n.last_run_at_ms.unwrap_or(0)))?;
+    Some(ScheduleSelectionDto {
+        project_id: candidate.project_id.clone(),
+        node_key: candidate.node_key.clone(),
+        surface_kind: candidate.surface_kind,
+        baseline_state: RemoteBaselineState::Synced,
+        base_commit_sha: None,
+        arch_consolidation: candidate.consecutive_local_patches >= 3,
+        score: 100.0 / (f64::from(candidate.coverage_runs) + 1.0),
+        rationale: format!(
+            "冷区优先：{}（历史覆盖 {} 次，摩擦权重 {}）",
+            candidate.title, candidate.coverage_runs, foundation_bridge.project_friction_weight
+        ),
+        claimed_finding_ids: Vec::new(),
+        failure_blacklist: candidate.failure_blacklist.clone(),
+        foundation_bridge: foundation_bridge.clone(),
+    })
+}
+
+fn synthesize_remote_projected_feature_tree(
+    project_id: &str,
+    now_ms: i64,
+) -> Vec<ProjectFeatureNodeDto> {
+    let mk = |key: &str,
+              parent: Option<&str>,
+              level: u8,
+              title: &str,
+              summary: &str,
+              surface: OptimizationSurfaceKind,
+              paths: Vec<&str>,
+              specs: Vec<FeatureMicroSpecCardDto>| ProjectFeatureNodeDto {
+        project_id: project_id.to_owned(),
+        node_key: key.to_owned(),
+        parent_key: parent.map(str::to_owned),
+        level,
+        title: title.to_owned(),
+        summary: summary.to_owned(),
+        surface_kind: surface,
+        allowed_paths: paths.into_iter().map(str::to_owned).collect(),
+        micro_specs: specs,
+        coverage_runs: 0,
+        consecutive_local_patches: 0,
+        consecutive_gate_failures: 0,
+        failure_blacklist: Vec::new(),
+        healthy_cooldown_until_ms: None,
+        failure_cooldown_until_ms: None,
+        last_run_at_ms: None,
+        updated_at_ms: now_ms,
+    };
+    vec![
+        mk(
+            "l1-core-runtime",
+            None,
+            1,
+            "核心运行时与状态底座",
+            "宿主机守护进程、SQLite SSoT 与安全护栏。",
+            OptimizationSurfaceKind::HostRuntime,
+            vec!["crates/"],
+            Vec::new(),
+        ),
+        mk(
+            "l2-state-pipeline",
+            Some("l1-core-runtime"),
+            2,
+            "会话流与自优化状态引擎",
+            "单沙箱 6 角色流水线与事件投影一致性。",
+            OptimizationSurfaceKind::BackendState,
+            vec!["crates/cc-engine/", "crates/cc-db/"],
+            vec![FeatureMicroSpecCardDto {
+                card_id: "spec-l3-stream-pump".to_owned(),
+                l3_node_key: "l3-stream-pump".to_owned(),
+                title: "事件流泵与命令幂等".to_owned(),
+                surface_kind: OptimizationSurfaceKind::BackendState,
+                allowed_paths: vec!["crates/cc-engine/src/stream_pump.rs".to_owned()],
+                neighbor_invariants: vec!["严禁破坏 cmd_dedup_log 幂等边界".to_owned()],
+                fast_verify_commands: vec!["cargo test -p cc-engine --lib".to_owned()],
+            }],
+        ),
+        mk(
+            "l3-stream-pump",
+            Some("l2-state-pipeline"),
+            3,
+            "事件流泵与命令幂等",
+            "单向事件流消费与重试收敛。",
+            OptimizationSurfaceKind::BackendState,
+            vec!["crates/cc-engine/src/stream_pump.rs"],
+            Vec::new(),
+        ),
+        mk(
+            "l1-dual-viewport-ui",
+            None,
+            1,
+            "双端控制台与交互界面",
+            "桌面 Tauri 与 iOS PWA 统一设计原语与交互闭环。",
+            OptimizationSurfaceKind::UiUx,
+            vec!["apps/client/src/"],
+            Vec::new(),
+        ),
+        mk(
+            "l2-optimizer-console",
+            Some("l1-dual-viewport-ui"),
+            2,
+            "自优化控制台与收件箱联动",
+            "三级功能树、三级 Diff 回看与统一待办收件箱合入提案。",
+            OptimizationSurfaceKind::UiUx,
+            vec![
+                "apps/client/src/features/optimizer/",
+                "apps/client/src/features/inbox/",
+            ],
+            vec![FeatureMicroSpecCardDto {
+                card_id: "spec-l3-inbox-merge".to_owned(),
+                l3_node_key: "l3-inbox-merge".to_owned(),
+                title: "收件箱合入提案与多端竞态".to_owned(),
+                surface_kind: OptimizationSurfaceKind::UiUx,
+                allowed_paths: vec!["apps/client/src/features/inbox/UnifiedInboxOverlay.tsx".to_owned()],
+                neighbor_invariants: vec!["iOS 按钮高度 >= 48px 且多端已处置零报错".to_owned()],
+                fast_verify_commands: vec!["npm --prefix apps/client run typecheck".to_owned()],
+            }],
+        ),
+        mk(
+            "l3-inbox-merge",
+            Some("l2-optimizer-console"),
+            3,
+            "收件箱合入提案与多端竞态",
+            "跨机 review_ready 提案聚合与 Arm-to-Confirm 安全合入。",
+            OptimizationSurfaceKind::UiUx,
+            vec!["apps/client/src/features/inbox/UnifiedInboxOverlay.tsx"],
+            Vec::new(),
+        ),
+    ]
+}
+
+fn stored_optimization_run_to_dto(
+    record: &StoredOptimizationRunRecord,
+    redactor: &SecretRedactor,
+) -> OptimizationRunDto {
+    let mut role_receipts: Vec<OptimizationRoleReceiptDto> =
+        serde_json::from_str(&record.role_receipts_json).unwrap_or_default();
+    for receipt in &mut role_receipts {
+        receipt.summary = sanitize_projected_text(&receipt.summary, redactor);
+        receipt.triple.model_id = sanitize_projected_text(&receipt.triple.model_id, redactor);
+    }
+    let mut gate_evaluation: Option<FourGateEvaluationDto> = record
+        .gate_eval_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    if let Some(eval) = &mut gate_evaluation {
+        for check in &mut eval.checks {
+            check.gate_name = sanitize_projected_text(&check.gate_name, redactor);
+            check.detail = sanitize_projected_text(&check.detail, redactor);
+        }
+        if let Some(rc) = &mut eval.root_cause_excerpt {
+            *rc = sanitize_projected_text(rc, redactor);
+        }
+    }
+    let error_code = match record.disposition {
+        OptimizationRunDisposition::GateFailed => Some(ErrorCode::OptimizerGateFailed),
+        OptimizationRunDisposition::ReadonlyMutated => Some(ErrorCode::OptimizerReadonlyRoleMutated),
+        _ => None,
+    };
+    OptimizationRunDto {
+        run_id: record.run_id.clone(),
+        project_id: record.project_id.clone(),
+        node_key: record.node_key.clone(),
+        parent_l2_key: record.parent_l2_key.clone(),
+        parent_l1_key: record.parent_l1_key.clone(),
+        surface_kind: record.surface_kind,
+        arch_consolidation: record.arch_consolidation,
+        baseline_state: record.baseline_state,
+        base_commit_sha: record.base_commit_sha.clone(),
+        worktree_branch: record.worktree_branch.clone(),
+        disposition: record.disposition,
+        current_role: record.current_role,
+        rework_round: record.rework_round,
+        claimed_finding_ids: record.claimed_finding_ids.clone(),
+        touched_paths: record.touched_paths.clone(),
+        role_receipts,
+        gate_evaluation,
+        has_diff_snapshot: record
+            .diff_snapshot
+            .as_deref()
+            .is_some_and(|s| !s.is_empty()),
+        merge_commit_sha: record.merge_commit_sha.clone(),
+        pending_approval_id: record.pending_approval_id.clone(),
+        root_cause_excerpt: record
+            .root_cause_excerpt
+            .as_deref()
+            .map(|s| sanitize_projected_text(s, redactor)),
+        error_code,
+        last_heartbeat_ms: record.last_heartbeat_ms,
+        started_at_ms: record.started_at_ms,
+        completed_at_ms: record.completed_at_ms,
+    }
+}
+
+async fn build_local_host_optimization_snapshot(
+    store: &SqliteHostStore,
+    project_id: &str,
+    redactor: &SecretRedactor,
+) -> Result<OptimizationConsoleSnapshotDto, AppError> {
+    let config = store
+        .get_project_optimization_config(project_id)
+        .await
+        .map_err(|e| e.to_app_error(None))?;
+    let feature_nodes = store
+        .list_project_feature_nodes(project_id)
+        .await
+        .map_err(|e| e.to_app_error(None))?;
+    let findings = store
+        .list_optimization_findings(project_id, None, None)
+        .await
+        .map_err(|e| e.to_app_error(None))?;
+    let stored_runs = store
+        .list_optimization_runs(project_id, 32)
+        .await
+        .map_err(|e| e.to_app_error(None))?;
+    let recent_runs: Vec<OptimizationRunDto> = stored_runs
+        .iter()
+        .map(|r| stored_optimization_run_to_dto(r, redactor))
+        .collect();
+    let run_in_flight = recent_runs.iter().any(|r| {
+        matches!(
+            r.disposition,
+            OptimizationRunDisposition::Preparing | OptimizationRunDisposition::Running
+        )
+    });
+
+    let items = store
+        .list_learning_items(None, Some(project_id))
+        .await
+        .unwrap_or_default();
+    let episodes = store
+        .list_learning_episodes(None, 80)
+        .await
+        .unwrap_or_default();
+    let se_view = SelfEvolutionSnapshotDto {
+        host_id: String::new(),
+        config: SelfEvolutionConfigDto::default(),
+        turn1_bundle: Turn1MemoryBundleDto {
+            mounted_items: Vec::new(),
+            persona_slots_used: 0,
+            expression_slots_used: 0,
+            guardrail_slots_used: 0,
+            domain_triggered_count: 0,
+            total_chars: 0,
+            proactive_trigger: None,
+            proactive_hint: None,
+            preamble_text: String::new(),
+        },
+        items,
+        recent_episodes: episodes,
+        pending_episode_count: 0,
+        pending_weight_sum: 0,
+        distillation_in_flight: false,
+        last_distillation: None,
+        mgm_suggestion: None,
+    };
+    let foundation_bridge = compute_projected_foundation_bridge(&se_view, project_id);
+    let next_candidate =
+        compute_projected_next_candidate(&feature_nodes, &foundation_bridge, now_unix_ms());
+
+    Ok(OptimizationConsoleSnapshotDto {
+        project_id: project_id.to_owned(),
+        config,
+        foundation_bridge,
+        feature_nodes,
+        findings,
+        recent_runs,
+        next_candidate,
+        run_in_flight,
+    })
+}
+
+fn is_valid_hex_sha(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn sanitize_and_cap_diff_text(raw: &str, redactor: &SecretRedactor) -> (String, bool) {
+    let sanitized = sanitize_projected_text(raw, redactor);
+    if sanitized.len() <= OPTIMIZER_DIFF_SNAPSHOT_MAX_BYTES {
+        return (sanitized, false);
+    }
+    let mut end = OPTIMIZER_DIFF_SNAPSHOT_MAX_BYTES;
+    while end > 0 && !sanitized.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut capped = sanitized[..end].to_owned();
+    capped.push_str("\n…（Diff 已按 256 KiB 安全上限截断）");
+    (capped, true)
+}
+
+async fn run_safe_readonly_git(cwd: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+async fn resolve_local_three_tier_optimization_diff(
+    store: &SqliteHostStore,
+    run: &StoredOptimizationRunRecord,
+    redactor: &SecretRedactor,
+) -> Result<OptimizationDiffResultDto, AppError> {
+    // Tier 1: Live retained sandbox worktree
+    if let Some(ref wt_str) = run.worktree_path {
+        let wt_path = PathBuf::from(wt_str);
+        if wt_path.is_dir() {
+            let range = run
+                .base_commit_sha
+                .as_deref()
+                .filter(|s| is_valid_hex_sha(s))
+                .map(|s| format!("{s}..HEAD"))
+                .unwrap_or_else(|| "HEAD~1..HEAD".to_owned());
+            let raw = match run_safe_readonly_git(&wt_path, &["diff", &range]).await {
+                Some(text) if !text.trim().is_empty() => Some(text),
+                _ => run_safe_readonly_git(&wt_path, &["diff", "HEAD"]).await,
+            };
+            if let Some(text) = raw
+                && !text.trim().is_empty()
+            {
+                let (unified_diff, truncated) = sanitize_and_cap_diff_text(&text, redactor);
+                let byte_len = u32::try_from(unified_diff.len()).unwrap_or(u32::MAX);
+                return Ok(OptimizationDiffResultDto {
+                    run_id: run.run_id.clone(),
+                    project_id: run.project_id.clone(),
+                    tier: OptimizationDiffTier::LiveWorktree,
+                    truncated,
+                    byte_len,
+                    unified_diff,
+                });
+            }
+        }
+    }
+
+    // Tier 2: Persisted redacted offline snapshot (`<= 256 KiB`)
+    if let Some(ref snap) = run.diff_snapshot
+        && !snap.is_empty()
+    {
+        let (unified_diff, truncated) = sanitize_and_cap_diff_text(snap, redactor);
+        let byte_len = u32::try_from(unified_diff.len()).unwrap_or(u32::MAX);
+        return Ok(OptimizationDiffResultDto {
+            run_id: run.run_id.clone(),
+            project_id: run.project_id.clone(),
+            tier: OptimizationDiffTier::OfflineSnapshot,
+            truncated,
+            byte_len,
+            unified_diff,
+        });
+    }
+
+    // Tier 3: Merge commit backfill via `git log -n 1 -m --first-parent -p <merge_sha>` + writeback
+    if let Some(ref merge_sha) = run.merge_commit_sha
+        && is_valid_hex_sha(merge_sha)
+        && let Ok(projects) = store.list_projects().await
+        && let Some(project) = projects.into_iter().find(|p| p.project_id == run.project_id)
+    {
+        let repo_path = PathBuf::from(&project.repo_path);
+        if let Some(raw) = run_safe_readonly_git(
+            &repo_path,
+            &["log", "-n", "1", "-m", "--first-parent", "-p", merge_sha],
+        )
+        .await
+        {
+            let (unified_diff, truncated) = sanitize_and_cap_diff_text(&raw, redactor);
+            let _ = store
+                .backfill_optimization_run_diff_snapshot(&run.run_id, unified_diff.clone())
+                .await;
+            let byte_len = u32::try_from(unified_diff.len()).unwrap_or(u32::MAX);
+            return Ok(OptimizationDiffResultDto {
+                run_id: run.run_id.clone(),
+                project_id: run.project_id.clone(),
+                tier: OptimizationDiffTier::MergeCommitBackfill,
+                truncated,
+                byte_len,
+                unified_diff,
+            });
+        }
+    }
+
+    Ok(OptimizationDiffResultDto {
+        run_id: run.run_id.clone(),
+        project_id: run.project_id.clone(),
+        tier: OptimizationDiffTier::OfflineSnapshot,
+        truncated: false,
+        byte_len: 0,
+        unified_diff: String::new(),
+    })
+}
+
+fn synthesize_projected_diff_summary(run: &OptimizationRunDto) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "# 轮次 {} · 节点 {}（状态：{:?}）",
+        run.run_id, run.node_key, run.disposition
+    ));
+    if let Some(sha) = &run.merge_commit_sha {
+        lines.push(format!("# 合并提交：{sha}"));
+    }
+    if run.touched_paths.is_empty() {
+        lines.push("# 本轮暂无文件改动摘要".to_owned());
+    } else {
+        for p in &run.touched_paths {
+            lines.push(format!("diff --git a/{p} b/{p}"));
+            lines.push(format!("--- a/{p}"));
+            lines.push(format!("+++ b/{p}"));
+        }
+    }
+    lines.join("\n")
+}
+
+fn redact_optimization_console_snapshot(
+    snap: &mut OptimizationConsoleSnapshotDto,
+    redactor: &SecretRedactor,
+) {
+    snap.config.cron_expr = sanitize_projected_text(&snap.config.cron_expr, redactor);
+    for ro in &mut snap.config.role_overrides {
+        ro.triple.model_id = sanitize_projected_text(&ro.triple.model_id, redactor);
+    }
+    for fb in &mut snap.config.fallback_triples {
+        fb.model_id = sanitize_projected_text(&fb.model_id, redactor);
+    }
+    for hint in &mut snap.foundation_bridge.top_guardrail_hints {
+        *hint = sanitize_projected_text(hint, redactor);
+    }
+    for node in &mut snap.feature_nodes {
+        node.title = sanitize_projected_text(&node.title, redactor);
+        node.summary = sanitize_projected_text(&node.summary, redactor);
+        for bl in &mut node.failure_blacklist {
+            *bl = sanitize_projected_text(bl, redactor);
+        }
+        for spec in &mut node.micro_specs {
+            spec.title = sanitize_projected_text(&spec.title, redactor);
+            for inv in &mut spec.neighbor_invariants {
+                *inv = sanitize_projected_text(inv, redactor);
+            }
+            for cmd in &mut spec.fast_verify_commands {
+                *cmd = sanitize_projected_text(cmd, redactor);
+            }
+        }
+    }
+    for finding in &mut snap.findings {
+        finding.file_path = sanitize_projected_text(&finding.file_path, redactor);
+        finding.title = sanitize_projected_text(&finding.title, redactor);
+        finding.evidence = sanitize_projected_text(&finding.evidence, redactor);
+    }
+    for run in &mut snap.recent_runs {
+        for receipt in &mut run.role_receipts {
+            receipt.summary = sanitize_projected_text(&receipt.summary, redactor);
+            receipt.triple.model_id = sanitize_projected_text(&receipt.triple.model_id, redactor);
+        }
+        if let Some(eval) = &mut run.gate_evaluation {
+            for check in &mut eval.checks {
+                check.gate_name = sanitize_projected_text(&check.gate_name, redactor);
+                check.detail = sanitize_projected_text(&check.detail, redactor);
+            }
+            if let Some(rc) = &mut eval.root_cause_excerpt {
+                *rc = sanitize_projected_text(rc, redactor);
+            }
+        }
+        if let Some(rc) = &mut run.root_cause_excerpt {
+            *rc = sanitize_projected_text(rc, redactor);
+        }
+    }
+    if let Some(cand) = &mut snap.next_candidate {
+        cand.rationale = sanitize_projected_text(&cand.rationale, redactor);
+        for bl in &mut cand.failure_blacklist {
+            *bl = sanitize_projected_text(bl, redactor);
+        }
+        for hint in &mut cand.foundation_bridge.top_guardrail_hints {
+            *hint = sanitize_projected_text(hint, redactor);
+        }
     }
 }
 
@@ -3782,6 +4717,387 @@ mod tests {
                 && client_cmd_id == &cmd_consumed.to_string()
                 && message == "宿主机已上线接收执行"
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn optimization_console_snapshot_and_diff_redact_secrets_and_neutralize_slash_commands() {
+        let tmp = short_temp_dir("cc-opt42");
+        let state = DesktopAppState::open_with_dirs(tmp.join("desktop"), tmp.join("daemon"))
+            .expect("open state");
+
+        let secret_token = ["ghp", "1234567890abcdef1234567890abcdef1234"].join("_");
+        let host_id = "host-opt-s42";
+        let project_id = "proj-opt-s42";
+        let run_id = "opt-run-s42";
+
+        state
+            .process_incoming_event_batch(vec![
+                EventEnvelope {
+                    event_seq: 1,
+                    host_id: host_id.to_owned(),
+                    project_id: Some(project_id.to_owned()),
+                    task_id: None,
+                    session_id: None,
+                    ts_ms: 10_000,
+                    causality_cmd_id: None,
+                    event: DomainEvent::OptimizationFeatureTreeUpdated {
+                        project_id: project_id.to_owned(),
+                        node_count: 6,
+                    },
+                },
+                EventEnvelope {
+                    event_seq: 2,
+                    host_id: host_id.to_owned(),
+                    project_id: Some(project_id.to_owned()),
+                    task_id: None,
+                    session_id: None,
+                    ts_ms: 10_100,
+                    causality_cmd_id: None,
+                    event: DomainEvent::OptimizationFindingUpserted {
+                        finding: Box::new(cc_protocol::OptimizationFindingDto {
+                            finding_id: "find-1".to_owned(),
+                            project_id: project_id.to_owned(),
+                            node_key: "l3-stream-pump".to_owned(),
+                            file_path: "crates/cc-engine/src/stream_pump.rs".to_owned(),
+                            fingerprint: "fp-1".to_owned(),
+                            severity: cc_protocol::OptimizationFindingSeverity::High,
+                            source: cc_protocol::OptimizationFindingSource::UserFeedback,
+                            title: format!("避免泄露 {secret_token} 且禁止 /undo 注入"),
+                            evidence: format!("token={secret_token} /goal reset"),
+                            status: OptimizationFindingStatus::Open,
+                            claimed_by_run_id: None,
+                            attempt_count: 0,
+                            created_at_ms: 10_100,
+                            updated_at_ms: 10_100,
+                        }),
+                        deduplicated: false,
+                    },
+                },
+                EventEnvelope {
+                    event_seq: 3,
+                    host_id: host_id.to_owned(),
+                    project_id: Some(project_id.to_owned()),
+                    task_id: None,
+                    session_id: None,
+                    ts_ms: 10_200,
+                    causality_cmd_id: None,
+                    event: DomainEvent::OptimizationRunUpdated {
+                        run: Box::new(OptimizationRunDto {
+                            run_id: run_id.to_owned(),
+                            project_id: project_id.to_owned(),
+                            node_key: "l3-stream-pump".to_owned(),
+                            parent_l2_key: Some("l2-state-pipeline".to_owned()),
+                            parent_l1_key: Some("l1-core-runtime".to_owned()),
+                            surface_kind: OptimizationSurfaceKind::BackendState,
+                            arch_consolidation: false,
+                            baseline_state: RemoteBaselineState::Synced,
+                            base_commit_sha: Some("abcdef1".to_owned()),
+                            worktree_branch: Some("opt/s42".to_owned()),
+                            disposition: OptimizationRunDisposition::ReviewReady,
+                            current_role: None,
+                            rework_round: 0,
+                            claimed_finding_ids: vec!["find-1".to_owned()],
+                            touched_paths: vec!["crates/cc-engine/src/stream_pump.rs".to_owned()],
+                            role_receipts: Vec::new(),
+                            gate_evaluation: None,
+                            has_diff_snapshot: true,
+                            merge_commit_sha: None,
+                            pending_approval_id: None,
+                            root_cause_excerpt: Some(format!("leak={secret_token} /doctor")),
+                            error_code: None,
+                            last_heartbeat_ms: 10_200,
+                            started_at_ms: 10_150,
+                            completed_at_ms: Some(10_200),
+                        }),
+                    },
+                },
+            ])
+            .await;
+
+        {
+            let mut proj = state.projections.write().await;
+            if let Some(snap_mut) = proj
+                .optimization_snapshots
+                .get_mut(&(host_id.to_owned(), project_id.to_owned()))
+            {
+                for node in &mut snap_mut.feature_nodes {
+                    if node.node_key == "l3-stream-pump" {
+                        node.failure_blacklist
+                            .push(format!("leak={secret_token} /undo drop"));
+                    }
+                }
+                if let Some(cand) = &mut snap_mut.next_candidate {
+                    cand.failure_blacklist
+                        .push(format!("cand={secret_token} /goal reset"));
+                }
+            }
+            proj.optimization_diffs.insert(
+                (host_id.to_owned(), run_id.to_owned()),
+                OptimizationDiffResultDto {
+                    run_id: run_id.to_owned(),
+                    project_id: project_id.to_owned(),
+                    tier: OptimizationDiffTier::OfflineSnapshot,
+                    truncated: false,
+                    byte_len: 42,
+                    unified_diff: format!(
+                        "--- a/src/lib.rs\n+++ b/src/lib.rs\n+const T: &str = \"{secret_token}\"; // /undo"
+                    ),
+                },
+            );
+        }
+
+        // Verify Desktop Tauri slash menu exposes `/feedback` builtin (`S-42` §三 row 7)
+        let slashes = state.list_slash_commands(host_id).await;
+        assert!(
+            slashes
+                .iter()
+                .any(|s| s.name == "/feedback" && s.scope == "builtin" && s.template.as_deref() == Some("/feedback "))
+        );
+
+        // Verify all 6 System 2 ClientCommand offline mailbox summaries match UI filter (`S-42` §二 row 5)
+        let sys2_cmds = [
+            ClientCommand::InitOptimizationFeatureTree {
+                project_id: project_id.to_owned(),
+            },
+            ClientCommand::UpdateOptimizationConfig {
+                config: Box::new(ProjectOptimizationConfigDto::default_for_project(
+                    project_id,
+                )),
+            },
+            ClientCommand::StartOptimizationRun {
+                input: cc_protocol::StartOptimizationRunInput {
+                    project_id: project_id.to_owned(),
+                    target_node_key: Some("l3-stream-pump".to_owned()),
+                    force: false,
+                },
+            },
+            ClientCommand::ApproveOptimizationMerge {
+                project_id: project_id.to_owned(),
+                run_id: run_id.to_owned(),
+            },
+            ClientCommand::DiscardOptimizationRun {
+                project_id: project_id.to_owned(),
+                run_id: run_id.to_owned(),
+                reason: Some("rework".to_owned()),
+            },
+            ClientCommand::SubmitOptimizationFeedback {
+                project_id: project_id.to_owned(),
+                node_key: None,
+                file_path: None,
+                severity: None,
+                body: "优化 Diff 渲染".to_owned(),
+            },
+        ];
+        for cmd in &sys2_cmds {
+            let (label, _) = summarize_offline_command(cmd);
+            assert!(
+                label.contains("自优化")
+                    || label.contains("功能树")
+                    || label.contains("提案")
+                    || label.contains("/feedback"),
+                "unexpected offline summary label: {label}"
+            );
+        }
+
+        let snap = state
+            .get_optimization_console_snapshot(host_id, project_id)
+            .await
+            .expect("get snapshot");
+        assert!(!snap.feature_nodes.is_empty());
+        assert_eq!(snap.findings.len(), 1);
+        assert!(!snap.findings[0].title.contains(&secret_token));
+        assert!(!snap.findings[0].title.contains("/undo"));
+        assert!(!snap.findings[0].evidence.contains(&secret_token));
+        assert!(!snap.findings[0].evidence.contains("/goal"));
+        let bl_node = snap
+            .feature_nodes
+            .iter()
+            .find(|n| n.node_key == "l3-stream-pump")
+            .expect("l3-stream-pump node");
+        assert!(!bl_node.failure_blacklist.is_empty());
+        assert!(!bl_node.failure_blacklist[0].contains(&secret_token));
+        assert!(!bl_node.failure_blacklist[0].contains("/undo"));
+        if let Some(cand) = &snap.next_candidate {
+            for bl in &cand.failure_blacklist {
+                assert!(!bl.contains(&secret_token));
+                assert!(!bl.contains("/goal"));
+            }
+        }
+        let rc = snap.recent_runs[0]
+            .root_cause_excerpt
+            .as_deref()
+            .unwrap_or("");
+        assert!(!rc.contains(&secret_token));
+        assert!(!rc.contains("/doctor"));
+
+        // Verify FD-9 §9.2 two-tier failure cooldown: 1st gate_failed does NOT set cooldown, 2nd sets 18h cooldown
+        let mk_gate_failed_ev = |seq: u64, rid: &str, ts_ms: i64| EventEnvelope {
+            event_seq: seq,
+            host_id: host_id.to_owned(),
+            project_id: Some(project_id.to_owned()),
+            task_id: None,
+            session_id: None,
+            ts_ms,
+            causality_cmd_id: None,
+            event: DomainEvent::OptimizationRunUpdated {
+                run: Box::new(OptimizationRunDto {
+                    run_id: rid.to_owned(),
+                    project_id: project_id.to_owned(),
+                    node_key: "l3-stream-pump".to_owned(),
+                    parent_l2_key: Some("l2-state-pipeline".to_owned()),
+                    parent_l1_key: Some("l1-core-runtime".to_owned()),
+                    surface_kind: OptimizationSurfaceKind::BackendState,
+                    arch_consolidation: false,
+                    baseline_state: RemoteBaselineState::Synced,
+                    base_commit_sha: Some("abcdef1".to_owned()),
+                    worktree_branch: Some("opt/fail".to_owned()),
+                    disposition: OptimizationRunDisposition::GateFailed,
+                    current_role: Some(cc_protocol::OptimizationRole::Tester),
+                    rework_round: 2,
+                    claimed_finding_ids: Vec::new(),
+                    touched_paths: Vec::new(),
+                    role_receipts: Vec::new(),
+                    gate_evaluation: None,
+                    has_diff_snapshot: false,
+                    merge_commit_sha: None,
+                    pending_approval_id: None,
+                    root_cause_excerpt: None,
+                    error_code: Some(ErrorCode::OptimizerGateFailed),
+                    last_heartbeat_ms: ts_ms,
+                    started_at_ms: ts_ms - 500,
+                    completed_at_ms: Some(ts_ms),
+                }),
+            },
+        };
+        state
+            .process_incoming_event_batch(vec![mk_gate_failed_ev(4, "opt-fail-1", 20_000)])
+            .await;
+        let snap_after_1 = state
+            .get_optimization_console_snapshot(host_id, project_id)
+            .await
+            .expect("snap after 1st fail");
+        let n1 = snap_after_1
+            .feature_nodes
+            .iter()
+            .find(|n| n.node_key == "l3-stream-pump")
+            .expect("node after 1st fail");
+        assert_eq!(n1.consecutive_gate_failures, 1);
+        assert!(n1.failure_cooldown_until_ms.is_none());
+
+        state
+            .process_incoming_event_batch(vec![mk_gate_failed_ev(5, "opt-fail-2", 30_000)])
+            .await;
+        let snap_after_2 = state
+            .get_optimization_console_snapshot(host_id, project_id)
+            .await
+            .expect("snap after 2nd fail");
+        let n2 = snap_after_2
+            .feature_nodes
+            .iter()
+            .find(|n| n.node_key == "l3-stream-pump")
+            .expect("node after 2nd fail");
+        assert_eq!(n2.consecutive_gate_failures, 2);
+        assert_eq!(
+            n2.failure_cooldown_until_ms,
+            Some(30_000 + i64::from(cc_protocol::OPTIMIZER_DEFAULT_FAILURE_COOLDOWN_HOURS) * 3_600_000)
+        );
+
+        // Verify FD-9 §9.2: HealthyNoop sets 24h healthy cooldown & resets failures; Merged clears healthy cooldown
+        let mut noop_ev = mk_gate_failed_ev(6, "opt-noop-1", 40_000);
+        if let DomainEvent::OptimizationRunUpdated { ref mut run } = noop_ev.event {
+            run.disposition = OptimizationRunDisposition::HealthyNoop;
+            run.error_code = None;
+        }
+        state.process_incoming_event_batch(vec![noop_ev]).await;
+        let snap_after_noop = state
+            .get_optimization_console_snapshot(host_id, project_id)
+            .await
+            .expect("snap after noop");
+        let n_noop = snap_after_noop
+            .feature_nodes
+            .iter()
+            .find(|n| n.node_key == "l3-stream-pump")
+            .expect("node after noop");
+        assert_eq!(n_noop.consecutive_gate_failures, 0);
+        assert!(n_noop.failure_cooldown_until_ms.is_none());
+        assert_eq!(
+            n_noop.healthy_cooldown_until_ms,
+            Some(40_000 + i64::from(cc_protocol::OPTIMIZER_DEFAULT_HEALTHY_COOLDOWN_HOURS) * 3_600_000)
+        );
+
+        // Seed a second claimed finding on an untouched path to verify `FD-9 §9.2` touched_paths intersection
+        state
+            .process_incoming_event_batch(vec![EventEnvelope {
+                event_seq: 8,
+                host_id: host_id.to_owned(),
+                project_id: Some(project_id.to_owned()),
+                task_id: None,
+                session_id: None,
+                ts_ms: 45_000,
+                causality_cmd_id: None,
+                event: DomainEvent::OptimizationFindingUpserted {
+                    finding: Box::new(cc_protocol::OptimizationFindingDto {
+                        finding_id: "find-untouched".to_owned(),
+                        project_id: project_id.to_owned(),
+                        node_key: "l3-stream-pump".to_owned(),
+                        file_path: "crates/cc-engine/src/other_file.rs".to_owned(),
+                        fingerprint: "fp-untouched".to_owned(),
+                        severity: cc_protocol::OptimizationFindingSeverity::Medium,
+                        source: cc_protocol::OptimizationFindingSource::BroadScan,
+                        title: "未触及文件的问题项".to_owned(),
+                        evidence: "应释放回 open".to_owned(),
+                        status: OptimizationFindingStatus::Claimed,
+                        claimed_by_run_id: Some("opt-merged-1".to_owned()),
+                        attempt_count: 1,
+                        created_at_ms: 45_000,
+                        updated_at_ms: 45_000,
+                    }),
+                    deduplicated: false,
+                },
+            }])
+            .await;
+
+        let mut merged_ev = mk_gate_failed_ev(9, "opt-merged-1", 50_000);
+        if let DomainEvent::OptimizationRunUpdated { ref mut run } = merged_ev.event {
+            run.disposition = OptimizationRunDisposition::Merged;
+            run.error_code = None;
+            run.claimed_finding_ids = vec!["find-1".to_owned(), "find-untouched".to_owned()];
+            run.touched_paths = vec!["./crates/cc-engine/src/stream_pump.rs".to_owned()];
+        }
+        state.process_incoming_event_batch(vec![merged_ev]).await;
+        let snap_after_merged = state
+            .get_optimization_console_snapshot(host_id, project_id)
+            .await
+            .expect("snap after merged");
+        let n_merged = snap_after_merged
+            .feature_nodes
+            .iter()
+            .find(|n| n.node_key == "l3-stream-pump")
+            .expect("node after merged");
+        assert!(n_merged.healthy_cooldown_until_ms.is_none());
+        assert_eq!(n_merged.consecutive_gate_failures, 0);
+        let f_touched = snap_after_merged
+            .findings
+            .iter()
+            .find(|f| f.finding_id == "find-1")
+            .expect("touched finding");
+        let f_untouched = snap_after_merged
+            .findings
+            .iter()
+            .find(|f| f.finding_id == "find-untouched")
+            .expect("untouched finding");
+        assert_eq!(f_touched.status, OptimizationFindingStatus::Resolved);
+        assert_eq!(f_untouched.status, OptimizationFindingStatus::Open);
+
+        let diff = state
+            .get_optimization_diff(host_id, run_id)
+            .await
+            .expect("get diff");
+        assert!(!diff.unified_diff.contains(&secret_token));
+        assert!(!diff.unified_diff.contains("/undo"));
+        assert!(diff.unified_diff.contains("+++ b/src/lib.rs"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
