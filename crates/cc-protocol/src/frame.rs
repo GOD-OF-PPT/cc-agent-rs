@@ -324,16 +324,19 @@ impl FrameCodec {
         bytes: &[u8],
         compressed: bool,
     ) -> Result<T, ProtocolError> {
-        let raw = if compressed {
-            Self::decompress_ruzstd(bytes)?
+        let decompressed;
+        let slice = if compressed {
+            decompressed = Self::decompress_ruzstd(bytes)?;
+            decompressed.as_slice()
         } else {
-            bytes.to_vec()
+            bytes
         };
-        rmp_serde::from_slice(&raw)
+        rmp_serde::from_slice(slice)
             .map_err(|err| ProtocolError::Codec(format!("msgpack decode failed: {err}")))
     }
 
     /// Pure-Rust Zstd decompression (`ruzstd 0.9.1`) shared across Native & WASM with zip-bomb cap.
+    #[inline(never)]
     pub fn decompress_ruzstd(compressed: &[u8]) -> Result<Vec<u8>, ProtocolError> {
         let decoder = StreamingDecoder::new(compressed)
             .map_err(|err| ProtocolError::Codec(format!("ruzstd init failed: {err}")))?;

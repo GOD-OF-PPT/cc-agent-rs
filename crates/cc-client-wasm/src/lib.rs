@@ -10,12 +10,13 @@ pub mod quota;
 
 use cc_crypto::{
     CryptoError, DeviceIdentity, SecretRedactor, SessionCipher, SessionRole, decode_hex_array,
-    derive_sas_6digit, derive_session_key, encode_hex, seal_offline_frame, sign_mailbox_revoke,
+    derive_sas_6digit, derive_session_key, encode_hex, open_offline_frame, seal_offline_frame,
+    sign_mailbox_enqueue, sign_mailbox_revoke, sign_relay_wss_handshake,
 };
 use cc_protocol::{
-    AppError, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope, FrameCodec,
-    GeneratedDeviceIdentity, ProtocolError, PtyControlFrame, RelayPacket, RtcSignalFrame,
-    StreamKind, WIRE_PROTOCOL_MAJOR, WireFrame,
+    AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope,
+    FrameCodec, GeneratedDeviceIdentity, HostCapabilities, ProtocolError, PtyControlFrame,
+    RelayPacket, RtcSignalFrame, StreamKind, WIRE_PROTOCOL_MAJOR, WireFrame,
 };
 use std::sync::OnceLock;
 use wasm_bindgen::prelude::*;
@@ -245,6 +246,7 @@ fn redact_team_topology_in_place(
     }
 }
 
+#[inline(never)]
 fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     redact_in_place(&mut err.summary, redactor);
     if let Some(host) = &mut err.host_id {
@@ -741,21 +743,76 @@ struct MailboxRevokeAckJson<'a> {
 }
 
 #[inline(never)]
+fn parse_command_envelope_core(raw: &str) -> Result<ClientCommandEnvelope, AppError> {
+    serde_json::from_str(raw)
+        .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))
+}
+
+#[inline(never)]
+fn encode_command_envelope_core(env: &ClientCommandEnvelope) -> Result<(Vec<u8>, bool), AppError> {
+    FrameCodec::encode_named(env).map_err(|e| e.to_app_error(None))
+}
+
+#[inline(never)]
+fn decode_relay_packet_core(packet_bytes: &[u8]) -> Result<RelayPacket, AppError> {
+    rmp_serde::from_slice(packet_bytes)
+        .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))
+}
+
+#[inline(never)]
+fn encode_relay_packet_core(pkt: &RelayPacket) -> Result<Vec<u8>, AppError> {
+    rmp_serde::to_vec_named(pkt)
+        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+}
+
+#[inline(never)]
+fn parse_and_encode_pty_frame(pty_frame_json: &str) -> Result<(Vec<u8>, bool), AppError> {
+    let pty_frame: PtyControlFrame = serde_json::from_str(pty_frame_json)
+        .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
+    FrameCodec::encode_named(&pty_frame).map_err(|e| e.to_app_error(None))
+}
+
+#[inline(never)]
+fn open_and_redact_pty_frame_json(
+    cipher: &mut SessionCipher,
+    frame: &WireFrame,
+) -> Result<String, AppError> {
+    let plaintext = cipher.open_frame(frame).map_err(|e| e.to_app_error(None))?;
+    let mut pty: PtyControlFrame =
+        FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
+            .map_err(|e| e.to_app_error(None))?;
+    if let PtyControlFrame::SpawnFailed { ref mut error, .. } = pty {
+        redact_app_error(error, shared_redactor());
+    }
+    let pty_json = serde_json::to_string(&pty)
+        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
+    Ok(format!("{{\"kind\":\"pty\",\"pty\":{pty_json}}}"))
+}
+
+#[inline(never)]
+fn seal_offline_wire_bytes(
+    recipient_x: &[u8; 32],
+    prefix: [u8; 16],
+    kind: StreamKind,
+    seq_or_req_id: u64,
+    payload: &[u8],
+    compressed: bool,
+) -> Result<Vec<u8>, AppError> {
+    let frame = seal_offline_frame(recipient_x, prefix, kind, seq_or_req_id, payload, compressed)
+        .map_err(|e| e.to_app_error(None))?;
+    frame.encode_wire().map_err(|e| e.to_app_error(None))
+}
+
+#[inline(never)]
 fn parse_command_envelope_json(raw: &str) -> Result<ClientCommandEnvelope, JsValue> {
-    serde_json::from_str(raw).map_err(|_| {
-        app_error_js(AppError::from_code(
-            ErrorCode::FrameIntegrityFailed,
-            None,
-            None,
-        ))
-    })
+    parse_command_envelope_core(raw).map_err(app_error_js)
 }
 
 #[inline(never)]
 fn encode_command_envelope_payload(
     env: &ClientCommandEnvelope,
 ) -> Result<(Vec<u8>, bool), JsValue> {
-    FrameCodec::encode_named(env).map_err(protocol_err_js)
+    encode_command_envelope_core(env).map_err(app_error_js)
 }
 
 impl WasmSessionCipher {
@@ -780,8 +837,7 @@ impl WasmSessionCipher {
         &mut self,
         packet_bytes: &[u8],
     ) -> Result<String, AppError> {
-        let pkt: RelayPacket = rmp_serde::from_slice(packet_bytes)
-            .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
+        let pkt = decode_relay_packet_core(packet_bytes)?;
         match pkt {
             RelayPacket::SubscribeClientAck {
                 host_online,
@@ -802,19 +858,7 @@ impl WasmSessionCipher {
                     let ev_json = self.open_event_frame_json(&raw_wire_frame)?;
                     Ok(format!("{{\"kind\":\"event\",\"event\":{ev_json}}}"))
                 } else if frame.header.stream_kind == StreamKind::Pty {
-                    let plaintext = self
-                        .inner
-                        .open_frame(&frame)
-                        .map_err(|e| e.to_app_error(None))?;
-                    let mut pty: PtyControlFrame =
-                        FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
-                            .map_err(|e| e.to_app_error(None))?;
-                    if let PtyControlFrame::SpawnFailed { ref mut error, .. } = pty {
-                        redact_in_place(&mut error.summary, shared_redactor());
-                    }
-                    let pty_json = serde_json::to_string(&pty)
-                        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
-                    Ok(format!("{{\"kind\":\"pty\",\"pty\":{pty_json}}}"))
+                    open_and_redact_pty_frame_json(&mut self.inner, &frame)
                 } else {
                     Ok("{\"kind\":\"ignored\"}".to_owned())
                 }
@@ -848,10 +892,7 @@ impl WasmSessionCipher {
     ) -> Result<Vec<u8>, AppError> {
         let target_ed: [u8; 32] =
             decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
-        let pty_frame: PtyControlFrame = serde_json::from_str(pty_frame_json)
-            .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
-        let (payload, compressed) =
-            FrameCodec::encode_named(&pty_frame).map_err(|e| e.to_app_error(None))?;
+        let (payload, compressed) = parse_and_encode_pty_frame(pty_frame_json)?;
         let mut prefix = [0u8; 16];
         prefix.copy_from_slice(&target_ed[..16]);
         let wf = self
@@ -859,8 +900,7 @@ impl WasmSessionCipher {
             .seal_frame(StreamKind::Pty, prefix, seq_or_req_id, &payload, compressed)
             .map_err(|e| e.to_app_error(None))?;
         let raw_wire_frame = wf.encode_wire().map_err(|e| e.to_app_error(None))?;
-        rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame { raw_wire_frame })
-            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+        encode_relay_packet_core(&RelayPacket::BlindWireFrame { raw_wire_frame })
     }
 
     /// Pure-Rust core sealing a raw L0 `WireFrame` (`StreamKind::Rtc = 5`, `RtcSignalFrame::LanPing`)
@@ -894,10 +934,7 @@ impl WasmSessionCipher {
     ) -> Result<Vec<u8>, AppError> {
         let target_ed: [u8; 32] =
             decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
-        let pty_frame: PtyControlFrame = serde_json::from_str(pty_frame_json)
-            .map_err(|_| AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None))?;
-        let (payload, compressed) =
-            FrameCodec::encode_named(&pty_frame).map_err(|e| e.to_app_error(None))?;
+        let (payload, compressed) = parse_and_encode_pty_frame(pty_frame_json)?;
         let mut prefix = [0u8; 16];
         prefix.copy_from_slice(&target_ed[..16]);
         let wf = self
@@ -919,21 +956,7 @@ impl WasmSessionCipher {
                 let ev_json = self.open_event_frame_json(wire_bytes)?;
                 Ok(format!("{{\"kind\":\"event\",\"event\":{ev_json}}}"))
             }
-            StreamKind::Pty => {
-                let plaintext = self
-                    .inner
-                    .open_frame(&frame)
-                    .map_err(|e| e.to_app_error(None))?;
-                let mut pty: PtyControlFrame =
-                    FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
-                        .map_err(|e| e.to_app_error(None))?;
-                if let PtyControlFrame::SpawnFailed { ref mut error, .. } = pty {
-                    redact_in_place(&mut error.summary, shared_redactor());
-                }
-                let pty_json = serde_json::to_string(&pty)
-                    .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
-                Ok(format!("{{\"kind\":\"pty\",\"pty\":{pty_json}}}"))
-            }
+            StreamKind::Pty => open_and_redact_pty_frame_json(&mut self.inner, &frame),
             StreamKind::Rtc => {
                 let plaintext = self
                     .inner
@@ -1084,7 +1107,7 @@ pub fn seal_offline_command_frame(
     let mut prefix = [0u8; 16];
     prefix.copy_from_slice(&target_ed[..16]);
 
-    let frame = seal_offline_frame(
+    seal_offline_wire_bytes(
         &recipient_x,
         prefix,
         StreamKind::Rpc,
@@ -1092,8 +1115,7 @@ pub fn seal_offline_command_frame(
         &payload,
         compressed,
     )
-    .map_err(crypto_err_js)?;
-    frame.encode_wire().map_err(protocol_err_js)
+    .map_err(app_error_js)
 }
 
 /// Signs a Sealed Offline Mailbox revocation digest inside the PWA Web Worker (`S-05` §3).
@@ -1132,7 +1154,7 @@ pub fn encode_relay_subscribe_client(
             0
         },
     };
-    rmp_serde::to_vec_named(&pkt).map_err(|_| internal_err_js())
+    encode_relay_packet_core(&pkt).map_err(app_error_js)
 }
 
 /// Signs and encodes a binary MessagePack `RelayPacket::MailboxRevoke` for `cc-relay` `/ws/e2ee` (`S-05` §3).
@@ -1160,14 +1182,13 @@ pub fn encode_relay_mailbox_revoke(
         now_ms: ts_ms,
         sig_hex,
     };
-    rmp_serde::to_vec_named(&pkt).map_err(|_| internal_err_js())
+    encode_relay_packet_core(&pkt).map_err(app_error_js)
 }
 
 /// Decodes a binary `RelayPacket::MailboxRevokeAck` returned by `cc-relay` `/ws/e2ee` into JSON.
 #[wasm_bindgen]
 pub fn decode_relay_revoke_ack_json(packet_bytes: &[u8]) -> Result<String, JsValue> {
-    let pkt: RelayPacket = rmp_serde::from_slice(packet_bytes)
-        .map_err(|_| app_error_js(AppError::from_code(ErrorCode::FrameIntegrityFailed, None, None)))?;
+    let pkt = decode_relay_packet_core(packet_bytes).map_err(app_error_js)?;
     match pkt {
         RelayPacket::MailboxRevokeAck {
             cmd_id,
@@ -1190,6 +1211,437 @@ pub fn decode_relay_revoke_ack_json(packet_bytes: &[u8]) -> Result<String, JsVal
             None,
         ))),
     }
+}
+
+/// Wire-compatible mirror of `cc_transport::TransportHandshakeHello` (`S-36`).
+#[derive(Debug, Clone, serde::Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+struct WasmTransportHandshakeHello {
+    client_major: u8,
+    client_minor: u8,
+    client_ed25519_pub_hex: String,
+    client_x25519_pub_hex: String,
+    since_seq: u64,
+    #[serde(default)]
+    pairing_handshake_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handshake_sig_hex: Option<String>,
+}
+
+/// Wire-compatible mirror of `cc_transport::CommandAck` (`S-36`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmCommandAck {
+    client_cmd_id: uuid::Uuid,
+    queued_offline: bool,
+    #[serde(default)]
+    result_seq: Option<u64>,
+    #[serde(default)]
+    already_consumed: bool,
+}
+
+/// Wire-compatible mirror of `cc_transport::TransportHandshakeWelcome` (`S-36`).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct WasmTransportHandshakeWelcome {
+    host_id: String,
+    host_alias: String,
+    capabilities: HostCapabilities,
+    #[allow(dead_code)]
+    session_salt: [u8; 32],
+    #[serde(default)]
+    error: Option<AppError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    relay_session_key_hex: Option<String>,
+}
+
+/// Wire-compatible mirror of `cc_transport::TransportRpcReply` (`S-36`).
+#[derive(Debug, Clone, serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum WasmTransportRpcReply {
+    Ack(WasmCommandAck),
+    Err(AppError),
+}
+
+/// Wire-compatible mirror of `cc_transport::wss::RelayWssRpcEnvelope` (`S-36`).
+#[derive(Debug, Clone, serde::Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum WasmRelayWssRpcEnvelope {
+    Handshake {
+        hello: WasmTransportHandshakeHello,
+        reply_x25519_pub: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sig_hex: Option<String>,
+    },
+    Command {
+        hello: WasmTransportHandshakeHello,
+        command: Box<ClientCommandEnvelope>,
+        reply_x25519_pub: [u8; 32],
+    },
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MailboxEnqueueAckJson<'a> {
+    kind: &'static str,
+    cmd_id: String,
+    accepted: bool,
+    queued_count: u32,
+    used_bytes: u64,
+    quota_bytes: u64,
+    error: &'a Option<AppError>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HandshakeWelcomeJson<'a> {
+    kind: &'static str,
+    req_id: u64,
+    host_id: &'a str,
+    host_alias: &'a str,
+    capabilities: &'a HostCapabilities,
+    relay_session_key_hex: &'a Option<String>,
+    error: &'a Option<AppError>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcAckReplyJson<'a> {
+    kind: &'static str,
+    req_id: u64,
+    ack: &'a WasmCommandAck,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcErrReplyJson<'a> {
+    kind: &'static str,
+    req_id: u64,
+    error: &'a AppError,
+}
+
+fn f64_to_u64_positive(v: f64, default_val: u64) -> u64 {
+    if v.is_finite() && v >= 0.0 {
+        v as u64
+    } else {
+        default_val
+    }
+}
+
+/// Pure-Rust core for `encode_relay_wss_handshake_packet` (`S-36` / `S-35` R2 Ed25519 PoP).
+#[inline(never)]
+pub fn encode_relay_wss_handshake_packet_bytes(
+    host_x25519_hex: &str,
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    req_id: u64,
+    client_minor: u8,
+) -> Result<Vec<u8>, AppError> {
+    let host_x: [u8; 32] = decode_hex_array(host_x25519_hex).map_err(|e| e.to_app_error(None))?;
+    let target_ed: [u8; 32] =
+        decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
+    let ed_seed: [u8; 32] =
+        decode_hex_array(client_ed25519_seed_hex).map_err(|e| e.to_app_error(None))?;
+    let x_seed: [u8; 32] =
+        decode_hex_array(client_x25519_seed_hex).map_err(|e| e.to_app_error(None))?;
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&target_ed[..16]);
+
+    let identity = DeviceIdentity::from_seeds(ed_seed, x_seed);
+    let reply_x25519_pub = identity.x25519_pubkey_bytes();
+    let sig_hex = sign_relay_wss_handshake(
+        &identity,
+        &prefix,
+        WIRE_PROTOCOL_MAJOR,
+        client_minor,
+        &reply_x25519_pub,
+    );
+    let envelope = WasmRelayWssRpcEnvelope::Handshake {
+        hello: WasmTransportHandshakeHello {
+            client_major: WIRE_PROTOCOL_MAJOR,
+            client_minor,
+            client_ed25519_pub_hex: identity.ed25519_pubkey_hex(),
+            client_x25519_pub_hex: identity.x25519_pubkey_hex(),
+            since_seq: u64::MAX,
+            pairing_handshake_only: false,
+            handshake_sig_hex: None,
+        },
+        reply_x25519_pub,
+        sig_hex: Some(sig_hex),
+    };
+    let (payload, compressed) =
+        FrameCodec::encode_named(&envelope).map_err(|e| e.to_app_error(None))?;
+    let raw_wire_frame =
+        seal_offline_wire_bytes(&host_x, prefix, StreamKind::Rpc, req_id, &payload, compressed)?;
+    encode_relay_packet_core(&RelayPacket::BlindWireFrame { raw_wire_frame })
+}
+
+/// Seals a signed Tier-3 Relay WSS `Handshake` RPC packet (`RelayPacket::BlindWireFrame`) (`S-36`).
+#[wasm_bindgen]
+pub fn encode_relay_wss_handshake_packet(
+    host_x25519_hex: &str,
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    req_id: f64,
+    client_minor: u8,
+) -> Result<Vec<u8>, JsValue> {
+    encode_relay_wss_handshake_packet_bytes(
+        host_x25519_hex,
+        target_ed25519_hex,
+        client_ed25519_seed_hex,
+        client_x25519_seed_hex,
+        f64_to_u64_positive(req_id, 1),
+        client_minor,
+    )
+    .map_err(app_error_js)
+}
+
+/// Pure-Rust core for `encode_relay_wss_command_packet` (`S-36`).
+#[inline(never)]
+pub fn encode_relay_wss_command_packet_bytes(
+    host_x25519_hex: &str,
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    req_id: u64,
+    client_minor: u8,
+    envelope_json: &str,
+) -> Result<Vec<u8>, AppError> {
+    let host_x: [u8; 32] = decode_hex_array(host_x25519_hex).map_err(|e| e.to_app_error(None))?;
+    let target_ed: [u8; 32] =
+        decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
+    let ed_seed: [u8; 32] =
+        decode_hex_array(client_ed25519_seed_hex).map_err(|e| e.to_app_error(None))?;
+    let x_seed: [u8; 32] =
+        decode_hex_array(client_x25519_seed_hex).map_err(|e| e.to_app_error(None))?;
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&target_ed[..16]);
+
+    let identity = DeviceIdentity::from_seeds(ed_seed, x_seed);
+    let mut env = parse_command_envelope_core(envelope_json)?;
+    env.client_pubkey_hex = identity.ed25519_pubkey_hex();
+    identity
+        .sign_command_envelope(&mut env)
+        .map_err(|e| e.to_app_error(None))?;
+
+    let pairing_handshake_only = matches!(
+        env.command,
+        ClientCommand::CompletePairingHandshake { .. }
+    );
+    let rpc = WasmRelayWssRpcEnvelope::Command {
+        hello: WasmTransportHandshakeHello {
+            client_major: WIRE_PROTOCOL_MAJOR,
+            client_minor,
+            client_ed25519_pub_hex: identity.ed25519_pubkey_hex(),
+            client_x25519_pub_hex: identity.x25519_pubkey_hex(),
+            since_seq: u64::MAX,
+            pairing_handshake_only,
+            handshake_sig_hex: None,
+        },
+        command: Box::new(env),
+        reply_x25519_pub: identity.x25519_pubkey_bytes(),
+    };
+    let (payload, compressed) =
+        FrameCodec::encode_named(&rpc).map_err(|e| e.to_app_error(None))?;
+    let raw_wire_frame =
+        seal_offline_wire_bytes(&host_x, prefix, StreamKind::Rpc, req_id, &payload, compressed)?;
+    encode_relay_packet_core(&RelayPacket::BlindWireFrame { raw_wire_frame })
+}
+
+/// Signs and seals an online `ClientCommandEnvelope` for Tier-3 Relay WSS RPC (`S-36`).
+#[wasm_bindgen]
+pub fn encode_relay_wss_command_packet(
+    host_x25519_hex: &str,
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    req_id: f64,
+    client_minor: u8,
+    envelope_json: &str,
+) -> Result<Vec<u8>, JsValue> {
+    encode_relay_wss_command_packet_bytes(
+        host_x25519_hex,
+        target_ed25519_hex,
+        client_ed25519_seed_hex,
+        client_x25519_seed_hex,
+        f64_to_u64_positive(req_id, 1),
+        client_minor,
+        envelope_json,
+    )
+    .map_err(app_error_js)
+}
+
+/// Pure-Rust core for `decode_relay_wss_rpc_reply_json` (`S-36`).
+#[inline(never)]
+pub fn decode_relay_wss_rpc_reply_string(
+    client_x25519_seed_hex: &str,
+    packet_bytes: &[u8],
+) -> Result<String, AppError> {
+    let x_seed: [u8; 32] =
+        decode_hex_array(client_x25519_seed_hex).map_err(|e| e.to_app_error(None))?;
+    let pkt = decode_relay_packet_core(packet_bytes)?;
+    match pkt {
+        RelayPacket::SubscribeClientAck {
+            host_online,
+            replayed_frames,
+            ..
+        } => serde_json::to_string(&SubscribeClientAckJson {
+            kind: "subscribe_client_ack",
+            host_online,
+            replayed_frames,
+        })
+        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None)),
+        RelayPacket::MailboxEnqueueAck {
+            cmd_id,
+            ok,
+            queued_count,
+            used_bytes,
+            mut error,
+        } => {
+            if let Some(ref mut err) = error {
+                redact_app_error(err, shared_redactor());
+            }
+            serde_json::to_string(&MailboxEnqueueAckJson {
+                kind: "mailbox_enqueue_ack",
+                cmd_id: cmd_id.to_string(),
+                accepted: ok,
+                queued_count,
+                used_bytes,
+                quota_bytes: cc_protocol::RELAY_MAILBOX_QUOTA_BYTES,
+                error: &error,
+            })
+            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+        }
+        RelayPacket::BlindWireFrame { raw_wire_frame } => {
+            let wf = WireFrame::decode_wire(&raw_wire_frame).map_err(|e| e.to_app_error(None))?;
+            if !wf.header.is_sealed_offline() || wf.header.stream_kind != StreamKind::Rpc {
+                return Ok("{\"kind\":\"ignored\"}".to_owned());
+            }
+            let plaintext = match open_offline_frame(&x_seed, &wf) {
+                Ok(pt) => pt,
+                // Another client's RPC reply broadcast on the shared host topic: ignore cleanly.
+                Err(_) => return Ok("{\"kind\":\"ignored\"}".to_owned()),
+            };
+            let req_id = wf.header.seq_or_req_id;
+            if let Ok(reply) =
+                FrameCodec::decode_named::<WasmTransportRpcReply>(&plaintext, wf.header.is_compressed())
+            {
+                return match reply {
+                    WasmTransportRpcReply::Ack(ack) => serde_json::to_string(&RpcAckReplyJson {
+                        kind: "rpc_ack",
+                        req_id,
+                        ack: &ack,
+                    })
+                    .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None)),
+                    WasmTransportRpcReply::Err(mut err) => {
+                        redact_app_error(&mut err, shared_redactor());
+                        serde_json::to_string(&RpcErrReplyJson {
+                            kind: "rpc_err",
+                            req_id,
+                            error: &err,
+                        })
+                        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+                    }
+                };
+            }
+            let mut welcome: WasmTransportHandshakeWelcome =
+                FrameCodec::decode_named(&plaintext, wf.header.is_compressed())
+                    .map_err(|e| e.to_app_error(None))?;
+            if let Some(ref mut err) = welcome.error {
+                redact_app_error(err, shared_redactor());
+            }
+            serde_json::to_string(&HandshakeWelcomeJson {
+                kind: "handshake_welcome",
+                req_id,
+                host_id: &welcome.host_id,
+                host_alias: &welcome.host_alias,
+                capabilities: &welcome.capabilities,
+                relay_session_key_hex: &welcome.relay_session_key_hex,
+                error: &welcome.error,
+            })
+            .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
+        }
+        _ => Ok("{\"kind\":\"ignored\"}".to_owned()),
+    }
+}
+
+/// Decodes a `RelayPacket` reply (`SubscribeClientAck`, `MailboxEnqueueAck`, or sealed `StreamKind::Rpc`
+/// `TransportRpcReply` / `TransportHandshakeWelcome`) into structured JSON (`S-36`).
+#[wasm_bindgen]
+pub fn decode_relay_wss_rpc_reply_json(
+    client_x25519_seed_hex: &str,
+    packet_bytes: &[u8],
+) -> Result<String, JsValue> {
+    decode_relay_wss_rpc_reply_string(client_x25519_seed_hex, packet_bytes).map_err(app_error_js)
+}
+
+/// Pure-Rust core for `encode_relay_mailbox_enqueue_packet` (`S-36`).
+#[inline(never)]
+pub fn encode_relay_mailbox_enqueue_packet_bytes(
+    host_x25519_hex: &str,
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    envelope_json: &str,
+    now_ms: i64,
+) -> Result<Vec<u8>, AppError> {
+    let host_x: [u8; 32] = decode_hex_array(host_x25519_hex).map_err(|e| e.to_app_error(None))?;
+    let target_ed: [u8; 32] =
+        decode_hex_array(target_ed25519_hex).map_err(|e| e.to_app_error(None))?;
+    let ed_seed: [u8; 32] =
+        decode_hex_array(client_ed25519_seed_hex).map_err(|e| e.to_app_error(None))?;
+    let x_seed: [u8; 32] =
+        decode_hex_array(client_x25519_seed_hex).map_err(|e| e.to_app_error(None))?;
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&target_ed[..16]);
+
+    let identity = DeviceIdentity::from_seeds(ed_seed, x_seed);
+    let mut env = parse_command_envelope_core(envelope_json)?;
+    env.client_pubkey_hex = identity.ed25519_pubkey_hex();
+    identity
+        .sign_command_envelope(&mut env)
+        .map_err(|e| e.to_app_error(None))?;
+    let cmd_id = env.client_cmd_id;
+
+    let (payload, compressed) = encode_command_envelope_core(&env)?;
+    let raw_sealed_frame =
+        seal_offline_wire_bytes(&host_x, prefix, StreamKind::Rpc, 1, &payload, compressed)?;
+    let sig_hex = sign_mailbox_enqueue(&identity, &prefix, cmd_id, &raw_sealed_frame, now_ms);
+
+    let pkt = RelayPacket::MailboxEnqueue {
+        target_key_prefix: prefix,
+        cmd_id,
+        sender_pubkey_hex: identity.ed25519_pubkey_hex(),
+        raw_sealed_frame,
+        now_ms,
+        sig_hex,
+    };
+    encode_relay_packet_core(&pkt)
+}
+
+/// Signs and seals a `ClientCommandEnvelope` into a binary `RelayPacket::MailboxEnqueue` (`S-36`).
+#[wasm_bindgen]
+pub fn encode_relay_mailbox_enqueue_packet(
+    host_x25519_hex: &str,
+    target_ed25519_hex: &str,
+    client_ed25519_seed_hex: &str,
+    client_x25519_seed_hex: &str,
+    envelope_json: &str,
+    now_ms: f64,
+) -> Result<Vec<u8>, JsValue> {
+    encode_relay_mailbox_enqueue_packet_bytes(
+        host_x25519_hex,
+        target_ed25519_hex,
+        client_ed25519_seed_hex,
+        client_x25519_seed_hex,
+        envelope_json,
+        now_ms as i64,
+    )
+    .map_err(app_error_js)
 }
 
 /// Cached, high-speed secret redaction exposed to the PWA Worker (`OnceLock` zero-rebuild).
@@ -1629,5 +2081,235 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&opened).expect("json");
         assert_eq!(parsed["kind"], "lan_pong");
         assert_eq!(parsed["sentAtUs"], 1_760_000_001);
+    }
+
+    #[test]
+    fn s36_relay_wss_handshake_command_reply_and_mailbox_enqueue_roundtrip() {
+        let host = DeviceIdentity::from_seeds([0x81; 32], [0x82; 32]);
+        let client = DeviceIdentity::from_seeds([0x91; 32], [0x92; 32]);
+        let host_x_hex = host.x25519_pubkey_hex();
+        let host_ed_hex = host.ed25519_pubkey_hex();
+        let client_ed_seed = encode_hex(&client.ed25519_seed());
+        let client_x_seed = encode_hex(&client.x25519_seed());
+        let prefix = host.target_key_prefix();
+
+        // 1. Handshake packet seals signed Ed25519 PoP verifiable by `cc_crypto::verify_relay_wss_handshake`.
+        let hs_pkt_bytes = encode_relay_wss_handshake_packet_bytes(
+            &host_x_hex,
+            &host_ed_hex,
+            &client_ed_seed,
+            &client_x_seed,
+            42,
+            0,
+        )
+        .expect("encode handshake");
+        let RelayPacket::BlindWireFrame { raw_wire_frame } =
+            rmp_serde::from_slice(&hs_pkt_bytes).expect("decode relay pkt")
+        else {
+            panic!("expected BlindWireFrame");
+        };
+        let wf = WireFrame::decode_wire(&raw_wire_frame).expect("decode wire");
+        assert!(wf.header.is_sealed_offline());
+        assert_eq!(wf.header.stream_kind, StreamKind::Rpc);
+        assert_eq!(wf.header.seq_or_req_id, 42);
+        let pt = open_offline_frame(&host.x25519_seed(), &wf).expect("host open hs");
+        let decoded_hs: WasmRelayWssRpcEnvelope =
+            FrameCodec::decode_named(&pt, wf.header.is_compressed()).expect("decode hs");
+        match decoded_hs {
+            WasmRelayWssRpcEnvelope::Handshake {
+                hello,
+                reply_x25519_pub,
+                sig_hex,
+            } => {
+                assert_eq!(hello.client_major, WIRE_PROTOCOL_MAJOR);
+                assert_eq!(reply_x25519_pub, client.x25519_pubkey_bytes());
+                cc_crypto::verify_relay_wss_handshake(
+                    &hello.client_ed25519_pub_hex,
+                    &prefix,
+                    hello.client_major,
+                    hello.client_minor,
+                    &reply_x25519_pub,
+                    sig_hex.as_deref().expect("sig present"),
+                )
+                .expect("handshake PoP verifies");
+            }
+            _ => panic!("expected Handshake variant"),
+        }
+
+        // 2. Command packet signs `ClientCommandEnvelope` and passes `verify_command_envelope`.
+        let cmd_id = Uuid::now_v7();
+        let cmd_env = ClientCommandEnvelope {
+            client_cmd_id: cmd_id,
+            host_id: "host-s36".into(),
+            client_pubkey_hex: String::new(),
+            issued_at_ms: 1_760_000_000_000,
+            command: ClientCommand::RunHostDoctor,
+            ed25519_sig_hex: None,
+        };
+        let cmd_json = serde_json::to_string(&cmd_env).expect("cmd json");
+        let cmd_pkt_bytes = encode_relay_wss_command_packet_bytes(
+            &host_x_hex,
+            &host_ed_hex,
+            &client_ed_seed,
+            &client_x_seed,
+            43,
+            0,
+            &cmd_json,
+        )
+        .expect("encode command");
+        let RelayPacket::BlindWireFrame { raw_wire_frame } =
+            rmp_serde::from_slice(&cmd_pkt_bytes).expect("decode cmd pkt")
+        else {
+            panic!("expected BlindWireFrame");
+        };
+        let cwf = WireFrame::decode_wire(&raw_wire_frame).expect("decode cmd wire");
+        let cpt = open_offline_frame(&host.x25519_seed(), &cwf).expect("host open cmd");
+        let decoded_cmd: WasmRelayWssRpcEnvelope =
+            FrameCodec::decode_named(&cpt, cwf.header.is_compressed()).expect("decode cmd");
+        match decoded_cmd {
+            WasmRelayWssRpcEnvelope::Command { command, .. } => {
+                cc_crypto::verify_command_envelope(&command).expect("command sig verifies");
+                assert_eq!(command.client_cmd_id, cmd_id);
+            }
+            _ => panic!("expected Command variant"),
+        }
+
+        // 3. `decode_relay_wss_rpc_reply_string` decodes Welcome, Ack, Err (redacted), and MailboxEnqueueAck.
+        let welcome = WasmTransportHandshakeWelcome {
+            host_id: "host-s36".into(),
+            host_alias: "Mac-S36".into(),
+            capabilities: HostCapabilities {
+                protocol_major: WIRE_PROTOCOL_MAJOR,
+                protocol_minor: 0,
+                supports_turn_rollback: true,
+                supports_remote_clone: true,
+                supports_rmcp_team: true,
+                supports_str0m_lan: true,
+            },
+            session_salt: [0u8; 32],
+            error: None,
+            relay_session_key_hex: Some("aa".repeat(32)),
+        };
+        let (wp, wc) = FrameCodec::encode_named(&welcome).expect("encode welcome");
+        let wwf = seal_offline_frame(&client.x25519_pubkey_bytes(), prefix, StreamKind::Rpc, 42, &wp, wc)
+            .expect("seal welcome");
+        let w_pkt = rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame {
+            raw_wire_frame: wwf.encode_wire().expect("wire"),
+        })
+        .expect("pkt");
+        let w_json: serde_json::Value = serde_json::from_str(
+            &decode_relay_wss_rpc_reply_string(&client_x_seed, &w_pkt).expect("decode welcome"),
+        )
+        .expect("json");
+        assert_eq!(w_json["kind"], "handshake_welcome");
+        assert_eq!(w_json["reqId"], 42);
+        assert_eq!(w_json["relaySessionKeyHex"], "aa".repeat(32));
+
+        let ack_reply = WasmTransportRpcReply::Ack(WasmCommandAck {
+            client_cmd_id: cmd_id,
+            queued_offline: false,
+            result_seq: Some(9),
+            already_consumed: false,
+        });
+        let (ap, ac) = FrameCodec::encode_named(&ack_reply).expect("encode ack");
+        let awf = seal_offline_frame(&client.x25519_pubkey_bytes(), prefix, StreamKind::Rpc, 43, &ap, ac)
+            .expect("seal ack");
+        let a_pkt = rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame {
+            raw_wire_frame: awf.encode_wire().expect("wire"),
+        })
+        .expect("pkt");
+        let a_json: serde_json::Value = serde_json::from_str(
+            &decode_relay_wss_rpc_reply_string(&client_x_seed, &a_pkt).expect("decode ack"),
+        )
+        .expect("json");
+        assert_eq!(a_json["kind"], "rpc_ack");
+        assert_eq!(a_json["reqId"], 43);
+        assert_eq!(a_json["ack"]["resultSeq"], 9);
+
+        let synthetic_secret = ["sk", "-live", "SecretToken9999999999999"].concat();
+        let err_reply = WasmTransportRpcReply::Err(
+            AppError::from_code(ErrorCode::TurnExecutionFailed, Some("host-s36".into()), None)
+                .with_summary(format!("leaked token={synthetic_secret}")),
+        );
+        let (ep, ec) = FrameCodec::encode_named(&err_reply).expect("encode err");
+        let ewf = seal_offline_frame(
+            &client.x25519_pubkey_bytes(),
+            prefix,
+            StreamKind::Rpc,
+            44,
+            &ep,
+            ec,
+        )
+        .expect("seal err");
+        let e_pkt = rmp_serde::to_vec_named(&RelayPacket::BlindWireFrame {
+            raw_wire_frame: ewf.encode_wire().expect("wire"),
+        })
+        .expect("pkt");
+        let e_json: serde_json::Value = serde_json::from_str(
+            &decode_relay_wss_rpc_reply_string(&client_x_seed, &e_pkt).expect("decode err"),
+        )
+        .expect("json");
+        assert_eq!(e_json["kind"], "rpc_err");
+        assert_eq!(e_json["reqId"], 44);
+        let err_summary = e_json["error"]["summary"].as_str().expect("summary str");
+        assert!(
+            !err_summary.contains(&synthetic_secret),
+            "decoded RPC error MUST redact secrets"
+        );
+        assert!(err_summary.contains("[REDACTED"));
+
+        // 4. `encode_relay_mailbox_enqueue_packet_bytes` produces verifiable `RelayPacket::MailboxEnqueue`.
+        let enq_pkt_bytes = encode_relay_mailbox_enqueue_packet_bytes(
+            &host_x_hex,
+            &host_ed_hex,
+            &client_ed_seed,
+            &client_x_seed,
+            &cmd_json,
+            1_760_000_000_500,
+        )
+        .expect("encode enqueue");
+        let RelayPacket::MailboxEnqueue {
+            target_key_prefix,
+            cmd_id: enq_id,
+            sender_pubkey_hex,
+            raw_sealed_frame,
+            now_ms,
+            sig_hex,
+        } = rmp_serde::from_slice(&enq_pkt_bytes).expect("decode enqueue pkt")
+        else {
+            panic!("expected MailboxEnqueue");
+        };
+        assert_eq!(target_key_prefix, prefix);
+        assert_eq!(enq_id, cmd_id);
+        cc_crypto::verify_mailbox_enqueue(
+            &sender_pubkey_hex,
+            &target_key_prefix,
+            enq_id,
+            &raw_sealed_frame,
+            now_ms,
+            &sig_hex,
+        )
+        .expect("mailbox enqueue signature verifies");
+
+        let enq_ack_pkt = rmp_serde::to_vec_named(&RelayPacket::MailboxEnqueueAck {
+            cmd_id,
+            ok: true,
+            error: None,
+            queued_count: 1,
+            used_bytes: 1024,
+        })
+        .expect("encode enqueue ack");
+        let enq_ack_json: serde_json::Value = serde_json::from_str(
+            &decode_relay_wss_rpc_reply_string(&client_x_seed, &enq_ack_pkt)
+                .expect("decode enqueue ack"),
+        )
+        .expect("json");
+        assert_eq!(enq_ack_json["kind"], "mailbox_enqueue_ack");
+        assert_eq!(enq_ack_json["accepted"], true);
+        assert_eq!(enq_ack_json["usedBytes"], 1024);
+        assert_eq!(
+            enq_ack_json["quotaBytes"],
+            cc_protocol::RELAY_MAILBOX_QUOTA_BYTES
+        );
     }
 }

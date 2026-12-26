@@ -11,6 +11,7 @@ members = [
     "crates/cc-client-wasm",
     "bins/cc-daemon",
     "bins/cc-relay",
+    "bins/cc-wasm-gen",
 ]
 exclude = ["spikes"]
 
@@ -104,12 +105,24 @@ chrono = { version = "0.4", default-features = false, features = ["std", "clock"
 
 # L5: iOS E2EE PWA WASM runtime
 wasm-bindgen = "0.2.130"
+wasm-bindgen-cli-support = "=0.2.130"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "none"
+
+[profile.wasm-release.package."*"]
+opt-level = "z"
 
 [profile.release.package.cc-client-wasm]
 opt-level = "z"

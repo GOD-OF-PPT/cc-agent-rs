@@ -42,6 +42,7 @@ import type {
   EventEnvelope,
   ExternalSessionPreview,
   ExternalSessionSummary,
+  GeneratedDeviceIdentity,
   HarnessKind,
   HostConnectionSnapshot,
   HostDoctorReport,
@@ -72,6 +73,7 @@ import type { ClientBridge, OpenPtyOptions, PtySessionHandle } from './types';
 
 const MAILBOX_QUOTA_BYTES = 8 * 1024 * 1024;
 const LIVE_HOSTS_STORAGE_KEY = 'cc-agent-live-hosts-v2';
+const LIVE_DEVICE_IDENTITY_STORAGE_KEY = 'cc-agent-live-device-identity-v2';
 const LIVE_QUEUE_STORAGE_PREFIX = 'cc-agent-live-offline-queue-v2:';
 const LIVE_QUOTAS_STORAGE_PREFIX = 'cc-agent-live-quotas-v2:';
 const LIVE_TEAM_TEMPLATES_STORAGE_PREFIX = 'cc-agent-live-team-templates-v2:';
@@ -110,7 +112,15 @@ export interface PwaWasmSessionCipherHandle {
 }
 
 export interface PwaWasmCryptoRuntime {
+  protocol_major?(): number;
   createSessionCipher(sessionKeyHex: string): PwaWasmSessionCipherHandle;
+  generate_device_identity_json?(): string;
+  x25519_ecdh_shared_secret?(clientX25519SeedHex: string, peerX25519PubHex: string): string;
+  derive_sas_code?(
+    hostEd25519Hex: string,
+    clientEd25519Hex: string,
+    sharedSecretHex: string,
+  ): string;
   encode_relay_subscribe_client(targetEd25519Hex: string, sinceSeq: number): Uint8Array;
   encode_relay_mailbox_revoke(
     targetEd25519Hex: string,
@@ -120,6 +130,35 @@ export interface PwaWasmCryptoRuntime {
     nowMs: number,
   ): Uint8Array;
   decode_relay_revoke_ack_json(packetBytes: Uint8Array): string;
+  encode_relay_wss_handshake_packet?(
+    hostX25519Hex: string,
+    targetEd25519Hex: string,
+    clientEd25519SeedHex: string,
+    clientX25519SeedHex: string,
+    reqId: number,
+    clientMinor: number,
+  ): Uint8Array;
+  encode_relay_wss_command_packet?(
+    hostX25519Hex: string,
+    targetEd25519Hex: string,
+    clientEd25519SeedHex: string,
+    clientX25519SeedHex: string,
+    reqId: number,
+    clientMinor: number,
+    envelopeJson: string,
+  ): Uint8Array;
+  decode_relay_wss_rpc_reply_json?(
+    clientX25519SeedHex: string,
+    packetBytes: Uint8Array,
+  ): string;
+  encode_relay_mailbox_enqueue_packet?(
+    hostX25519Hex: string,
+    targetEd25519Hex: string,
+    clientEd25519SeedHex: string,
+    clientX25519SeedHex: string,
+    envelopeJson: string,
+    nowMs: number,
+  ): Uint8Array;
   compute_blake3_hex?(bytes: Uint8Array): string;
   search_host_events?(hostId: string, query: string, limit: number): Promise<SearchHit[]>;
   exchange_rtc_signal?(hostId: string, offer: RtcSignalFrame): Promise<RtcSignalFrame>;
@@ -129,6 +168,7 @@ export interface StoredLiveHostRecord {
   summary: HostSummary;
   relayWsUrl?: string | null;
   hostEd25519PubHex?: string | null;
+  hostX25519PubHex?: string | null;
   sessionKeyHex?: string | null;
   clientEd25519SeedHex?: string | null;
   clientX25519SeedHex?: string | null;
@@ -156,6 +196,457 @@ interface DecodedRevokeAck {
   alreadyConsumed: boolean;
   remainingBytes: number;
   error: AppError | null;
+}
+
+type DecodedWssRpcReply =
+  | { kind: 'subscribe_client_ack'; hostOnline: boolean; replayedFrames: number }
+  | {
+      kind: 'mailbox_enqueue_ack';
+      cmdId: string;
+      accepted: boolean;
+      queuedCount: number;
+      usedBytes: number;
+      quotaBytes: number;
+      error: AppError | null;
+    }
+  | {
+      kind: 'rpc_ack';
+      reqId: number;
+      ack: {
+        clientCmdId: string;
+        queuedOffline: boolean;
+        resultSeq: number | null;
+        alreadyConsumed: boolean;
+      };
+    }
+  | { kind: 'rpc_err'; reqId: number; error: AppError }
+  | {
+      kind: 'handshake_welcome';
+      reqId: number;
+      hostId: string;
+      hostAlias: string;
+      capabilities: HostConnectionSnapshot['capabilities'];
+      relaySessionKeyHex: string | null;
+      error: AppError | null;
+    }
+  | { kind: 'ignored' };
+
+let nextLiveWssRpcReqId = 1;
+
+function allocateLiveWssRpcReqId(): number {
+  const id = nextLiveWssRpcReqId;
+  nextLiveWssRpcReqId += 1;
+  return id;
+}
+
+/**
+ * Generates an RFC 9562 UUIDv7 (`Version::SortRand`) required by `cc-db` `cmd_dedup_log`.
+ */
+function generateClientCmdUuid(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const nowMs = BigInt(Math.max(0, Date.now()));
+  bytes[0] = Number((nowMs >> 40n) & 0xffn);
+  bytes[1] = Number((nowMs >> 32n) & 0xffn);
+  bytes[2] = Number((nowMs >> 24n) & 0xffn);
+  bytes[3] = Number((nowMs >> 16n) & 0xffn);
+  bytes[4] = Number((nowMs >> 8n) & 0xffn);
+  bytes[5] = Number(nowMs & 0xffn);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x70;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function inferDefaultRelayWsUrl(): string | null {
+  if (typeof window === 'undefined' || !window.location?.host) return null;
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws/e2ee`;
+}
+
+function loadOrCreatePwaDeviceIdentity(wasm: PwaWasmCryptoRuntime): GeneratedDeviceIdentity {
+  if (typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(LIVE_DEVICE_IDENTITY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<GeneratedDeviceIdentity>;
+        if (
+          typeof parsed.ed25519SeedHex === 'string' &&
+          parsed.ed25519SeedHex.length === 64 &&
+          typeof parsed.x25519SeedHex === 'string' &&
+          parsed.x25519SeedHex.length === 64 &&
+          typeof parsed.ed25519PubkeyHex === 'string' &&
+          parsed.ed25519PubkeyHex.length === 64 &&
+          typeof parsed.x25519PubkeyHex === 'string' &&
+          parsed.x25519PubkeyHex.length === 64
+        ) {
+          return parsed as GeneratedDeviceIdentity;
+        }
+      }
+    } catch {
+      // Regenerate below
+    }
+  }
+  if (typeof wasm.generate_device_identity_json !== 'function') {
+    throw makeAppError(
+      'WASM_RUNTIME_UNAVAILABLE',
+      '加密运行时未就绪，暂不可建立端到端连接',
+      'reload_wasm_runtime',
+      '重新加载运行时',
+    );
+  }
+  const created = JSON.parse(wasm.generate_device_identity_json()) as GeneratedDeviceIdentity;
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(LIVE_DEVICE_IDENTITY_STORAGE_KEY, JSON.stringify(created));
+    } catch {
+      // Ignore quota-constrained storage
+    }
+  }
+  return created;
+}
+
+function parseWasmThrownError(err: unknown, hostId: string | null = null): AppError {
+  if (isStructuredAppError(err)) return err;
+  if (typeof err === 'string') {
+    try {
+      const parsed = JSON.parse(err) as unknown;
+      if (isStructuredAppError(parsed)) {
+        return hostId && !parsed.hostId ? { ...parsed, hostId } : parsed;
+      }
+    } catch {
+      // Fall through to structured error fallback
+    }
+  }
+  return makeAppError(
+    'FRAME_INTEGRITY_FAILED',
+    '端到端加密数据包编解码失败，请重试操作',
+    'reconnect_now',
+    '立即重连',
+    hostId,
+  );
+}
+
+function sendRelayWssRpcOverWs(
+  wsUrl: string,
+  subscribeBytes: Uint8Array,
+  requestBytes: Uint8Array,
+  reqId: number,
+  clientX25519SeedHex: string,
+  wasm: PwaWasmCryptoRuntime,
+  hostAlias: string,
+  timeoutMs = 5000,
+  onRegisterAbort?: (abortFn: () => void) => void,
+): Promise<
+  | { hostOnline: false }
+  | {
+      hostOnline: true;
+      reply: Extract<DecodedWssRpcReply, { kind: 'rpc_ack' | 'rpc_err' | 'handshake_welcome' }>;
+    }
+> {
+  if (typeof WebSocket === 'undefined' || !wasm.decode_relay_wss_rpc_reply_json) {
+    return Promise.reject(
+      makeAppError(
+        'WASM_RUNTIME_UNAVAILABLE',
+        '加密运行时未就绪，暂不可建立端到端连接',
+        'reload_wasm_runtime',
+        '重新加载运行时',
+        hostAlias,
+      ),
+    );
+  }
+  const decodeReply = wasm.decode_relay_wss_rpc_reply_json;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let subscribed = false;
+    let ws: WebSocket | null = null;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+          ws.close();
+        } catch {
+          // Ignore teardown errors
+        }
+        ws = null;
+      }
+    };
+    const fail = (err: AppError) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    onRegisterAbort?.(() => {
+      fail(
+        makeAppError(
+          'RELAY_UNREACHABLE',
+          '连接已中止，请重试',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        ),
+      );
+    });
+    const timer = window.setTimeout(() => {
+      fail(
+        makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '目标宿主机响应超时，请确认 cc-daemon 正在运行且网络畅通',
+          'retry_pairing_connect',
+          '重试连接',
+          hostAlias,
+        ),
+      );
+    }, timeoutMs);
+
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => {
+        try {
+          ws?.send(subscribeBytes);
+        } catch {
+          fail(
+            makeAppError(
+              'RELAY_UNREACHABLE',
+              '无法连接零知识中继节点，请检查网络后重试',
+              'reconnect_now',
+              '立即重连',
+              hostAlias,
+            ),
+          );
+        }
+      };
+      ws.onmessage = (evt) => {
+        void messageDataToBytes(evt.data)
+          .then((bytes) => {
+            if (settled || !bytes) return;
+            let decoded: DecodedWssRpcReply;
+            try {
+              decoded = JSON.parse(decodeReply(clientX25519SeedHex, bytes)) as DecodedWssRpcReply;
+            } catch {
+              return;
+            }
+            if (!subscribed && decoded.kind === 'subscribe_client_ack') {
+              subscribed = true;
+              if (!decoded.hostOnline) {
+                settled = true;
+                cleanup();
+                resolve({ hostOnline: false });
+                return;
+              }
+              try {
+                ws?.send(requestBytes);
+              } catch {
+                fail(
+                  makeAppError(
+                    'RELAY_UNREACHABLE',
+                    '发送加密指令至中继失败，请重试',
+                    'reconnect_now',
+                    '立即重连',
+                    hostAlias,
+                  ),
+                );
+              }
+              return;
+            }
+            if (
+              (decoded.kind === 'rpc_ack' ||
+                decoded.kind === 'rpc_err' ||
+                decoded.kind === 'handshake_welcome') &&
+              decoded.reqId === reqId
+            ) {
+              settled = true;
+              cleanup();
+              resolve({ hostOnline: true, reply: decoded });
+            }
+          })
+          .catch(() => {});
+      };
+      ws.onerror = () => {
+        fail(
+          makeAppError(
+            'RELAY_UNREACHABLE',
+            '无法连接零知识中继节点，请检查网络后重试',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          ),
+        );
+      };
+      ws.onclose = () => {
+        fail(
+          makeAppError(
+            'RELAY_UNREACHABLE',
+            '中继连接在返回加密回执前断开，请重试',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          ),
+        );
+      };
+    } catch {
+      fail(
+        makeAppError(
+          'RELAY_UNREACHABLE',
+          '无法建立到中继节点的加密 WebSocket 连接',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        ),
+      );
+    }
+  });
+}
+
+function sendSignedMailboxEnqueueOverWs(
+  wsUrl: string,
+  enqueueBytes: Uint8Array,
+  clientX25519SeedHex: string,
+  wasm: PwaWasmCryptoRuntime,
+  hostAlias: string,
+  timeoutMs = 5000,
+): Promise<Extract<DecodedWssRpcReply, { kind: 'mailbox_enqueue_ack' }>> {
+  if (typeof WebSocket === 'undefined' || !wasm.decode_relay_wss_rpc_reply_json) {
+    return Promise.reject(
+      makeAppError(
+        'WASM_RUNTIME_UNAVAILABLE',
+        '加密运行时未就绪，暂不可入队离线信箱',
+        'reload_wasm_runtime',
+        '重新加载运行时',
+        hostAlias,
+      ),
+    );
+  }
+  const decodeReply = wasm.decode_relay_wss_rpc_reply_json;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let ws: WebSocket | null = null;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try {
+          ws.close();
+        } catch {
+          // Ignore teardown errors
+        }
+        ws = null;
+      }
+    };
+    const fail = (err: AppError) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const timer = window.setTimeout(() => {
+      fail(
+        makeAppError(
+          'RELAY_UNREACHABLE',
+          '中继节点响应超时，离线密文入队失败，请稍后重试',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        ),
+      );
+    }, timeoutMs);
+
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => {
+        try {
+          ws?.send(enqueueBytes);
+        } catch {
+          fail(
+            makeAppError(
+              'RELAY_UNREACHABLE',
+              '发送离线密文帧至中继失败，请检查网络连接',
+              'reconnect_now',
+              '立即重连',
+              hostAlias,
+            ),
+          );
+        }
+      };
+      ws.onmessage = (evt) => {
+        void messageDataToBytes(evt.data)
+          .then((bytes) => {
+            if (settled || !bytes) return;
+            try {
+              const decoded = JSON.parse(
+                decodeReply(clientX25519SeedHex, bytes),
+              ) as DecodedWssRpcReply;
+              if (decoded.kind === 'mailbox_enqueue_ack') {
+                settled = true;
+                cleanup();
+                resolve(decoded);
+              }
+            } catch {
+              fail(
+                makeAppError(
+                  'FRAME_INTEGRITY_FAILED',
+                  '无法校验中继返回的离线入队回执',
+                  'reconnect_now',
+                  '立即重连',
+                  hostAlias,
+                ),
+              );
+            }
+          })
+          .catch(() => {});
+      };
+      ws.onerror = () => {
+        fail(
+          makeAppError(
+            'RELAY_UNREACHABLE',
+            '无法连接零知识中继节点，离线密文入队失败',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          ),
+        );
+      };
+      ws.onclose = () => {
+        fail(
+          makeAppError(
+            'RELAY_UNREACHABLE',
+            '中继连接在返回离线入队回执前断开，请重试',
+            'reconnect_now',
+            '立即重连',
+            hostAlias,
+          ),
+        );
+      };
+    } catch {
+      fail(
+        makeAppError(
+          'RELAY_UNREACHABLE',
+          '无法建立到中继节点的加密 WebSocket 连接',
+          'reconnect_now',
+          '立即重连',
+          hostAlias,
+        ),
+      );
+    }
+  });
 }
 
 function isStructuredAppError(err: unknown): err is AppError {
@@ -270,6 +761,7 @@ function buildSnapshot(
     relayReachable: boolean;
     rttUs: number | null;
     lastEventSeq: number;
+    queuedCountOverride?: number;
     usedBytesOverride?: number;
     statusError: AppError | null;
     lanTransportKind?: string;
@@ -300,7 +792,7 @@ function buildSnapshot(
       supportsStr0mLan: true,
     },
     relayReachable: opts.relayReachable,
-    offlineQueuedCount: queue.length,
+    offlineQueuedCount: opts.queuedCountOverride ?? queue.length,
     offlineUsedBytes: usedBytes,
     offlineQuotaBytes: MAILBOX_QUOTA_BYTES,
     lastEventSeq: opts.lastEventSeq,
@@ -445,6 +937,8 @@ async function sendSignedMailboxRevokeOverWs(
 export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): ClientBridge {
   const mode = detectClientMode();
   const pairingListeners = new Set<(event: PairingHostEvent) => void>();
+  const abortedPairingSessions = new Set<string>();
+  const pendingPairingTimers = new Map<string, number>();
   const connectionListeners = new Set<(event: ConnectionHostEvent) => void>();
   const eventSubscribers = new Map<string, Set<(events: EventEnvelope[]) => void>>();
   const activeSockets = new Map<string, WebSocket>();
@@ -583,6 +1077,20 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     for (const listener of connectionListeners) {
       listener(event);
     }
+  }
+
+  function emitPairingEvent(event: PairingHostEvent): void {
+    for (const listener of pairingListeners) {
+      listener(event);
+    }
+  }
+
+  function upsertStoredHost(record: StoredLiveHostRecord): void {
+    const existing = readStoredHosts();
+    const idx = existing.findIndex((r) => r.summary.hostId === record.summary.hostId);
+    const next =
+      idx >= 0 ? existing.map((r, i) => (i === idx ? record : r)) : [...existing, record];
+    writeStoredHosts(next);
   }
 
   function dispatchEventBatch(hostId: string, events: EventEnvelope[]): void {
@@ -1377,6 +1885,133 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     const wsUrl = rec.relayWsUrl;
     const hostEd25519PubHex = rec.hostEd25519PubHex;
     const sinceSeq = Math.max(rec.lastEventSeq, liveSnapshots.get(hostId)?.lastEventSeq ?? 0);
+
+    // Refresh rotated ephemeral Relay stream key on forceReconnect when full WASM PoP handshake is available (`S-36`).
+    if (
+      opts?.forceReconnect &&
+      rec.hostX25519PubHex &&
+      rec.clientEd25519SeedHex &&
+      rec.clientX25519SeedHex &&
+      wasm.encode_relay_wss_handshake_packet &&
+      wasm.decode_relay_wss_rpc_reply_json
+    ) {
+      let subPacket: Uint8Array;
+      let hsPacket: Uint8Array;
+      const hsReqId = allocateLiveWssRpcReqId();
+      try {
+        subPacket = wasm.encode_relay_subscribe_client(
+          hostEd25519PubHex,
+          Number.MAX_SAFE_INTEGER,
+        );
+        hsPacket = wasm.encode_relay_wss_handshake_packet(
+          rec.hostX25519PubHex,
+          hostEd25519PubHex,
+          rec.clientEd25519SeedHex,
+          rec.clientX25519SeedHex,
+          hsReqId,
+          0,
+        );
+      } catch (err) {
+        const errSnap = buildSnapshot(hostId, hostAlias, readStoredQueue(hostId), {
+          online: false,
+          relayReachable: false,
+          rttUs: null,
+          lastEventSeq: sinceSeq,
+          statusError: parseWasmThrownError(err, hostAlias),
+        });
+        liveSnapshots.set(hostId, errSnap);
+        emitConnectionEvent({ type: 'snapshot_updated', snapshot: errSnap });
+        return Promise.resolve(errSnap);
+      }
+      let hsEntry: { timerId: number; abort: () => void } | null = null;
+      let handshakeAborted = false;
+      const clearTrackedHandshake = () => {
+        if (hsEntry && activeHandshakes.get(hostId) === hsEntry) {
+          activeHandshakes.delete(hostId);
+        }
+        hsEntry = null;
+      };
+      return sendRelayWssRpcOverWs(
+        wsUrl,
+        subPacket,
+        hsPacket,
+        hsReqId,
+        rec.clientX25519SeedHex,
+        wasm,
+        hostAlias,
+        2500,
+        (abortFn) => {
+          hsEntry = {
+            timerId: 0,
+            abort: () => {
+              handshakeAborted = true;
+              abortFn();
+            },
+          };
+          activeHandshakes.set(hostId, hsEntry);
+        },
+      )
+        .then((res) => {
+          clearTrackedHandshake();
+          if (connEpoch !== resetEpoch || handshakeAborted) {
+            return buildSnapshot(hostId, hostAlias, [], {
+              online: false,
+              relayReachable: false,
+              rttUs: null,
+              lastEventSeq: 0,
+              statusError: null,
+            });
+          }
+          if (!res.hostOnline) {
+            const offlineSnap = buildSnapshot(hostId, hostAlias, readStoredQueue(hostId), {
+              online: false,
+              relayReachable: true,
+              rttUs: null,
+              lastEventSeq: sinceSeq,
+              statusError: null,
+            });
+            liveSnapshots.set(hostId, offlineSnap);
+            emitConnectionEvent({ type: 'snapshot_updated', snapshot: offlineSnap });
+            return offlineSnap;
+          }
+          if (res.reply.kind === 'handshake_welcome' && res.reply.error) {
+            const errSnap = buildSnapshot(hostId, hostAlias, readStoredQueue(hostId), {
+              online: false,
+              relayReachable: true,
+              rttUs: null,
+              lastEventSeq: sinceSeq,
+              statusError: res.reply.error,
+            });
+            liveSnapshots.set(hostId, errSnap);
+            emitConnectionEvent({ type: 'snapshot_updated', snapshot: errSnap });
+            return errSnap;
+          }
+          const refreshedKey =
+            res.reply.kind === 'handshake_welcome' && res.reply.relaySessionKeyHex
+              ? res.reply.relaySessionKeyHex
+              : rec.sessionKeyHex;
+          const nextRec: StoredLiveHostRecord = {
+            ...rec,
+            sessionKeyHex: refreshedKey,
+          };
+          upsertStoredHost(nextRec);
+          return connectBrowserRelayStream(nextRec, { forceReconnect: false });
+        })
+        .catch(() => {
+          clearTrackedHandshake();
+          if (connEpoch !== resetEpoch || handshakeAborted) {
+            return buildSnapshot(hostId, hostAlias, [], {
+              online: false,
+              relayReachable: false,
+              rttUs: null,
+              lastEventSeq: 0,
+              statusError: null,
+            });
+          }
+          return connectBrowserRelayStream(rec, { forceReconnect: false });
+        });
+    }
+
     const cipher = wasm.createSessionCipher(rec.sessionKeyHex);
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
@@ -1820,16 +2455,283 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         });
       }
       const check = validatePairingCodeOrUri(codeOrUri);
-      const hostLabel = check.parsed?.hostAlias ?? check.parsed?.hostId ?? '目标宿主机';
-      throw makeAppError(
-        'PAIRING_HOST_UNREACHABLE',
-        '无法联系目标宿主机，请确认 cc-daemon 正在运行且网络畅通',
-        'retry_pairing_connect',
-        '重试连接',
-        hostLabel,
+      const parsed = check.parsed;
+      const hostLabel = parsed?.hostAlias ?? parsed?.hostId ?? '目标宿主机';
+      if (!check.valid || !parsed) {
+        throw makeAppError(
+          'PAIRING_TOKEN_EXPIRED',
+          check.error ?? '配对码格式无效，请输入完整 cc-agent://pair 链接',
+          'reenter_pairing_code',
+          '重新输入配对码',
+          hostLabel,
+        );
+      }
+      if (
+        parsed.kind !== 'uri' ||
+        !parsed.hostId ||
+        !parsed.hostAlias ||
+        !parsed.pairingSlotId ||
+        !parsed.hostEd25519PubHex ||
+        !parsed.hostX25519PubHex
+      ) {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '无法联系目标宿主机，请确认 cc-daemon 正在运行且网络畅通（浏览器 / PWA 端请粘贴或扫描 cc-daemon pair 输出的完整 cc-agent://pair?v=2 链接）',
+          'reenter_pairing_code',
+          '重新输入配对链接',
+          hostLabel,
+        );
+      }
+      if (parsed.expiresAtMs !== undefined && Date.now() > parsed.expiresAtMs) {
+        throw makeAppError(
+          'PAIRING_TOKEN_EXPIRED',
+          '配对码已失效（超 5 分钟），请在宿主机重新运行 cc-daemon pair',
+          'reenter_pairing_code',
+          '重新输入配对码',
+          parsed.hostAlias,
+        );
+      }
+
+      const wasm = resolveWasmRuntime(injectedWasm);
+      if (
+        !wasm ||
+        !wasm.generate_device_identity_json ||
+        !wasm.x25519_ecdh_shared_secret ||
+        !wasm.derive_sas_code ||
+        !wasm.encode_relay_wss_command_packet ||
+        !wasm.encode_relay_wss_handshake_packet ||
+        !wasm.decode_relay_wss_rpc_reply_json
+      ) {
+        throw makeAppError(
+          'WASM_RUNTIME_UNAVAILABLE',
+          '加密运行时未就绪，暂不可建立端到端连接',
+          'reload_wasm_runtime',
+          '重新加载运行时',
+          parsed.hostAlias,
+        );
+      }
+
+      const relayWsUrl = parsed.relayUrl ?? inferDefaultRelayWsUrl();
+      if (!relayWsUrl) {
+        throw makeAppError(
+          'RELAY_UNREACHABLE',
+          '配对链接未包含零知识中继地址，请在宿主机运行 cc-daemon pair --relay <WS_URL>',
+          'reenter_pairing_code',
+          '重新输入配对码',
+          parsed.hostAlias,
+        );
+      }
+
+      let identity: GeneratedDeviceIdentity;
+      let sasCode: string;
+      let subBytes: Uint8Array;
+      let pairCmdBytes: Uint8Array;
+      const pairCmdId = generateClientCmdUuid();
+      const pairReqId = allocateLiveWssRpcReqId();
+      try {
+        identity = loadOrCreatePwaDeviceIdentity(wasm);
+        const sharedSecretHex = wasm.x25519_ecdh_shared_secret(
+          identity.x25519SeedHex,
+          parsed.hostX25519PubHex,
+        );
+        sasCode = wasm.derive_sas_code(
+          parsed.hostEd25519PubHex,
+          identity.ed25519PubkeyHex,
+          sharedSecretHex,
+        );
+
+        const pairEnvelopeJson = JSON.stringify({
+          clientCmdId: pairCmdId,
+          hostId: parsed.hostId,
+          clientPubkeyHex: identity.ed25519PubkeyHex,
+          issuedAtMs: Date.now(),
+          command: {
+            type: 'complete_pairing_handshake',
+            request: {
+              pairingSlotId: parsed.pairingSlotId,
+              oneTimeToken: parsed.normalizedToken,
+              clientEd25519PubHex: identity.ed25519PubkeyHex,
+              clientX25519PubHex: identity.x25519PubkeyHex,
+              deviceAlias: deviceAlias.trim() || 'iPhone · 主屏幕 PWA',
+              clientForm,
+            },
+            auto_confirm_sas: true,
+          },
+          ed25519SigHex: null,
+        });
+
+        subBytes = wasm.encode_relay_subscribe_client(
+          parsed.hostEd25519PubHex,
+          Number.MAX_SAFE_INTEGER,
+        );
+        pairCmdBytes = wasm.encode_relay_wss_command_packet(
+          parsed.hostX25519PubHex,
+          parsed.hostEd25519PubHex,
+          identity.ed25519SeedHex,
+          identity.x25519SeedHex,
+          pairReqId,
+          0,
+          pairEnvelopeJson,
+        );
+      } catch (err) {
+        throw parseWasmThrownError(err, parsed.hostAlias);
+      }
+
+      const pairEpoch = resetEpoch;
+      const pairRes = await sendRelayWssRpcOverWs(
+        relayWsUrl,
+        subBytes,
+        pairCmdBytes,
+        pairReqId,
+        identity.x25519SeedHex,
+        wasm,
+        parsed.hostAlias,
+        6000,
       );
+      if (!pairRes.hostOnline) {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '无法联系目标宿主机，请确认 cc-daemon 正在运行且已连接至中继节点',
+          'retry_pairing_connect',
+          '重试连接',
+          parsed.hostAlias,
+        );
+      }
+      if (pairRes.reply.kind === 'rpc_err') {
+        throw pairRes.reply.error;
+      }
+      if (pairRes.reply.kind !== 'rpc_ack') {
+        throw makeAppError(
+          'FRAME_INTEGRITY_FAILED',
+          '宿主机返回了未知配对响应，已安全中止配对',
+          'retry_pairing_connect',
+          '重试连接',
+          parsed.hostAlias,
+        );
+      }
+
+      // Immediately negotiate active rotated Relay event-stream session key via Ed25519 PoP handshake.
+      const hsReqId = allocateLiveWssRpcReqId();
+      let hsBytes: Uint8Array;
+      try {
+        hsBytes = wasm.encode_relay_wss_handshake_packet(
+          parsed.hostX25519PubHex,
+          parsed.hostEd25519PubHex,
+          identity.ed25519SeedHex,
+          identity.x25519SeedHex,
+          hsReqId,
+          0,
+        );
+      } catch (err) {
+        throw parseWasmThrownError(err, parsed.hostAlias);
+      }
+      const hsRes = await sendRelayWssRpcOverWs(
+        relayWsUrl,
+        subBytes,
+        hsBytes,
+        hsReqId,
+        identity.x25519SeedHex,
+        wasm,
+        parsed.hostAlias,
+        6000,
+      );
+      if (
+        !hsRes.hostOnline ||
+        hsRes.reply.kind !== 'handshake_welcome' ||
+        hsRes.reply.error ||
+        !hsRes.reply.relaySessionKeyHex
+      ) {
+        throw (
+          (hsRes.hostOnline && hsRes.reply.kind === 'handshake_welcome' && hsRes.reply.error) ||
+          makeAppError(
+            'PAIRING_HOST_UNREACHABLE',
+            '已完成设备登记，但协商端到端流密钥失败，请重试连接',
+            'retry_pairing_connect',
+            '重试连接',
+            parsed.hostAlias,
+          )
+        );
+      }
+
+      if (pairEpoch !== resetEpoch) {
+        throw makeAppError(
+          'PAIRING_HOST_UNREACHABLE',
+          '本地设备缓存已重置，配对流程已安全中止',
+          'reenter_pairing_code',
+          '重新输入配对码',
+          parsed.hostAlias,
+        );
+      }
+
+      const pairingSessionId = generateClientCmdUuid();
+      const hostSummary: HostSummary = {
+        hostId: parsed.hostId,
+        alias: hsRes.reply.hostAlias || parsed.hostAlias,
+        osKind: 'unknown',
+        online: true,
+        routeTier: 'tier3_relay_wss',
+        rttMs: 1,
+        lastEventSeq: pairRes.reply.ack.resultSeq ?? 0,
+        authorizedDeviceCount: 1,
+      };
+      const storedRec: StoredLiveHostRecord = {
+        summary: hostSummary,
+        relayWsUrl,
+        hostEd25519PubHex: parsed.hostEd25519PubHex,
+        hostX25519PubHex: parsed.hostX25519PubHex,
+        sessionKeyHex: hsRes.reply.relaySessionKeyHex,
+        clientEd25519SeedHex: identity.ed25519SeedHex,
+        clientX25519SeedHex: identity.x25519SeedHex,
+        lastEventSeq: hostSummary.lastEventSeq,
+      };
+      upsertStoredHost(storedRec);
+      const initialSnap = buildSnapshot(parsed.hostId, hostSummary.alias, readStoredQueue(parsed.hostId), {
+        online: true,
+        relayReachable: true,
+        rttUs: 1000,
+        lastEventSeq: hostSummary.lastEventSeq,
+        statusError: null,
+      });
+      liveSnapshots.set(parsed.hostId, {
+        ...initialSnap,
+        capabilities: hsRes.reply.capabilities,
+      });
+      void connectBrowserRelayStream(storedRec, { forceReconnect: false });
+
+      const challenge: PairingChallenge = {
+        pairingSessionId,
+        hostId: parsed.hostId,
+        hostAlias: hostSummary.alias,
+        sasCode,
+        hostEd25519PubHex: parsed.hostEd25519PubHex,
+        hostX25519PubHex: parsed.hostX25519PubHex,
+        expiresAtMs: parsed.expiresAtMs ?? Date.now() + 5 * 60 * 1000,
+      };
+
+      const confirmTimerId = window.setTimeout(() => {
+        pendingPairingTimers.delete(pairingSessionId);
+        const wasAborted = abortedPairingSessions.delete(pairingSessionId);
+        if (pairEpoch !== resetEpoch || wasAborted) {
+          return;
+        }
+        emitPairingEvent({
+          type: 'sas_confirmed',
+          host: hostSummary,
+          authorizedClients: null,
+        });
+      }, 60);
+      pendingPairingTimers.set(pairingSessionId, confirmTimerId);
+
+      return challenge;
     },
     async abortPairingHandshake(pairingSessionId: string): Promise<void> {
+      const pendingTimer = pendingPairingTimers.get(pairingSessionId);
+      if (pendingTimer !== undefined) {
+        window.clearTimeout(pendingTimer);
+        pendingPairingTimers.delete(pairingSessionId);
+      } else {
+        abortedPairingSessions.add(pairingSessionId);
+      }
       const invoke = getTauriInvoke();
       if (invoke) {
         await invoke<void>('cc_abort_pairing_handshake', { pairingSessionId });
@@ -2085,6 +2987,11 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     async resetLocalDeviceCache(): Promise<void> {
       resetEpoch += 1;
       inflightLanProbes.clear();
+      for (const timerId of pendingPairingTimers.values()) {
+        window.clearTimeout(timerId);
+      }
+      pendingPairingTimers.clear();
+      abortedPairingSessions.clear();
       for (const entry of Array.from(activeHandshakes.values())) {
         window.clearTimeout(entry.timerId);
         entry.abort();
@@ -2346,6 +3253,101 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         }
       }
 
+      const liveRec = findStoredHost(hostId);
+      const liveWasm = resolveWasmRuntime(injectedWasm);
+      const cmdEpoch = resetEpoch;
+      const prevSnapForOnline = liveSnapshots.get(hostId);
+      const currentlyOffline =
+        Boolean(options?.preferOfflineMailbox) ||
+        !prevSnapForOnline ||
+        prevSnapForOnline.routeTier === 'offline' ||
+        prevSnapForOnline.phase === 'offline';
+
+      // Online E2EE Relay WSS RPC path when host is online (`S-36` §2 State 7 Guarded check included).
+      if (!currentlyOffline && liveRec) {
+        if (
+          !liveWasm?.encode_relay_wss_command_packet ||
+          !liveWasm.decode_relay_wss_rpc_reply_json ||
+          !liveRec.hostEd25519PubHex ||
+          !liveRec.hostX25519PubHex ||
+          !liveRec.clientEd25519SeedHex ||
+          !liveRec.clientX25519SeedHex
+        ) {
+          throw makeAppError(
+            'WASM_RUNTIME_UNAVAILABLE',
+            '加密运行时未就绪，暂不可建立端到端连接',
+            'reload_wasm_runtime',
+            '重新加载运行时',
+            liveRec.summary.alias,
+          );
+        }
+        if (liveRec.relayWsUrl) {
+          const clientCmdId = generateClientCmdUuid();
+          const reqId = allocateLiveWssRpcReqId();
+          const envelopeJson = JSON.stringify({
+            clientCmdId,
+            hostId,
+            clientPubkeyHex: '',
+            issuedAtMs: Date.now(),
+            command,
+            ed25519SigHex: null,
+          });
+          let subBytes: Uint8Array;
+          let cmdBytes: Uint8Array;
+          try {
+            subBytes = liveWasm.encode_relay_subscribe_client(
+              liveRec.hostEd25519PubHex,
+              Number.MAX_SAFE_INTEGER,
+            );
+            cmdBytes = liveWasm.encode_relay_wss_command_packet(
+              liveRec.hostX25519PubHex,
+              liveRec.hostEd25519PubHex,
+              liveRec.clientEd25519SeedHex,
+              liveRec.clientX25519SeedHex,
+              reqId,
+              0,
+              envelopeJson,
+            );
+          } catch (err) {
+            throw parseWasmThrownError(err, liveRec.summary.alias);
+          }
+          const rpcRes = await sendRelayWssRpcOverWs(
+            liveRec.relayWsUrl,
+            subBytes,
+            cmdBytes,
+            reqId,
+            liveRec.clientX25519SeedHex,
+            liveWasm,
+            liveRec.summary.alias,
+          );
+          if (cmdEpoch !== resetEpoch) {
+            return { clientCmdId, queuedOffline: false };
+          }
+          if (rpcRes.hostOnline) {
+            if (rpcRes.reply.kind === 'rpc_err') {
+              throw rpcRes.reply.error;
+            }
+            if (rpcRes.reply.kind === 'rpc_ack') {
+              return {
+                clientCmdId: rpcRes.reply.ack.clientCmdId || clientCmdId,
+                queuedOffline: false,
+              };
+            }
+          } else {
+            // Host transitioned offline right before RPC -> update snapshot and fall through to offline mailbox!
+            const offlineSnap = buildSnapshot(hostId, liveRec.summary.alias, readStoredQueue(hostId), {
+              online: false,
+              relayReachable: true,
+              rttUs: null,
+              lastEventSeq: prevSnapForOnline?.lastEventSeq ?? liveRec.lastEventSeq,
+              statusError: null,
+            });
+            liveSnapshots.set(hostId, offlineSnap);
+            emitConnectionEvent({ type: 'snapshot_updated', snapshot: offlineSnap });
+          }
+        }
+      }
+
       if (
         command.type === 'send_turn' ||
         command.type === 'update_host_settings' ||
@@ -2405,11 +3407,80 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                 rec.summary.alias,
               );
             }
-            const clientCmdId =
-              typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-                ? crypto.randomUUID()
-                : `offline-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+            const clientCmdId = generateClientCmdUuid();
             const now = Date.now();
+            let authoritativeUsedBytes: number | undefined;
+            let authoritativeQueuedCount: number | undefined;
+            let authoritativeByteLen = byteLen;
+
+            // Transmit genuine signed `RelayPacket::MailboxEnqueue` to `cc-relay` for real paired hosts (`S-36`).
+            const wasmForOffline = resolveWasmRuntime(injectedWasm);
+            if (rec.hostX25519PubHex || wasmForOffline?.encode_relay_mailbox_enqueue_packet) {
+              if (
+                !rec.hostX25519PubHex ||
+                !wasmForOffline?.encode_relay_mailbox_enqueue_packet ||
+                !wasmForOffline.decode_relay_wss_rpc_reply_json ||
+                !rec.hostEd25519PubHex ||
+                !rec.clientEd25519SeedHex ||
+                !rec.clientX25519SeedHex
+              ) {
+                throw makeAppError(
+                  'WASM_RUNTIME_UNAVAILABLE',
+                  '加密运行时未就绪，暂不可建立端到端连接',
+                  'reload_wasm_runtime',
+                  '重新加载运行时',
+                  rec.summary.alias,
+                );
+              }
+              if (rec.relayWsUrl) {
+                const envelopeJson = JSON.stringify({
+                  clientCmdId,
+                  hostId,
+                  clientPubkeyHex: '',
+                  issuedAtMs: now,
+                  command,
+                  ed25519SigHex: null,
+                });
+                let enqueueBytes: Uint8Array;
+                try {
+                  enqueueBytes = wasmForOffline.encode_relay_mailbox_enqueue_packet(
+                    rec.hostX25519PubHex,
+                    rec.hostEd25519PubHex,
+                    rec.clientEd25519SeedHex,
+                    rec.clientX25519SeedHex,
+                    envelopeJson,
+                    now,
+                  );
+                } catch (err) {
+                  throw parseWasmThrownError(err, rec.summary.alias);
+                }
+                const ack = await sendSignedMailboxEnqueueOverWs(
+                  rec.relayWsUrl,
+                  enqueueBytes,
+                  rec.clientX25519SeedHex,
+                  wasmForOffline,
+                  rec.summary.alias,
+                );
+                if (cmdEpoch !== resetEpoch) {
+                  return { clientCmdId, queuedOffline: false };
+                }
+                if (!ack.accepted) {
+                  throw (
+                    ack.error ??
+                    makeAppError(
+                      'MAILBOX_QUOTA_EXCEEDED',
+                      '离线密文信箱拒收该指令，请检查设备授权或 8 MiB 容量配额',
+                      'manage_offline_queue',
+                      '管理离线队列',
+                      rec.summary.alias,
+                    )
+                  );
+                }
+                authoritativeUsedBytes = ack.usedBytes;
+                authoritativeQueuedCount = ack.queuedCount;
+                authoritativeByteLen = Math.max(256, enqueueBytes.byteLength);
+              }
+            }
             const summaryLabel =
               command.type === 'send_turn'
                 ? `发送指令：${
@@ -2528,7 +3599,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               clientCmdId,
               hostId,
               summaryLabel,
-              byteLen,
+              byteLen: authoritativeByteLen,
               createdAtMs: now,
               expiresAtMs: now + 7 * 24 * 60 * 60 * 1000,
               taskId:
@@ -2557,31 +3628,39 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                       )?.taskId ?? null)
                     : null,
             };
-            const nextQueue = [...existing, item];
+            if (cmdEpoch !== resetEpoch) {
+              return { clientCmdId, queuedOffline: false };
+            }
+            const latestQueue = readStoredQueue(hostId);
+            const nextQueue = [...latestQueue, item];
             writeStoredQueue(hostId, nextQueue);
             emitConnectionEvent({ type: 'queue_updated', hostId, items: nextQueue });
+            const latestSnap = liveSnapshots.get(hostId) ?? prevSnap;
             const openLan = activeLanSessions.get(hostId);
             const isLanOpen = Boolean(openLan?.isOpen());
             const wasOnline =
               isLanOpen ||
-              (Boolean(prevSnap) &&
-                prevSnap?.routeTier !== 'offline' &&
-                prevSnap?.phase !== 'offline');
+              (Boolean(latestSnap) &&
+                latestSnap?.routeTier !== 'offline' &&
+                latestSnap?.phase !== 'offline');
             const preservedLanTransport = isLanOpen
               ? 'str0m_webrtc'
-              : prevSnap?.lanTransportKind !== 'str0m_webrtc'
-                ? prevSnap?.lanTransportKind
+              : latestSnap?.lanTransportKind !== 'str0m_webrtc'
+                ? latestSnap?.lanTransportKind
                 : undefined;
             const updatedSnap = buildSnapshot(hostId, rec.summary.alias, nextQueue, {
               online: wasOnline,
-              relayReachable: prevSnap?.relayReachable ?? false,
+              relayReachable:
+                authoritativeUsedBytes !== undefined ? true : (latestSnap?.relayReachable ?? false),
               rttUs: wasOnline
-                ? (prevSnap?.rttUs ?? (isLanOpen ? openLan?.rttUs ?? null : null))
+                ? (latestSnap?.rttUs ?? (isLanOpen ? openLan?.rttUs ?? null : null))
                 : null,
-              lastEventSeq: prevSnap?.lastEventSeq ?? rec.lastEventSeq,
+              lastEventSeq: latestSnap?.lastEventSeq ?? rec.lastEventSeq,
+              queuedCountOverride: authoritativeQueuedCount,
+              usedBytesOverride: authoritativeUsedBytes,
               statusError: null,
               lanTransportKind: preservedLanTransport,
-              relayBytesOffloaded: prevSnap?.relayBytesOffloaded,
+              relayBytesOffloaded: latestSnap?.relayBytesOffloaded,
             });
             liveSnapshots.set(hostId, updatedSnap);
             emitConnectionEvent({ type: 'snapshot_updated', snapshot: updatedSnap });

@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "build:wasm": "node ../../scripts/build-pwa-wasm.mjs",
+    "prebuild": "npm run build:wasm",
     "build": "tsc --noEmit && vite build",
     "build:lab": "VITE_CC_LAB=1 tsc --noEmit && VITE_CC_LAB=1 vite build --outDir dist-lab",
     "preview": "vite preview",

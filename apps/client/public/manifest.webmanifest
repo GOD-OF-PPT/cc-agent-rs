@@ -1,0 +1,19 @@
+{
+  "name": "CC-AGENT-RS",
+  "short_name": "CC-AGENT",
+  "description": "Zero-knowledge local-first AI coding orchestration console",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#090a0c",
+  "theme_color": "#090a0c",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -17,6 +17,12 @@ export interface ParsedPairingInput {
   hostId?: string;
   hostAlias?: string;
   pairingSlotId?: string;
+  hostEd25519PubHex?: string;
+  hostX25519PubHex?: string;
+  relayUrl?: string;
+  irohNodeId?: string;
+  lanAddrs?: string[];
+  expiresAtMs?: number;
 }
 
 export interface PairingValidationResult {
@@ -102,11 +108,18 @@ export function validatePairingCodeOrUri(raw: string): PairingValidationResult {
     }
 
     const lan = params.get('lan');
+    let lanAddrs: string[] | undefined;
     if (lan !== undefined && lan.length > 0) {
-      if (lan.split(',').some((entry) => entry.trim().length === 0)) {
+      const split = lan.split(',').map((entry) => entry.trim());
+      if (split.some((entry) => entry.length === 0)) {
         return { valid: false, error: INVALID_PAIRING_MSG };
       }
+      lanAddrs = split;
     }
+
+    const relayRaw = params.get('relay')?.trim();
+    const irohRaw = params.get('iroh')?.trim();
+    const expiresAtMs = Number(exp);
 
     return {
       valid: true,
@@ -117,6 +130,12 @@ export function validatePairingCodeOrUri(raw: string): PairingValidationResult {
         hostId,
         hostAlias,
         pairingSlotId: slot,
+        hostEd25519PubHex: ek.toLowerCase(),
+        hostX25519PubHex: xk.toLowerCase(),
+        relayUrl: relayRaw && relayRaw.length > 0 ? relayRaw : undefined,
+        irohNodeId: irohRaw && irohRaw.length > 0 ? irohRaw : undefined,
+        lanAddrs,
+        expiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : undefined,
       },
     };
   }

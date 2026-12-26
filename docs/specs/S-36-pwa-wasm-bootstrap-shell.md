@@ -6,7 +6,7 @@
 - **切片类型（`CS-11` / `Q5` 门禁）**：`UI-Visible`（Tier-1 快内环 + Tier-2 单 Spec 真实浏览器 WASM & `cc-relay` + `cc-daemon` 联调冒烟 + 双轴 `/review`）
 - **所属里程碑**：`M6`（2/3，闭环 Web / iOS E2EE PWA 生产构建与真机实时配对）
 - **前置依赖切片**：`S-02`, `S-04`, `S-05`, `S-35`
-- **状态**：`Grilled`
+- **状态**：`Implemented & Signed Off`（Auto `/goal` · `M6 2/3`）
 - **预计代码增量**：`~750 LoC`（`bins/cc-wasm-gen/`、`crates/cc-client-wasm/src/lib.rs`、`scripts/build-pwa-wasm.mjs`、`apps/client/src/bridge/{wasm-bootstrap.ts,live-bridge.ts}`、`apps/client/public/{manifest.webmanifest,sw.js}`、`apps/client/e2e/s36-pwa-live-wasm.spec.ts`）
 - **涉及包与目录**：`Cargo.toml`、`bins/cc-wasm-gen/`、`crates/cc-client-wasm/`、`scripts/build-pwa-wasm.mjs`、`apps/client/`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -83,20 +83,20 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11` Tier-1 + Tier-2）
 
 ### 6.1 单元测试与实机冒烟剧本
-- [ ] `s36-pwa-wasm-bootstrap.test.tsx`（Tier-1 Vitest）：覆盖 WASM 初始化成功挂载 `window.__CC_WASM_RUNTIME__`、失败态渲染 `WASM_RUNTIME_UNAVAILABLE` `<ErrorBanner />` 及点击 `[重新加载运行时]` 恢复、`mobile_pwa` 真实 `startPairingHandshake` + 在线 `sendCommand` + 离线 `MailboxEnqueue` 往返；
-- [ ] `e2e/s36-pwa-live-wasm.spec.ts`（Tier-2 单视口真实浏览器冒烟）：在测试内拉起真实编译的 `cc-relay --pwa-dir apps/client/dist` 与 `cc-daemon run --relay`，用 Chromium 打开 `http://<relay>/` 验证真实 Rust `.wasm` 加载（`protocol_major() === 2`）、通过 UI 配对向导输入真实 `cc-daemon pair` URI 完成配对并验证宿主机上线 `Ready`！
+- [x] `s36-pwa-wasm-bootstrap.test.tsx`（Tier-1 Vitest，`5/5` 全绿）：覆盖 WASM 初始化成功挂载 `window.__CC_WASM_RUNTIME__`、失败态渲染 `WASM_RUNTIME_UNAVAILABLE` `<ErrorBanner />` 及点击 `[重新加载运行时]` 恢复、`0–150 ms` 静默/`> 150 ms` 行内提示、State 7 缺失运行时/公钥防护、`mobile_pwa` 真实 `startPairingHandshake` + 在线 `sendCommand` + 离线 `MailboxEnqueue` 往返与重叠重连防竞态；
+- [x] `e2e/s36-pwa-live-wasm.spec.ts`（Tier-2 单视口真实浏览器冒烟，`2.9s` 全绿）：拉起真实编译的 `cc-relay --pwa-dir apps/client/dist` 与 `cc-daemon run --relay`，用 Chromium 打开 `http://<relay>/` 验证真实 Rust `.wasm` 加载（`protocol_major() === 2`）、通过 UI 配对向导输入真实 `cc-daemon pair` URI 完成配对并验证宿主机上线 `Ready` 及重载重连！
 
 ### 6.2 自动化验收命令与断言
-- [ ] `npm --prefix apps/client run build`（含 `build:wasm`、`WASM_GZIP_BYTES < 409600`、`tsc --noEmit`、`vite build`、`ZERO_PROD_LEAK_PASS`）
-- [ ] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `(cd apps/client && npx vitest run --maxWorkers=4)`
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test -p cc-client-wasm -p cc-wasm-gen` + `ZERO_BANNED_CRATES_PASS`
-- [ ] Tier-2 单 Spec 冒烟：`(cd apps/client && npx playwright test e2e/s36-pwa-live-wasm.spec.ts)`
+- [x] `npm --prefix apps/client run build`（含 `build:wasm`、`WASM_RAW_BYTES=1,836,770`、`WASM_GZIP_BYTES=409,327 < 409,600`、`tsc --noEmit`、`vite build`、`ZERO_PROD_LEAK_PASS`）
+- [x] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `(cd apps/client && npx vitest run --maxWorkers=4)`（`36/36` 文件，`232/232` 用例全绿）
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `cargo test -p cc-protocol -p cc-client-wasm -p cc-wasm-gen`（`146 + 7 + 2` 全绿）+ `ZERO_BANNED_CRATES_PASS`
+- [x] Tier-2 单 Spec 冒烟：`(cd apps/client && npx playwright test e2e/s36-pwa-live-wasm.spec.ts)`（`1/1` 通过）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论**：`Tier-2 实机冒烟（四象限全量视觉抽检汇总至 M6 收官 S-37 Tier-3 执行）`
+- **Fixed-Point Commit**：`ec1969c`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（R3 独立审查，`0` 缺陷）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（R3 独立审查，`0` 违规）
+- **视觉截图抽检结论**：`Tier-2 实机冒烟通过（四象限全量视觉抽检汇总至 M6 收官 S-37 Tier-3 执行）`
