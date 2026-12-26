@@ -150,9 +150,9 @@ flowchart TD
 
 | 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`CS-11` / `Q5`） | 关联硬门禁 / 补测 | 状态 |
 |---|---|---|---|---|---|---|
-| **`S-35`** | `S-35-daemon-live-runtime-loop.md` | `cc-daemon run` 真机常驻服务主循环装配：`HostStore` + `Tier0 UDS/NamedPipe` + `LAN/iroh` + `cc-relay WSS` 实时收发泵与四大真 CLI / `portable-pty` 实驱闭环 | `UC-17` / `B-10` | `Headless-Foundation` | 真机守护常驻零孤儿 | 📋 已纳入范围 (`M6 1/3` 待写规格卡) |
-| **`S-36`** | `S-36-pwa-wasm-bootstrap-shell.md` | Web / iOS PWA `cc-client-wasm` `wasm-bindgen` 自动引导、`manifest.webmanifest` / `sw.js` 离线外壳与 `cc-relay --pwa-dir` 一键真机扫码 SAS 配对闭环 | `UC-17` / `B-10` | `UI-Visible`（Tier-1 + Tier-2 WASM 冒烟） | `SR-11` `<400KB gz` 真机握手 | 📋 已纳入范围 (`M6 2/3` 待写规格卡) |
-| **`S-37`** | `S-37-tauri-desktop-bundle-trial.md` | 桌面 Tauri v2 `src-tauri` 原生打包工程壳、`cc-client-core` 全量 IPC 命令/Channel 桥接、系统托盘/快捷审批悬浮窗装配与 macOS `.app`/`.dmg`（及 Win11 配置）构建试用验收 | `UC-17` / `B-10` | `UI-Visible`（**`M6` 里程碑 Tier-3 总检**） | `SR-10` `<80MB` 安装包实测 | 📋 已纳入范围 (`M6 3/3` 待写规格卡) |
+| **`S-35`** | [S-35-daemon-live-runtime-loop.md](S-35-daemon-live-runtime-loop.md) | `cc-daemon run` 真机常驻服务主循环装配：`HostStore` + `Tier0 UDS/NamedPipe` + `LAN/iroh` + `cc-relay WSS` 实时收发泵与四大真 CLI / `portable-pty` 实驱闭环 | `UC-17` / `B-10` | `Headless-Foundation` | 真机守护常驻零孤儿 | ✅ 规格卡已审定 (`M6 1/3` 待实施) |
+| **`S-36`** | [S-36-pwa-wasm-bootstrap-shell.md](S-36-pwa-wasm-bootstrap-shell.md) | Web / iOS PWA `cc-client-wasm` `wasm-bindgen` 自动引导、`manifest.webmanifest` / `sw.js` 离线外壳与 `cc-relay --pwa-dir` 一键真机扫码 SAS 配对闭环 | `UC-17` / `B-10` | `UI-Visible`（Tier-1 + Tier-2 WASM 冒烟） | `SR-11` `<400KB gz` 真机握手 | ✅ 规格卡已审定 (`M6 2/3` 待实施) |
+| **`S-37`** | [S-37-tauri-desktop-bundle-trial.md](S-37-tauri-desktop-bundle-trial.md) | 桌面 Tauri v2 `src-tauri` 原生打包工程壳、`cc-client-core` 全量 IPC 命令/Channel 桥接、系统托盘/快捷审批悬浮窗装配与 macOS `.app`/`.dmg`（及 Win11 配置）构建试用验收 | `UC-17` / `B-10` | `UI-Visible`（**`M6` 里程碑 Tier-3 总检**） | `SR-10` `<80MB` 安装包实测 | ✅ 规格卡已审定 (`M6 3/3` 待实施) |
 
 ### `M7` 个人自进化记忆底座（System 1）与 6 角色多项目自优化系统（System 2）（`S-38` ~ `S-42`）
 
