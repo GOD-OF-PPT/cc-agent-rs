@@ -15,6 +15,7 @@ pub mod goal_engine;
 pub mod handoff;
 pub mod lease;
 pub mod mcp_server;
+pub mod memory_kernel;
 pub mod offline_guard;
 pub mod pairing;
 pub mod plan_manager;
@@ -116,6 +117,15 @@ pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseMan
 pub use mcp_server::{
     LocalScopedMcpServerHandle, ScopedMcpMetrics, ScopedMcpServerConfig, TaskRoleScopedMcpHandler,
     bridge_io_to_local_mcp_endpoint, run_mcp_stdio_bridge, spawn_local_scoped_mcp_server,
+};
+pub use memory_kernel::{
+    MANAGED_BLOCK_END, MANAGED_BLOCK_START, assemble_turn1_memory_preamble,
+    detect_proactive_guardrail_trigger, execute_delete_learning_item,
+    execute_rollback_learning_revision, execute_sync_global_memory_bundle,
+    execute_upsert_learning_item, glob_matches, ingest_learning_episode,
+    is_low_signal_confirmation_noise, neutralize_embedded_slash_commands,
+    remove_global_whitelist_file, resolve_global_whitelist_target, sync_global_whitelist_files,
+    sync_managed_project_instructions, validate_learning_slug,
 };
 pub use offline_guard::{
     CausalityVerdict, CausalityWorldSnapshot, OfflineDrainBatchOutcome, OfflineDrainItemOutcome,

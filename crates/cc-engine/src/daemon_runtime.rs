@@ -307,7 +307,8 @@ fn outcome_result_seq(outcome: &StreamCommandOutcome) -> Option<u64> {
         | StreamCommandOutcome::WorktreeGcExecuted { event_seq, .. }
         | StreamCommandOutcome::SecurityPostureUpdated { event_seq, .. }
         | StreamCommandOutcome::V1ProjectsImported { event_seq, .. }
-        | StreamCommandOutcome::CutoverSignOffUpdated { event_seq, .. } => Some(*event_seq),
+        | StreamCommandOutcome::CutoverSignOffUpdated { event_seq, .. }
+        | StreamCommandOutcome::LearningMutated { event_seq } => Some(*event_seq),
         StreamCommandOutcome::DuplicateIgnored { result_seq } => Some(*result_seq),
         StreamCommandOutcome::Steered { .. } | StreamCommandOutcome::Interrupted { .. } => None,
     }
@@ -426,11 +427,21 @@ impl<S: HostStore + Clone, A: HarnessAdapter + 'static> HostRuntimeDispatch<S, A
             })),
         );
 
+        let learning_home_dir = if cfg.data_dir == crate::security_audit::default_host_data_dir() {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| cfg.data_dir.join("agent_home"))
+        } else {
+            cfg.data_dir.join("agent_home")
+        };
+
         let pump = Arc::new(
             MinimalTaskStreamPump::new(cfg.host_id.clone(), Arc::clone(&store_arc), adapter)
                 .with_leases(leases)
                 .with_task_manager(Arc::clone(&tasks))
                 .with_security_auditor(auditor)
+                .with_learning_home_dir(learning_home_dir)
                 .with_doctor_prober(Arc::new(HostDoctorProber::system_default())),
         );
         let (merged_tx, _) = broadcast::channel(1024);

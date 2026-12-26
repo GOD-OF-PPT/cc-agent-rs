@@ -14,10 +14,11 @@ use cc_crypto::{
     sign_mailbox_enqueue, sign_mailbox_revoke, sign_relay_wss_handshake,
 };
 use cc_protocol::{
-    AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope,
-    FrameCodec, GeneratedDeviceIdentity, HostCapabilities, ProtocolError, PtyControlFrame,
-    RelayPacket, RtcSignalFrame, StreamKind, WIRE_PROTOCOL_MAJOR, WireFrame,
+    AppError, ClientCommand, ClientCommandEnvelope, ErrorCode, FrameCodec, GeneratedDeviceIdentity,
+    HostCapabilities, ProtocolError, PtyControlFrame, RelayPacket, RtcSignalFrame, StreamKind,
+    WIRE_PROTOCOL_MAJOR, WireFrame,
 };
+use serde::ser::{SerializeMap, SerializeSeq};
 use std::sync::OnceLock;
 use wasm_bindgen::prelude::*;
 
@@ -122,130 +123,6 @@ fn redact_in_place(s: &mut String, redactor: &SecretRedactor) {
     }
 }
 
-fn redact_goal_state_in_place(
-    gs: &mut cc_protocol::GoalStateSnapshot,
-    redactor: &SecretRedactor,
-) {
-    redact_in_place(&mut gs.contract.objective, redactor);
-    if let Some(cmd) = &mut gs.contract.verify_command {
-        redact_in_place(cmd, redactor);
-    }
-    redact_in_place(&mut gs.contract.completion_promise, redactor);
-    for ac in &mut gs.contract.acceptance_criteria {
-        redact_in_place(&mut ac.id, redactor);
-        redact_in_place(&mut ac.title, redactor);
-        redact_in_place(&mut ac.evidence, redactor);
-    }
-    if let Some(excerpt) = &mut gs.last_verify_output_excerpt {
-        redact_in_place(excerpt, redactor);
-    }
-    if let Some(reason) = &mut gs.status_reason {
-        redact_in_place(reason, redactor);
-    }
-}
-
-fn redact_plan_dag_in_place(plan: &mut cc_protocol::PlanDagSnapshot, redactor: &SecretRedactor) {
-    if let Some(summary) = &mut plan.summary {
-        redact_in_place(summary, redactor);
-    }
-    if let Some(fb) = &mut plan.feedback {
-        redact_in_place(fb, redactor);
-    }
-    if let Some(by) = &mut plan.decided_by {
-        redact_in_place(by, redactor);
-    }
-    for step in &mut plan.steps {
-        redact_in_place(&mut step.title, redactor);
-        redact_in_place(&mut step.goal, redactor);
-        if let Some(art) = &mut step.design_artifact_id {
-            redact_in_place(art, redactor);
-        }
-        if let cc_protocol::RoleSlot::Custom(custom_role) = &mut step.role {
-            redact_in_place(custom_role, redactor);
-        }
-    }
-}
-
-fn redact_role_slot_in_place(role: &mut cc_protocol::RoleSlot, redactor: &SecretRedactor) {
-    if let cc_protocol::RoleSlot::Custom(custom_role) = role {
-        redact_in_place(custom_role, redactor);
-    }
-}
-
-fn redact_team_template_in_place(
-    template: &mut cc_protocol::TeamTemplateDto,
-    redactor: &SecretRedactor,
-) {
-    redact_in_place(&mut template.template_id, redactor);
-    redact_in_place(&mut template.name, redactor);
-    for b in &mut template.bindings {
-        redact_role_slot_in_place(&mut b.role, redactor);
-        redact_in_place(&mut b.primary_triple.model_id, redactor);
-        if let Some(ch) = &mut b.channel_id {
-            redact_in_place(ch, redactor);
-        }
-        for fb in &mut b.fallback_triples {
-            redact_in_place(&mut fb.model_id, redactor);
-        }
-    }
-}
-
-fn redact_agents_md_proposal_in_place(
-    proposal: &mut cc_protocol::AgentsMdSyncProposalDto,
-    redactor: &SecretRedactor,
-) {
-    redact_role_slot_in_place(&mut proposal.proposed_by, redactor);
-    redact_in_place(&mut proposal.rationale, redactor);
-    redact_in_place(&mut proposal.unified_diff, redactor);
-    redact_in_place(&mut proposal.proposed_content, redactor);
-    if let Some(by) = &mut proposal.decided_by {
-        redact_in_place(by, redactor);
-    }
-}
-
-fn redact_supervisor_escalation_in_place(
-    esc: &mut cc_protocol::SupervisorEscalationDto,
-    redactor: &SecretRedactor,
-) {
-    if let Some(role) = &mut esc.raised_by {
-        redact_role_slot_in_place(role, redactor);
-    }
-    redact_in_place(&mut esc.summary, redactor);
-    if let Some(action) = &mut esc.suggested_action {
-        redact_in_place(action, redactor);
-    }
-}
-
-fn redact_team_topology_in_place(
-    topology: &mut cc_protocol::TaskTeamTopologySnapshot,
-    redactor: &SecretRedactor,
-) {
-    redact_in_place(&mut topology.template_id, redactor);
-    redact_in_place(&mut topology.template_name, redactor);
-    for r in &mut topology.roles {
-        redact_role_slot_in_place(&mut r.role, redactor);
-        redact_in_place(&mut r.resolved_triple.model_id, redactor);
-    }
-    for sub in &mut topology.subtasks {
-        redact_role_slot_in_place(&mut sub.role, redactor);
-        redact_in_place(&mut sub.resolved_triple.model_id, redactor);
-        if let Some(s) = &mut sub.summary {
-            redact_in_place(s, redactor);
-        }
-    }
-    for prop in &mut topology.agents_md_proposals {
-        redact_agents_md_proposal_in_place(prop, redactor);
-    }
-    if let Some(sup) = &mut topology.supervisor {
-        if let Some(esc) = &mut sup.active_escalation {
-            redact_supervisor_escalation_in_place(esc, redactor);
-        }
-        for note in &mut sup.recent_notes {
-            redact_in_place(&mut note.summary, redactor);
-        }
-    }
-}
-
 #[inline(never)]
 fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     redact_in_place(&mut err.summary, redactor);
@@ -264,461 +141,186 @@ fn redact_app_error(err: &mut AppError, redactor: &SecretRedactor) {
     }
 }
 
-/// Exhaustively redacts all free-form string payloads inside a `DomainEvent` *before* JSON
-/// serialization so JSON delimiters are never corrupted and escaped quotes cannot bypass redaction.
-fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
-    match event {
-        DomainEvent::AuthorizedClientUpdated { device_alias, .. } => {
-            redact_in_place(device_alias, redactor);
-        }
-        DomainEvent::TurnStarted {
-            role,
-            triple,
-            prompt,
-            mentions,
-            asset_hashes,
-            missing_mentions,
-            ..
-        } => {
-            if let cc_protocol::RoleSlot::Custom(custom_role) = role {
-                redact_in_place(custom_role, redactor);
+/// Compact wire-faithful MessagePack-to-JSON bridge for inbound AEAD-authenticated `DomainEvent`
+/// payloads (`SR-11` `< 400 KiB` gzip budget). Avoids 4x internally-tagged enum monomorphizations
+/// while preserving `f32`/`f64`, 16-byte `Uuid`, map key order, and pre-JSON `SecretRedactor` safety.
+enum WasmMsgpackValue {
+    Null,
+    Bool(bool),
+    I64(i64),
+    U64(u64),
+    F32(f32),
+    F64(f64),
+    Str(String),
+    Seq(Vec<Self>),
+    Map(Vec<(String, Self)>),
+}
+
+impl<'de> serde::Deserialize<'de> for WasmMsgpackValue {
+    #[inline(never)]
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = WasmMsgpackValue;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any MessagePack value")
             }
-            redact_in_place(&mut triple.model_id, redactor);
-            redact_in_place(prompt, redactor);
-            for m in mentions {
-                redact_in_place(&mut m.rel_path, redactor);
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::Null)
             }
-            for h in asset_hashes {
-                redact_in_place(h, redactor);
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::Null)
             }
-            for missing in missing_mentions {
-                redact_in_place(missing, redactor);
+
+            fn visit_some<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                <WasmMsgpackValue as serde::Deserialize>::deserialize(deserializer)
             }
-        }
-        DomainEvent::TurnRolledBack {
-            restored_prompt,
-            restored_mentions,
-            restored_asset_hashes,
-            ..
-        } => {
-            if let Some(p) = restored_prompt {
-                redact_in_place(p, redactor);
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::Bool(v))
             }
-            for m in restored_mentions {
-                redact_in_place(&mut m.rel_path, redactor);
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::I64(v))
             }
-            for h in restored_asset_hashes {
-                redact_in_place(h, redactor);
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::U64(v))
             }
-        }
-        DomainEvent::TurnCompleted { .. }
-        | DomainEvent::ThinkingCompleted { .. }
-        | DomainEvent::ToolCallCompleted { .. } => {}
-        DomainEvent::AssetProduced {
-            role,
-            rel_path,
-            prompt,
-            ..
-        } => {
-            if let cc_protocol::RoleSlot::Custom(custom_role) = role {
-                redact_in_place(custom_role, redactor);
+
+            fn visit_f32<E: serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::F32(v))
             }
-            if let Some(rp) = rel_path {
-                redact_in_place(rp, redactor);
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::F64(v))
             }
-            if let Some(p) = prompt {
-                redact_in_place(p, redactor);
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::Str(v.to_owned()))
             }
-        }
-        DomainEvent::CronJobsUpdated { jobs } => {
-            for job in jobs {
-                redact_in_place(&mut job.cron_id, redactor);
-                redact_in_place(&mut job.project_id, redactor);
-                if let Some(expr) = &mut job.schedule_expr {
-                    redact_in_place(expr, redactor);
-                }
-                redact_in_place(&mut job.payload.title, redactor);
-                redact_in_place(&mut job.payload.prompt, redactor);
-                if let Some(triple) = &mut job.payload.triple {
-                    redact_in_place(&mut triple.model_id, redactor);
-                }
-                if let Some(tpl) = &mut job.payload.team_template_id {
-                    redact_in_place(tpl, redactor);
-                }
-                for run in &mut job.payload.recent_runs {
-                    redact_in_place(&mut run.run_id, redactor);
-                    redact_in_place(&mut run.cron_id, redactor);
-                    redact_in_place(&mut run.task_id, redactor);
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(WasmMsgpackValue::Str(v))
+            }
+
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if let Ok(u) = uuid::Uuid::from_slice(v) {
+                    Ok(WasmMsgpackValue::Str(u.to_string()))
+                } else {
+                    Ok(WasmMsgpackValue::Str(encode_hex(v)))
                 }
             }
-        }
-        DomainEvent::CronJobFired { cron_id, run } => {
-            redact_in_place(cron_id, redactor);
-            redact_in_place(&mut run.run_id, redactor);
-            redact_in_place(&mut run.cron_id, redactor);
-            redact_in_place(&mut run.task_id, redactor);
-        }
-        DomainEvent::TaskMuteUpdated { .. }
-        | DomainEvent::TaskArchived { .. }
-        | DomainEvent::WorktreeGcExecuted { .. }
-        | DomainEvent::V1ProjectsImported { .. } => {}
-        DomainEvent::CutoverSignOffUpdated {
-            checklist_digest_blake3,
-            note,
-            ..
-        } => {
-            redact_in_place(checklist_digest_blake3, redactor);
-            if let Some(n) = note {
-                redact_in_place(n, redactor);
+
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                self.visit_bytes(&v)
             }
-        }
-        DomainEvent::SecurityPostureUpdated { report } => {
-            redact_in_place(&mut report.host_id, redactor);
-            redact_in_place(&mut report.data_dir_path, redactor);
-            for item in &mut report.checks {
-                redact_in_place(&mut item.id, redactor);
-                redact_in_place(&mut item.title, redactor);
-                redact_in_place(&mut item.detail, redactor);
-                if let Some(cmd) = &mut item.remediation_cmd {
-                    redact_in_place(cmd, redactor);
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(64));
+                while let Some(elem) = seq.next_element()? {
+                    out.push(elem);
                 }
+                Ok(WasmMsgpackValue::Seq(out))
             }
-        }
-        DomainEvent::GoalIterated {
-            verify_output_excerpt,
-            goal_state,
-            ..
-        } => {
-            if let Some(excerpt) = verify_output_excerpt {
-                redact_in_place(excerpt, redactor);
-            }
-            if let Some(gs) = goal_state {
-                redact_goal_state_in_place(gs, redactor);
-            }
-        }
-        DomainEvent::ExternalSessionSynced {
-            external_id,
-            resume_command,
-            appended_entries,
-            ..
-        } => {
-            redact_in_place(external_id, redactor);
-            if let Some(cmd) = resume_command {
-                redact_in_place(cmd, redactor);
-            }
-            for entry in appended_entries {
-                redact_in_place(&mut entry.role, redactor);
-                redact_in_place(&mut entry.text, redactor);
-            }
-        }
-        DomainEvent::ExecutorSwitched { to, channel_id, .. } => {
-            redact_in_place(&mut to.model_id, redactor);
-            if let Some(ch) = channel_id {
-                redact_in_place(ch, redactor);
-            }
-        }
-        DomainEvent::QuotaUpdated { channel_id, .. } => {
-            redact_in_place(channel_id, redactor);
-        }
-        DomainEvent::ApprovalResolved {
-            approval_id,
-            decided_by,
-            updated_input_json,
-            ..
-        } => {
-            redact_in_place(approval_id, redactor);
-            redact_in_place(decided_by, redactor);
-            if let Some(updated) = updated_input_json {
-                redact_in_place(updated, redactor);
-            }
-        }
-        DomainEvent::ApprovalHibernated { approval_id } => {
-            redact_in_place(approval_id, redactor);
-        }
-        DomainEvent::SessionTrustUpdated { rules } => {
-            for rule in rules {
-                redact_in_place(&mut rule.rule_id, redactor);
-                redact_in_place(&mut rule.kind, redactor);
-                redact_in_place(&mut rule.pattern, redactor);
-            }
-        }
-        DomainEvent::FileEdited { rel_path, .. } => {
-            redact_in_place(rel_path, redactor);
-        }
-        DomainEvent::WorkspaceDiffUpdated { changed_files } => {
-            for file in changed_files {
-                redact_in_place(&mut file.rel_path, redactor);
-                redact_in_place(&mut file.status, redactor);
-                redact_in_place(&mut file.blake3_hex, redactor);
-            }
-        }
-        DomainEvent::DiffCommentsUpdated { comments } => {
-            for comment in comments {
-                redact_in_place(&mut comment.comment_id, redactor);
-                redact_in_place(&mut comment.task_id, redactor);
-                redact_in_place(&mut comment.rel_path, redactor);
-                redact_in_place(&mut comment.body, redactor);
-                redact_in_place(&mut comment.status, redactor);
-            }
-        }
-        DomainEvent::TurnFailed { error, .. } => {
-            redact_app_error(error, redactor);
-        }
-        DomainEvent::ThinkingDelta { text } | DomainEvent::MessageDelta { text } => {
-            redact_in_place(text, redactor);
-        }
-        DomainEvent::TurnSteered {
-            text,
-            waiting_tool_call_id,
-            ..
-        } => {
-            redact_in_place(text, redactor);
-            if let Some(call_id) = waiting_tool_call_id {
-                redact_in_place(call_id, redactor);
-            }
-        }
-        DomainEvent::MessageCompleted { full_text, .. } => {
-            redact_in_place(full_text, redactor);
-        }
-        DomainEvent::ToolCallStarted { title, summary, .. } => {
-            redact_in_place(title, redactor);
-            redact_in_place(summary, redactor);
-        }
-        DomainEvent::ToolCallOutputDelta { chunk, .. } => {
-            redact_in_place(chunk, redactor);
-        }
-        DomainEvent::ApprovalRequested {
-            tool_name,
-            input_json,
-            session_trust_prefix,
-            ..
-        } => {
-            redact_in_place(tool_name, redactor);
-            redact_in_place(input_json, redactor);
-            if let Some(prefix) = session_trust_prefix {
-                redact_in_place(prefix, redactor);
-            }
-        }
-        DomainEvent::PlanSubmitted {
-            steps_json,
-            summary,
-            plan,
-            ..
-        } => {
-            redact_in_place(steps_json, redactor);
-            if let Some(s) = summary {
-                redact_in_place(s, redactor);
-            }
-            if let Some(p) = plan {
-                redact_plan_dag_in_place(p, redactor);
-            }
-        }
-        DomainEvent::PlanDecided {
-            feedback,
-            decided_by,
-            ..
-        } => {
-            if let Some(fb) = feedback {
-                redact_in_place(fb, redactor);
-            }
-            if let Some(by) = decided_by {
-                redact_in_place(by, redactor);
-            }
-        }
-        DomainEvent::TeamTemplatesUpdated { templates } => {
-            for tpl in templates {
-                redact_team_template_in_place(tpl, redactor);
-            }
-        }
-        DomainEvent::TeamTopologyUpdated { topology } => {
-            redact_team_topology_in_place(topology, redactor);
-        }
-        DomainEvent::AgentsMdSyncProposed { proposal } => {
-            redact_agents_md_proposal_in_place(proposal, redactor);
-        }
-        DomainEvent::AgentsMdSyncDecided { decided_by, .. } => {
-            if let Some(by) = decided_by {
-                redact_in_place(by, redactor);
-            }
-        }
-        DomainEvent::HandoffPrepared {
-            from,
-            artifact_path,
-            preview_markdown,
-            ..
-        } => {
-            redact_in_place(&mut from.model_id, redactor);
-            redact_in_place(artifact_path, redactor);
-            if let Some(preview) = preview_markdown {
-                redact_in_place(preview, redactor);
-            }
-        }
-        DomainEvent::SafeSwitchbackUpdated { state } => {
-            if let Some(sb) = state {
-                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
-                if let Some(ch) = &mut sb.preferred_channel_id {
-                    redact_in_place(ch, redactor);
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(0).min(32));
+                while let Some((k, v)) = map.next_entry::<String, WasmMsgpackValue>()? {
+                    out.push((k, v));
                 }
+                Ok(WasmMsgpackValue::Map(out))
             }
         }
-        DomainEvent::SupervisorNoted {
-            note, escalation, ..
-        } => {
-            redact_in_place(note, redactor);
-            if let Some(esc) = escalation {
-                redact_supervisor_escalation_in_place(esc, redactor);
-            }
-        }
-        DomainEvent::OfflineCommandSkipped { restored_draft, .. } => {
-            if let Some(draft) = restored_draft {
-                redact_in_place(draft, redactor);
-            }
-        }
-        DomainEvent::ProjectRegistered { project } | DomainEvent::ProjectUpdated { project } => {
-            redact_in_place(&mut project.project_id, redactor);
-            redact_in_place(&mut project.name, redactor);
-            redact_in_place(&mut project.repo_path, redactor);
-            if let Some(gh) = &mut project.github_repo {
-                redact_in_place(gh, redactor);
-            }
-            redact_in_place(&mut project.default_branch, redactor);
-            for cmd in &mut project.safe_commands {
-                redact_in_place(cmd, redactor);
-            }
-            if let Some(deploy) = &mut project.deploy_command {
-                redact_in_place(deploy, redactor);
-            }
-            for triple in &mut project.fallback_chain {
-                redact_in_place(&mut triple.model_id, redactor);
-            }
-        }
-        DomainEvent::TaskCreated { task } => {
-            redact_in_place(&mut task.host_id, redactor);
-            redact_in_place(&mut task.task_id, redactor);
-            redact_in_place(&mut task.project_id, redactor);
-            redact_in_place(&mut task.title, redactor);
-            redact_in_place(&mut task.default_triple.model_id, redactor);
-            if let Some(ch) = &mut task.channel_id {
-                redact_in_place(ch, redactor);
-            }
-            if let Some(branch) = &mut task.branch_name {
-                redact_in_place(branch, redactor);
-            }
-            if let Some(base) = &mut task.base_branch {
-                redact_in_place(base, redactor);
-            }
-            if let Some(wt) = &mut task.worktree_path {
-                redact_in_place(wt, redactor);
-            }
-            for rule in &mut task.session_trust_rules {
-                redact_in_place(&mut rule.rule_id, redactor);
-                redact_in_place(&mut rule.kind, redactor);
-                redact_in_place(&mut rule.pattern, redactor);
-            }
-            if let Some(sb) = &mut task.safe_switchback {
-                redact_in_place(&mut sb.preferred_triple.model_id, redactor);
-                if let Some(ch) = &mut sb.preferred_channel_id {
-                    redact_in_place(ch, redactor);
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+impl serde::Serialize for WasmMsgpackValue {
+    #[inline(never)]
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::I64(n) => serializer.serialize_i64(*n),
+            Self::U64(n) => serializer.serialize_u64(*n),
+            Self::F32(f) => serializer.serialize_f32(*f),
+            Self::F64(f) => serializer.serialize_f64(*f),
+            Self::Str(s) => serializer.serialize_str(s),
+            Self::Seq(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
                 }
+                seq.end()
             }
-            if let Some(ext) = &mut task.external_takeover {
-                redact_in_place(&mut ext.external_id, redactor);
-                redact_in_place(&mut ext.resume_command, redactor);
-            }
-            if let Some(gs) = &mut task.goal_state {
-                redact_goal_state_in_place(gs, redactor);
-            }
-            if let Some(plan) = &mut task.active_plan {
-                redact_plan_dag_in_place(plan, redactor);
-            }
-            if let Some(topo) = &mut task.team_topology {
-                redact_team_topology_in_place(topo, redactor);
-            }
-        }
-        DomainEvent::TaskStatusChanged { reason, .. } => {
-            if let Some(r) = reason {
-                redact_in_place(r, redactor);
-            }
-        }
-        DomainEvent::ProjectCloneProgress {
-            repo_url,
-            phase,
-            error,
-            ..
-        } => {
-            redact_in_place(repo_url, redactor);
-            redact_in_place(phase, redactor);
-            if let Some(err) = error {
-                redact_app_error(err, redactor);
-            }
-        }
-        DomainEvent::HostDoctorUpdated {
-            tools_json,
-            discovered_models,
-            channels,
-            ..
-        } => {
-            redact_in_place(tools_json, redactor);
-            for model in discovered_models {
-                redact_in_place(&mut model.canonical_id, redactor);
-                redact_in_place(&mut model.display_name, redactor);
-                for alias in &mut model.aliases {
-                    redact_in_place(alias, redactor);
+            Self::Map(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, v)?;
                 }
-            }
-            for ch in channels {
-                redact_in_place(&mut ch.channel_id, redactor);
-                redact_in_place(&mut ch.display_name, redactor);
+                map.end()
             }
         }
-        DomainEvent::HostSettingsUpdated { settings } => {
-            redact_in_place(&mut settings.host_id, redactor);
-            redact_in_place(&mut settings.managed_clone_root, redactor);
-            redact_in_place(&mut settings.default_triple.model_id, redactor);
-            if let Some(url) = &mut settings.relay_url {
-                redact_in_place(url, redactor);
-            }
-            if let Some(start) = &mut settings.dnd_start_hhmm {
-                redact_in_place(start, redactor);
-            }
-            if let Some(end) = &mut settings.dnd_end_hhmm {
-                redact_in_place(end, redactor);
-            }
-            if let Some(tz) = &mut settings.dnd_timezone {
-                redact_in_place(tz, redactor);
-            }
-            for group in &mut settings.equivalence_groups {
-                redact_in_place(&mut group.id, redactor);
-                redact_in_place(&mut group.display_name, redactor);
-                for member in &mut group.members {
-                    redact_in_place(&mut member.model_id, redactor);
-                }
+    }
+}
+
+/// Wire-compatible envelope header for `cc_protocol::EventEnvelope` (`#[serde(rename_all = "camelCase")]`).
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WasmWireEventEnvelope {
+    host_id: String,
+    event_seq: u64,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    task_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    ts_ms: i64,
+    #[serde(default)]
+    causality_cmd_id: Option<uuid::Uuid>,
+    event: WasmMsgpackValue,
+}
+
+/// Recursively redacts ALL string values *before* JSON serialization so JSON delimiters
+/// are never corrupted and escaped quotes cannot bypass redaction. Map keys (including
+/// externally-tagged enum keys like `"custom"`) are preserved verbatim; structural enum
+/// discriminants contain no secret prefixes and therefore survive redaction untouched.
+#[inline(never)]
+fn redact_wasm_event_value(val: &mut WasmMsgpackValue, redactor: &SecretRedactor) {
+    match val {
+        WasmMsgpackValue::Str(s) => {
+            redact_in_place(s, redactor);
+        }
+        WasmMsgpackValue::Seq(items) => {
+            for item in items {
+                redact_wasm_event_value(item, redactor);
             }
         }
-        DomainEvent::TaskDisposed {
-            pr_url,
-            compare_url,
-            conflict_files,
-            deploy_output,
-            error,
-            ..
-        } => {
-            if let Some(u) = pr_url {
-                redact_in_place(u, redactor);
-            }
-            if let Some(u) = compare_url {
-                redact_in_place(u, redactor);
-            }
-            for file in conflict_files {
-                redact_in_place(file, redactor);
-            }
-            if let Some(out) = deploy_output {
-                redact_in_place(out, redactor);
-            }
-            if let Some(err) = error {
-                redact_app_error(err, redactor);
+        WasmMsgpackValue::Map(entries) => {
+            for (_, v) in entries {
+                redact_wasm_event_value(v, redactor);
             }
         }
+        WasmMsgpackValue::Null
+        | WasmMsgpackValue::Bool(_)
+        | WasmMsgpackValue::I64(_)
+        | WasmMsgpackValue::U64(_)
+        | WasmMsgpackValue::F32(_)
+        | WasmMsgpackValue::F64(_) => {}
     }
 }
 
@@ -824,10 +426,10 @@ impl WasmSessionCipher {
             .inner
             .open_frame(&frame)
             .map_err(|e| e.to_app_error(None))?;
-        let mut env: EventEnvelope =
+        let mut env: WasmWireEventEnvelope =
             FrameCodec::decode_named(&plaintext, frame.header.is_compressed())
                 .map_err(|e| e.to_app_error(None))?;
-        redact_domain_event(&mut env.event, shared_redactor());
+        redact_wasm_event_value(&mut env.event, shared_redactor());
         serde_json::to_string(&env)
             .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))
     }
@@ -1657,7 +1259,9 @@ mod tests {
         HOT_PROJECTION_MAX_EVENTS, IosProjectionQuotaStore, TOTAL_CACHE_MAX_BYTES,
     };
     use super::*;
-    use cc_protocol::{ClientCommand, DomainEvent, OfflineMailboxEntry, PinnedDraft};
+    use cc_protocol::{
+        ClientCommand, DomainEvent, EventEnvelope, OfflineMailboxEntry, PinnedDraft,
+    };
     use uuid::Uuid;
 
     #[test]
@@ -2311,5 +1915,213 @@ mod tests {
             enq_ack_json["quotaBytes"],
             cc_protocol::RELAY_MAILBOX_QUOTA_BYTES
         );
+    }
+
+    #[test]
+    fn s38_wasm_wire_event_envelope_roundtrips_uuid_f32_custom_role_and_redacts_cleanly() {
+        let host = DeviceIdentity::from_seeds([0xA1; 32], [0xA2; 32]);
+        let client = DeviceIdentity::from_seeds([0xB1; 32], [0xB2; 32]);
+        let shared = host
+            .diffie_hellman(&client.x25519_pubkey_bytes())
+            .expect("ecdh");
+        let key = derive_session_key(&shared, &[0x55; 32]).expect("key");
+        let mut host_cipher = SessionCipher::from_raw_key(key, SessionRole::Host);
+        let mut wasm_client = WasmSessionCipher {
+            inner: SessionCipher::from_raw_key(key, SessionRole::Client),
+        };
+
+        let synthetic_secret = ["s", "k-", "projWasmEventSecret987654321"].concat();
+        let skipped_cmd_id = Uuid::now_v7();
+        let causality_id = Uuid::now_v7();
+
+        let cases = vec![
+            EventEnvelope {
+                host_id: "host-s38".into(),
+                event_seq: 1,
+                project_id: Some("proj-1".into()),
+                task_id: Some("task-1".into()),
+                session_id: Some("sess-1".into()),
+                ts_ms: 1_760_700_000_001,
+                causality_cmd_id: Some(causality_id),
+                event: DomainEvent::OfflineCommandSkipped {
+                    client_cmd_id: skipped_cmd_id,
+                    reason: cc_protocol::OfflineSkipReason::TaskTerminal,
+                    restored_draft: Some(format!("draft with token {synthetic_secret}")),
+                },
+            },
+            EventEnvelope {
+                host_id: "host-s38".into(),
+                event_seq: 2,
+                project_id: Some("proj-1".into()),
+                task_id: Some("task-1".into()),
+                session_id: Some("sess-1".into()),
+                ts_ms: 1_760_700_000_002,
+                causality_cmd_id: None,
+                event: DomainEvent::MessageCompleted {
+                    full_text: "done cleanly".into(),
+                    tps: 68.5_f32,
+                },
+            },
+            EventEnvelope {
+                host_id: "host-s38".into(),
+                event_seq: 3,
+                project_id: Some("proj-1".into()),
+                task_id: Some("task-1".into()),
+                session_id: Some("sess-1".into()),
+                ts_ms: 1_760_700_000_003,
+                causality_cmd_id: None,
+                event: DomainEvent::TurnStarted {
+                    turn_seq: 1,
+                    role: cc_protocol::RoleSlot::Custom(format!("role {synthetic_secret}")),
+                    triple: cc_protocol::ExecutorTriple {
+                        harness: cc_protocol::HarnessKind::Claude,
+                        model_id: "claude-sonnet-4-6".into(),
+                        effort: cc_protocol::EffortLevel::High,
+                    },
+                    prompt: "inspect src/lib.rs".into(),
+                    mentions: vec![],
+                    asset_hashes: vec![],
+                    missing_mentions: vec![],
+                },
+            },
+            EventEnvelope {
+                host_id: "host-s38".into(),
+                event_seq: 4,
+                project_id: None,
+                task_id: None,
+                session_id: None,
+                ts_ms: 1_760_700_000_004,
+                causality_cmd_id: None,
+                event: DomainEvent::TurnFailed {
+                    turn_seq: 2,
+                    category: cc_protocol::TurnErrorCategory::TransientNetwork,
+                    error: AppError::from_code(
+                        ErrorCode::LearningPathOutsideWhitelist,
+                        Some("host-s38".into()),
+                        None,
+                    )
+                    .with_summary(format!("blocked {synthetic_secret}")),
+                    retryable: true,
+                },
+            },
+            EventEnvelope {
+                host_id: "host-s38".into(),
+                event_seq: 5,
+                project_id: None,
+                task_id: None,
+                session_id: None,
+                ts_ms: 1_760_700_000_005,
+                causality_cmd_id: None,
+                event: DomainEvent::LearningItemUpserted {
+                    item: Box::new(cc_protocol::LearningItemDto {
+                        item_id: "mem-1".into(),
+                        scope: cc_protocol::LearningScope::Global,
+                        project_id: None,
+                        category: cc_protocol::LearningCategory::PersonaStyle,
+                        slug: "concise-zh".into(),
+                        title: "简洁中文回复".into(),
+                        content: format!("不要输出密钥 {synthetic_secret}"),
+                        trigger_globs: vec![],
+                        mount_tier: cc_protocol::LearningMountTier::CoreTurn1,
+                        positive_count: 2,
+                        negative_count: 0,
+                        bayesian_utility: 0.7142857,
+                        current_revision: 1,
+                        source_project_ids: vec!["proj-1".into()],
+                        updated_at_ms: 1_760_700_000_005,
+                    }),
+                    op: cc_protocol::LearningRevisionOp::Create,
+                },
+            },
+            EventEnvelope {
+                host_id: "host-s38".into(),
+                event_seq: 6,
+                project_id: Some("proj-1".into()),
+                task_id: Some("task-1".into()),
+                session_id: None,
+                ts_ms: 1_760_700_000_006,
+                causality_cmd_id: None,
+                event: DomainEvent::TaskStatusChanged {
+                    status: cc_protocol::TaskStatus::Failed,
+                    reason: Some(format!("aborted due to {synthetic_secret}")),
+                },
+            },
+        ];
+
+        for env in cases {
+            let (payload, compressed) = FrameCodec::encode_named(&env).expect("encode env");
+            let wf = host_cipher
+                .seal_frame(
+                    StreamKind::Event,
+                    client.target_key_prefix(),
+                    env.event_seq,
+                    &payload,
+                    compressed,
+                )
+                .expect("seal");
+            let wire = wf.encode_wire().expect("wire");
+            let out_json = wasm_client
+                .open_event_frame_json(&wire)
+                .expect("open_event_frame_json");
+            assert!(
+                !out_json.contains(&synthetic_secret),
+                "secret leaked in {out_json}"
+            );
+            let parsed: EventEnvelope =
+                serde_json::from_str(&out_json).expect("must deserialize back to EventEnvelope");
+            assert_eq!(parsed.event_seq, env.event_seq);
+            assert_eq!(parsed.causality_cmd_id, env.causality_cmd_id);
+            match (&env.event, &parsed.event) {
+                (
+                    DomainEvent::OfflineCommandSkipped { client_cmd_id, .. },
+                    DomainEvent::OfflineCommandSkipped {
+                        client_cmd_id: got_id,
+                        reason,
+                        restored_draft,
+                    },
+                ) => {
+                    assert_eq!(got_id, client_cmd_id);
+                    assert_eq!(*reason, cc_protocol::OfflineSkipReason::TaskTerminal);
+                    assert!(restored_draft.as_deref().unwrap().contains("[REDACTED"));
+                }
+                (
+                    DomainEvent::MessageCompleted { tps, .. },
+                    DomainEvent::MessageCompleted { tps: got_tps, .. },
+                ) => {
+                    assert_eq!(*got_tps, *tps);
+                }
+                (
+                    DomainEvent::TurnStarted { .. },
+                    DomainEvent::TurnStarted {
+                        role: cc_protocol::RoleSlot::Custom(r),
+                        ..
+                    },
+                ) => {
+                    assert!(r.contains("[REDACTED"));
+                }
+                (
+                    DomainEvent::TurnFailed { .. },
+                    DomainEvent::TurnFailed { error, .. },
+                ) => {
+                    assert_eq!(error.code, ErrorCode::LearningPathOutsideWhitelist);
+                    assert!(error.summary.contains("[REDACTED"));
+                }
+                (
+                    DomainEvent::LearningItemUpserted { .. },
+                    DomainEvent::LearningItemUpserted { item, op },
+                ) => {
+                    assert_eq!(*op, cc_protocol::LearningRevisionOp::Create);
+                    assert!(item.content.contains("[REDACTED"));
+                }
+                (
+                    DomainEvent::TaskStatusChanged { .. },
+                    DomainEvent::TaskStatusChanged { status, reason },
+                ) => {
+                    assert_eq!(*status, cc_protocol::TaskStatus::Failed);
+                    assert!(reason.as_deref().unwrap().contains("[REDACTED"));
+                }
+                other => panic!("unexpected mismatch: {other:?}"),
+            }
+        }
     }
 }

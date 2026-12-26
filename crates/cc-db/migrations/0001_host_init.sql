@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     disposal_policy          TEXT NOT NULL DEFAULT 'create_pr',
     muted_until_ms           INTEGER,
     archived_at_ms           INTEGER,
+    system_hidden            INTEGER NOT NULL DEFAULT 0,
     created_at_ms            INTEGER NOT NULL,
     updated_at_ms            INTEGER NOT NULL
 );
@@ -209,4 +210,85 @@ CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     content='event_log',
     content_rowid='event_seq',
     tokenize='trigram'
+);
+
+-- ============================================================================
+-- System 1: Personal Self-Evolution Memory Foundation (`S-38` / `FD-8`)
+-- Zero synchronous FTS5 triggers on event_log (`CS-10`).
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS learning_items (
+    item_id                 TEXT PRIMARY KEY,
+    scope                   TEXT NOT NULL,
+    project_id              TEXT,
+    category                TEXT NOT NULL,
+    slug                    TEXT NOT NULL,
+    title                   TEXT NOT NULL,
+    content                 TEXT NOT NULL,
+    trigger_globs_json      TEXT NOT NULL DEFAULT '[]',
+    mount_tier              TEXT NOT NULL DEFAULT 'core_turn1',
+    positive_count          INTEGER NOT NULL DEFAULT 0,
+    negative_count          INTEGER NOT NULL DEFAULT 0,
+    bayesian_utility        REAL NOT NULL DEFAULT 0.6,
+    current_revision        INTEGER NOT NULL DEFAULT 1,
+    source_project_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at_ms           INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_learning_items_scope_cat
+    ON learning_items(scope, project_id, category);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_learning_items_scope_slug
+    ON learning_items(scope, COALESCE(project_id, ''), slug);
+
+CREATE TABLE IF NOT EXISTS learning_episodes (
+    episode_id      TEXT PRIMARY KEY,
+    project_id      TEXT,
+    task_id         TEXT,
+    signal          TEXT NOT NULL,
+    weight          INTEGER NOT NULL,
+    sanitized_text  TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    created_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_learning_episodes_status_task
+    ON learning_episodes(status, task_id, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS learning_revisions (
+    revision_id     TEXT PRIMARY KEY,
+    item_id         TEXT NOT NULL REFERENCES learning_items(item_id) ON DELETE CASCADE,
+    revision_no     INTEGER NOT NULL,
+    op              TEXT NOT NULL,
+    prev_content    TEXT,
+    next_content    TEXT NOT NULL,
+    reason          TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    UNIQUE(item_id, revision_no)
+);
+CREATE INDEX IF NOT EXISTS idx_learning_revisions_item
+    ON learning_revisions(item_id, revision_no DESC);
+
+CREATE TABLE IF NOT EXISTS session_learning_attributions (
+    session_id      TEXT NOT NULL,
+    item_id         TEXT NOT NULL REFERENCES learning_items(item_id) ON DELETE CASCADE,
+    task_id         TEXT,
+    helpful         INTEGER NOT NULL,
+    recorded_at_ms  INTEGER NOT NULL,
+    PRIMARY KEY (session_id, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS harness_routing_priors (
+    domain_key      TEXT NOT NULL,
+    harness         TEXT NOT NULL,
+    model_id        TEXT NOT NULL,
+    rescue_wins     INTEGER NOT NULL DEFAULT 0,
+    golden_oneshots INTEGER NOT NULL DEFAULT 0,
+    failures        INTEGER NOT NULL DEFAULT 0,
+    win_rate        REAL NOT NULL DEFAULT 0.5,
+    updated_at_ms   INTEGER NOT NULL,
+    PRIMARY KEY (domain_key, harness, model_id)
+);
+
+CREATE TABLE IF NOT EXISTS self_evolution_config (
+    id              INTEGER PRIMARY KEY CHECK (id = 1),
+    config_json     TEXT NOT NULL,
+    updated_at_ms   INTEGER NOT NULL
 );

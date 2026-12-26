@@ -47,7 +47,7 @@ pub struct EventEnvelope {
     pub event: DomainEvent,
 }
 
-/// Complete v2.0 top-level client command union covering `S-01`..`S-34` (`roadmap-rs.md` §2.1).
+/// Complete v2.0 top-level client command union covering `S-01`..`S-38+` (`roadmap-rs.md` §2.1).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -308,6 +308,26 @@ pub enum ClientCommand {
         checklist_digest_blake3: String,
         #[serde(default)]
         note: Option<String>,
+    },
+    /// Creates, revises, or semantically merges a System 1 self-evolution memory item (`S-38` / `FD-8`).
+    UpsertLearningItem {
+        input: Box<crate::domain::LearningItemUpsertInput>,
+    },
+    /// Rolls back a System 1 memory item to a historical revision node (`S-38` / `FD-8`).
+    RollbackLearningRevision {
+        item_id: String,
+        target_revision_no: u32,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Removes a System 1 memory item and cleans up its whitelisted file if applicable (`S-38`).
+    DeleteLearningItem {
+        item_id: String,
+    },
+    /// E2EE client-relayed multi-host merge of Global System 1 memory items (`S-38` / `FD-8 §8.1`).
+    SyncGlobalMemoryBundle {
+        #[serde(default)]
+        items: Vec<crate::domain::LearningItemDto>,
     },
 }
 
@@ -637,6 +657,22 @@ pub enum DomainEvent {
         #[serde(default)]
         note: Option<String>,
     },
+    LearningEpisodeCaptured {
+        episode: Box<crate::domain::LearningEpisodeDto>,
+    },
+    LearningItemUpserted {
+        item: Box<crate::domain::LearningItemDto>,
+        op: crate::domain::LearningRevisionOp,
+    },
+    LearningRevisionRolledBack {
+        item: Box<crate::domain::LearningItemDto>,
+        rolled_back_to_revision: u32,
+    },
+    LearningItemDeleted {
+        item_id: String,
+        scope: crate::domain::LearningScope,
+        slug: String,
+    },
 }
 
 impl DomainEvent {
@@ -694,6 +730,10 @@ impl DomainEvent {
             Self::SecurityPostureUpdated { .. } => "security_posture_updated",
             Self::V1ProjectsImported { .. } => "v1_projects_imported",
             Self::CutoverSignOffUpdated { .. } => "cutover_sign_off_updated",
+            Self::LearningEpisodeCaptured { .. } => "learning_episode_captured",
+            Self::LearningItemUpserted { .. } => "learning_item_upserted",
+            Self::LearningRevisionRolledBack { .. } => "learning_revision_rolled_back",
+            Self::LearningItemDeleted { .. } => "learning_item_deleted",
         }
     }
 
@@ -936,7 +976,13 @@ impl DomainEvent {
                     Some(text)
                 }
             }
-            Self::SecurityPostureUpdated { .. }
+            Self::LearningItemUpserted { item, .. }
+            | Self::LearningRevisionRolledBack { item, .. } => {
+                Some(format!("{} {} {}", item.slug, item.title, item.content))
+            }
+            Self::LearningEpisodeCaptured { .. }
+            | Self::LearningItemDeleted { .. }
+            | Self::SecurityPostureUpdated { .. }
             | Self::V1ProjectsImported { .. }
             | Self::CutoverSignOffUpdated { .. } => None,
             _ => None,

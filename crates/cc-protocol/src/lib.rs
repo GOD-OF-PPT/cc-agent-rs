@@ -20,24 +20,37 @@ pub use domain::{
     ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
     GoalAcceptanceCriterion, GoalContractDto, GoalControlAction, GoalRunStatus, GoalStateSnapshot,
     GoldenScenarioSignoff,
-    HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HostCapabilities,
+    HarnessChannelDescriptor, HarnessKind, HarnessModelDescriptor, HarnessRoutingPriorDto,
+    HostCapabilities,
     HostConnectionSnapshot, HostDoctorReport, HostSettingsPatch, HostSummary, HostToolAuthState,
-    HostToolKind, HostToolProbeItem, NativeTrayBadgeState, OfflineMailboxEntry, OfflineQueueItem,
-    OfflineSkipReason,
+    HostToolKind, HostToolProbeItem, LEARNING_DEFAULT_CRON_EXPR,
+    LEARNING_DISTILLATION_HANDOFF_TURNS, LEARNING_DISTILLATION_IDLE_SECS,
+    LEARNING_DISTILLATION_MAX_FALLBACKS, LEARNING_DISTILLATION_MIN_WEIGHT,
+    LEARNING_PROMOTION_MIN_PROJECTS, LEARNING_SEMANTIC_MERGE_THRESHOLD,
+    LEARNING_TURN1_MAX_EXPRESSION_SLOTS, LEARNING_TURN1_MAX_GUARDRAIL_SLOTS,
+    LEARNING_TURN1_MAX_PERSONA_SLOTS, LEARNING_TURN1_MAX_PREAMBLE_CHARS,
+    LEARNING_TURN1_MAX_TOTAL_SLOTS, LearningCategory, LearningEpisodeDto, LearningEpisodeSignal,
+    LearningEpisodeStatus, LearningItemDto, LearningItemUpsertInput, LearningMountTier,
+    LearningRevisionDto, LearningRevisionOp, LearningScope, NativeTrayBadgeState,
+    OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
     OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
     PairingOfferV2, PairingRevokedNotice, PendingApprovalSummary, PermissionLevel, PinnedDraft,
-    PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProjectPathPreflight,
+    PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProactiveGuardrailTrigger,
+    ProjectPathPreflight,
     ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel,
     RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier,
     SafeSwitchbackState, SearchHit, SecurityCheckItem, SecurityCheckStatus,
-    SecurityPostureReport, SessionTrustRule, SlashCommandItem, SteerMode,
+    SecurityPostureReport, SelfEvolutionConfigDto, SessionLearningAttributionDto,
+    SessionTrustRule, SlashCommandItem, SteerMode,
     SubtaskDispatchSummary, SupervisorEscalationDto, SupervisorEscalationSeverity,
     SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, SyntaxTokenKind,
     TaskAssetSummary, TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto,
-    ToolCategory, TurnCheckpointSummary, TurnErrorCategory, UnifiedInboxItem, UnifiedInboxKind,
+    ToolCategory, Turn1MemoryBundleDto, TurnCheckpointSummary, TurnErrorCategory,
+    UnifiedInboxItem, UnifiedInboxKind,
     V1ImportCandidateStatus, V1ProjectImportCandidate, V1ProjectImportPreview,
     WorkMode, WorkspaceFileMatch, WorktreeGcCandidate, builtin_equivalence_groups,
-    builtin_project_fallback_chain, builtin_team_templates, default_goal_completion_promise,
+    builtin_project_fallback_chain, builtin_team_templates, compute_bayesian_learning_utility,
+    default_goal_completion_promise,
     default_quota_warning_pct, is_archivable_terminal_status, is_muted_until_active,
     urgency_rank_for_inbox_kind,
 };
@@ -253,6 +266,7 @@ mod tests {
         GoldenScenarioSignoff::export_all(&cfg).expect("export GoldenScenarioSignoff");
         HarnessChannelDescriptor::export_all(&cfg).expect("export HarnessChannelDescriptor");
         HarnessModelDescriptor::export_all(&cfg).expect("export HarnessModelDescriptor");
+        HarnessRoutingPriorDto::export_all(&cfg).expect("export HarnessRoutingPriorDto");
         HostCapabilities::export_all(&cfg).expect("export HostCapabilities");
         HostConnectionSnapshot::export_all(&cfg).expect("export HostConnectionSnapshot");
         HostDoctorReport::export_all(&cfg).expect("export HostDoctorReport");
@@ -261,6 +275,16 @@ mod tests {
         HostToolAuthState::export_all(&cfg).expect("export HostToolAuthState");
         HostToolKind::export_all(&cfg).expect("export HostToolKind");
         HostToolProbeItem::export_all(&cfg).expect("export HostToolProbeItem");
+        LearningCategory::export_all(&cfg).expect("export LearningCategory");
+        LearningEpisodeDto::export_all(&cfg).expect("export LearningEpisodeDto");
+        LearningEpisodeSignal::export_all(&cfg).expect("export LearningEpisodeSignal");
+        LearningEpisodeStatus::export_all(&cfg).expect("export LearningEpisodeStatus");
+        LearningItemDto::export_all(&cfg).expect("export LearningItemDto");
+        LearningItemUpsertInput::export_all(&cfg).expect("export LearningItemUpsertInput");
+        LearningMountTier::export_all(&cfg).expect("export LearningMountTier");
+        LearningRevisionDto::export_all(&cfg).expect("export LearningRevisionDto");
+        LearningRevisionOp::export_all(&cfg).expect("export LearningRevisionOp");
+        LearningScope::export_all(&cfg).expect("export LearningScope");
         NativeTrayBadgeState::export_all(&cfg).expect("export NativeTrayBadgeState");
         OfflineMailboxEntry::export_all(&cfg).expect("export OfflineMailboxEntry");
         OfflineQueueItem::export_all(&cfg).expect("export OfflineQueueItem");
@@ -305,6 +329,11 @@ mod tests {
         TaskTeamTopologySnapshot::export_all(&cfg).expect("export TaskTeamTopologySnapshot");
         TeamTemplateDto::export_all(&cfg).expect("export TeamTemplateDto");
         TurnCheckpointSummary::export_all(&cfg).expect("export TurnCheckpointSummary");
+        Turn1MemoryBundleDto::export_all(&cfg).expect("export Turn1MemoryBundleDto");
+        ProactiveGuardrailTrigger::export_all(&cfg).expect("export ProactiveGuardrailTrigger");
+        SelfEvolutionConfigDto::export_all(&cfg).expect("export SelfEvolutionConfigDto");
+        SessionLearningAttributionDto::export_all(&cfg)
+            .expect("export SessionLearningAttributionDto");
         UnifiedInboxItem::export_all(&cfg).expect("export UnifiedInboxItem");
         UnifiedInboxKind::export_all(&cfg).expect("export UnifiedInboxKind");
         V1ImportCandidateStatus::export_all(&cfg).expect("export V1ImportCandidateStatus");
@@ -2137,5 +2166,105 @@ mod tests {
         let err_inc = AppError::from_code(ErrorCode::CutoverGatesIncomplete, None, None);
         assert_eq!(err_inc.summary, "尚有必选验收门禁未通过，暂不可签署正式切流");
         assert_eq!(err_inc.recovery.label, "查看未通过项");
+    }
+
+    #[test]
+    fn s38_error_code_compact_serde_and_memory_protocol_roundtrip() {
+        // 1. Every ErrorCode variant round-trips identically through JSON and named MessagePack.
+        for &(code, wire_name) in ErrorCode::all_variants() {
+            assert_eq!(code.as_str(), wire_name);
+            assert_eq!(ErrorCode::parse_str(wire_name), Some(code));
+            let json = serde_json::to_string(&code).expect("json encode");
+            assert_eq!(json, format!("\"{wire_name}\""));
+            let dec_json: ErrorCode = serde_json::from_str(&json).expect("json decode");
+            assert_eq!(dec_json, code);
+
+            let (rmp_bytes, comp) = FrameCodec::encode_named(&code).expect("rmp encode");
+            let dec_rmp: ErrorCode = FrameCodec::decode_named(&rmp_bytes, comp).expect("rmp decode");
+            assert_eq!(dec_rmp, code);
+        }
+        assert_eq!(ErrorCode::parse_str("NOT_A_REAL_CODE"), None);
+
+        let err_wl = AppError::from_code(ErrorCode::LearningPathOutsideWhitelist, None, None);
+        assert_eq!(err_wl.code, ErrorCode::LearningPathOutsideWhitelist);
+        assert_eq!(
+            err_wl.summary,
+            "目标路径越出受控学习目录白名单，已安全拦截写入"
+        );
+        assert_eq!(err_wl.recovery.label, "查看允许路径");
+
+        // 2. Signal weights & Bayesian utility match FD-8 §8.1 / §8.3 exactly.
+        assert_eq!(LearningEpisodeSignal::TurnRollback.weight(), 5);
+        assert_eq!(LearningEpisodeSignal::InterruptRedirect.weight(), 5);
+        assert_eq!(LearningEpisodeSignal::MidTurnSteer.weight(), 4);
+        assert_eq!(LearningEpisodeSignal::PlanRejected.weight(), 4);
+        assert_eq!(LearningEpisodeSignal::ApprovalDeniedWithNote.weight(), 4);
+        assert_eq!(LearningEpisodeSignal::DiffBatchRework.weight(), 4);
+        assert_eq!(LearningEpisodeSignal::GoldenOneShot.weight(), 3);
+        assert_eq!(LearningEpisodeSignal::ManualExecutorOverride.weight(), 2);
+        assert_eq!(LearningEpisodeSignal::UserCorrection.weight(), 2);
+        assert!((compute_bayesian_learning_utility(0, 0) - 0.6).abs() < 1e-9);
+        assert!((compute_bayesian_learning_utility(7, 0) - (10.0 / 12.0)).abs() < 1e-9);
+
+        // 3. Round-trip S-38 ClientCommand & DomainEvent variants.
+        let item = LearningItemDto {
+            item_id: "mem-1".into(),
+            scope: LearningScope::Global,
+            project_id: None,
+            category: LearningCategory::ExpressionDefect,
+            slug: "clarify-short-zh-reply".into(),
+            title: "短句意图转译".into(),
+            content: "用户输入数字 1 表示确认首选推荐方案。".into(),
+            trigger_globs: vec!["apps/client/**".into()],
+            mount_tier: LearningMountTier::CoreTurn1,
+            positive_count: 3,
+            negative_count: 0,
+            bayesian_utility: compute_bayesian_learning_utility(3, 0),
+            current_revision: 1,
+            source_project_ids: vec!["proj-a".into(), "proj-b".into()],
+            updated_at_ms: 1_760_700_000_000,
+        };
+        for cmd in [
+            ClientCommand::UpsertLearningItem {
+                input: Box::new(LearningItemUpsertInput {
+                    item_id: None,
+                    scope: LearningScope::Global,
+                    project_id: None,
+                    category: LearningCategory::ExpressionDefect,
+                    slug: "clarify-short-zh-reply".into(),
+                    title: "短句意图转译".into(),
+                    content: "用户输入数字 1 表示确认首选推荐方案。".into(),
+                    trigger_globs: vec![],
+                    mount_tier: Some(LearningMountTier::CoreTurn1),
+                    reason: Some("initial".into()),
+                    source_project_id: Some("proj-a".into()),
+                }),
+            },
+            ClientCommand::RollbackLearningRevision {
+                item_id: "mem-1".into(),
+                target_revision_no: 1,
+                reason: Some("undo bad edit".into()),
+            },
+            ClientCommand::DeleteLearningItem {
+                item_id: "mem-1".into(),
+            },
+            ClientCommand::SyncGlobalMemoryBundle {
+                items: vec![item.clone()],
+            },
+        ] {
+            let (cb, cc) = FrameCodec::encode_named(&cmd).expect("encode s38 cmd");
+            let cd: ClientCommand = FrameCodec::decode_named(&cb, cc).expect("decode s38 cmd");
+            assert_eq!(cd, cmd);
+        }
+
+        let ev = DomainEvent::LearningItemUpserted {
+            item: Box::new(item),
+            op: LearningRevisionOp::Create,
+        };
+        assert_eq!(ev.kind_name(), "learning_item_upserted");
+        assert!(ev.searchable_text().unwrap().contains("短句意图转译"));
+        let (eb, ec) = FrameCodec::encode_named(&ev).expect("encode s38 ev");
+        let ed: DomainEvent = FrameCodec::decode_named(&eb, ec).expect("decode s38 ev");
+        assert_eq!(ed, ev);
     }
 }

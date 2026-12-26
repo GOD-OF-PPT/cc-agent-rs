@@ -1203,6 +1203,63 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
             checklist_digest_blake3: format!("digest-{poison}"),
             note: Some(format!("cutover-note-{poison}")),
         },
+        DomainEvent::LearningEpisodeCaptured {
+            episode: Box::new(cc_protocol::LearningEpisodeDto {
+                episode_id: "ep-1".into(),
+                project_id: Some("proj-1".into()),
+                task_id: Some("task-1".into()),
+                signal: cc_protocol::LearningEpisodeSignal::MidTurnSteer,
+                weight: 4,
+                sanitized_text: format!("steer {poison}"),
+                status: cc_protocol::LearningEpisodeStatus::Pending,
+                created_at_ms: 1_760_700_000_000,
+            }),
+        },
+        DomainEvent::LearningItemUpserted {
+            item: Box::new(cc_protocol::LearningItemDto {
+                item_id: "mem-1".into(),
+                scope: cc_protocol::LearningScope::Global,
+                project_id: None,
+                category: cc_protocol::LearningCategory::PersonaStyle,
+                slug: "concise-zh".into(),
+                title: format!("title {poison}"),
+                content: format!("content {poison}"),
+                trigger_globs: vec![format!("src/**/{poison}.rs")],
+                mount_tier: cc_protocol::LearningMountTier::CoreTurn1,
+                positive_count: 1,
+                negative_count: 0,
+                bayesian_utility: 0.666,
+                current_revision: 1,
+                source_project_ids: vec![],
+                updated_at_ms: 1_760_700_000_001,
+            }),
+            op: cc_protocol::LearningRevisionOp::Create,
+        },
+        DomainEvent::LearningRevisionRolledBack {
+            item: Box::new(cc_protocol::LearningItemDto {
+                item_id: "mem-1".into(),
+                scope: cc_protocol::LearningScope::Global,
+                project_id: None,
+                category: cc_protocol::LearningCategory::PersonaStyle,
+                slug: "concise-zh".into(),
+                title: format!("title {poison}"),
+                content: format!("restored {poison}"),
+                trigger_globs: vec![format!("apps/**/{poison}.tsx")],
+                mount_tier: cc_protocol::LearningMountTier::CoreTurn1,
+                positive_count: 1,
+                negative_count: 0,
+                bayesian_utility: 0.666,
+                current_revision: 2,
+                source_project_ids: vec![],
+                updated_at_ms: 1_760_700_000_002,
+            }),
+            rolled_back_to_revision: 1,
+        },
+        DomainEvent::LearningItemDeleted {
+            item_id: "mem-1".into(),
+            scope: cc_protocol::LearningScope::Global,
+            slug: "concise-zh".into(),
+        },
     ];
 
     // Compile-time exhaustive match asserting our vector covers 100% of DomainEvent variants!
@@ -1260,10 +1317,14 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
             DomainEvent::SecurityPostureUpdated { .. } => "SecurityPostureUpdated",
             DomainEvent::V1ProjectsImported { .. } => "V1ProjectsImported",
             DomainEvent::CutoverSignOffUpdated { .. } => "CutoverSignOffUpdated",
+            DomainEvent::LearningEpisodeCaptured { .. } => "LearningEpisodeCaptured",
+            DomainEvent::LearningItemUpserted { .. } => "LearningItemUpserted",
+            DomainEvent::LearningRevisionRolledBack { .. } => "LearningRevisionRolledBack",
+            DomainEvent::LearningItemDeleted { .. } => "LearningItemDeleted",
         };
         assert!(seen_kinds.insert(tag), "duplicate variant in test vector: {tag}");
     }
-    assert_eq!(seen_kinds.len(), 51);
+    assert_eq!(seen_kinds.len(), 55);
 
     let store = Arc::new(SqliteHostStore::open_in_memory("host-s33-redact").expect("mem db"));
 

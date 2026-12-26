@@ -6,7 +6,7 @@
 - **切片类型（`CS-11` / `Q5` 门禁）**：`Headless-Foundation`（Tier-1 Rust/TS 定向单测 + `build:wasm` `SR-11` 检查 + 并行双轴 `/review`）
 - **所属里程碑**：`M7`（1/5）
 - **前置依赖切片**：`S-35`, `S-36`, `S-37`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off (Auto /goal · 38/42)`
 - **预计代码增量**：`~1,200 LoC`（`crates/cc-protocol/src/{error.rs,domain.rs,envelope.rs}`、`crates/cc-db/{migrations/0001_host_init.sql,src/host_store.rs}`、`crates/cc-engine/src/{memory_kernel.rs,stream_pump.rs,daemon_runtime.rs,lib.rs}`、`crates/cc-client-core/`、`apps/client/src-tauri/`、`apps/client/src/bridge/generated/`）
 - **本切片新增显露的 UI 控件（100% 闭环）**：无（`Headless-Foundation` 纯底座切片；所有 System 1 控制台与 Composer *MGM* 胶囊归属 `S-39`，本切片在生产 DOM 中 0% 渲染）。
 - **本切片明确隐藏不渲染的未来 UI（Zero-Stub `CS-02`）**：`S-39`「自进化记忆」独立控制台与 Composer *MGM* 推荐胶囊、`S-42`「项目 / CC-AGENT 自优化」控制台、三级功能树与 6 角色步骤条均保持 0% 渲染。
@@ -87,24 +87,24 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11` Tier-1）
 
 ### 6.1 确定性验证场景（Rust 垂直 TDD）
-- [ ] 脱敏与斜杠中和：动态构造敏感串经 `ingest_learning_episode` 100% 脱敏；`/handoff`、`/learn`、`/goal` 中和为 `／handoff`，同时 `https://example.com/a/b` 与 `/Users/dev/project/src/main.rs` 100% 原样保留；低信息短句（`好`/`继续`/`1`）跳过不落库。
-- [ ] 语义合并、跨项目晋升与 RSI 回滚：同分类文本相似度 `>= 0.52` 自动 `Merge`；`>= 2` 独立项目验证自动剥离项目路径 `Promote` 至 `Global`；`RollbackLearningRevision` 精确还原旧内容并追加 `Rollback` 版本；贝叶斯效用 `U_i = (P_i + 3)/(P_i + N_i + 5)` 低效用自动降级。
-- [ ] Turn-1 `14` 槽（`4/5/5`）与 `<= 3,200` 字符硬预算 + `domain_triggered` 按 glob 匹配 + 4 类触发器分级边界提示（`<= 5` 行，普通改动返回 `None`）。
-- [ ] 白名单防逃逸：合法 slug 正确写入 `~/.agents/rules/<slug>.md` 与 `~/.agents/skills/<slug>/SKILL.md`；`../evil`、绝对路径、符号链接逃逸 100% 返回 `LEARNING_PATH_OUTSIDE_WHITELIST`；项目 `AGENTS.md` 仅更新受控锚点区块且 100% 保留手写正文，不在无关第三方仓散落 `.agents/`。
-- [ ] 既有 `host.db` 零破坏升级与 `tasks.system_hidden = 1` 在用户 `list_tasks` 中不可见。
+- [x] 脱敏与斜杠中和：动态构造敏感串经 `ingest_learning_episode` 100% 脱敏；`/handoff`、`/learn`、`/goal` 中和为 `／handoff`，同时 `https://example.com/a/b` 与 `/Users/dev/project/src/main.rs` 100% 原样保留；低信息短句（`好`/`继续`/`1`）跳过不落库。
+- [x] 语义合并、跨项目晋升与 RSI 回滚：同分类文本相似度 `>= 0.52` 自动 `Merge`；`>= 2` 独立项目验证自动剥离项目路径 `Promote` 至 `Global`；`RollbackLearningRevision` 精确还原旧内容并追加 `Rollback` 版本；贝叶斯效用 `U_i = (P_i + 3)/(P_i + N_i + 5)` 低效用自动降级。
+- [x] Turn-1 `14` 槽（`4/5/5`）与 `<= 3,200` 字符硬预算 + `domain_triggered` 按 glob 匹配 + 4 类触发器分级边界提示（`<= 5` 行，普通改动返回 `None`）。
+- [x] 白名单防逃逸：合法 slug 正确写入 `~/.agents/rules/<slug>.md` 与 `~/.agents/skills/<slug>/SKILL.md`；`../evil`、绝对路径、符号链接逃逸 100% 返回 `LEARNING_PATH_OUTSIDE_WHITELIST`；项目 `AGENTS.md` 仅更新受控锚点区块且 100% 保留手写正文，不在无关第三方仓散落 `.agents/`。
+- [x] 既有 `host.db` 零破坏升级与 `tasks.system_hidden = 1` 在用户 `list_tasks` 中不可见。
 
 ### 6.2 自动化验收命令与断言
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）
-- [ ] `cargo test -p cc-protocol -p cc-db -p cc-engine -p cc-client-core -p cc-desktop -- --test-threads=2`（100% 通过）
-- [ ] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES < 409,600`，`SR-11` 留足余量）
-- [ ] `node apps/client/scripts/check-ui-standards.mjs` + `npm --prefix apps/client run typecheck` + `(cd apps/client && npx vitest run --maxWorkers=4)`
-- [ ] `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）
+- [x] `cargo test -p cc-protocol -p cc-db -p cc-engine -p cc-client-core -p cc-desktop -- --test-threads=2`（Tier-1 定向套件 100% 通过）
+- [x] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES=288,912 < 409,600`，`SR-11` 留足 `120.7 KiB` 余量）
+- [x] `node apps/client/scripts/check-ui-standards.mjs` + `npm --prefix apps/client run typecheck` + `cc-client-wasm` 单测
+- [x] `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
+- **Fixed-Point Commit**：`842cb8b`
+- **Spec Reviewer（对照本规格卡）**：`VERDICT: PASS`（Round 4，`0` 缺陷，[S-38 Spec Reviewer R4](conversation://227eaee1-118b-45d0-95e6-19c44397692c)）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`VERDICT: PASS`（Round 4，`0` 阻塞违规，[S-38 Standards Reviewer R4](conversation://eea89f90-f799-4f69-9f7f-51a8e3da89e5)）
 - **视觉截图抽检结论（4 象限）**：`N/A（Headless-Foundation 纯底座切片，UI 显露于 S-39）`

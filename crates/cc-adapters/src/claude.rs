@@ -1665,7 +1665,19 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
         DomainEvent::TaskMuteUpdated { .. }
         | DomainEvent::TaskArchived { .. }
         | DomainEvent::WorktreeGcExecuted { .. }
-        | DomainEvent::V1ProjectsImported { .. } => {}
+        | DomainEvent::V1ProjectsImported { .. }
+        | DomainEvent::LearningItemDeleted { .. } => {}
+        DomainEvent::LearningEpisodeCaptured { episode } => {
+            redact_in_place(&mut episode.sanitized_text, redactor);
+        }
+        DomainEvent::LearningItemUpserted { item, .. }
+        | DomainEvent::LearningRevisionRolledBack { item, .. } => {
+            redact_in_place(&mut item.title, redactor);
+            redact_in_place(&mut item.content, redactor);
+            for glob in &mut item.trigger_globs {
+                redact_in_place(glob, redactor);
+            }
+        }
         DomainEvent::CutoverSignOffUpdated {
             checklist_digest_blake3,
             note,

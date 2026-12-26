@@ -1,15 +1,28 @@
 use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_matched_snippet, escape_fts5_phrase, escape_like_contains};
+use crate::memory_store::{
+    DeleteLearningItemOutcome, RollbackLearningRevisionOutcome, SyncGlobalMemoryBundleOutcome,
+    UpsertLearningItemOutcome, append_learning_episode_tx, delete_learning_item_idempotent_tx,
+    ensure_tasks_system_hidden_column, get_self_evolution_config_conn,
+    list_harness_routing_priors_conn, list_learning_episodes_conn, list_learning_items_conn,
+    list_learning_revisions_conn, pending_episode_weight_for_task_conn,
+    put_self_evolution_config_tx, record_harness_routing_outcome_tx,
+    record_session_learning_attribution_tx, rollback_learning_revision_idempotent_tx,
+    sync_global_memory_bundle_idempotent_tx, upsert_learning_item_idempotent_tx,
+};
 use cc_protocol::{
     AgentsMdSyncProposalDto, AppError, ApprovalResolution, AssetState, AuthorizedClientSummary,
     ClientForm, ContextMention, CronJobPayload, CronJobSummary, CronMissedPolicy, CronRunRecord,
     CronTriggerKind, DEFAULT_QUOTA_WARNING_PCT, DiffCommentItem, DiffSide, DisposalPolicy,
     DomainEvent, EffectiveSettings, EffortLevel, EventEnvelope, ExecutorTriple,
-    ExternalPreviewEntry, ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind, HostDoctorReport,
+    ExternalPreviewEntry, ExternalTakeoverInfo, GoalStateSnapshot, HarnessKind,
+    HarnessRoutingPriorDto, HostDoctorReport, LearningEpisodeDto, LearningEpisodeStatus,
+    LearningItemDto, LearningItemUpsertInput, LearningRevisionDto, LearningScope,
     PendingApprovalSummary, PermissionLevel, PlanDagSnapshot, PlanDecisionStatus, PlanStepStatus,
     ProjectSummary,
     QuotaHealth, QuotaSnapshotDto, RiskLevel, RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding,
-    RollbackStrategy, SafeSwitchbackState, SearchHit, SessionTrustRule, SubtaskDispatchSummary,
+    RollbackStrategy, SafeSwitchbackState, SearchHit, SelfEvolutionConfigDto,
+    SessionLearningAttributionDto, SessionTrustRule, SubtaskDispatchSummary,
     SupervisorEscalationDto, SupervisorStatusSnapshot, SupervisorTrigger, TaskAssetSummary,
     TaskDetail, TaskStatus, TaskTeamTopologySnapshot, TeamTemplateDto, TurnCheckpointSummary,
     WorkMode, builtin_equivalence_groups, builtin_team_templates, is_archivable_terminal_status,
@@ -1464,6 +1477,149 @@ pub trait HostStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), DbError>> + Send {
         async { Ok(()) }
     }
+
+    /// Marks or clears `tasks.system_hidden` for internal System 1 distillation carrier tasks (`S-38`).
+    fn set_task_system_hidden(
+        &self,
+        _task_id: &str,
+        _hidden: bool,
+    ) -> impl Future<Output = Result<(), DbError>> + Send {
+        async { Ok(()) }
+    }
+
+    /// Appends a sanitized & slash-neutralized passive episode into `learning_episodes` (`S-38` / `FD-8 §8.1`).
+    fn append_learning_episode(
+        &self,
+        _episode: LearningEpisodeDto,
+    ) -> impl Future<Output = Result<(LearningEpisodeDto, EventEnvelope), DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Lists captured `learning_episodes` ordered by recency (`S-38`).
+    fn list_learning_episodes(
+        &self,
+        _status: Option<LearningEpisodeStatus>,
+        _limit: u32,
+    ) -> impl Future<Output = Result<Vec<LearningEpisodeDto>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Sums pending episode weight for a single task (`FD-8 §8.2` `>= 5` trigger check).
+    fn pending_episode_weight_for_task(
+        &self,
+        _task_id: &str,
+    ) -> impl Future<Output = Result<u32, DbError>> + Send {
+        async { Ok(0) }
+    }
+
+    /// Atomically creates, revises, semantically merges (`>= 0.52`), or cross-project promotes (`>= 2` projects) a learning item (`S-38`).
+    fn upsert_learning_item_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _input: LearningItemUpsertInput,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<UpsertLearningItemOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Atomically rolls back a learning item to a prior revision number in `learning_revisions` (`S-38`).
+    fn rollback_learning_revision_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _item_id: &str,
+        _target_revision_no: u32,
+        _reason: Option<String>,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<RollbackLearningRevisionOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Atomically deletes a learning item (`S-38`).
+    fn delete_learning_item_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _item_id: &str,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<DeleteLearningItemOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Idempotently merges a client-relayed E2EE bundle of `Global` memory items (`S-38` / `FD-8 §8.1`).
+    fn sync_global_memory_bundle_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _items: Vec<LearningItemDto>,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<SyncGlobalMemoryBundleOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Lists System 1 learning items optionally filtered by scope and/or project (`S-38`).
+    fn list_learning_items(
+        &self,
+        _scope: Option<LearningScope>,
+        _project_id: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<LearningItemDto>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Lists RSI revision history for a learning item ordered newest-first (`S-38`).
+    fn list_learning_revisions(
+        &self,
+        _item_id: &str,
+    ) -> impl Future<Output = Result<Vec<LearningRevisionDto>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Records a session-level attribution and updates Bayesian utility + auto-demotion (`S-38` / `FD-8 §8.3`).
+    fn record_session_learning_attribution(
+        &self,
+        _attribution: SessionLearningAttributionDto,
+    ) -> impl Future<Output = Result<Option<LearningItemDto>, DbError>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Updates cross-Harness *MGM* routing win-rate priors (`S-38` / `FD-8 §8.3`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_harness_routing_outcome(
+        &self,
+        _domain_key: &str,
+        _harness: HarnessKind,
+        _model_id: &str,
+        _rescue_win: bool,
+        _golden_oneshot: bool,
+        _failure: bool,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<HarnessRoutingPriorDto, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Lists *MGM* harness routing priors optionally filtered by `domain_key` (`S-38`).
+    fn list_harness_routing_priors(
+        &self,
+        _domain_key: Option<&str>,
+    ) -> impl Future<Output = Result<Vec<HarnessRoutingPriorDto>, DbError>> + Send {
+        async { Ok(Vec::new()) }
+    }
+
+    /// Reads Host-local System 1 self-evolution configuration (`S-38`).
+    fn get_self_evolution_config(
+        &self,
+    ) -> impl Future<Output = Result<SelfEvolutionConfigDto, DbError>> + Send {
+        async { Ok(SelfEvolutionConfigDto::default()) }
+    }
+
+    /// Persists Host-local System 1 self-evolution configuration (`S-38`).
+    fn put_self_evolution_config(
+        &self,
+        _config: SelfEvolutionConfigDto,
+    ) -> impl Future<Output = Result<(), DbError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
@@ -1734,6 +1890,63 @@ enum WriterCommand {
         updated_at_ms: i64,
         reply: oneshot::Sender<Result<(), DbError>>,
     },
+    SetTaskSystemHidden {
+        task_id: String,
+        hidden: bool,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
+    AppendLearningEpisode {
+        episode: Box<LearningEpisodeDto>,
+        reply: oneshot::Sender<Result<(LearningEpisodeDto, EventEnvelope), DbError>>,
+    },
+    UpsertLearningItemIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        input: Box<LearningItemUpsertInput>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<UpsertLearningItemOutcome, DbError>>,
+    },
+    RollbackLearningRevisionIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        item_id: String,
+        target_revision_no: u32,
+        reason: Option<String>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<RollbackLearningRevisionOutcome, DbError>>,
+    },
+    DeleteLearningItemIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        item_id: String,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<DeleteLearningItemOutcome, DbError>>,
+    },
+    SyncGlobalMemoryBundleIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        items: Vec<LearningItemDto>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<SyncGlobalMemoryBundleOutcome, DbError>>,
+    },
+    RecordSessionLearningAttribution {
+        attribution: SessionLearningAttributionDto,
+        reply: oneshot::Sender<Result<Option<LearningItemDto>, DbError>>,
+    },
+    RecordHarnessRoutingOutcome {
+        domain_key: String,
+        harness: HarnessKind,
+        model_id: String,
+        rescue_win: bool,
+        golden_oneshot: bool,
+        failure: bool,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<HarnessRoutingPriorDto, DbError>>,
+    },
+    PutSelfEvolutionConfig {
+        config: Box<SelfEvolutionConfigDto>,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1908,6 +2121,42 @@ enum PendingReply {
         reply: oneshot::Sender<Result<(), DbError>>,
         result: Result<(), DbError>,
     },
+    SetTaskSystemHidden {
+        reply: oneshot::Sender<Result<(), DbError>>,
+        result: Result<(), DbError>,
+    },
+    AppendLearningEpisode {
+        reply: oneshot::Sender<Result<(LearningEpisodeDto, EventEnvelope), DbError>>,
+        result: Result<(LearningEpisodeDto, EventEnvelope), DbError>,
+    },
+    UpsertLearningItemIdempotent {
+        reply: oneshot::Sender<Result<UpsertLearningItemOutcome, DbError>>,
+        result: Result<UpsertLearningItemOutcome, DbError>,
+    },
+    RollbackLearningRevisionIdempotent {
+        reply: oneshot::Sender<Result<RollbackLearningRevisionOutcome, DbError>>,
+        result: Result<RollbackLearningRevisionOutcome, DbError>,
+    },
+    DeleteLearningItemIdempotent {
+        reply: oneshot::Sender<Result<DeleteLearningItemOutcome, DbError>>,
+        result: Result<DeleteLearningItemOutcome, DbError>,
+    },
+    SyncGlobalMemoryBundleIdempotent {
+        reply: oneshot::Sender<Result<SyncGlobalMemoryBundleOutcome, DbError>>,
+        result: Result<SyncGlobalMemoryBundleOutcome, DbError>,
+    },
+    RecordSessionLearningAttribution {
+        reply: oneshot::Sender<Result<Option<LearningItemDto>, DbError>>,
+        result: Result<Option<LearningItemDto>, DbError>,
+    },
+    RecordHarnessRoutingOutcome {
+        reply: oneshot::Sender<Result<HarnessRoutingPriorDto, DbError>>,
+        result: Result<HarnessRoutingPriorDto, DbError>,
+    },
+    PutSelfEvolutionConfig {
+        reply: oneshot::Sender<Result<(), DbError>>,
+        result: Result<(), DbError>,
+    },
 }
 
 impl PendingReply {
@@ -2034,6 +2283,33 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::PutRawHostSetting { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::SetTaskSystemHidden { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::AppendLearningEpisode { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpsertLearningItemIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::RollbackLearningRevisionIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::DeleteLearningItemIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::SyncGlobalMemoryBundleIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::RecordSessionLearningAttribution { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::RecordHarnessRoutingOutcome { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::PutSelfEvolutionConfig { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -2322,6 +2598,69 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::PutRawHostSetting { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::SetTaskSystemHidden { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::AppendLearningEpisode { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpsertLearningItemIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::RollbackLearningRevisionIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::DeleteLearningItemIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::SyncGlobalMemoryBundleIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::RecordSessionLearningAttribution { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::RecordHarnessRoutingOutcome { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::PutSelfEvolutionConfig { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -3053,7 +3392,7 @@ impl HostStore for SqliteHostStore {
                     .prepare_cached(
                         "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms, archived_at_ms
                      FROM tasks
-                     WHERE project_id = ?1
+                     WHERE project_id = ?1 AND system_hidden = 0
                      ORDER BY created_at_ms DESC, task_id DESC",
                     )
                     .map_err(map_rusqlite_error)?;
@@ -3068,6 +3407,7 @@ impl HostStore for SqliteHostStore {
                     .prepare_cached(
                         "SELECT task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, last_turn_seq, permission_level, default_triple_json, disposal_policy, session_trust_rules_json, (SELECT COUNT(*) FROM approvals a WHERE a.task_id = tasks.task_id AND a.status = 'pending') AS pending_approval_count, created_at_ms, updated_at_ms, (SELECT s.channel_id FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_channel_id, (SELECT s.lineage_bridge_json FROM sessions s WHERE s.task_id = tasks.task_id AND s.role_slot = 'implementer' AND s.status != 'switched_out' ORDER BY s.updated_at_ms DESC, s.session_id DESC LIMIT 1) AS active_lineage_json, goal_contract_json, team_template_json, muted_until_ms, archived_at_ms
                      FROM tasks
+                     WHERE system_hidden = 0
                      ORDER BY created_at_ms DESC, task_id DESC",
                     )
                     .map_err(map_rusqlite_error)?;
@@ -4637,6 +4977,259 @@ impl HostStore for SqliteHostStore {
         .await
         .map_err(|e| DbError::WriteFailed(format!("event_log_integrity_summary join: {e}")))?
     }
+
+    async fn set_task_system_hidden(&self, task_id: &str, hidden: bool) -> Result<(), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::SetTaskSystemHidden {
+            task_id: task_id.to_owned(),
+            hidden,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn append_learning_episode(
+        &self,
+        episode: LearningEpisodeDto,
+    ) -> Result<(LearningEpisodeDto, EventEnvelope), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::AppendLearningEpisode {
+            episode: Box::new(episode),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_learning_episodes(
+        &self,
+        status: Option<LearningEpisodeStatus>,
+        limit: u32,
+    ) -> Result<Vec<LearningEpisodeDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            list_learning_episodes_conn(&conn, status, limit)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_learning_episodes join: {e}")))?
+    }
+
+    async fn pending_episode_weight_for_task(&self, task_id: &str) -> Result<u32, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let tid = task_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            pending_episode_weight_for_task_conn(&conn, &tid)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("pending_episode_weight join: {e}")))?
+    }
+
+    async fn upsert_learning_item_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        input: LearningItemUpsertInput,
+        ts_ms: i64,
+    ) -> Result<UpsertLearningItemOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpsertLearningItemIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            input: Box::new(input),
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn rollback_learning_revision_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        item_id: &str,
+        target_revision_no: u32,
+        reason: Option<String>,
+        ts_ms: i64,
+    ) -> Result<RollbackLearningRevisionOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::RollbackLearningRevisionIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            item_id: item_id.to_owned(),
+            target_revision_no,
+            reason,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn delete_learning_item_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        item_id: &str,
+        ts_ms: i64,
+    ) -> Result<DeleteLearningItemOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::DeleteLearningItemIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            item_id: item_id.to_owned(),
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn sync_global_memory_bundle_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        items: Vec<LearningItemDto>,
+        ts_ms: i64,
+    ) -> Result<SyncGlobalMemoryBundleOutcome, DbError> {
+        if cmd_id.get_version() != Some(Version::SortRand) {
+            return Err(DbError::InvalidArgument(
+                "client_cmd_id must be a valid RFC 9562 UUIDv7".into(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::SyncGlobalMemoryBundleIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            items,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_learning_items(
+        &self,
+        scope: Option<LearningScope>,
+        project_id: Option<&str>,
+    ) -> Result<Vec<LearningItemDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let pid = project_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            list_learning_items_conn(&conn, scope, pid.as_deref())
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_learning_items join: {e}")))?
+    }
+
+    async fn list_learning_revisions(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<LearningRevisionDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let id = item_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            list_learning_revisions_conn(&conn, &id)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_learning_revisions join: {e}")))?
+    }
+
+    async fn record_session_learning_attribution(
+        &self,
+        attribution: SessionLearningAttributionDto,
+    ) -> Result<Option<LearningItemDto>, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::RecordSessionLearningAttribution {
+            attribution,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn record_harness_routing_outcome(
+        &self,
+        domain_key: &str,
+        harness: HarnessKind,
+        model_id: &str,
+        rescue_win: bool,
+        golden_oneshot: bool,
+        failure: bool,
+        ts_ms: i64,
+    ) -> Result<HarnessRoutingPriorDto, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::RecordHarnessRoutingOutcome {
+            domain_key: domain_key.to_owned(),
+            harness,
+            model_id: model_id.to_owned(),
+            rescue_win,
+            golden_oneshot,
+            failure,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn list_harness_routing_priors(
+        &self,
+        domain_key: Option<&str>,
+    ) -> Result<Vec<HarnessRoutingPriorDto>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let dk = domain_key.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            list_harness_routing_priors_conn(&conn, dk.as_deref())
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("list_harness_routing_priors join: {e}")))?
+    }
+
+    async fn get_self_evolution_config(&self) -> Result<SelfEvolutionConfigDto, DbError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            get_self_evolution_config_conn(&conn)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_self_evolution_config join: {e}")))?
+    }
+
+    async fn put_self_evolution_config(
+        &self,
+        config: SelfEvolutionConfigDto,
+    ) -> Result<(), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::PutSelfEvolutionConfig {
+            config: Box::new(config),
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -5114,6 +5707,7 @@ fn run_host_migration(conn: &mut Connection, host_id: &str) -> Result<(), DbErro
     }
     conn.execute_batch(HOST_SCHEMA_SQL)
         .map_err(map_rusqlite_error)?;
+    ensure_tasks_system_hidden_column(conn)?;
     conn.execute(
         "INSERT OR IGNORE INTO host_meta(host_id, alias, os_kind, managed_clone_root, last_event_seq, updated_at_ms)
          VALUES (?1, ?2, ?3, ?4, 0, 0)",
@@ -5903,6 +6497,144 @@ fn execute_live_write_batch(
                     .map(|_| ())
                     .map_err(map_rusqlite_error);
                 pending_replies.push(PendingReply::PutRawHostSetting { reply, result });
+            }
+            WriterCommand::SetTaskSystemHidden {
+                task_id,
+                hidden,
+                reply,
+            } => {
+                let result = tx
+                    .execute(
+                        "UPDATE tasks SET system_hidden = ?1 WHERE task_id = ?2",
+                        params![if hidden { 1i64 } else { 0i64 }, task_id],
+                    )
+                    .map(|_| ())
+                    .map_err(map_rusqlite_error);
+                pending_replies.push(PendingReply::SetTaskSystemHidden { reply, result });
+            }
+            WriterCommand::AppendLearningEpisode { episode, reply } => {
+                let result = append_learning_episode_tx(&mut tx, host_id, *episode);
+                if result.is_ok() {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::AppendLearningEpisode { reply, result });
+            }
+            WriterCommand::UpsertLearningItemIdempotent {
+                cmd_id,
+                client_pubkey,
+                input,
+                ts_ms,
+                reply,
+            } => {
+                let result = upsert_learning_item_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *input,
+                    ts_ms,
+                );
+                if matches!(result, Ok(UpsertLearningItemOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::UpsertLearningItemIdempotent { reply, result });
+            }
+            WriterCommand::RollbackLearningRevisionIdempotent {
+                cmd_id,
+                client_pubkey,
+                item_id,
+                target_revision_no,
+                reason,
+                ts_ms,
+                reply,
+            } => {
+                let result = rollback_learning_revision_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &item_id,
+                    target_revision_no,
+                    reason,
+                    ts_ms,
+                );
+                if matches!(result, Ok(RollbackLearningRevisionOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::RollbackLearningRevisionIdempotent { reply, result });
+            }
+            WriterCommand::DeleteLearningItemIdempotent {
+                cmd_id,
+                client_pubkey,
+                item_id,
+                ts_ms,
+                reply,
+            } => {
+                let result = delete_learning_item_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &item_id,
+                    ts_ms,
+                );
+                if matches!(result, Ok(DeleteLearningItemOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::DeleteLearningItemIdempotent { reply, result });
+            }
+            WriterCommand::SyncGlobalMemoryBundleIdempotent {
+                cmd_id,
+                client_pubkey,
+                items,
+                ts_ms,
+                reply,
+            } => {
+                let result = sync_global_memory_bundle_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    items,
+                    ts_ms,
+                );
+                if matches!(result, Ok(SyncGlobalMemoryBundleOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies
+                    .push(PendingReply::SyncGlobalMemoryBundleIdempotent { reply, result });
+            }
+            WriterCommand::RecordSessionLearningAttribution { attribution, reply } => {
+                let result = record_session_learning_attribution_tx(&mut tx, attribution);
+                pending_replies
+                    .push(PendingReply::RecordSessionLearningAttribution { reply, result });
+            }
+            WriterCommand::RecordHarnessRoutingOutcome {
+                domain_key,
+                harness,
+                model_id,
+                rescue_win,
+                golden_oneshot,
+                failure,
+                ts_ms,
+                reply,
+            } => {
+                let result = record_harness_routing_outcome_tx(
+                    &mut tx,
+                    &domain_key,
+                    harness,
+                    &model_id,
+                    rescue_win,
+                    golden_oneshot,
+                    failure,
+                    ts_ms,
+                );
+                pending_replies.push(PendingReply::RecordHarnessRoutingOutcome { reply, result });
+            }
+            WriterCommand::PutSelfEvolutionConfig { config, reply } => {
+                let result = put_self_evolution_config_tx(&tx, &config);
+                pending_replies.push(PendingReply::PutSelfEvolutionConfig { reply, result });
             }
             _ => {}
         }
@@ -11514,6 +12246,33 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::PutRawHostSetting { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::SetTaskSystemHidden { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::AppendLearningEpisode { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpsertLearningItemIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::RollbackLearningRevisionIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::DeleteLearningItemIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::SyncGlobalMemoryBundleIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::RecordSessionLearningAttribution { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::RecordHarnessRoutingOutcome { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::PutSelfEvolutionConfig { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

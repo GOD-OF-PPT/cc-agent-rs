@@ -1,11 +1,14 @@
 use crate::domain::{DriftConflictDetail, HarnessKind};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use ts_rs::TS;
 
 /// Structured cross-layer error code (unique SSoT across Rust & TypeScript, CS-09).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[ts(export)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+///
+/// Uses `#[inline(never)]` manual `Serialize`/`Deserialize` string-table codecs to prevent
+/// 4x serde monomorphization bloat in `cc-client-wasm` (`SR-11` `< 400 KiB` gzip budget) while
+/// preserving 100% identical `SCREAMING_SNAKE_CASE` wire & `ts-rs` output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, TS)]
+#[ts(export, rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCode {
     FrameIntegrityFailed,
     ProtocolMajorMismatch,
@@ -70,7 +73,189 @@ pub enum ErrorCode {
     CutoverGatesIncomplete,
     WasmRuntimeUnavailable,
     DaemonIpcUnreachable,
+    LearningPathOutsideWhitelist,
     InternalError,
+}
+
+const ERROR_CODE_PAIRS: &[(ErrorCode, &str)] = &[
+    (ErrorCode::FrameIntegrityFailed, "FRAME_INTEGRITY_FAILED"),
+    (ErrorCode::ProtocolMajorMismatch, "PROTOCOL_MAJOR_MISMATCH"),
+    (ErrorCode::AssetTooLarge, "ASSET_TOO_LARGE"),
+    (ErrorCode::UnsupportedAssetMime, "UNSUPPORTED_ASSET_MIME"),
+    (ErrorCode::MentionLimitExceeded, "MENTION_LIMIT_EXCEEDED"),
+    (ErrorCode::ClientStorageQuotaExceeded, "CLIENT_STORAGE_QUOTA_EXCEEDED"),
+    (ErrorCode::DbWriteFailed, "DB_WRITE_FAILED"),
+    (ErrorCode::DbCorrupted, "DB_CORRUPTED"),
+    (ErrorCode::DbMigrationFailed, "DB_MIGRATION_FAILED"),
+    (ErrorCode::ProjectPathAlreadyExists, "PROJECT_PATH_ALREADY_EXISTS"),
+    (ErrorCode::PairingTokenExpired, "PAIRING_TOKEN_EXPIRED"),
+    (ErrorCode::PairingSasMismatch, "PAIRING_SAS_MISMATCH"),
+    (ErrorCode::PairingHostUnreachable, "PAIRING_HOST_UNREACHABLE"),
+    (ErrorCode::DeviceRevoked, "DEVICE_REVOKED"),
+    (ErrorCode::MailboxQuotaExceeded, "MAILBOX_QUOTA_EXCEEDED"),
+    (ErrorCode::RelayUnreachable, "RELAY_UNREACHABLE"),
+    (ErrorCode::OfflineCmdAlreadyConsumed, "OFFLINE_CMD_ALREADY_CONSUMED"),
+    (ErrorCode::CommandBlockedByHostGuard, "COMMAND_BLOCKED_BY_HOST_GUARD"),
+    (ErrorCode::WorkspaceMainDirBusy, "WORKSPACE_MAIN_DIR_BUSY"),
+    (ErrorCode::GitWorktreeCreateFailed, "GIT_WORKTREE_CREATE_FAILED"),
+    (ErrorCode::GitAuthFailed, "GIT_AUTH_FAILED"),
+    (ErrorCode::DisposalMergeConflict, "DISPOSAL_MERGE_CONFLICT"),
+    (ErrorCode::RollbackExternalDrift, "ROLLBACK_EXTERNAL_DRIFT"),
+    (ErrorCode::HarnessAuthExpired, "HARNESS_AUTH_EXPIRED"),
+    (ErrorCode::HarnessNotInstalled, "HARNESS_NOT_INSTALLED"),
+    (ErrorCode::HarnessBootTimeout, "HARNESS_BOOT_TIMEOUT"),
+    (ErrorCode::RateLimitExhausted, "RATE_LIMIT_EXHAUSTED"),
+    (ErrorCode::ExternalSessionLocked, "EXTERNAL_SESSION_LOCKED"),
+    (ErrorCode::TurnSendTimeout, "TURN_SEND_TIMEOUT"),
+    (ErrorCode::TurnExecutionFailed, "TURN_EXECUTION_FAILED"),
+    (ErrorCode::TaskAlreadyIdle, "TASK_ALREADY_IDLE"),
+    (ErrorCode::InvalidHostSettings, "INVALID_HOST_SETTINGS"),
+    (ErrorCode::HostDoctorTimeout, "HOST_DOCTOR_TIMEOUT"),
+    (ErrorCode::ProjectPathNotGitRepo, "PROJECT_PATH_NOT_GIT_REPO"),
+    (ErrorCode::ProjectCloneInvalidUrl, "PROJECT_CLONE_INVALID_URL"),
+    (ErrorCode::ProjectCloneFailed, "PROJECT_CLONE_FAILED"),
+    (ErrorCode::InvalidProjectConfig, "INVALID_PROJECT_CONFIG"),
+    (ErrorCode::InvalidApprovalInputJson, "INVALID_APPROVAL_INPUT_JSON"),
+    (ErrorCode::ApprovalAlreadyResolved, "APPROVAL_ALREADY_RESOLVED"),
+    (ErrorCode::ExternalIdeNotFound, "EXTERNAL_IDE_NOT_FOUND"),
+    (ErrorCode::PtySpawnFailed, "PTY_SPAWN_FAILED"),
+    (ErrorCode::RollbackCheckpointExpired, "ROLLBACK_CHECKPOINT_EXPIRED"),
+    (ErrorCode::DisposalDeployFailed, "DISPOSAL_DEPLOY_FAILED"),
+    (ErrorCode::HandoffArtifactFailed, "HANDOFF_ARTIFACT_FAILED"),
+    (ErrorCode::InvalidGoalContract, "INVALID_GOAL_CONTRACT"),
+    (ErrorCode::GoalRatchetViolation, "GOAL_RATCHET_VIOLATION"),
+    (ErrorCode::InvalidPlanDag, "INVALID_PLAN_DAG"),
+    (ErrorCode::PlanAlreadyDecided, "PLAN_ALREADY_DECIDED"),
+    (ErrorCode::InvalidTeamTemplate, "INVALID_TEAM_TEMPLATE"),
+    (ErrorCode::BuiltinTemplateImmutable, "BUILTIN_TEMPLATE_IMMUTABLE"),
+    (ErrorCode::AgentsMdBaselineConflict, "AGENTS_MD_BASELINE_CONFLICT"),
+    (ErrorCode::InvalidCronSchedule, "INVALID_CRON_SCHEDULE"),
+    (ErrorCode::CronJobNotFound, "CRON_JOB_NOT_FOUND"),
+    (ErrorCode::TaskNotTerminalForArchive, "TASK_NOT_TERMINAL_FOR_ARCHIVE"),
+    (ErrorCode::WorktreeDirtyProtected, "WORKTREE_DIRTY_PROTECTED"),
+    (ErrorCode::WebauthnUnsupported, "WEBAUTHN_UNSUPPORTED"),
+    (ErrorCode::WebauthnVerificationFailed, "WEBAUTHN_VERIFICATION_FAILED"),
+    (ErrorCode::DataDirChmodFailed, "DATA_DIR_CHMOD_FAILED"),
+    (ErrorCode::V1ManifestNotFound, "V1_MANIFEST_NOT_FOUND"),
+    (ErrorCode::V1ManifestInvalid, "V1_MANIFEST_INVALID"),
+    (ErrorCode::CutoverGatesIncomplete, "CUTOVER_GATES_INCOMPLETE"),
+    (ErrorCode::WasmRuntimeUnavailable, "WASM_RUNTIME_UNAVAILABLE"),
+    (ErrorCode::DaemonIpcUnreachable, "DAEMON_IPC_UNREACHABLE"),
+    (ErrorCode::LearningPathOutsideWhitelist, "LEARNING_PATH_OUTSIDE_WHITELIST"),
+    (ErrorCode::InternalError, "INTERNAL_ERROR"),
+];
+
+impl ErrorCode {
+    #[inline(never)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FrameIntegrityFailed => "FRAME_INTEGRITY_FAILED",
+            Self::ProtocolMajorMismatch => "PROTOCOL_MAJOR_MISMATCH",
+            Self::AssetTooLarge => "ASSET_TOO_LARGE",
+            Self::UnsupportedAssetMime => "UNSUPPORTED_ASSET_MIME",
+            Self::MentionLimitExceeded => "MENTION_LIMIT_EXCEEDED",
+            Self::ClientStorageQuotaExceeded => "CLIENT_STORAGE_QUOTA_EXCEEDED",
+            Self::DbWriteFailed => "DB_WRITE_FAILED",
+            Self::DbCorrupted => "DB_CORRUPTED",
+            Self::DbMigrationFailed => "DB_MIGRATION_FAILED",
+            Self::ProjectPathAlreadyExists => "PROJECT_PATH_ALREADY_EXISTS",
+            Self::PairingTokenExpired => "PAIRING_TOKEN_EXPIRED",
+            Self::PairingSasMismatch => "PAIRING_SAS_MISMATCH",
+            Self::PairingHostUnreachable => "PAIRING_HOST_UNREACHABLE",
+            Self::DeviceRevoked => "DEVICE_REVOKED",
+            Self::MailboxQuotaExceeded => "MAILBOX_QUOTA_EXCEEDED",
+            Self::RelayUnreachable => "RELAY_UNREACHABLE",
+            Self::OfflineCmdAlreadyConsumed => "OFFLINE_CMD_ALREADY_CONSUMED",
+            Self::CommandBlockedByHostGuard => "COMMAND_BLOCKED_BY_HOST_GUARD",
+            Self::WorkspaceMainDirBusy => "WORKSPACE_MAIN_DIR_BUSY",
+            Self::GitWorktreeCreateFailed => "GIT_WORKTREE_CREATE_FAILED",
+            Self::GitAuthFailed => "GIT_AUTH_FAILED",
+            Self::DisposalMergeConflict => "DISPOSAL_MERGE_CONFLICT",
+            Self::RollbackExternalDrift => "ROLLBACK_EXTERNAL_DRIFT",
+            Self::HarnessAuthExpired => "HARNESS_AUTH_EXPIRED",
+            Self::HarnessNotInstalled => "HARNESS_NOT_INSTALLED",
+            Self::HarnessBootTimeout => "HARNESS_BOOT_TIMEOUT",
+            Self::RateLimitExhausted => "RATE_LIMIT_EXHAUSTED",
+            Self::ExternalSessionLocked => "EXTERNAL_SESSION_LOCKED",
+            Self::TurnSendTimeout => "TURN_SEND_TIMEOUT",
+            Self::TurnExecutionFailed => "TURN_EXECUTION_FAILED",
+            Self::TaskAlreadyIdle => "TASK_ALREADY_IDLE",
+            Self::InvalidHostSettings => "INVALID_HOST_SETTINGS",
+            Self::HostDoctorTimeout => "HOST_DOCTOR_TIMEOUT",
+            Self::ProjectPathNotGitRepo => "PROJECT_PATH_NOT_GIT_REPO",
+            Self::ProjectCloneInvalidUrl => "PROJECT_CLONE_INVALID_URL",
+            Self::ProjectCloneFailed => "PROJECT_CLONE_FAILED",
+            Self::InvalidProjectConfig => "INVALID_PROJECT_CONFIG",
+            Self::InvalidApprovalInputJson => "INVALID_APPROVAL_INPUT_JSON",
+            Self::ApprovalAlreadyResolved => "APPROVAL_ALREADY_RESOLVED",
+            Self::ExternalIdeNotFound => "EXTERNAL_IDE_NOT_FOUND",
+            Self::PtySpawnFailed => "PTY_SPAWN_FAILED",
+            Self::RollbackCheckpointExpired => "ROLLBACK_CHECKPOINT_EXPIRED",
+            Self::DisposalDeployFailed => "DISPOSAL_DEPLOY_FAILED",
+            Self::HandoffArtifactFailed => "HANDOFF_ARTIFACT_FAILED",
+            Self::InvalidGoalContract => "INVALID_GOAL_CONTRACT",
+            Self::GoalRatchetViolation => "GOAL_RATCHET_VIOLATION",
+            Self::InvalidPlanDag => "INVALID_PLAN_DAG",
+            Self::PlanAlreadyDecided => "PLAN_ALREADY_DECIDED",
+            Self::InvalidTeamTemplate => "INVALID_TEAM_TEMPLATE",
+            Self::BuiltinTemplateImmutable => "BUILTIN_TEMPLATE_IMMUTABLE",
+            Self::AgentsMdBaselineConflict => "AGENTS_MD_BASELINE_CONFLICT",
+            Self::InvalidCronSchedule => "INVALID_CRON_SCHEDULE",
+            Self::CronJobNotFound => "CRON_JOB_NOT_FOUND",
+            Self::TaskNotTerminalForArchive => "TASK_NOT_TERMINAL_FOR_ARCHIVE",
+            Self::WorktreeDirtyProtected => "WORKTREE_DIRTY_PROTECTED",
+            Self::WebauthnUnsupported => "WEBAUTHN_UNSUPPORTED",
+            Self::WebauthnVerificationFailed => "WEBAUTHN_VERIFICATION_FAILED",
+            Self::DataDirChmodFailed => "DATA_DIR_CHMOD_FAILED",
+            Self::V1ManifestNotFound => "V1_MANIFEST_NOT_FOUND",
+            Self::V1ManifestInvalid => "V1_MANIFEST_INVALID",
+            Self::CutoverGatesIncomplete => "CUTOVER_GATES_INCOMPLETE",
+            Self::WasmRuntimeUnavailable => "WASM_RUNTIME_UNAVAILABLE",
+            Self::DaemonIpcUnreachable => "DAEMON_IPC_UNREACHABLE",
+            Self::LearningPathOutsideWhitelist => "LEARNING_PATH_OUTSIDE_WHITELIST",
+            Self::InternalError => "INTERNAL_ERROR",
+        }
+    }
+
+    #[inline(never)]
+    pub fn parse_str(s: &str) -> Option<Self> {
+        for &(code, name) in ERROR_CODE_PAIRS {
+            if name == s {
+                return Some(code);
+            }
+        }
+        None
+    }
+
+    /// All canonical error code variants in stable wire order (used by round-trip tests).
+    pub fn all_variants() -> &'static [(ErrorCode, &'static str)] {
+        ERROR_CODE_PAIRS
+    }
+}
+
+impl Serialize for ErrorCode {
+    #[inline(never)]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ErrorCode {
+    #[inline(never)]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ErrorCodeVisitor;
+        impl de::Visitor<'_> for ErrorCodeVisitor {
+            type Value = ErrorCode;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a SCREAMING_SNAKE_CASE ErrorCode string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                ErrorCode::parse_str(v)
+                    .ok_or_else(|| E::unknown_variant(v, &["SCREAMING_SNAKE_CASE ErrorCode"]))
+            }
+        }
+        deserializer.deserialize_str(ErrorCodeVisitor)
+    }
 }
 
 /// Deterministic one-click recovery guidance paired with every `AppError`.
@@ -424,6 +609,11 @@ impl AppError {
                 "未连接到本机 cc-daemon 守护服务，请启动服务后重试",
                 "copy_daemon_start_cmd",
                 "复制启动命令",
+            ),
+            ErrorCode::LearningPathOutsideWhitelist => (
+                "目标路径越出受控学习目录白名单，已安全拦截写入",
+                "inspect_allowed_learning_paths",
+                "查看允许路径",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

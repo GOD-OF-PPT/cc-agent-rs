@@ -898,7 +898,19 @@ impl ScriptedMockHarness {
             DomainEvent::TaskMuteUpdated { .. }
             | DomainEvent::TaskArchived { .. }
             | DomainEvent::WorktreeGcExecuted { .. }
-            | DomainEvent::V1ProjectsImported { .. } => {}
+            | DomainEvent::V1ProjectsImported { .. }
+            | DomainEvent::LearningItemDeleted { .. } => {}
+            DomainEvent::LearningEpisodeCaptured { episode } => {
+                episode.sanitized_text = self.redact(&episode.sanitized_text);
+            }
+            DomainEvent::LearningItemUpserted { item, .. }
+            | DomainEvent::LearningRevisionRolledBack { item, .. } => {
+                item.title = self.redact(&item.title);
+                item.content = self.redact(&item.content);
+                for glob in &mut item.trigger_globs {
+                    *glob = self.redact(glob);
+                }
+            }
             DomainEvent::CutoverSignOffUpdated {
                 checklist_digest_blake3,
                 note,
@@ -1164,6 +1176,7 @@ impl HarnessAdapter for ScriptedMockHarness {
         cancel: AdapterCancelToken,
     ) -> Result<TurnOutcome, AdapterError> {
         let scenario = self.current_scenario();
+        self.record_turn_delivery(&spec);
         let mut steered_notes: Vec<String> = Vec::new();
 
         if scenario == MockScenarioId::TurnExecutionFailure
@@ -2992,7 +3005,6 @@ impl HarnessAdapter for ScriptedMockHarness {
                 | MockScenarioId::Scenario27CodexUnavailableFallbackLocalMockup
                 | MockScenarioId::Scenario27DualDeviceAdoptRace
         ) {
-            self.record_turn_delivery(&spec);
             let reply = format!(
                 "[{:?} · {:?}] 已接收 {} 张采用设计稿原图（ACP ContentBlock::Image + 工作区相对路径），完成高保真代码还原。",
                 spec.role,

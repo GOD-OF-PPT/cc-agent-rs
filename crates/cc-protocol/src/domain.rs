@@ -1860,3 +1860,303 @@ pub struct BurnInCutoverReport {
     #[serde(default)]
     pub signed_off_note: Option<String>,
 }
+
+// ============================================================================
+// System 1: Personal Self-Evolution Memory Foundation (`S-38` / `FD-8`)
+// ============================================================================
+
+pub const LEARNING_TURN1_MAX_PERSONA_SLOTS: usize = 4;
+pub const LEARNING_TURN1_MAX_EXPRESSION_SLOTS: usize = 5;
+pub const LEARNING_TURN1_MAX_GUARDRAIL_SLOTS: usize = 5;
+pub const LEARNING_TURN1_MAX_TOTAL_SLOTS: usize = 14;
+pub const LEARNING_TURN1_MAX_PREAMBLE_CHARS: usize = 3200;
+pub const LEARNING_SEMANTIC_MERGE_THRESHOLD: f64 = 0.52;
+pub const LEARNING_PROMOTION_MIN_PROJECTS: usize = 2;
+pub const LEARNING_DISTILLATION_IDLE_SECS: u32 = 90;
+pub const LEARNING_DISTILLATION_MIN_WEIGHT: u32 = 5;
+pub const LEARNING_DISTILLATION_MAX_FALLBACKS: usize = 5;
+pub const LEARNING_DISTILLATION_HANDOFF_TURNS: u32 = 8;
+pub const LEARNING_DEFAULT_CRON_EXPR: &str = "30 * * * *";
+
+/// Two-tier memory scope (`Global` cross-project vs `Project`-local, `FD-8 §8.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningScope {
+    Global,
+    Project,
+}
+
+/// Five+ memory categories across Global & Project scopes (`FD-8 §8.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningCategory {
+    PersonaStyle,
+    ExpressionDefect,
+    DefectGuardrail,
+    PortableSkill,
+    ProjectRule,
+    ProjectSkill,
+}
+
+/// Mounting tier enforcing Turn-1 14-slot cap and dynamic overflow (`FD-8 §8.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningMountTier {
+    CoreTurn1,
+    DomainTriggered,
+    OnDemandSkill,
+    Archived,
+}
+
+/// Zero-latency passive signal classes with deterministic weights (`FD-8 §8.1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningEpisodeSignal {
+    TurnRollback,
+    InterruptRedirect,
+    MidTurnSteer,
+    PlanRejected,
+    ApprovalDeniedWithNote,
+    DiffBatchRework,
+    GoldenOneShot,
+    ManualExecutorOverride,
+    UserCorrection,
+}
+
+impl LearningEpisodeSignal {
+    /// Canonical signal weight mandated by `FD-8 §8.1`.
+    pub const fn weight(self) -> u8 {
+        match self {
+            Self::TurnRollback | Self::InterruptRedirect => 5,
+            Self::MidTurnSteer
+            | Self::PlanRejected
+            | Self::ApprovalDeniedWithNote
+            | Self::DiffBatchRework => 4,
+            Self::GoldenOneShot => 3,
+            Self::ManualExecutorOverride | Self::UserCorrection => 2,
+        }
+    }
+}
+
+/// Lifecycle state of an ingested raw learning episode (`FD-8 §8.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningEpisodeStatus {
+    Pending,
+    Distilled,
+    SkippedNoise,
+}
+
+/// Auditable revision operation recorded in `learning_revisions` (`FD-8 §8.3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum LearningRevisionOp {
+    Create,
+    Revise,
+    Merge,
+    Promote,
+    Rollback,
+}
+
+/// The exact 4 high-risk graded triggers eligible for `<= 5`-line proactive boundary hints (`UC-18`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum ProactiveGuardrailTrigger {
+    ColdStartNewModule,
+    BroadUiRestyle,
+    DirtyDirDeploy,
+    SuspectedPlaintextSecret,
+}
+
+/// Canonical Bayesian utility score `U_i = (P_i + 3) / (P_i + N_i + 5)` (`FD-8 §8.3`).
+pub fn compute_bayesian_learning_utility(positive_count: u32, negative_count: u32) -> f64 {
+    let p = f64::from(positive_count);
+    let n = f64::from(negative_count);
+    (p + 3.0) / (p + n + 5.0)
+}
+
+/// Durable System 1 memory item stored in `Host SSoT` `learning_items` (`S-38` / `FD-8`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct LearningItemDto {
+    pub item_id: String,
+    pub scope: LearningScope,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub category: LearningCategory,
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub trigger_globs: Vec<String>,
+    pub mount_tier: LearningMountTier,
+    #[serde(default)]
+    pub positive_count: u32,
+    #[serde(default)]
+    pub negative_count: u32,
+    #[serde(default)]
+    pub bayesian_utility: f64,
+    #[serde(default)]
+    pub current_revision: u32,
+    #[serde(default)]
+    pub source_project_ids: Vec<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Command input for creating, revising, or semantically merging a System 1 memory item (`S-38`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct LearningItemUpsertInput {
+    #[serde(default)]
+    pub item_id: Option<String>,
+    pub scope: LearningScope,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    pub category: LearningCategory,
+    pub slug: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub trigger_globs: Vec<String>,
+    #[serde(default)]
+    pub mount_tier: Option<LearningMountTier>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub source_project_id: Option<String>,
+}
+
+/// Sanitized & slash-neutralized raw episode captured into `learning_episodes` (`S-38`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct LearningEpisodeDto {
+    pub episode_id: String,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub signal: LearningEpisodeSignal,
+    pub weight: u8,
+    pub sanitized_text: String,
+    pub status: LearningEpisodeStatus,
+    pub created_at_ms: i64,
+}
+
+/// Version history node in `learning_revisions` enabling 1-click RSI rollback (`S-38`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct LearningRevisionDto {
+    pub revision_id: String,
+    pub item_id: String,
+    pub revision_no: u32,
+    pub op: LearningRevisionOp,
+    #[serde(default)]
+    pub prev_content: Option<String>,
+    pub next_content: String,
+    pub reason: String,
+    pub created_at_ms: i64,
+}
+
+/// Session-level helpful/unhelpful attribution driving Bayesian utility updates (`S-38`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionLearningAttributionDto {
+    pub session_id: String,
+    pub item_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    pub helpful: bool,
+    pub recorded_at_ms: i64,
+}
+
+/// Cross-Harness *MGM* routing win-rate prior stored in `harness_routing_priors` (`S-38`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessRoutingPriorDto {
+    pub domain_key: String,
+    pub harness: HarnessKind,
+    pub model_id: String,
+    #[serde(default)]
+    pub rescue_wins: u32,
+    #[serde(default)]
+    pub golden_oneshots: u32,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default)]
+    pub win_rate: f64,
+    pub updated_at_ms: i64,
+}
+
+/// Host-local System 1 self-evolution configuration persisted in `self_evolution_config` (`S-38`/`S-39`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfEvolutionConfigDto {
+    pub enabled: bool,
+    #[serde(default)]
+    pub primary_distiller: Option<ExecutorTriple>,
+    #[serde(default)]
+    pub fallback_distillers: Vec<ExecutorTriple>,
+    #[serde(default)]
+    pub allow_host_spare_pool: bool,
+    #[serde(default)]
+    pub cron_expr: String,
+    #[serde(default)]
+    pub idle_trigger_secs: u32,
+    #[serde(default)]
+    pub min_pending_weight: u32,
+    #[serde(default)]
+    pub auto_sync_global_whitelist: bool,
+    #[serde(default)]
+    pub auto_sync_project_instructions: bool,
+    pub updated_at_ms: i64,
+}
+
+impl Default for SelfEvolutionConfigDto {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            primary_distiller: None,
+            fallback_distillers: Vec::new(),
+            allow_host_spare_pool: true,
+            cron_expr: LEARNING_DEFAULT_CRON_EXPR.to_owned(),
+            idle_trigger_secs: LEARNING_DISTILLATION_IDLE_SECS,
+            min_pending_weight: LEARNING_DISTILLATION_MIN_WEIGHT,
+            auto_sync_global_whitelist: true,
+            auto_sync_project_instructions: true,
+            updated_at_ms: 0,
+        }
+    }
+}
+
+/// Turn-1 assembled personal memory preamble enforcing 4/5/5 (14 slots) and `<= 3,200` chars (`S-38`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct Turn1MemoryBundleDto {
+    #[serde(default)]
+    pub mounted_items: Vec<LearningItemDto>,
+    pub persona_slots_used: u8,
+    pub expression_slots_used: u8,
+    pub guardrail_slots_used: u8,
+    pub domain_triggered_count: u8,
+    pub total_chars: u32,
+    #[serde(default)]
+    pub proactive_trigger: Option<ProactiveGuardrailTrigger>,
+    #[serde(default)]
+    pub proactive_hint: Option<String>,
+    pub preamble_text: String,
+}

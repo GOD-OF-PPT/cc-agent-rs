@@ -321,6 +321,9 @@ pub enum StreamCommandOutcome {
         report: Box<cc_protocol::BurnInCutoverReport>,
         event_seq: u64,
     },
+    LearningMutated {
+        event_seq: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -459,6 +462,7 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     security_auditor: SecurityPostureAuditor,
     v1_migration_config: V1MigrationConfig,
     burnin_telemetry: Arc<dyn BurnInTelemetrySource>,
+    learning_home_dir: PathBuf,
     queued_cron_prompts: Arc<Mutex<VecDeque<(String, String, String)>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -497,6 +501,7 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             security_auditor: self.security_auditor.clone(),
             v1_migration_config: self.v1_migration_config.clone(),
             burnin_telemetry: Arc::clone(&self.burnin_telemetry),
+            learning_home_dir: self.learning_home_dir.clone(),
             queued_cron_prompts: Arc::clone(&self.queued_cron_prompts),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
@@ -553,6 +558,8 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             security_auditor: SecurityPostureAuditor::default(),
             v1_migration_config: V1MigrationConfig::default(),
             burnin_telemetry: default_telemetry_source(None),
+            learning_home_dir: std::env::temp_dir()
+                .join(format!("cc-agent-rs-learning-{}", Uuid::now_v7().simple())),
             queued_cron_prompts: Arc::new(Mutex::new(VecDeque::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -575,6 +582,46 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
     pub fn with_burnin_telemetry_source(mut self, source: Arc<dyn BurnInTelemetrySource>) -> Self {
         self.burnin_telemetry = source;
         self
+    }
+
+    /// Configures the isolated home directory used for `~/.agents/{rules,skills}` whitelist sync (`S-38`).
+    pub fn with_learning_home_dir(mut self, dir: PathBuf) -> Self {
+        self.learning_home_dir = dir;
+        self
+    }
+
+    async fn capture_passive_learning_episode(
+        &self,
+        task_id: Option<&str>,
+        signal: cc_protocol::LearningEpisodeSignal,
+        raw_text: &str,
+        now_ms: i64,
+    ) {
+        let project_id = if let Some(tid) = task_id {
+            self.store
+                .get_task(tid)
+                .await
+                .ok()
+                .flatten()
+                .map(|t| t.project_id)
+        } else {
+            None
+        };
+        if let Ok(Some((_, mut ep_env))) = crate::memory_kernel::ingest_learning_episode(
+            self.store.as_ref(),
+            self.redactor.as_ref(),
+            &self.host_id,
+            project_id,
+            task_id.map(str::to_owned),
+            signal,
+            raw_text,
+            now_ms,
+        )
+        .await
+        {
+            redact_stream_event(&mut ep_env.event, &self.redactor);
+            let _ = self.broadcast_tx.send(ep_env);
+        }
     }
 
     /// Evaluates the live 6-item Host security posture snapshot (`S-33` §五).
@@ -1301,8 +1348,33 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 task_id,
                 text,
                 force_preempt,
-            } => self.handle_steer_turn(&task_id, text, force_preempt).await,
-            ClientCommand::InterruptTask { task_id } => self.handle_interrupt_task(&task_id).await,
+            } => {
+                let raw_steer = text.clone();
+                let res = self.handle_steer_turn(&task_id, text, force_preempt).await;
+                if matches!(res, Ok(StreamCommandOutcome::Steered { .. })) {
+                    self.capture_passive_learning_episode(
+                        Some(&task_id),
+                        cc_protocol::LearningEpisodeSignal::MidTurnSteer,
+                        &raw_steer,
+                        now_ms,
+                    )
+                    .await;
+                }
+                res
+            }
+            ClientCommand::InterruptTask { task_id } => {
+                let res = self.handle_interrupt_task(&task_id).await;
+                if matches!(res, Ok(StreamCommandOutcome::Interrupted { .. })) {
+                    self.capture_passive_learning_episode(
+                        Some(&task_id),
+                        cc_protocol::LearningEpisodeSignal::InterruptRedirect,
+                        &format!("interrupted active turn on task {task_id}"),
+                        now_ms,
+                    )
+                    .await;
+                }
+                res
+            }
             ClientCommand::ResetTaskSession { task_id } => {
                 self.handle_reset_task_session(
                     env.client_cmd_id,
@@ -1327,15 +1399,43 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 updated_input_json,
                 trust_prefix: _,
             } => {
-                self.handle_resolve_approval(
-                    env.client_cmd_id,
-                    &env.client_pubkey_hex,
-                    approval_id,
-                    decision,
-                    updated_input_json,
-                    now_ms,
-                )
-                .await
+                let deny_note = if matches!(decision, ApprovalResolution::Reject) {
+                    updated_input_json.clone()
+                } else {
+                    None
+                };
+                let approval_task_id = if deny_note.is_some() {
+                    self.store
+                        .get_approval(&approval_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|a| a.task_id)
+                } else {
+                    None
+                };
+                let res = self
+                    .handle_resolve_approval(
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        approval_id.clone(),
+                        decision,
+                        updated_input_json,
+                        now_ms,
+                    )
+                    .await;
+                if matches!(res, Ok(StreamCommandOutcome::ApprovalResolved { .. }))
+                    && let Some(note) = deny_note.as_deref()
+                {
+                    self.capture_passive_learning_episode(
+                        approval_task_id.as_deref(),
+                        cc_protocol::LearningEpisodeSignal::ApprovalDeniedWithNote,
+                        note,
+                        now_ms,
+                    )
+                    .await;
+                }
+                res
             }
             ClientCommand::RevokeSessionTrust { task_id, rule_id } => {
                 self.handle_revoke_session_trust(
@@ -1398,29 +1498,57 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 task_id,
                 comment_ids,
             } => {
-                self.handle_submit_diff_comments_batch(
-                    env.client_cmd_id,
-                    &env.client_pubkey_hex,
-                    task_id,
-                    comment_ids,
-                    now_ms,
-                )
-                .await
+                let batch_count = comment_ids.len();
+                let res = self
+                    .handle_submit_diff_comments_batch(
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        task_id.clone(),
+                        comment_ids,
+                        now_ms,
+                    )
+                    .await;
+                if matches!(
+                    res,
+                    Ok(StreamCommandOutcome::DiffCommentsBatchSubmitted { submitted_count, .. })
+                        if submitted_count > 0
+                ) && batch_count > 0
+                {
+                    self.capture_passive_learning_episode(
+                        Some(&task_id),
+                        cc_protocol::LearningEpisodeSignal::DiffBatchRework,
+                        &format!("submitted {batch_count} inline diff review comments for rework"),
+                        now_ms,
+                    )
+                    .await;
+                }
+                res
             }
             ClientCommand::RollbackTurn {
                 task_id,
                 target_turn_seq,
                 strategy,
             } => {
-                self.handle_rollback_turn(
-                    env.client_cmd_id,
-                    &env.client_pubkey_hex,
-                    task_id,
-                    target_turn_seq,
-                    strategy,
-                    now_ms,
-                )
-                .await
+                let res = self
+                    .handle_rollback_turn(
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        task_id.clone(),
+                        target_turn_seq,
+                        strategy,
+                        now_ms,
+                    )
+                    .await;
+                if matches!(res, Ok(StreamCommandOutcome::TurnRolledBack { .. })) {
+                    self.capture_passive_learning_episode(
+                        Some(&task_id),
+                        cc_protocol::LearningEpisodeSignal::TurnRollback,
+                        &format!("rolled back turn {target_turn_seq} on task {task_id}"),
+                        now_ms,
+                    )
+                    .await;
+                }
+                res
             }
             ClientCommand::DisposeTask { task_id, policy } => {
                 self.handle_dispose_task(
@@ -1438,16 +1566,43 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 channel_id,
                 enable_safe_switchback,
             } => {
-                self.handle_switch_executor(
-                    env.client_cmd_id,
-                    &env.client_pubkey_hex,
-                    task_id,
-                    target,
-                    channel_id,
-                    enable_safe_switchback,
-                    now_ms,
-                )
-                .await
+                let target_clone = target.clone();
+                let res = self
+                    .handle_switch_executor(
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        task_id.clone(),
+                        target,
+                        channel_id,
+                        enable_safe_switchback,
+                        now_ms,
+                    )
+                    .await;
+                if matches!(res, Ok(StreamCommandOutcome::ExecutorSwitched { .. })) {
+                    self.capture_passive_learning_episode(
+                        Some(&task_id),
+                        cc_protocol::LearningEpisodeSignal::ManualExecutorOverride,
+                        &format!(
+                            "manual switch to {:?} ({})",
+                            target_clone.harness, target_clone.model_id
+                        ),
+                        now_ms,
+                    )
+                    .await;
+                    let _ = self
+                        .store
+                        .record_harness_routing_outcome(
+                            "general",
+                            target_clone.harness,
+                            &target_clone.model_id,
+                            true,
+                            false,
+                            false,
+                            now_ms,
+                        )
+                        .await;
+                }
+                res
             }
             ClientCommand::CancelSafeSwitchback { task_id } => {
                 self.handle_cancel_safe_switchback(
@@ -1568,15 +1723,33 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 approved,
                 feedback,
             } => {
-                self.handle_decide_plan(
-                    env.client_cmd_id,
-                    &env.client_pubkey_hex,
-                    plan_id,
-                    approved,
-                    feedback,
-                    now_ms,
-                )
-                .await
+                let reject_fb = if !approved { feedback.clone() } else { None };
+                let res = self
+                    .handle_decide_plan(
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        plan_id,
+                        approved,
+                        feedback,
+                        now_ms,
+                    )
+                    .await;
+                if let Ok(StreamCommandOutcome::PlanDecided {
+                    task_id: ref decided_task_id,
+                    approved: false,
+                    ..
+                }) = res
+                    && let Some(fb) = reject_fb.as_deref()
+                {
+                    self.capture_passive_learning_episode(
+                        Some(decided_task_id.as_str()),
+                        cc_protocol::LearningEpisodeSignal::PlanRejected,
+                        fb,
+                        now_ms,
+                    )
+                    .await;
+                }
+                res
             }
             ClientCommand::UpsertTeamTemplate { template } => {
                 self.handle_upsert_team_template(
@@ -1848,6 +2021,111 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         Ok(StreamCommandOutcome::CutoverSignOffUpdated { report, event_seq })
                     }
                     CutoverSignOffExecutionOutcome::DuplicateIgnored { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::UpsertLearningItem { input } => {
+                match crate::memory_kernel::execute_upsert_learning_item(
+                    self.store.as_ref(),
+                    self.redactor.as_ref(),
+                    &self.learning_home_dir,
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    *input,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::UpsertLearningItemOutcome::Applied { mut envelopes, .. } => {
+                        let event_seq = envelopes.first().map(|e| e.event_seq).unwrap_or(0);
+                        for ev in &mut envelopes {
+                            redact_stream_event(&mut ev.event, &self.redactor);
+                            let _ = self.broadcast_tx.send(ev.clone());
+                        }
+                        Ok(StreamCommandOutcome::LearningMutated { event_seq })
+                    }
+                    cc_db::UpsertLearningItemOutcome::Duplicate { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::RollbackLearningRevision {
+                item_id,
+                target_revision_no,
+                reason,
+            } => {
+                match crate::memory_kernel::execute_rollback_learning_revision(
+                    self.store.as_ref(),
+                    self.redactor.as_ref(),
+                    &self.learning_home_dir,
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &item_id,
+                    target_revision_no,
+                    reason,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::RollbackLearningRevisionOutcome::Applied { mut envelope, .. } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::LearningMutated { event_seq })
+                    }
+                    cc_db::RollbackLearningRevisionOutcome::Duplicate { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::DeleteLearningItem { item_id } => {
+                match crate::memory_kernel::execute_delete_learning_item(
+                    self.store.as_ref(),
+                    &self.learning_home_dir,
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &item_id,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::DeleteLearningItemOutcome::Applied { mut envelope, .. } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::LearningMutated { event_seq })
+                    }
+                    cc_db::DeleteLearningItemOutcome::Duplicate { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::SyncGlobalMemoryBundle { items } => {
+                match crate::memory_kernel::execute_sync_global_memory_bundle(
+                    self.store.as_ref(),
+                    self.redactor.as_ref(),
+                    &self.learning_home_dir,
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    items,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::SyncGlobalMemoryBundleOutcome::Applied { mut envelopes, .. } => {
+                        let event_seq = envelopes.first().map(|e| e.event_seq).unwrap_or(0);
+                        for ev in &mut envelopes {
+                            redact_stream_event(&mut ev.event, &self.redactor);
+                            let _ = self.broadcast_tx.send(ev.clone());
+                        }
+                        Ok(StreamCommandOutcome::LearningMutated { event_seq })
+                    }
+                    cc_db::SyncGlobalMemoryBundleOutcome::Duplicate { result_seq } => {
                         Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
                     }
                 }
@@ -2426,6 +2704,59 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             Some(Arc::clone(&self.approvals) as Arc<dyn TurnApprovalHandler>)
         };
 
+        // System 1 Turn-1 memory preamble (`S-38` / `FD-8 §8.3`): injected ONLY into TurnSpec's
+        // system context on fresh underlying sessions (Turn 1, after `/new`, or after `/handoff`),
+        // keeping `DomainEvent::TurnStarted.prompt` and `TurnSpec.prompt` strictly redacted & pure.
+        let is_fresh_underlying_session = next_turn_seq == 1 || external_thread_id.is_none();
+        let effective_expanded_context = if is_fresh_underlying_session {
+            let mem_items = self
+                .store
+                .list_learning_items(None, project_id.as_deref())
+                .await
+                .unwrap_or_default();
+            let active_paths: Vec<String> = mentions.iter().map(|m| m.rel_path.clone()).collect();
+            let prompt_lower = prompt.to_ascii_lowercase();
+            let mentions_deploy = prompt_lower.contains("deploy")
+                || prompt_lower.contains("publish")
+                || prompt.contains("部署")
+                || prompt.contains("发版")
+                || prompt.contains("上线");
+            let worktree_dirty = if mentions_deploy {
+                tokio::process::Command::new(&self.git_bin)
+                    .args(["status", "--porcelain"])
+                    .current_dir(&resolved_worktree)
+                    .output()
+                    .await
+                    .ok()
+                    .is_some_and(|out| out.status.success() && !out.stdout.is_empty())
+            } else {
+                false
+            };
+            let is_cold_start_module =
+                next_turn_seq == 1 && task_detail.as_ref().is_none_or(|t| t.last_turn_seq == 0);
+            let bundle = crate::memory_kernel::assemble_turn1_memory_preamble(
+                &mem_items,
+                project_id.as_deref(),
+                &active_paths,
+                &prompt,
+                worktree_dirty,
+                is_cold_start_module,
+                self.redactor.as_ref(),
+            );
+            if bundle.preamble_text.is_empty() {
+                expanded_context
+            } else {
+                match expanded_context {
+                    Some(existing) if !existing.is_empty() => {
+                        Some(format!("{}\n\n{existing}", bundle.preamble_text))
+                    }
+                    _ => Some(bundle.preamble_text),
+                }
+            }
+        } else {
+            expanded_context
+        };
+
         let spec = TurnSpec {
             host_id: self.host_id.clone(),
             task_id: task_id.clone(),
@@ -2439,7 +2770,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             prompt: redacted_prompt,
             mentions,
             asset_hashes: redacted_asset_hashes,
-            expanded_context,
+            expanded_context: effective_expanded_context,
             image_attachments,
             external_thread_id,
             project_safe_commands,
@@ -11083,7 +11414,19 @@ pub fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         DomainEvent::TaskMuteUpdated { .. }
         | DomainEvent::TaskArchived { .. }
         | DomainEvent::WorktreeGcExecuted { .. }
-        | DomainEvent::V1ProjectsImported { .. } => {}
+        | DomainEvent::V1ProjectsImported { .. }
+        | DomainEvent::LearningItemDeleted { .. } => {}
+        DomainEvent::LearningEpisodeCaptured { episode } => {
+            redact_in_place(&mut episode.sanitized_text, redactor);
+        }
+        DomainEvent::LearningItemUpserted { item, .. }
+        | DomainEvent::LearningRevisionRolledBack { item, .. } => {
+            redact_in_place(&mut item.title, redactor);
+            redact_in_place(&mut item.content, redactor);
+            for glob in &mut item.trigger_globs {
+                redact_in_place(glob, redactor);
+            }
+        }
         DomainEvent::CutoverSignOffUpdated {
             checklist_digest_blake3,
             note,
