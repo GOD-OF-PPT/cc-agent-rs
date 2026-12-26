@@ -1,14 +1,14 @@
-# CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-34`）
+# CC-AGENT-RS 场景驱动原子微切片总索引与渐进式 UI 显露计划（`S-01` ~ `S-42`）
 
-- **文档版本**：v4.2（场景驱动 + `FD-1`–`FD-7` 细则锁版 + `M0` `6/6`、`M1` `11/11`、`M2` `5/5`、`M3` `6/6`、`M4` `4/4` 及 `M5` `2/2`（`S-33`–`S-34`）全量签收收官 —— **全项目 `34/34` 100% 交付闭环**）
-- **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12`）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
+- **文档版本**：v5.0（`M0`–`M5` `34/34` 100% 签收收官；新增下一阶段双里程碑工作范围：**`M6` `S-35`–`S-37` 真机守护装配与桌面/PWA 客户端打包交付** + **`M7` `S-38`–`S-42` 个人自进化记忆底座 System 1 与多项目 6 角色自优化系统 System 2**，共 `42` 张场景驱动微切片）
+- **治理基线**：[CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`CS-01`–`CS-12` · v1.2 三级低延迟验证）｜ [docs/scenarios-and-boundaries.md](../scenarios-and-boundaries.md)（`UC-01`–`UC-19` & `B-01`–`B-10`）｜ [docs/functional-details-spec.md](../functional-details-spec.md)（`FD-1`–`FD-9` 深层细则与 `ErrorCode`）｜ [docs/specs/_TEMPLATE.md](_TEMPLATE.md)
 - **上游蓝图**：[docs/roadmap-rs.md](../roadmap-rs.md)（`v2.0` 冻结契约与 `M0`–`M5`）｜ [docs/domain-spec.md](../domain-spec.md)（`v2.0` 与 `GAS-01`–`GAS-04`）｜ [docs/ui-design-spec.md](../ui-design-spec.md)（`D2-11`）
 
-> **核心纪律**：严禁以整块 `M0`–`M5` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **34 张场景驱动原子微切片（`S-01` ~ `S-34`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（当前 **`M0` `S-01`–`S-06` 已 `6/6` 签收收官**；**`M1` `S-07`–`S-17` 已 `11/11` 签收收官**；**`M2` `S-18`–`S-22` 已 `5/5` 签收收官（闭环 `GAS-02` & `SR-10-CPU`）**；**`M3` `S-23`–`S-28` 已 `6/6` 签收收官（闭环 `GAS-01`、`SR-09`、`GAS-03` 与本地 Cron 零雪崩补偿）**；**`M4` `S-29`–`S-32` 已 `4/4` 签收收官（闭环 `DG-3` 跨机 0 脑裂、脏 Worktree 0 误删、`SR-04` `<10ms` FTS5、`D2-11` 原生托盘/Vibrancy 与 `SR-03` iOS `str0m` 局域网零 VPS 流量 + Face ID 本地门禁）**；**`M5` `S-33`–`S-34` 已 `2/2` 签收收官（闭环 `CS-10` & `CS-12` 全栈对抗安全、四象限 WCAG 2.1 AA 无障碍总检、`D2-01` 严格只读 v1 导入与 7 天双轨影子压测切流及 `GAS-01`–`GAS-04` 终签，全项目 `34/34` 100% 签收闭环）**），并严格执行 **Zero-Stub（`CS-02`）** 与 **双轴独立审查门禁（`CS-12`）**。
+> **核心纪律**：严禁以整块 `M0`–`M7` 粗粒度直接编码，也严禁在微规格卡仍为“一句话标题”时盲写代码。所有开发以本表 **42 张场景驱动原子微切片（`S-01` ~ `S-42`）** 为唯一施工单元，实行 **「按里程碑整批前置写全规格卡」**（第一阶段 **`M0`–`M5`（`S-01`–`S-34`）已 `34/34` 100% 签收收官**；下一阶段已纳入 **`M6` `S-35`–`S-37`（真机 `cc-daemon run` 常驻装配 + PWA WASM 引导 + Tauri v2 桌面安装包）** 与 **`M7` `S-38`–`S-42`（System 1 个人自进化记忆底座 + System 2 三级功能树与 6 角色多项目自优化系统）** 共 `8` 张新切片），并严格执行 **Zero-Stub（`CS-02`）**、**三级低延迟分层验证（`CS-11`）** 与 **双轴独立审查门禁（`CS-12`）**。
 
 ---
 
-## 一、 全项目微切片依赖主干图（`S-01` → `S-34`）
+## 一、 全项目微切片依赖主干图（`S-01` → `S-42`）
 
 ```mermaid
 flowchart TD
@@ -65,11 +65,27 @@ flowchart TD
         S34["S-34 v1 导入助手、7 天影子压测与切流"]
         S28 --> S29 --> S30 --> S31 --> S32 --> S33 --> S34
     end
+
+    subgraph M6["M6 真机常驻守护与桌面/PWA 客户端打包交付 (S-35 ~ S-37)"]
+        S35["S-35 cc-daemon run 真机常驻引擎泵与四 CLI 实驱"]
+        S36["S-36 Web/iOS PWA WASM 引导与 manifest/sw.js"]
+        S37["S-37 Tauri v2 桌面壳装配与 .app/.dmg 试用打包"]
+        S34 --> S35 --> S36 --> S37
+    end
+
+    subgraph M7["M7 个人自进化记忆底座与 6 角色自优化系统 (S-38 ~ S-42)"]
+        S38["S-38 System 1 记忆内核、无感采集与 14 槽挂载"]
+        S39["S-39 System 1 三层轮转洗炼与自进化记忆面板"]
+        S40["S-40 System 2 三级功能树、整批微规格卡与问题池"]
+        S41["S-41 System 2 六角色流水线与防死锁四重门禁"]
+        S42["S-42 System 2 双端控制台、收件箱合入与发版总检"]
+        S37 --> S38 --> S39 --> S40 --> S41 --> S42
+    end
 ```
 
 ---
 
-## 二、 34 张场景驱动原子微切片完整目录（`S-01` ~ `S-34`）
+## 二、 42 张场景驱动原子微切片完整目录（`S-01` ~ `S-42`）
 
 ### `M0` 骨架、受控原语与四级 E2EE 通信底座（`S-01` ~ `S-06`）
 
@@ -128,7 +144,25 @@ flowchart TD
 | **`S-31`** | [S-31-cmdk-fts5-native-shell.md](S-31-cmdk-fts5-native-shell.md) | `⌘/Ctrl+K` 全局命令与 FTS5 `trigram` `< 10 ms` 检索面板 + 桌面 OS Vibrancy/Mica、系统托盘实时角标与全局悬浮审批窗 | `UC-16` / `B-01` | `UI-Visible` | `SR-04` `<10ms`, `D2-11` | ✅ 已签收收官 (`M4 3/4` · Auto `/goal` · `SR-04` `<10ms` & `D2-11`) |
 | **`S-32`** | [S-32-ios-str0m-lan-webauthn.md](S-32-ios-str0m-lan-webauthn.md) | iOS 主屏幕 PWA 家庭 Wi-Fi 下自动升级 `str0m` WebRTC DataChannel 局域网直连（失败无感维持 WSS）+ WebAuthn / Face ID 本地解锁门禁 | `UC-16` / `B-06`, `B-07` | `UI-Visible` | `SR-03` 局域网零 VPS 流量 | ✅ 已签收收官 (`M4 4/4` · Auto `/goal` · `SR-03` 局域网零 VPS 流量 & `M4` 里程碑收官) |
 | **`S-33`** | [S-33-adversarial-security-a11y.md](S-33-adversarial-security-a11y.md) | 全栈对抗安全与故障注入总检（帧篡改/重放、信箱满额洪水、路径穿越、吊销秒踢、Playwright 四象限无障碍回归） | `UC-01`–`UC-16` / `B-01`–`B-07` | `UI-Visible` | `CS-10`, `CS-12` 零高危 | ✅ 已签收收官 (`M5 1/2` · Auto `/goal` · `CS-10` & `CS-12` 零高危) |
-| **`S-34`** | [S-34-shadow-burnin-cutover.md](S-34-shadow-burnin-cutover.md) | 只读 v1 项目清单导入助手、7 天双轨影子压测遥测、`GAS-01`–`GAS-04` 最终签署与 v1 退役清单 | `UC-03`, `UC-16` / `B-02`, `B-04` | `UI-Visible` | `D2-01` 零停机切流 | ✅ 已签收收官 (`M5 2/2` · Auto `/goal` · `D2-01` 零停机切流 & 全项目 `34/34` 总收官) |
+| **`S-34`** | [S-34-shadow-burnin-cutover.md](S-34-shadow-burnin-cutover.md) | 只读 v1 项目清单导入助手、7 天双轨影子压测遥测、`GAS-01`–`GAS-04` 最终签署与 v1 退役清单 | `UC-03`, `UC-16` / `B-02`, `B-04` | `UI-Visible` | `D2-01` 零停机切流 | ✅ 已签收收官 (`M5 2/2` · Auto `/goal` · `D2-01` 零停机切流 & 第一阶段 `34/34` 总收官) |
+
+### `M6` 真机守护进程装配、PWA WASM 引导与 Tauri v2 客户端打包交付（`S-35` ~ `S-37`）
+
+| 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`CS-11` / `Q5`） | 关联硬门禁 / 补测 | 状态 |
+|---|---|---|---|---|---|---|
+| **`S-35`** | `S-35-daemon-live-runtime-loop.md` | `cc-daemon run` 真机常驻服务主循环装配：`HostStore` + `Tier0 UDS/NamedPipe` + `LAN/iroh` + `cc-relay WSS` 实时收发泵与四大真 CLI / `portable-pty` 实驱闭环 | `UC-17` / `B-10` | `Headless-Foundation` | 真机守护常驻零孤儿 | 📋 已纳入范围 (`M6 1/3` 待写规格卡) |
+| **`S-36`** | `S-36-pwa-wasm-bootstrap-shell.md` | Web / iOS PWA `cc-client-wasm` `wasm-bindgen` 自动引导、`manifest.webmanifest` / `sw.js` 离线外壳与 `cc-relay --pwa-dir` 一键真机扫码 SAS 配对闭环 | `UC-17` / `B-10` | `UI-Visible`（Tier-1 + Tier-2 WASM 冒烟） | `SR-11` `<400KB gz` 真机握手 | 📋 已纳入范围 (`M6 2/3` 待写规格卡) |
+| **`S-37`** | `S-37-tauri-desktop-bundle-trial.md` | 桌面 Tauri v2 `src-tauri` 原生打包工程壳、`cc-client-core` 全量 IPC 命令/Channel 桥接、系统托盘/快捷审批悬浮窗装配与 macOS `.app`/`.dmg`（及 Win11 配置）构建试用验收 | `UC-17` / `B-10` | `UI-Visible`（**`M6` 里程碑 Tier-3 总检**） | `SR-10` `<80MB` 安装包实测 | 📋 已纳入范围 (`M6 3/3` 待写规格卡) |
+
+### `M7` 个人自进化记忆底座（System 1）与 6 角色多项目自优化系统（System 2）（`S-38` ~ `S-42`）
+
+| 切片 | 规格卡文件 | 聚焦的单一端到端闭环 | 驱动场景 / 边界 | 门禁类型（`CS-11` / `Q5`） | 关联硬门禁 / 补测 | 状态 |
+|---|---|---|---|---|---|---|
+| **`S-38`** | `S-38-self-evolution-memory-kernel.md` | **System 1 底座内核**：`Host SSoT` 双层五类记忆与 `learning_episodes` / `learning_revisions` / `harness_routing_priors`、全链路无感脱敏采集 + 斜杠全角中和、Turn-1 `14` 槽（`<= 3,200` 字）+ `domain_triggered` 动态挂载、`~/.agents/{rules,skills}` 白名单防逃逸同步与受控 `AGENTS.md` 注入 | `UC-18` / `B-04`, `B-08` | `Headless-Foundation` | `FD-8` 零密钥泄漏 / 零越界写入 | 📋 已纳入范围 (`M7 1/5` 待写规格卡) |
+| **`S-39`** | `S-39-distillation-rotation-and-memory-ui.md` | **System 1 洗炼与双端控制台**：隐形载体任务、独立三层模型额度轮转兜底链 + `0` 写回零丢弃守卫、`>= 8` 轮自动交接、跨项目共性晋升、Composer *MGM* 路由推荐胶囊与「自进化记忆」双端管理面板（含人类表达缺陷转译、槽位预算条与版本树一键回滚） | `UC-18` / `B-08` | `UI-Visible`（Tier-1 快内环） | `FD-8` `0` 写回零误删物料 | 📋 已纳入范围 (`M7 2/5` 待写规格卡) |
+| **`S-40`** | `S-40-feature-tree-and-findings-backlog.md` | **System 2 功能树与扫修分离引擎**：硬封顶 3 级功能树（`cc-agent-rs` 内置全栈树 + L2 整批七态微规格卡 + 第三方仓自动推导）、隔离只读广度扫描 `Findings Backlog`（Jaccard 去重 + 防毒丸跳过）、运行前远端基线五态无损对齐与冷区/两级退避/防碰撞调度器 | `UC-19` / `B-09` | `Headless-Foundation` | `FD-9` 两级冷却零空转 | 📋 已纳入范围 (`M7 3/5` 待写规格卡) |
+| **`S-41`** | `S-41-six-role-pipeline-and-four-gates.md` | **System 2 六角色流水线与四重门禁内核**：单隔离 Worktree 6 角色编排（`Scanner → Architect → Implementer ⇄ Reviewer ⇄ Tester → Evolver`）、按角色独立 `ExecutorTriple` 与轮转、只读角色 `BLAKE3` 零修改校验、`<= 4` 文件白名单、增量复审防移动球门、活动心跳超时、`surface_kind` 防死锁四重门禁（含根因日志摘录）与双轨合入/三级离线 Diff 快照 | `UC-19` / `B-09` | `Headless-Foundation` | `FD-9` `BackendState` 零死锁 | 📋 已纳入范围 (`M7 4/5` 待写规格卡) |
+| **`S-42`** | `S-42-self-optimization-console-and-release.md` | **System 2 双端自优化控制台与里程碑总收官**：「项目 / CC-AGENT 自优化」双端独立控制台（底座连接态、三级功能树与整批微规格卡 Deck、6 角色实时步骤条与角色模型覆盖抽屉、扫修分离问题池、三级 Diff 回看、内联沙箱权限审批、`review_ready` 待办收件箱合入提案卡与 `/feedback` 常驻入口）+ `M7` 四象限回归与客户端安装包刷新 | `UC-19` / `B-09` | `UI-Visible`（**`M7` 里程碑 Tier-3 总检**） | 全链路沙箱 0 污染合入 | 📋 已纳入范围 (`M7 5/5` 待写规格卡) |
 
 ---
 
@@ -160,18 +194,21 @@ flowchart TD
 | **`S-31`** | `⌘/Ctrl+K` 全局命令与 FTS5 `trigram` `< 10 ms` 检索面板（`altitude="palette"`，含底栏 `gordonhu2025@gmail.com`）+ 桌面左栏 OS Vibrancy/Mica、系统托盘实时角标与全局悬浮快捷审批窗 | iOS `str0m` 局域网直连指示、本机 WebAuthn / Face ID 解锁门禁、安全基线自检、v1 导入与影子切流 |
 | **`S-32`** | iOS 局域网 `str0m 0.26.0` WebRTC DataChannel 直连指示与探测 + 本机 `Client-Local` WebAuthn / Face ID 生物识别锁屏门禁（`M4` 收官） | 安全基线自检卡、只读 v1 项目清单导入助手、7 天影子压测遥测与切流核对单 |
 | **`S-33`** | `Host Doctor & Settings`「安全基线自检（6 项体征 + 一键收紧数据目录权限）」+ 全站对抗安全与四象限无障碍回归总检 | 只读 v1 项目清单导入助手、7 天影子压测遥测与 v1 切流退役核对单 |
-| **`S-34`** | 只读 v1 项目清单导入助手（严格 `O_RDONLY` 零改 `~/.cc-agent/`）+ 7 天影子压测遥测与 `GAS-01`–`GAS-04` 切流退役核对单（`M5` 与全项目 `34/34` 收官） | —（全项目 34 张微切片 100% 闭环，零空壳占位） |
+| **`S-34`** | 只读 v1 项目清单导入助手（严格 `O_RDONLY` 零改 `~/.cc-agent/`）+ 7 天影子压测遥测与 `GAS-01`–`GAS-04` 切流退役核对单（`M0`–`M5` `34/34` 闭环） | `M7` 个人「自进化记忆」页签、Composer *MGM* 推荐胶囊与「项目 / CC-AGENT 自优化」控制台（未闭环前 0% DOM 渲染） |
+| **`S-36`–`S-37`** | 生产级 Web/iOS PWA（自动挂载 `cc-client-wasm` + `manifest.webmanifest` / `sw.js`）与 Tauri v2 桌面原生安装包（`.app`/`.dmg`/`.msi`，接通 `cc-daemon run` 真机守护、托盘角标与快捷审批窗） | `M7` 个人「自进化记忆」页签与「项目 / CC-AGENT 自优化」控制台 |
+| **`S-39`** | 「自进化记忆（System 1）」独立控制台（独立三层洗炼模型轮转链、个人风格/表达缺陷转译/盲区护栏/跨项目技能视图、首轮 14 槽预算条、版本树一键回滚与近期物料抽屉）+ Composer *MGM* 跨引擎路由推荐胶囊 | 「项目 / CC-AGENT 自优化（System 2）」控制台、三级功能树与 6 角色步骤条 |
+| **`S-42`** | 「项目 / CC-AGENT 自优化（System 2）」独立控制台（底座桥接态、三级功能树与 L2 整批微规格卡 Deck、6 角色实时步骤条与角色模型覆盖抽屉、扫修分离问题池、三级离线 Diff 回看、内联沙箱权限审批、`review_ready` 收件箱合入提案卡与 `/feedback` 常驻入口） | —（全项目 42 张微切片 100% 闭环，零空壳占位） |
 
 ---
 
-## 四、 施工推进与分级人工签收节奏（`Q1`–`Q5` `/grill-me` 锁版共识）
+## 四、 施工推进与分级人工签收节奏（`Q1`–`Q5` 锁版共识 + `CS-11` 三级低延迟验证）
 
-以下五条铁律已同步写入 [CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`v1.1`），对全部 34 张微切片刚性生效：
+以下五条铁律已同步写入 [CODING_STANDARDS.md](../../CODING_STANDARDS.md)（`v1.2`），对全部 42 张微切片刚性生效：
 
 1. **严格渐进式显露与 `/__lab` 零泄露（`Q1 = A`）**：未端到端闭环的栏位/Tab/入口在生产 DOM 中 0% 渲染；`/__lab` 仅在 `import.meta.env.DEV || import.meta.env.VITE_CC_LAB === '1'` 下存在，生产包树摇清零。
 2. **三段式异步反馈包络与零丢字回滚（`Q2 = A`）**：`0–150 ms` 静默锁定零转圈 → `150 ms–5 s` 行内阶段文案不锁屏 → `> 5 s` 浮现 `[转入离线密文信箱排队]` / `[取消并恢复草稿]`，任何失败或取消逐字还原草稿。
 3. **意图优先流式锚定与手动展开免疫（`Q3 = A`）**：仅距底部 `< 32 px` 时 `rAF` 追底，上滚即解锁并浮现 `[↓ 回到最新输出 · 新增 N 条动作]`；手动展开打标 `userToggled = true` 永不自动合上；报错与审批卡永不折叠。
 4. **任务级草稿隔离、`200 ms` 行内预检与脏表单防误关（`Q4 = A`）**：草稿与滚动位置按 `hostId + taskId` 持久隔离；可本地校验字段停顿 `200 ms` 内行内提示并置提交为 `Guarded`；`isDirty` 浮层按 `Esc`/点遮罩触发内联 `[继续编辑]` / `[放弃修改]` 保护。
-5. **分级人工签收门禁（`Q5 = A`）**：
-   - **UI 四象限截图人工签收节点（30 张 `UI-Visible`）**：`S-01`、`S-04` ~ `S-09`、`S-11` ~ `S-17`、`S-19` ~ `S-34` —— 每完成一张，均呈交 Playwright 四象限实机截图与双轴 `/review` 签收单，经用户确认后再执行 Git 提交并推进下一张 UI 切片。
-   - **纯后端/协议/存储全绿连贯节点（4 张 `Headless-Foundation`）**：`S-02`、`S-03`、`S-10`、`S-18` —— 同样严格先写五维规格卡、垂直 TDD、`clippy`/`nextest` 零警告并通过双轴 `/review`，契约无歧义全绿时直接连贯推进至相邻 UI 签收节点一并汇报与确认提交。
+5. **三级低延迟验证与分级人工签收门禁（`Q5` + `CS-11 v1.2`）**：
+   - **里程碑内单张切片（`Headless-Foundation` 与非收官 `UI-Visible`）**：先整批写全里程碑规格卡，每张切片严格跑通 **Tier-1 `< 10 s` 定向 Rust/Vitest/Fake-Timer 单测**（仅浏览器/原生壳物理 API 切片补跑单视口 **Tier-2 冒烟**）与并行双轴 `/review`（`0` 缺陷 / `0` 违规）后直接连贯推进，杜绝逐切片重型全量 E2E 拖慢节奏；
+   - **里程碑收官 / 打包交付节点（`Tier-3 Exit`，如 `S-37`、`S-42`）**：一次性并行跑通全量工作区测试与 Playwright 四象限实机回归（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）及视觉抽检，呈交双轴签收摘要确认后执行提交与发布。

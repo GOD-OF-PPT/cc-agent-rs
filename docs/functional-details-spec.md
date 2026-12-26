@@ -1,8 +1,8 @@
-# CC-AGENT-RS 深层功能细则、物理边界与异常判据手册（`FD-1` ~ `FD-7` · v1.0）
+# CC-AGENT-RS 深层功能细则、物理边界与异常判据手册（`FD-1` ~ `FD-9` · v1.1）
 
-- **文档版本**：v1.0（`/grill-me` `FD-1`–`FD-7` 全部锁版终审稿）
-- **定位**：消除从“目录清单”到“代码实现”之间的全部模糊猜测区，为 [docs/roadmap-rs.md](roadmap-rs.md)（`v2.0` 冻结契约）与 [docs/specs/INDEX.md](specs/INDEX.md)（34 张场景驱动微切片 `S-01`–`S-34`）提供唯一精确的行为阈值、状态转移、安全边界与错误码判据。
-- **上游基线**：[CONTEXT.md](../CONTEXT.md) ｜ [CODING_STANDARDS.md](../CODING_STANDARDS.md) ｜ [docs/scenarios-and-boundaries.md](scenarios-and-boundaries.md)（`UC-01`–`UC-16`, `B-01`–`B-07`）｜ [docs/domain-spec.md](domain-spec.md)（`v2.0`）
+- **文档版本**：v1.1（补充 `M6` 真机打包与 `M7` System 1 个人自进化记忆底座 `FD-8` / System 2 六角色自优化流水线 `FD-9` 深层物理契约与错误码）
+- **定位**：消除从“目录清单”到“代码实现”之间的全部模糊猜测区，为 [docs/roadmap-rs.md](roadmap-rs.md)（`v2.0` 冻结契约）与 [docs/specs/INDEX.md](specs/INDEX.md)（42 张场景驱动微切片 `S-01`–`S-42`）提供唯一精确的行为阈值、状态转移、安全边界与错误码判据。
+- **上游基线**：[CONTEXT.md](../CONTEXT.md) ｜ [CODING_STANDARDS.md](../CODING_STANDARDS.md) ｜ [docs/scenarios-and-boundaries.md](scenarios-and-boundaries.md)（`UC-01`–`UC-19`, `B-01`–`B-10`）｜ [docs/domain-spec.md](domain-spec.md)（`v2.0`）
 
 ---
 
@@ -146,6 +146,42 @@
 
 ---
 
+## `FD-8` · 个人自进化记忆底座（System 1）无感采集、斜杠中和、RSI 槽位预算与三层轮转洗炼契约
+
+### 8.1 全链路无感采集权重、脱敏与斜杠中和
+- **本地优先存储归属（零 Relay 负担）**：全部自进化状态表（`learning_items`、`learning_episodes`、`learning_revisions`、`session_learning_attributions`、`harness_routing_priors`、`self_evolution_config`）均持久化在宿主机 `Host SSoT`（`~/.cc-agent-rs/host.db` SQLite WAL，严守 `B-04` 与 `SR-02`）；多台已配对宿主机间的 `Global` 记忆经客户端 E2EE 指令同步，`cc-relay` 全程零明文；iOS PWA 仅同步记忆摘要与统计元数据（`< 256 KiB`，严格服从 `FD-1` `48 MiB` 上限）。
+- **信号分类与权重**：`TurnRollback` / `InterruptRedirect` = `5`；`MidTurnSteer` / `PlanRejected` / `ApprovalDeniedWithNote` / `DiffBatchRework` = `4`；`GoldenOneShot` = `3`；`ManualExecutorOverride` / `UserCorrection` = `2`；纯确认短句（`好`/`继续`/`确认`/`1`）与内部调度唤醒消息直接跳过不落库。
+- **入库硬清洗**：所有物料文本写入 `learning_episodes` 与拼装洗炼/Preamble 提示词前，100% 先经 `SecretRedactor` 脱敏，再执行 `neutralize_embedded_slash_commands`（将非 URL / 非 Unix 路径中的孤立 `/handoff`、`/learn`、`/goal` 等斜杠前缀替换为全角 `／`，彻底阻断下游 CLI 误触发内置技能劫持）。
+
+### 8.2 非打扰触发时机、隐形载体任务与三层模型轮转零丢弃守卫
+- **非阻塞批量触发三条件**（严禁每聊一句同步阻塞触发）：① 任务进入终态（`Completed` / `Disposed`）；② 单任务 `pending` 物料累积权重 `>= 5` 且距最后用户交互空闲 `>= 90 s`；③ 宿主机本地 `croner` 持久化定时任务（默认 `30 * * * *`）或用户显式点击「立即洗炼」。
+- **隐形载体与会话轮换**：使用 `system_hidden = true` 的内部载体任务运行 AI 洗炼，在左栏任务树与 7 列看板中 0 显露且零依赖特定业务仓库；同一底层洗炼线程达 `8` 轮自动执行便携交接换新窗口防上下文漂移。
+- **独立三层模型轮转链 + 零产出保护**：与工作台及 System 2 完全独立配置——`Tier 1 主洗炼模型（额度 < 95% 且健康） → Tier 2 预设轮转备选链（最多 5 个 ExecutorTriple） → Tier 3 同宿主机富余订阅池（可选开关，按最低占用自动兜底）`，临时接管绝不篡改主绑定，主额度恢复后下次自动回切；若单轮结算 `mcp_write_count == 0 && !explicitly_triaged`，**严禁将 `pending` 物料标为 `skipped`**，立即轮转下一未排除备选槽位重试，全链耗尽时原样保留 `pending` 并返回 `DISTILLATION_ALL_MODELS_EXHAUSTED`。
+
+### 8.3 RSI 版本树、首轮 `14` 槽硬预算与白名单同步契约
+- **双层五类记忆与防碎片合并**：`Global` 层涵盖 `persona_style`、`expression_defect`（人类表达缺陷与隐含意图转译）、`defect_guardrail`（分级主动纠偏护栏）、`portable_skill`；`Project` 层涵盖 `project_rule`、`project_skill`。同作用域同分类新增条目文本相似度 `>= 0.52` 时强制走 `semantic_merge` 修订原条目，每次 `CREATE / REVISE / MERGE / PROMOTE` 写入 `learning_revisions` 支持任意条目一键回滚；`>= 2` 个独立项目验证同构的规则自动剥离项目路径晋升至 `Global`。
+- **Turn-1 硬槽位预算与效用淘汰**：首轮核心挂载槽位硬上限 **`14` 槽**（`persona_style <= 4`、`expression_defect <= 5`、`defect_guardrail <= 5`），装配后的 `[PERSONAL ASSISTANT PROFILE & PROACTIVE GUARDRAILS]` 总长硬上限 **`<= 3,200` 字符**，仅在新建底层会话首轮注入系统引导（不污染 `event_log` 用户可见消息）；超额条目自动降为 `domain_triggered`（按路径 glob / 任务域按需挂载）与 `on_demand_skill`；会话结算按 `session_learning_attributions` 更新贝叶斯效用分 `U_i = (P_i + 3) / (P_i + N_i + 5)`，低效用条目自动降级；同时聚合 `harness_routing_priors`（*MGM* 跨引擎救场/黄金一次过对照弧）在 Composer 呈现非侵入式推荐胶囊。
+- **白名单安全落盘**：`Global` 规则与技能仅允许写入宿主机用户主目录 `~/.agents/rules/<slug>.md` 与 `~/.agents/skills/<slug>/(SKILL|REFERENCE).md`（校验 `slug` 仅含 `[a-z0-9-]`，严格拦截 `..` 与父目录软链逃逸，越界返回 `LEARNING_PATH_OUTSIDE_WHITELIST`）；项目级 `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` 仅增量维护带起止注释锚点（`<!-- CC-AGENT-MANAGED:START --> ... <!-- CC-AGENT-MANAGED:END -->`）的受控区块，绝不覆写用户手写规范。
+
+---
+
+## `FD-9` · 多项目 6 角色自优化流水线（System 2）三级功能树、防死锁四重门禁与活动心跳超时契约
+
+### 9.1 三级功能树硬封顶与 L2 整批七态微规格卡
+- **层级与粒度红线**：本地持久化表 `project_feature_nodes` / `project_optimization_configs` / `project_optimization_findings` / `project_optimization_runs` 严格落地于 `Host SSoT`；功能树硬封顶 **`3` 级**（`L1 功能域 → L2 垂直模块 → L3 原子全栈切片`，严禁拆至 4–5 级单文件/单按钮防刷微补丁）。每个 `L2` 锚定一整批 `2–4` 张七态 `Zero-Stub` 微规格卡（1:1 映射 `L3`，显式声明 `surface_kind: UiUx | BackendState | HostRuntime`、允许路径白名单、同批邻卡不变量与 `< 10 s` Tier-1 定向快测命令，硬性剥离慢速 Playwright 浏览器 E2E）；支持内置 `cc-agent-rs` 全栈三级树与第三方 Git 仓自动 3 级推导。
+
+### 9.2 扫修分离问题池、两级失败退避与防分支碰撞调度
+- **扫修分离与防重闭环**：广度扫描在物理隔离的临时 Worktree 执行，产出后立即 `discard` 回收 0 残留；发现项经路径校验、密钥脱敏、斜杠中和、指纹 + 同文件 Jaccard `>= 0.62` 去重后写入 `project_optimization_findings`；6 角色巡检认领严格按 `L3 node_key` 作用域过滤，合入时仅对与 `touched_paths` 有交集的条目结项，未触及项自动释放回 `open`。
+- **调度防空转与防碰撞四护栏**：① 未覆盖冷区优先 + 线上报错/纠偏摩擦信号加权，`HEALTHY_NOOP` 写入 `24 h` 冷静期；② 同节点连续局部修补 `>= 3` 次自动升级为 `arch_consolidation`；③ **两级 `gate_failed` 退避**：单节点首次 `gate_failed` 允许携带 `failure_blacklist` 重试 `1` 次，连续 `2` 次失败或命中门禁配置冲突立即写入 `12 h ~ 24 h` `failure_cooldown_until`（问题池单条 `attempt_count >= 3` 自动跳过无人值守轮询，手动触发明确提示 `OPTIMIZER_NODE_IN_COOLDOWN`）；④ **同模块待确认提案防碰撞降权**：某 `L1/L2` 下存在 `>= 1` 张 `review_ready` 待人工合入提案时自动降权轮换至其他功能域，避免并行分支修改同文件造成合并冲突。
+
+### 9.3 单隔离 Worktree 6 角色流水线、防死锁四重门禁与三级 Diff 回看
+- **远端基线五态无损对齐**：创建共享隔离 Worktree 前执行无损 `git fetch` 并判定 `synced | fast_forwarded | branched_from_origin | local_ahead | diverged` 五态（主目录有脏改动时从远端/基准提交分叉，绝不执行 `git reset --hard`）。
+- **6 角色隔离、BLAKE3 只读守卫与预算控制**：`① Scanner → ② Architect → ③ Implementer ⇄ ④ Reviewer ⇄ ⑤ Tester → ⑥ Evolver` 共享单一隔离 Worktree，各自独立新鲜上下文会话，支持按角色覆盖 `ExecutorTriple` 与三层额度轮转；`①/②/④` 执行前后由宿主机计算工作树 `BLAKE3` 快照（任何擅自改动立即判 `OPTIMIZER_READONLY_ROLE_MUTATED` 中止并回收沙箱，且 `0` 字节空输出严禁误判为 `HEALTHY_NOOP` 或 `PASS`）；`② Architect` 生产文件白名单硬上限 **`<= 4` 个文件**、生产净增预算 `<= 250 ~ 800` 行（测试文件行数豁免生产净增卡点，受 `3×` 宽松总上限保护，正交发现转入 `<DEFERRED_FINDINGS_JSON>`）。
+- **增量复审防移动球门与活动心跳超时**：返工环硬上限 `max_rework_rounds = 2`；若 `④ Reviewer` 前一轮已 `PASS`，仅因 `⑤ Tester` 或 Gate 4 失败触发返工，下一轮复审严格注入**增量修复 Hunks 范围**防移动球门（且 `⑤ Tester` 返回 `REWORK` 时跳过冗余 Gate 4 直返 `③ Implementer`）；单阶段超时按最近活跃事件心跳动态判定——静默 `>= 8 分钟` 按 `35 分钟` 软超时回收，持续活跃流式输出自动宽限至 `60 分钟` 硬上限（整轮 `120 分钟` 软 / `160 分钟` 硬）；结构化输出标签（`<SCAN_REPORT_JSON>` / `<ARCH_PLAN_JSON>` / `<EVOLVER_FEEDBACK_JSON>`）内置未转义双引号状态机修复解析器。
+- **四重门禁、双轨处置与三级离线 Diff 回看**：① **Gate 1** 白名单与敏感文件守卫（前端路径自动放行同模块 `.css`）；② **Gate 2** 声明式不变量、`SecretRedactor` 零密钥泄漏及 **`surface_kind` 感知 UI 守卫**（`BackendState` / `HostRuntime` 切片强制豁免前端生产文件改动要求，彻底消除 Catch-22 死锁；仅 `UiUx` 切片要求 `>= 1` 个非测试前端生产文件防纯测充数）；③ **Gate 3** 生产净增行数与文件数预算；④ **Gate 4** 宿主机隔离 Worktree 定向编译与单测（失败摘要优先提取含 `FAIL` / `error[E` / `AssertionError` 的根因行而非截断末尾字节）。后端低风险全绿且基线未分叉时可按 `auto_merge_low_risk` 自动合入（主目录同文件脏冲突自动降级为 `review_ready`）；显性 `ui_ux` / `arch_consolidation` / `diverged` 必走 `review_ready` 人工确认提案卡（联动统一收件箱），门禁失败返回 `OPTIMIZER_GATE_FAILED` 并立即丢弃回收沙箱 0 残留。结算持久化 `<= 256 KiB` 脱敏 `diff_snapshot`，支撑「Tier 1 活跃沙箱实时 Diff → Tier 2 离线快照秒开 → Tier 3 历史合并提交 `git log -n 1 -m --first-parent -p` 回填缓存」三级零丢失回看，并在控制台内联透出活跃沙箱待处理权限审批。
+
+---
+
 ## 附录：核心结构化 `ErrorCode` 总表（`CS-09` 唯一真源）
 
 | `ErrorCode` | 触发场景 | 前端人话摘要模板 | 默认一键恢复动作 |
@@ -163,3 +199,10 @@
 | `HARNESS_AUTH_EXPIRED` | 底层 CLI 订阅登录过期 | `当前执行器订阅登录已过期，任务已安全挂起` | `[切换同等价组执行器]` / `[本机终端重登]` |
 | `HARNESS_BOOT_TIMEOUT` | ACP/CLI 冷启动超时（含 Droid `>= 15s`） | `执行器启动超时，本地工作区未受影响` | `[重试启动]` / `[切换执行器]` |
 | `EXTERNAL_SESSION_LOCKED` | 外部 CLI 会话仍被原终端/IDE 持有活跃写锁 | `原终端仍在使用该会话，已切换为只读预览以防冲突` | `[刷新锁状态]` |
+| `WASM_RUNTIME_UNAVAILABLE` | PWA `cc-client-wasm` 加载或初始化失败 | `浏览器加密运行时加载失败，请刷新页面或检查静态资源完整性` | `[重新加载运行时]` |
+| `DAEMON_IPC_UNREACHABLE` | 桌面端未检测到本机 `cc-daemon run` 本地 IPC | `未连接到本机 cc-daemon 守护服务，请启动服务后重试` | `[复制启动命令]` / `[立即重连]` |
+| `LEARNING_PATH_OUTSIDE_WHITELIST` | 全局记忆写入越出 `~/.agents/{rules,skills}` 或命中软链逃逸 | `目标路径越出受控学习目录白名单，已安全拦截写入` | `[查看允许路径]` |
+| `DISTILLATION_ALL_MODELS_EXHAUSTED` | 自进化洗炼三层轮转链全部无可用额度 | `自进化洗炼主备模型额度均已耗尽，待处理物料已无损保留` | `[配置轮转备选链]` |
+| `OPTIMIZER_READONLY_ROLE_MUTATED` | 自优化只读角色（扫描/方案/审核）擅自修改沙箱文件 | `只读角色违反不可变契约修改了工作区，已中止本轮并回收沙箱` | `[查看门禁报告]` |
+| `OPTIMIZER_NODE_IN_COOLDOWN` | 目标功能树切片处于健康冷静期或连续失败退避期 | `该功能切片当前处于退避冷却期，避免重复空转消耗额度` | `[强制立即巡检]` / `[切换冷区切片]` |
+| `OPTIMIZER_GATE_FAILED` | 自优化沙箱未通过四重组合验收门禁 | `沙箱补丁未通过四重验收门禁，已自动丢弃沙箱保护主分支干净` | `[查看根因摘要与 Diff]` |

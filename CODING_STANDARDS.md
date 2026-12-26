@@ -1,9 +1,9 @@
 # CC-AGENT-RS 全栈工程规范与防缝合红线（`CODING_STANDARDS.md`）
 
-- **文档版本**：v1.1（`/grill-me` `Q1`–`Q5` 终审锁版）
+- **文档版本**：v1.2（合入 `M6`–`M7` 场景边界基线与 `CS-11` 三级低延迟分层验证金字塔）
 - **适用范围**：`cc-agent-rs` 全仓 Rust Workspace（`crates/`、`bins/`）与双态前端（`apps/client/`）
 - **执法主体**：CI 自动化脚本 + `/review` 并行双轴子 Agent 中的 **Standards Reviewer**（审查报告必须直接引用下方规则编号，如 `CODING_STANDARDS.md#CS-02`）
-- **上游基线**：[CONTEXT.md](CONTEXT.md) ｜ [docs/scenarios-and-boundaries.md](docs/scenarios-and-boundaries.md)（`UC-01`–`UC-16` & `B-01`–`B-07`）｜ [docs/functional-details-spec.md](docs/functional-details-spec.md)（`FD-1`–`FD-7` 深层细则与 `ErrorCode`）｜ [docs/ui-design-spec.md](docs/ui-design-spec.md) ｜ [docs/adr-v2.md](docs/adr-v2.md) ｜ [docs/roadmap-rs.md](docs/roadmap-rs.md)（`v2.0`）
+- **上游基线**：[CONTEXT.md](CONTEXT.md) ｜ [docs/scenarios-and-boundaries.md](docs/scenarios-and-boundaries.md)（`UC-01`–`UC-19` & `B-01`–`B-10`）｜ [docs/functional-details-spec.md](docs/functional-details-spec.md)（`FD-1`–`FD-9` 深层细则与 `ErrorCode`）｜ [docs/ui-design-spec.md](docs/ui-design-spec.md) ｜ [docs/adr-v2.md](docs/adr-v2.md) ｜ [docs/roadmap-rs.md](docs/roadmap-rs.md)（`v2.0`）
 
 ---
 
@@ -11,7 +11,7 @@
 
 ### `CS-01` 无微规格卡不写代码与边界红线守卫（No Micro-Spec, No Code & Strict Boundaries）
 - 任何业务功能与 UI 改动必须锚定一张已审核的原子微切片规格卡（[docs/specs/INDEX.md](docs/specs/INDEX.md) 登记的 `docs/specs/S-xx-*.md`），并在规格卡头部显式声明承接的 [主流场景 `UC-xx` 与边界红线 `B-xx`](docs/scenarios-and-boundaries.md)。
-- 严禁在未登记的新字段、新页面或未批准的额外需求上“顺手多写一点”（Scope Creep），尤其严禁违背 `B-01`–`B-07` 明确不做清单（如自造残缺代码编辑器、三路冲突合并器、SSH/OAuth 鉴权弹窗或脱离统一设置中心的零碎设置孤岛）；凡发现规格卡遗漏的边界，必须先回写微规格卡再修改代码。
+- 严禁在未登记的新字段、新页面或未批准的额外需求上“顺手多写一点”（Scope Creep），尤其严禁违背 `B-01`–`B-10` 明确不做清单（如自造残缺代码编辑器、三路冲突合并器、SSH/OAuth 鉴权弹窗、云端明文记忆库、无冷却死循环自优化或脱离统一设置中心的零碎设置孤岛）；凡发现规格卡遗漏的边界，必须先回写微规格卡再修改代码。
 
 ### `CS-02` 零假控件铁律（Zero-Stub Iron Law）
 - **严禁在生产视图 DOM 中渲染任何尚未 100% 端到端闭环的按钮、Tab、开关、右键菜单项、链接或快捷键提示**。
@@ -105,18 +105,19 @@
 
 ## 四、 剧本回放、垂直 TDD 与双轴独立审查门禁（`CS-11` ~ `CS-12`）
 
-### `CS-11` 垂直曳光弹 TDD 与四象限实机浏览器验收
+### `CS-11` 垂直曳光弹 TDD 与三级低延迟分层验证金字塔
 - 严禁“先一口气写完所有测试再写代码”或“先铺满半成品 UI 最后补测”的水平切片开发；必须按公开接口执行 **单条行为 `RED → GREEN → REFACTOR`** 垂直循环。
-- 凡涉及 UI 变更的微切片，必须：
-  1. 在确定性剧本回放底座（`PlaywrightFixtureBridge` / `ScriptedMockHarness`）中注册覆盖本切片全部 7 态与异常竞态的回放剧本；
-  2. 运行 Playwright 四象限回归（**Desktop `1440×900` Dark/Light + iOS `390×844` Dark/Light**），断言 `scrollWidth <= clientWidth`、触控热区 `>= 44×44px`、零未捕获 `console.error` / `pageerror`、并目视抽检关键状态截图。
+- 严格执行 **三级低延迟分层验证金字塔**（消除逐切片 `O(N²)` 全量浏览器 E2E 与审查前批量截 `@2x` 套图的耗时黑洞，同时 100% 守住七态与 Zero-Stub 质量红线）：
+  1. **Tier 1 — 单切片快内环（每张微切片必跑，`< 10 s`，零浏览器冷启动）**：运行受影响包定向 `cargo test -p <crate>` / `cargo clippy`、`scripts/check-ui-standards.mjs`、`tsc --noEmit` 与模块级 Vitest / Fake-Timer 组件回归测试（覆盖七态流转、`0–150 ms–5 s` 延迟包络、IME 双守卫、`Esc` 海拔栈、草稿隔离与失败回滚），并完成并行双轴 `/review` 收敛至 `0` 违规；
+  2. **Tier 2 — 按需单 Spec 物理冒烟（`~5 s`，仅限浏览器/原生壳物理 API 切片）**：常规受控原语页面直接跳过 Playwright；仅当切片触及 JSDOM 无法模拟的真实浏览器/原生能力（Canvas/`xterm`、WebRTC/WASM Worker、顶层 CSS Grid 壳层或 Tauri 原生窗口）时，开启 `reuseExistingServer: true` 仅运行当前单张 `.spec.ts` 单视口冒烟，严禁重放历史切片全量 E2E 或在双轴审查通过前批量截 `@2x` 套图；
+  3. **Tier 3 — 里程碑收官与发版总门禁（每里程碑批处理 `1` 次，如 `S-37`、`S-42`）**：在里程碑收官节点以并行 Worker 一次性执行全量工作区测试与四象限 Playwright 回归（**Desktop `1440×900` Dark/Light + iOS `390×844` Dark/Light**），断言 `scrollWidth <= clientWidth`、触控热区 `>= 44×44px`、零未捕获 `console.error` / `pageerror`、`ZERO_PROD_LEAK_PASS` 并完成四象限实机截图签收。
 
 ### `CS-12` 合入前强制双轴独立子 Agent 审查（`/review`）与分级人工签收门禁
 - 每个微切片 `S-xx` 宣称完成前，必须以独立上下文并行运行两路只读审查子 Agent：
   - **Spec Reviewer**：逐行对照 `docs/specs/S-xx-*.md` 核验：① 有无漏做或残缺的状态/控件（Zero-Stub 检查）；② 有无未获批准的越界功能（Scope Creep）；③ 实现是否与契约语义偏差。
   - **Standards Reviewer**：逐行对照本文件 `CS-01` ~ `CS-12`、[CONTEXT.md](CONTEXT.md) 与 [docs/ui-design-spec.md](docs/ui-design-spec.md) 核验代码规范与视觉/无障碍一致性。
 - 仅当两路审查均达成 **`0 Hard Violations` 且 `0 Missing / Stubbed Spec Items`**，并留存签收记录于对应 `S-xx.md` 文末后，才算技术完结。
-- **分级人工签收与提交门禁（`Q5` 铁律）**：
-  - **UI 可见切片（`UI-Visible`）**：技术完结后必须暂停，向用户呈交 **Playwright 四象限实机截图** 与双轴 `/review` 签收摘要，**经用户目视确认后方可执行 Git 提交并推进下一张 UI 切片**；
-  - **纯后端/加密/数据库底座切片（`Headless-Foundation`）**：同样强制执行“先写五维规格卡 → 垂直 TDD → `clippy`/`nextest` 零警告 → 双轴 `/review` 签收”，在契约无歧义且全绿通过时可连贯推进至相邻的下一个 UI 可见切片节点一并呈交用户签收与确认提交；
-  - 严禁未经用户明确确认自动 `git commit` 或 `git push`。
+- **分级人工签收与提交门禁（`Q5` 铁律 · 对齐 `CS-11` 分层验证）**：
+  - **里程碑内单张切片（`Headless-Foundation` 与非收官 `UI-Visible`）**：严格执行「先写五维规格卡 → 垂直 TDD + Tier-1（按需 Tier-2）全绿 → 双轴 `/review` 零缺陷签收」，契约清晰且全绿通过时可连贯推进至里程碑收官节点，避免逐张空等全量四象限 E2E；
+  - **里程碑收官 / 打包交付节点（`Tier-3 Exit`，如 `S-37`、`S-42`）**：执行全量工作区回归与四象限 Playwright 实机视觉签收，呈交双轴 `/review` 汇总与实机截图（在非用户授权自动 `/goal` 模式下须经用户目视确认后方可执行 `git commit` / `git push`）；
+  - 严禁在非用户明确授权自动推进的交互会话中擅自执行 `git commit` 或 `git push`。
