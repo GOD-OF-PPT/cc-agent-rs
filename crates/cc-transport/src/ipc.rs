@@ -4,7 +4,10 @@ use crate::error::TransportError;
 use crate::types::{
     CommandAck, RouteState, TransportHandshakeHello, TransportHandshakeWelcome, TransportRpcReply,
 };
-use cc_crypto::{DeviceIdentity, SessionCipher, SessionRole, decode_hex_array};
+use cc_crypto::{
+    DeviceIdentity, SessionCipher, SessionRole, decode_hex_array, sign_transport_stream_handshake,
+    verify_command_envelope, verify_transport_stream_handshake,
+};
 use cc_protocol::{
     AppError, ClientCommandEnvelope, ConnectionPhase, DomainEvent, ErrorCode, EventEnvelope,
     FrameCodec, HostCapabilities, PtyControlFrame, RouteTier, StreamKind, WIRE_PROTOCOL_MAJOR,
@@ -79,20 +82,87 @@ impl HostEndpointState {
     }
 
     /// Configures an explicit Ed25519 authorized-client allowlist enforced at transport handshakes
-    /// and RPC command ingress (`S-33` adversarial security hardening).
+    /// and RPC command ingress (`S-33` adversarial security hardening). Preserves `revoked ∩ allow == ∅`.
     pub async fn set_authorized_clients<I, S>(&self, pubkeys: I)
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let revoked_guard = self.revoked_pubkeys.lock().await;
         let mut set = HashSet::new();
         for pk in pubkeys {
             let norm = pk.into().trim().to_ascii_lowercase();
-            if !norm.is_empty() {
+            if !norm.is_empty() && !revoked_guard.contains(&norm) {
                 set.insert(norm);
             }
         }
         *self.authorized_allowlist.lock().await = Some(set);
+    }
+
+    /// Immediately authorizes `client_pubkey_hex` in the live allowlist after a validated pairing (`S-35`).
+    /// Holds `revoked_pubkeys` across `authorized_allowlist` (`revoked_pubkeys -> authorized_allowlist`)
+    /// so `revoked_pubkeys ∩ authorized_allowlist == ∅` cannot be violated by concurrent revocations.
+    pub async fn authorize_client(&self, client_pubkey_hex: &str) {
+        let canonical = client_pubkey_hex.trim().to_ascii_lowercase();
+        if canonical.is_empty() {
+            return;
+        }
+        let revoked_guard = self.revoked_pubkeys.lock().await;
+        if revoked_guard.contains(&canonical) {
+            return;
+        }
+        if let Some(allow) = self.authorized_allowlist.lock().await.as_mut() {
+            allow.insert(canonical);
+        }
+    }
+
+    /// Seeds explicitly revoked Ed25519 client public keys loaded from `HostStore` on startup (`S-35`).
+    pub async fn set_revoked_clients<I, S>(&self, pubkeys: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut revoked_guard = self.revoked_pubkeys.lock().await;
+        let mut allow_guard = self.authorized_allowlist.lock().await;
+        for pk in pubkeys {
+            let canonical = pk.into().trim().to_ascii_lowercase();
+            if canonical.is_empty() {
+                continue;
+            }
+            revoked_guard.insert(canonical.clone());
+            if let Some(allow) = allow_guard.as_mut() {
+                allow.remove(&canonical);
+            }
+        }
+    }
+
+    /// Hydrates historical persisted events into the in-memory replay buffer during startup
+    /// WITHOUT mutating live authorization/revocation tables or broadcasting duplicate live events (`S-35`).
+    pub async fn hydrate_historical_events(&self, events: Vec<EventEnvelope>) {
+        let mut guard = self.events.lock().await;
+        let mut seen: HashSet<u64> = guard.iter().map(|e| e.event_seq).collect();
+        for ev in events {
+            if ev.event_seq > 0 && !seen.insert(ev.event_seq) {
+                continue;
+            }
+            guard.push(ev);
+        }
+        guard.sort_by_key(|e| e.event_seq);
+    }
+
+    /// Returns `true` if `client_pubkey_hex` has been explicitly revoked (`S-35` pairing guard).
+    pub async fn is_client_explicitly_revoked(&self, client_pubkey_hex: &str) -> bool {
+        let canonical = client_pubkey_hex.trim().to_ascii_lowercase();
+        self.revoked_pubkeys.lock().await.contains(&canonical)
+    }
+
+    /// Returns the explicit authorized-client allowlist snapshot if configured (`None` = unconstrained).
+    pub async fn authorized_clients_snapshot(&self) -> Option<Vec<String>> {
+        self.authorized_allowlist
+            .lock()
+            .await
+            .as_ref()
+            .map(|set| set.iter().cloned().collect())
     }
 
     /// Immediately marks `client_pubkey_hex` as revoked and broadcasts a teardown signal so all
@@ -102,9 +172,12 @@ impl HostEndpointState {
         if canonical.is_empty() {
             return;
         }
-        self.revoked_pubkeys.lock().await.insert(canonical.clone());
-        if let Some(allow) = self.authorized_allowlist.lock().await.as_mut() {
-            allow.remove(&canonical);
+        {
+            let mut revoked_guard = self.revoked_pubkeys.lock().await;
+            revoked_guard.insert(canonical.clone());
+            if let Some(allow) = self.authorized_allowlist.lock().await.as_mut() {
+                allow.remove(&canonical);
+            }
         }
         let _ = self.revocation_bcast.send(canonical);
     }
@@ -141,15 +214,28 @@ impl HostEndpointState {
     }
 
     pub async fn push_event(&self, event: EventEnvelope) {
+        // Canonical lock order: `events -> revoked_pubkeys -> authorized_allowlist`.
+        // Holding `events` across dedup + auth mutation guarantees concurrent deduped callers
+        // never observe a stale allowlist/revocation table before `push_event` returns (`S-35` R3).
+        let mut guard = self.events.lock().await;
+        if event.event_seq > 0
+            && guard.iter().rev().any(|e| e.event_seq == event.event_seq)
+        {
+            return;
+        }
+        guard.push(event.clone());
         if let DomainEvent::AuthorizedClientUpdated {
             ref client_pubkey_hex,
-            revoked: true,
+            revoked,
             ..
         } = event.event
         {
-            self.revoke_client(client_pubkey_hex).await;
+            if revoked {
+                self.revoke_client(client_pubkey_hex).await;
+            } else {
+                self.authorize_client(client_pubkey_hex).await;
+            }
         }
-        self.events.lock().await.push(event.clone());
         let _ = self.event_bcast.send(event);
     }
 
@@ -234,6 +320,7 @@ where
             capabilities: state.capabilities.clone(),
             session_salt: [0u8; 32],
             error: Some(err),
+            relay_session_key_hex: None,
         };
         let encoded = rmp_serde::to_vec_named(&welcome)
             .map_err(|e| TransportError::Protocol(e.to_string()))?;
@@ -242,14 +329,71 @@ where
     }
 
     let canonical_client_pub = hello.client_ed25519_pub_hex.trim().to_ascii_lowercase();
+    let pairing_only = hello.pairing_handshake_only;
+    let client_x: [u8; 32] = match decode_hex_array(&hello.client_x25519_pub_hex) {
+        Ok(x) => x,
+        Err(_) => {
+            let welcome = TransportHandshakeWelcome {
+                host_id: state.host_id.clone(),
+                host_alias: state.host_alias.clone(),
+                capabilities: state.capabilities.clone(),
+                session_salt: [0u8; 32],
+                error: Some(AppError::from_code(
+                    ErrorCode::FrameIntegrityFailed,
+                    Some(state.host_id.clone()),
+                    None,
+                )),
+                relay_session_key_hex: None,
+            };
+            let encoded = rmp_serde::to_vec_named(&welcome)
+                .map_err(|e| TransportError::Protocol(e.to_string()))?;
+            write_packet(&mut stream, &encoded).await?;
+            return Ok(());
+        }
+    };
+    let pop_valid = hello.handshake_sig_hex.as_deref().is_some_and(|sig| {
+        verify_transport_stream_handshake(
+            &canonical_client_pub,
+            &state.identity.x25519_pubkey_bytes(),
+            hello.client_major,
+            hello.client_minor,
+            pairing_only,
+            &client_x,
+            sig,
+        )
+        .is_ok()
+    });
     let mut revoke_rx = state.subscribe_revocations();
-    if let Err(err) = state.verify_client_pubkey(&canonical_client_pub).await {
+    let auth_check = if !pop_valid {
+        Err(AppError::from_code(
+            ErrorCode::FrameIntegrityFailed,
+            Some(state.host_id.clone()),
+            None,
+        ))
+    } else if pairing_only {
+        if state
+            .is_client_explicitly_revoked(&canonical_client_pub)
+            .await
+        {
+            Err(AppError::from_code(
+                ErrorCode::DeviceRevoked,
+                Some(state.host_id.clone()),
+                None,
+            ))
+        } else {
+            Ok(())
+        }
+    } else {
+        state.verify_client_pubkey(&canonical_client_pub).await
+    };
+    if let Err(err) = auth_check {
         let welcome = TransportHandshakeWelcome {
             host_id: state.host_id.clone(),
             host_alias: state.host_alias.clone(),
             capabilities: state.capabilities.clone(),
             session_salt: [0u8; 32],
             error: Some(err),
+            relay_session_key_hex: None,
         };
         let encoded = rmp_serde::to_vec_named(&welcome)
             .map_err(|e| TransportError::Protocol(e.to_string()))?;
@@ -257,7 +401,6 @@ where
         return Ok(());
     }
 
-    let client_x: [u8; 32] = decode_hex_array(&hello.client_x25519_pub_hex)?;
     let shared = state.identity.diffie_hellman(&client_x)?;
     let mut session_salt = [0u8; 32];
     session_salt.copy_from_slice(blake3::hash(hello_bytes.as_slice()).as_bytes());
@@ -271,6 +414,7 @@ where
         capabilities: state.capabilities.clone(),
         session_salt,
         error: None,
+        relay_session_key_hex: None,
     };
     let encoded_welcome =
         rmp_serde::to_vec_named(&welcome).map_err(|e| TransportError::Protocol(e.to_string()))?;
@@ -282,7 +426,7 @@ where
 
     // Subscribe BEFORE reading backlog so zero live events can be missed between backlog and live stream.
     let mut bcast_rx = state.subscribe_broadcast();
-    let streaming_events = hello.since_seq != u64::MAX;
+    let streaming_events = !pairing_only && hello.since_seq != u64::MAX;
     let mut high_water_seq = hello.since_seq;
 
     if streaming_events {
@@ -342,10 +486,15 @@ where
             tokio::select! {
                 biased;
                 revoked = revoke_rx.recv() => {
-                    if let Ok(pk) = revoked
-                        && pk == canonical_client_pub
-                    {
-                        break;
+                    match revoked {
+                        Ok(pk) if pk == canonical_client_pub => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if state.is_client_explicitly_revoked(&canonical_client_pub).await {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        _ => {}
                     }
                 }
                 incoming = in_rx.recv() => {
@@ -356,6 +505,9 @@ where
                     }
                     let plaintext = cipher.open_frame(&wf)?;
                     if wf.header.stream_kind == StreamKind::Pty {
+                        if pairing_only {
+                            break;
+                        }
                         let pty_frame: PtyControlFrame =
                             FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
                         if let Some(handler) = &state.on_pty_frame {
@@ -365,12 +517,50 @@ where
                     }
                     let cmd: ClientCommandEnvelope =
                         FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
+                    let pairing_req = match &cmd.command {
+                        cc_protocol::ClientCommand::CompletePairingHandshake { request, .. } => {
+                            Some(request)
+                        }
+                        _ => None,
+                    };
                     let auth_err = if cmd.host_id != state.host_id {
                         Some(AppError::from_code(
                             ErrorCode::FrameIntegrityFailed,
                             Some(state.host_id.clone()),
                             None,
                         ))
+                    } else if pairing_only && pairing_req.is_none() {
+                        Some(AppError::from_code(
+                            ErrorCode::DeviceRevoked,
+                            Some(state.host_id.clone()),
+                            None,
+                        ))
+                    } else if let Some(req) = pairing_req {
+                        let req_ed = req.client_ed25519_pub_hex.trim();
+                        let req_x = req.client_x25519_pub_hex.trim();
+                        if verify_command_envelope(&cmd).is_err() {
+                            Some(AppError::from_code(
+                                ErrorCode::FrameIntegrityFailed,
+                                Some(state.host_id.clone()),
+                                None,
+                            ))
+                        } else if state.is_client_explicitly_revoked(&cmd.client_pubkey_hex).await
+                            || state.is_client_explicitly_revoked(req_ed).await
+                            || !cmd
+                                .client_pubkey_hex
+                                .trim()
+                                .eq_ignore_ascii_case(&canonical_client_pub)
+                            || !req_ed.eq_ignore_ascii_case(&canonical_client_pub)
+                            || !req_x.eq_ignore_ascii_case(hello.client_x25519_pub_hex.trim())
+                        {
+                            Some(AppError::from_code(
+                                ErrorCode::DeviceRevoked,
+                                Some(state.host_id.clone()),
+                                None,
+                            ))
+                        } else {
+                            None
+                        }
                     } else if let Err(err) = state.verify_client_pubkey(&cmd.client_pubkey_hex).await {
                         Some(err)
                     } else if state.has_client_access_policy().await
@@ -476,10 +666,15 @@ where
             tokio::select! {
                 biased;
                 revoked = revoke_rx.recv() => {
-                    if let Ok(pk) = revoked
-                        && pk == canonical_client_pub
-                    {
-                        break;
+                    match revoked {
+                        Ok(pk) if pk == canonical_client_pub => break,
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if state.is_client_explicitly_revoked(&canonical_client_pub).await {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        _ => {}
                     }
                 }
                 incoming = in_rx.recv() => {
@@ -490,6 +685,9 @@ where
                     }
                     let plaintext = cipher.open_frame(&wf)?;
                     if wf.header.stream_kind == StreamKind::Pty {
+                        if pairing_only {
+                            break;
+                        }
                         let pty_frame: PtyControlFrame =
                             FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
                         if let Some(handler) = &state.on_pty_frame {
@@ -499,12 +697,50 @@ where
                     }
                     let cmd: ClientCommandEnvelope =
                         FrameCodec::decode_named(&plaintext, wf.header.is_compressed())?;
+                    let pairing_req = match &cmd.command {
+                        cc_protocol::ClientCommand::CompletePairingHandshake { request, .. } => {
+                            Some(request)
+                        }
+                        _ => None,
+                    };
                     let auth_err = if cmd.host_id != state.host_id {
                         Some(AppError::from_code(
                             ErrorCode::FrameIntegrityFailed,
                             Some(state.host_id.clone()),
                             None,
                         ))
+                    } else if pairing_only && pairing_req.is_none() {
+                        Some(AppError::from_code(
+                            ErrorCode::DeviceRevoked,
+                            Some(state.host_id.clone()),
+                            None,
+                        ))
+                    } else if let Some(req) = pairing_req {
+                        let req_ed = req.client_ed25519_pub_hex.trim();
+                        let req_x = req.client_x25519_pub_hex.trim();
+                        if verify_command_envelope(&cmd).is_err() {
+                            Some(AppError::from_code(
+                                ErrorCode::FrameIntegrityFailed,
+                                Some(state.host_id.clone()),
+                                None,
+                            ))
+                        } else if state.is_client_explicitly_revoked(&cmd.client_pubkey_hex).await
+                            || state.is_client_explicitly_revoked(req_ed).await
+                            || !cmd
+                                .client_pubkey_hex
+                                .trim()
+                                .eq_ignore_ascii_case(&canonical_client_pub)
+                            || !req_ed.eq_ignore_ascii_case(&canonical_client_pub)
+                            || !req_x.eq_ignore_ascii_case(hello.client_x25519_pub_hex.trim())
+                        {
+                            Some(AppError::from_code(
+                                ErrorCode::DeviceRevoked,
+                                Some(state.host_id.clone()),
+                                None,
+                            ))
+                        } else {
+                            None
+                        }
                     } else if let Err(err) = state.verify_client_pubkey(&cmd.client_pubkey_hex).await {
                         Some(err)
                     } else if state.has_client_access_policy().await
@@ -583,13 +819,48 @@ pub(crate) async fn client_handshake_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    client_handshake_stream_with_mode(
+        stream,
+        client_identity,
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        since_seq,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn client_handshake_stream_with_mode<S>(
+    stream: &mut S,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    client_major: u8,
+    client_minor: u8,
+    since_seq: u64,
+    pairing_handshake_only: bool,
+) -> Result<(TransportHandshakeWelcome, SessionCipher, u32), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let t0 = Instant::now();
+    let client_x = client_identity.x25519_pubkey_bytes();
+    let handshake_sig_hex = sign_transport_stream_handshake(
+        client_identity,
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        pairing_handshake_only,
+        &client_x,
+    );
     let hello = TransportHandshakeHello {
         client_major,
         client_minor,
         client_ed25519_pub_hex: client_identity.ed25519_pubkey_hex(),
         client_x25519_pub_hex: client_identity.x25519_pubkey_hex(),
         since_seq,
+        pairing_handshake_only,
+        handshake_sig_hex: Some(handshake_sig_hex),
     };
     let encoded =
         rmp_serde::to_vec_named(&hello).map_err(|e| TransportError::Protocol(e.to_string()))?;
@@ -684,7 +955,7 @@ pub(crate) async fn pump_live_stream_events<R: AsyncRead + Unpin>(
 pub struct Tier0IpcServer {
     socket_path: PathBuf,
     shutdown_tx: Option<oneshot::Sender<()>>,
-    join: tokio::task::JoinHandle<()>,
+    join: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -726,7 +997,7 @@ impl Tier0IpcServer {
         Ok(Self {
             socket_path: path,
             shutdown_tx: Some(shutdown_tx),
-            join,
+            join: Some(join),
         })
     }
 
@@ -738,8 +1009,23 @@ impl Tier0IpcServer {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.join.await;
+        if let Some(join) = self.join.take() {
+            let _ = join.await;
+        }
         let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tier0IpcServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+            if let Some(join) = self.join.take() {
+                join.abort();
+            }
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -868,19 +1154,70 @@ pub async fn send_command_tier0_ipc(
     client_major: u8,
     client_minor: u8,
 ) -> Result<(CommandAck, Vec<EventEnvelope>, u32), TransportError> {
+    send_command_tier0_ipc_with_mode(
+        socket_path,
+        client_identity,
+        host_x25519_pub,
+        target_key_prefix,
+        env,
+        client_major,
+        client_minor,
+        false,
+    )
+    .await
+}
+
+/// Sends a one-time `CompletePairingHandshake` over Tier-0 IPC for a newly installing desktop client (`S-35`).
+#[allow(clippy::too_many_arguments)]
+pub async fn send_pairing_handshake_tier0_ipc(
+    socket_path: &Path,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    target_key_prefix: [u8; 16],
+    env: &ClientCommandEnvelope,
+    client_major: u8,
+    client_minor: u8,
+) -> Result<(CommandAck, Vec<EventEnvelope>, u32), TransportError> {
+    send_command_tier0_ipc_with_mode(
+        socket_path,
+        client_identity,
+        host_x25519_pub,
+        target_key_prefix,
+        env,
+        client_major,
+        client_minor,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_command_tier0_ipc_with_mode(
+    socket_path: &Path,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    target_key_prefix: [u8; 16],
+    env: &ClientCommandEnvelope,
+    client_major: u8,
+    client_minor: u8,
+    pairing_handshake_only: bool,
+) -> Result<(CommandAck, Vec<EventEnvelope>, u32), TransportError> {
     let mut stream = connect_tier0_stream(socket_path).await?;
-    let (_welcome, mut cipher, _hs_rtt) = client_handshake_stream(
+    let (_welcome, mut cipher, _hs_rtt) = client_handshake_stream_with_mode(
         &mut stream,
         client_identity,
         host_x25519_pub,
         client_major,
         client_minor,
         u64::MAX,
+        pairing_handshake_only,
     )
     .await?;
 
     let t0 = Instant::now();
-    let (payload, compressed) = FrameCodec::encode_named(env)?;
+    let mut signed_env = env.clone();
+    client_identity.sign_command_envelope(&mut signed_env)?;
+    let (payload, compressed) = FrameCodec::encode_named(&signed_env)?;
     let wf = cipher.seal_frame(StreamKind::Rpc, target_key_prefix, 1, &payload, compressed)?;
     write_packet(&mut stream, &wf.encode_wire()?).await?;
 
@@ -941,6 +1278,91 @@ pub async fn stream_events_tier0_ipc(
         pump_live_stream_events(stream, cipher, tx, route_tx, max_seq).await
     });
     Ok((max_seq, handle))
+}
+
+/// Opens a full-duplex E2EE `StreamKind::Pty` tunnel over Tier-0 IPC (`S-35` / `S-37`).
+#[allow(clippy::too_many_arguments)]
+pub async fn open_pty_stream_tier0_ipc(
+    socket_path: &Path,
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    target_key_prefix: [u8; 16],
+    client_major: u8,
+    client_minor: u8,
+) -> Result<
+    (
+        mpsc::Sender<PtyControlFrame>,
+        mpsc::Receiver<PtyControlFrame>,
+        tokio::task::JoinHandle<()>,
+    ),
+    TransportError,
+> {
+    let mut stream = connect_tier0_stream(socket_path).await?;
+    let (_welcome, cipher, _rtt_us) = client_handshake_stream(
+        &mut stream,
+        client_identity,
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        u64::MAX,
+    )
+    .await?;
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (in_tx, mut in_rx) = mpsc::channel::<PtyControlFrame>(32);
+    let (out_tx, out_rx) = mpsc::channel::<PtyControlFrame>(32);
+
+    let handle = tokio::spawn(async move {
+        let mut seq = 1u64;
+        let mut cipher = cipher;
+        let (raw_tx, mut raw_rx) = mpsc::channel::<Result<Vec<u8>, TransportError>>(32);
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _reader_guard = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let res = read_packet(&mut reader, 5 * 1024 * 1024).await;
+                let is_err = res.is_err();
+                if raw_tx.send(res).await.is_err() || is_err {
+                    break;
+                }
+            }
+        }));
+        loop {
+            tokio::select! {
+                outbound = in_rx.recv() => {
+                    let Some(frame) = outbound else { break };
+                    if let Ok((payload, compressed)) = FrameCodec::encode_named(&frame)
+                        && let Ok(wf) = cipher.seal_frame(StreamKind::Pty, target_key_prefix, seq, &payload, compressed)
+                        && let Ok(raw) = wf.encode_wire()
+                    {
+                        seq = seq.saturating_add(1);
+                        if write_packet(&mut writer, &raw).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                inbound = raw_rx.recv() => {
+                    let Some(Ok(raw)) = inbound else { break };
+                    let Ok(wf) = WireFrame::decode_wire(&raw) else { continue };
+                    if wf.header.stream_kind != StreamKind::Pty {
+                        continue;
+                    }
+                    if let Ok(pt) = cipher.open_frame(&wf)
+                        && let Ok(frame) = FrameCodec::decode_named::<PtyControlFrame>(&pt, wf.header.is_compressed())
+                        && out_tx.send(frame).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((in_tx, out_rx, handle))
 }
 
 pub(crate) fn map_app_error_to_transport(err: AppError) -> TransportError {

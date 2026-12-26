@@ -11,7 +11,10 @@ pub mod webrtc_lan;
 pub mod wss;
 
 pub use error::TransportError;
-pub use ipc::{HostCommandHandler, HostEndpointState, PtyFrameHandler, Tier0IpcServer};
+pub use ipc::{
+    HostCommandHandler, HostEndpointState, PtyFrameHandler, Tier0IpcServer,
+    open_pty_stream_tier0_ipc, send_pairing_handshake_tier0_ipc, stream_events_tier0_ipc,
+};
 pub use memory::InMemoryTransport;
 pub use quic::{DEFAULT_QUIC_PROBE_TIMEOUT, IrohQuicServer};
 pub use router::{FourTierConfig, FourTierTransportRouter};

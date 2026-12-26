@@ -68,6 +68,8 @@ pub enum ErrorCode {
     V1ManifestNotFound,
     V1ManifestInvalid,
     CutoverGatesIncomplete,
+    WasmRuntimeUnavailable,
+    DaemonIpcUnreachable,
     InternalError,
 }
 
@@ -412,6 +414,16 @@ impl AppError {
                 "尚有必选验收门禁未通过，暂不可签署正式切流",
                 "view_failed_gates",
                 "查看未通过项",
+            ),
+            ErrorCode::WasmRuntimeUnavailable => (
+                "浏览器加密运行时加载失败，请刷新页面或检查静态资源完整性",
+                "reload_wasm_runtime",
+                "重新加载运行时",
+            ),
+            ErrorCode::DaemonIpcUnreachable => (
+                "未连接到本机 cc-daemon 守护服务，请启动服务后重试",
+                "copy_daemon_start_cmd",
+                "复制启动命令",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

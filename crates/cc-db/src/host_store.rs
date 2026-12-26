@@ -1441,6 +1441,29 @@ pub trait HostStore: Send + Sync + 'static {
     fn event_log_integrity_summary(
         &self,
     ) -> impl Future<Output = Result<(u64, u64), DbError>> + Send;
+
+    /// Returns the highest monotonic `event_seq` currently committed in `event_log` in `O(1)` (`S-35`).
+    fn latest_event_seq(&self) -> impl Future<Output = Result<u64, DbError>> + Send {
+        async { Ok(0) }
+    }
+
+    /// Reads a raw JSON value from `host_settings` by key (`S-35` shared pairing slots & daemon state).
+    fn get_raw_host_setting(
+        &self,
+        _key: &str,
+    ) -> impl Future<Output = Result<Option<String>, DbError>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Upserts a raw JSON value in `host_settings` through the single-writer SQLite WAL actor (`S-35`).
+    fn put_raw_host_setting(
+        &self,
+        _key: &str,
+        _value_json: &str,
+        _updated_at_ms: i64,
+    ) -> impl Future<Output = Result<(), DbError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 type TeamTemplateUpsertResult = Result<(CommitOutcome, Vec<TeamTemplateDto>), DbError>;
@@ -1705,6 +1728,12 @@ enum WriterCommand {
         ts_ms: i64,
         reply: oneshot::Sender<Result<RecordCutoverSignOffOutcome, DbError>>,
     },
+    PutRawHostSetting {
+        key: String,
+        value_json: String,
+        updated_at_ms: i64,
+        reply: oneshot::Sender<Result<(), DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -1875,6 +1904,10 @@ enum PendingReply {
         reply: oneshot::Sender<Result<RecordCutoverSignOffOutcome, DbError>>,
         result: Result<RecordCutoverSignOffOutcome, DbError>,
     },
+    PutRawHostSetting {
+        reply: oneshot::Sender<Result<(), DbError>>,
+        result: Result<(), DbError>,
+    },
 }
 
 impl PendingReply {
@@ -1998,6 +2031,9 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::RecordCutoverSignOffIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::PutRawHostSetting { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -2279,6 +2315,13 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::RecordCutoverSignOffIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::PutRawHostSetting { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -4486,27 +4529,63 @@ impl HostStore for SqliteHostStore {
     }
 
     async fn get_cutover_signoff(&self) -> Result<Option<StoredCutoverSignOffRecord>, DbError> {
+        let Some(json) = self.get_raw_host_setting("cutover_signoff").await? else {
+            return Ok(None);
+        };
+        let record: StoredCutoverSignOffRecord = serde_json::from_str(&json)
+            .map_err(|e| DbError::WriteFailed(format!("decode cutover_signoff: {e}")))?;
+        Ok(Some(record))
+    }
+
+    async fn latest_event_seq(&self) -> Result<u64, DbError> {
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
             let conn = inner.acquire_reader()?;
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT value_json FROM host_settings WHERE key = 'cutover_signoff'",
-                )
+            let seq: i64 = conn
+                .query_row("SELECT COALESCE(MAX(event_seq), 0) FROM event_log", [], |r| {
+                    r.get(0)
+                })
                 .map_err(map_rusqlite_error)?;
-            let raw: rusqlite::Result<String> = stmt.query_row([], |r| r.get(0));
+            Ok(seq.max(0) as u64)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("latest_event_seq join: {e}")))?
+    }
+
+    async fn get_raw_host_setting(&self, key: &str) -> Result<Option<String>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let key_owned = key.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            let mut stmt = conn
+                .prepare_cached("SELECT value_json FROM host_settings WHERE key = ?1")
+                .map_err(map_rusqlite_error)?;
+            let raw: rusqlite::Result<String> = stmt.query_row([key_owned], |r| r.get(0));
             match raw {
-                Ok(json) => {
-                    let record: StoredCutoverSignOffRecord = serde_json::from_str(&json)
-                        .map_err(|e| DbError::WriteFailed(format!("decode cutover_signoff: {e}")))?;
-                    Ok(Some(record))
-                }
+                Ok(json) => Ok(Some(json)),
                 Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
                 Err(e) => Err(map_rusqlite_error(e)),
             }
         })
         .await
-        .map_err(|e| DbError::WriteFailed(format!("get_cutover_signoff join: {e}")))?
+        .map_err(|e| DbError::WriteFailed(format!("get_raw_host_setting join: {e}")))?
+    }
+
+    async fn put_raw_host_setting(
+        &self,
+        key: &str,
+        value_json: &str,
+        updated_at_ms: i64,
+    ) -> Result<(), DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::PutRawHostSetting {
+            key: key.to_owned(),
+            value_json: value_json.to_owned(),
+            updated_at_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
 
     async fn record_cutover_signoff_idempotent(
@@ -5807,6 +5886,23 @@ fn execute_live_write_batch(
                     appended_any = true;
                 }
                 pending_replies.push(PendingReply::RecordCutoverSignOffIdempotent { reply, result });
+            }
+            WriterCommand::PutRawHostSetting {
+                key,
+                value_json,
+                updated_at_ms,
+                reply,
+            } => {
+                let result = tx
+                    .execute(
+                        "INSERT INTO host_settings(key, value_json, updated_at_ms)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+                        rusqlite::params![key, value_json, updated_at_ms],
+                    )
+                    .map(|_| ())
+                    .map_err(map_rusqlite_error);
+                pending_replies.push(PendingReply::PutRawHostSetting { reply, result });
             }
             _ => {}
         }
@@ -11415,6 +11511,9 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::RecordCutoverSignOffIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::PutRawHostSetting { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

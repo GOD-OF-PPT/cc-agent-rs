@@ -1,15 +1,16 @@
 //! Host resident daemon binary (`cc-daemon`) for macOS (`launchd`) and Windows 11 (`CCAgentRsDaemon`).
 
 mod keepawake;
+mod runtime;
 mod service;
 
 use cc_engine::{
-    HostDoctorProber, default_daemon_pids_dir, engine_descriptor, generate_cli_pairing_offer,
-    parse_role_slot_str, reap_orphan_process_groups, run_mcp_stdio_bridge,
+    HostDoctorProber, HostRuntimeConfig, default_daemon_pids_dir, default_host_data_dir,
+    engine_descriptor, generate_cli_pairing_offer, parse_role_slot_str, run_mcp_stdio_bridge,
 };
 use cc_protocol::{HostToolAuthState, HostToolProbeItem, RoleSlot, WIRE_PROTOCOL_MAJOR};
 use cc_transport::transport_signature;
-use keepawake::KeepAwakeCoordinator;
+use runtime::{DaemonRunConfig, run_live_daemon};
 use service::{ServiceManager, ServiceStatusReport};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -23,9 +24,22 @@ enum ServiceAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct RunCliArgs {
+    data_dir: Option<PathBuf>,
+    ipc_socket: Option<PathBuf>,
+    host_id: Option<String>,
+    alias: Option<String>,
+    relay_url: Option<String>,
+    relay_token: Option<String>,
+    bind_iroh: bool,
+    pids_dir: Option<PathBuf>,
+    print_ready_json: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DaemonCommand {
     Status,
-    Run { pids_dir: Option<PathBuf> },
+    Run(RunCliArgs),
     Pair(PairCliArgs),
     Doctor { json: bool },
     Service(ServiceAction),
@@ -111,6 +125,11 @@ where
                         i += 1;
                         let val = require_non_empty_flag("--db", args.get(i))?;
                         db_path = Some(PathBuf::from(val));
+                    }
+                    "--data-dir" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--data-dir", args.get(i))?;
+                        db_path = Some(PathBuf::from(val).join("host.db"));
                     }
                     "--print-offer-json" => {
                         print_offer_json = true;
@@ -212,14 +231,59 @@ where
             }
         }
         "run" => {
-            let mut pids_dir: Option<PathBuf> = None;
+            let mut run_args = RunCliArgs {
+                data_dir: None,
+                ipc_socket: None,
+                host_id: None,
+                alias: None,
+                relay_url: None,
+                relay_token: None,
+                bind_iroh: false,
+                pids_dir: None,
+                print_ready_json: false,
+            };
             let mut i = 2usize;
             while i < args.len() {
                 match args[i].as_str() {
+                    "--data-dir" => {
+                        i += 1;
+                        run_args.data_dir =
+                            Some(PathBuf::from(require_non_empty_flag("--data-dir", args.get(i))?));
+                    }
+                    "--ipc-socket" => {
+                        i += 1;
+                        run_args.ipc_socket = Some(PathBuf::from(require_non_empty_flag(
+                            "--ipc-socket",
+                            args.get(i),
+                        )?));
+                    }
+                    "--host-id" => {
+                        i += 1;
+                        run_args.host_id = Some(require_non_empty_flag("--host-id", args.get(i))?);
+                    }
+                    "--alias" => {
+                        i += 1;
+                        run_args.alias = Some(require_non_empty_flag("--alias", args.get(i))?);
+                    }
+                    "--relay" => {
+                        i += 1;
+                        run_args.relay_url = Some(require_non_empty_flag("--relay", args.get(i))?);
+                    }
+                    "--relay-token" => {
+                        i += 1;
+                        run_args.relay_token =
+                            Some(require_non_empty_flag("--relay-token", args.get(i))?);
+                    }
+                    "--iroh" => {
+                        run_args.bind_iroh = true;
+                    }
                     "--pids-dir" => {
                         i += 1;
-                        let val = require_non_empty_flag("--pids-dir", args.get(i))?;
-                        pids_dir = Some(PathBuf::from(val));
+                        run_args.pids_dir =
+                            Some(PathBuf::from(require_non_empty_flag("--pids-dir", args.get(i))?));
+                    }
+                    "--print-ready-json" => {
+                        run_args.print_ready_json = true;
                     }
                     "-h" | "--help" => return Ok(DaemonCommand::Help),
                     unknown => {
@@ -228,7 +292,7 @@ where
                 }
                 i += 1;
             }
-            Ok(DaemonCommand::Run { pids_dir })
+            Ok(DaemonCommand::Run(run_args))
         }
         "mcp-stdio" => {
             let mut task_id: Option<String> = None;
@@ -283,6 +347,20 @@ fn require_non_empty_flag(flag: &str, value: Option<&String>) -> Result<String, 
     Ok(trimmed.to_owned())
 }
 
+fn derive_host_id_from_alias(alias: &str) -> String {
+    let slug: String = alias
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    format!("host-{slug}")
+}
+
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -304,7 +382,7 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
         DaemonCommand::Help => Ok(concat!(
             "Usage:\n",
             "  cc-daemon                              Show daemon protocol/engine status\n",
-            "  cc-daemon run [--pids-dir <PATH>]      Run resident Host daemon (reaps orphan PGIDs)\n",
+            "  cc-daemon run [OPTIONS]                Run resident Host daemon (IPC/QUIC/WSS + 4 Harnesses + PTY)\n",
             "  cc-daemon doctor [--json]              Probe local CLI versions, login readiness & service state\n",
             "  cc-daemon service <install|uninstall|status [--json]>\n",
             "                                         Manage logged-in user-mode daemon service (never root/LocalSystem)\n",
@@ -318,31 +396,60 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
             "  --relay <URL>                 Zero-knowledge relay WSS URL\n",
             "  --lan <HOST:PORT>             Direct LAN address (repeatable)\n",
             "  --db <PATH>                   Host SQLite SSoT path (optional)\n",
-            "  --print-offer-json            Print structured PairingOfferV2 JSON\n",
+            "  --data-dir <PATH>             Host data directory (uses <PATH>/host.db & shared identity)\n",
+            "  --print-offer-json            Print structured PairingOfferV2 JSON\n\n",
+            "Options for `run`:\n",
+            "  --data-dir <PATH>             Host data dir (default ~/.cc-agent-rs)\n",
+            "  --ipc-socket <PATH>           Tier-0 IPC socket/pipe override\n",
+            "  --host-id <ID>                Explicit host identifier\n",
+            "  --alias <NAME>                Human-readable host alias\n",
+            "  --relay <URL>                 Zero-knowledge cc-relay /ws/e2ee URL\n",
+            "  --relay-token <TOKEN>         Optional private X-CC-Relay-Token\n",
+            "  --iroh                        Enable Tier-1/2 iroh QUIC listener\n",
+            "  --pids-dir <PATH>             Orphan PGID tracking directory\n",
+            "  --print-ready-json            Print single-line readiness JSON on stdout\n",
         )
         .to_owned()),
-        DaemonCommand::Run { pids_dir } => {
-            let resolved_pids = pids_dir.unwrap_or_else(default_daemon_pids_dir);
-            let reap_report = reap_orphan_process_groups(&resolved_pids)
-                .map_err(|e| format!("startup orphan process-group reap failed: {e}"))?;
-            let keepawake = KeepAwakeCoordinator::system_default();
+        DaemonCommand::Run(args) => {
+            let data_dir = args.data_dir.unwrap_or_else(default_host_data_dir);
+            let ipc_socket = args
+                .ipc_socket
+                .unwrap_or_else(|| HostRuntimeConfig::default_ipc_socket(&data_dir));
+            let alias = args.alias.unwrap_or_else(default_host_alias);
+            let host_id = args.host_id.unwrap_or_else(|| derive_host_id_from_alias(&alias));
+            let pids_dir = args.pids_dir.unwrap_or_else(|| {
+                if data_dir == default_host_data_dir() {
+                    default_daemon_pids_dir()
+                } else {
+                    data_dir.join("pids")
+                }
+            });
 
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| format!("init runtime for cc-daemon run: {e}"))?;
 
+            let run_cfg = DaemonRunConfig {
+                host_id,
+                host_alias: alias,
+                data_dir,
+                ipc_socket,
+                pids_dir,
+                bind_iroh: args.bind_iroh,
+                relay_url: args.relay_url,
+                relay_auth_token: args.relay_token,
+                print_ready_json: args.print_ready_json,
+            };
+
             rt.block_on(async move {
-                eprintln!(
-                    "cc-daemon running (reaped_orphans={}, stale_cleaned={}, active_tasks={})",
-                    reap_report.reaped_pgids.len(),
-                    reap_report.stale_cleaned,
-                    keepawake.active_task_count(),
-                );
-                wait_for_shutdown_signal().await;
-                drop(keepawake);
-            });
-            Ok("cc-daemon stopped cleanly\n".to_owned())
+                let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    wait_for_shutdown_signal().await;
+                    let _ = shutdown_tx.send(());
+                });
+                run_live_daemon(run_cfg, shutdown_rx).await
+            })
         }
         DaemonCommand::Service(action) => {
             let mgr = ServiceManager::from_system().map_err(|e| e.to_string())?;
@@ -362,8 +469,11 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
             }
         }
         DaemonCommand::Pair(args) => {
+            let effective_db_path = args
+                .db_path
+                .unwrap_or_else(|| default_host_data_dir().join("host.db"));
             let (offer, banner) = generate_cli_pairing_offer(
-                args.db_path.as_deref(),
+                Some(&effective_db_path),
                 &args.host_id,
                 &args.alias,
                 now_ms,
@@ -502,9 +612,15 @@ mod tests {
 
     #[test]
     fn pair_cli_prints_unicode_qr_short_code_and_v2_uri() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cc-agent-rs-pair-unit-1-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
         let cmd = parse_args([
             "cc-daemon",
             "pair",
+            "--data-dir",
+            tmp_dir.to_str().expect("utf8 tmp"),
             "--alias",
             "MacBook-Pro-M4",
             "--host-id",
@@ -519,6 +635,7 @@ mod tests {
         .expect("parse pair args");
 
         let output = execute_command(cmd, 1_760_000_000_000).expect("execute pair");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         assert!(output.contains("MacBook-Pro-M4"));
         assert!(output.contains("05:00"));
         assert!(output.contains("cc-agent://pair?v=2&"));
@@ -546,9 +663,15 @@ mod tests {
 
     #[test]
     fn pair_cli_print_offer_json_emits_valid_pairing_offer_v2() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cc-agent-rs-pair-unit-2-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
         let cmd = parse_args([
             "cc-daemon",
             "pair",
+            "--data-dir",
+            tmp_dir.to_str().expect("utf8 tmp"),
             "--alias",
             "Win11-Workstation",
             "--print-offer-json",
@@ -556,11 +679,28 @@ mod tests {
         .expect("parse json args");
 
         let json = execute_command(cmd, 1_760_000_000_000).expect("execute json");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         let offer: PairingOfferV2 = serde_json::from_str(&json).expect("valid PairingOfferV2 JSON");
         assert_eq!(offer.version, 2);
         assert_eq!(offer.host_alias, "Win11-Workstation");
         assert_eq!(offer.one_time_token.len(), 8);
         assert_eq!(offer.expires_at_ms, 1_760_000_300_000);
+    }
+
+    #[test]
+    fn pair_cli_default_targets_shared_default_host_data_dir() {
+        let cmd = parse_args(["cc-daemon", "pair", "--alias", "DefaultHost"])
+            .expect("parse default pair");
+        match cmd {
+            DaemonCommand::Pair(args) => {
+                assert!(args.db_path.is_none());
+                let resolved = args
+                    .db_path
+                    .unwrap_or_else(|| default_host_data_dir().join("host.db"));
+                assert_eq!(resolved, default_host_data_dir().join("host.db"));
+            }
+            other => panic!("expected Pair, got {other:?}"),
+        }
     }
 
     #[test]
@@ -606,7 +746,41 @@ mod tests {
         );
         assert_eq!(
             parse_args(["cc-daemon", "run"]).expect("parse run"),
-            DaemonCommand::Run { pids_dir: None }
+            DaemonCommand::Run(RunCliArgs {
+                data_dir: None,
+                ipc_socket: None,
+                host_id: None,
+                alias: None,
+                relay_url: None,
+                relay_token: None,
+                bind_iroh: false,
+                pids_dir: None,
+                print_ready_json: false,
+            })
+        );
+        assert_eq!(
+            parse_args([
+                "cc-daemon",
+                "run",
+                "--data-dir",
+                "/tmp/cc-test-rs",
+                "--relay",
+                "ws://127.0.0.1:8443/ws/e2ee",
+                "--iroh",
+                "--print-ready-json",
+            ])
+            .expect("parse run with flags"),
+            DaemonCommand::Run(RunCliArgs {
+                data_dir: Some(PathBuf::from("/tmp/cc-test-rs")),
+                ipc_socket: None,
+                host_id: None,
+                alias: None,
+                relay_url: Some("ws://127.0.0.1:8443/ws/e2ee".to_owned()),
+                relay_token: None,
+                bind_iroh: true,
+                pids_dir: None,
+                print_ready_json: true,
+            })
         );
         assert!(parse_args(["cc-daemon", "service"]).is_err());
         assert!(parse_args(["cc-daemon", "service", "bogus"]).is_err());

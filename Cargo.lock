@@ -586,14 +586,18 @@ dependencies = [
 name = "cc-daemon"
 version = "0.1.0"
 dependencies = [
+ "cc-crypto",
+ "cc-db",
  "cc-engine",
  "cc-protocol",
+ "cc-relay",
  "cc-transport",
  "keepawake",
  "rustix",
  "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

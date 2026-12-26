@@ -53,6 +53,12 @@ pub struct EventEnvelope {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientCommand {
     // M0: Pairing, revocation & offline mailbox cancel
+    /// Submits a one-time pairing slot handshake (`S-35` live daemon pairing over IPC/WSS).
+    CompletePairingHandshake {
+        request: crate::domain::PairingHandshakeRequest,
+        #[serde(default)]
+        auto_confirm_sas: bool,
+    },
     RevokeAuthorizedClient {
         client_pubkey_hex: String,
     },

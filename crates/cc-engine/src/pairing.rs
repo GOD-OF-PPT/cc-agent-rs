@@ -80,8 +80,16 @@ impl PairingError {
             }
             Self::Crypto(e) => e.to_app_error(host_id),
             Self::Db(e) => e.to_app_error(host_id),
-            Self::SelfRevokeForbidden | Self::InvalidInput(_) => {
+            Self::SelfRevokeForbidden => {
                 AppError::from_code(ErrorCode::InternalError, host_id, None)
+            }
+            Self::InvalidInput(msg) => {
+                let code = if msg.contains("D2-01 isolation violation") {
+                    ErrorCode::InvalidHostSettings
+                } else {
+                    ErrorCode::InternalError
+                };
+                AppError::from_code(code, host_id, None).with_summary(msg.clone())
             }
         }
     }
@@ -298,6 +306,212 @@ pub fn format_cli_pair_banner(offer: &PairingOfferV2) -> String {
     )
 }
 
+/// Persistent `host_settings` key storing cross-process active pairing slots (`S-35`).
+pub const ACTIVE_PAIRING_SLOTS_SETTING_KEY: &str = "active_pairing_slots_json";
+/// Persistent Host identity filename under `<data_dir>` (`0o600` on Unix, `S-35`).
+pub const HOST_IDENTITY_FILENAME: &str = "host_identity.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedDeviceIdentityFile {
+    ed25519_seed_hex: String,
+    x25519_seed_hex: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PersistedPairingSlotRecord {
+    slot_id: String,
+    one_time_token: String,
+    expires_at_ms: i64,
+    #[serde(default)]
+    failed_attempts: u8,
+    #[serde(default)]
+    consumed: bool,
+    #[serde(default)]
+    burned: bool,
+}
+
+/// Loads or atomically creates the persistent Host `DeviceIdentity` at `<data_dir>/host_identity.json`
+/// (`0o700` dir / `0o600` file on Unix) so `cc-daemon pair` and `cc-daemon run` share one identity (`S-35`).
+/// Enforces `D2-01` isolation against legacy v1 `.cc-agent` paths and never overwrites an existing file.
+pub fn load_or_create_host_identity(data_dir: &Path) -> Result<DeviceIdentity, PairingError> {
+    crate::daemon_runtime::validate_path_not_legacy_v1(data_dir, "data_dir", None)
+        .map_err(|e| PairingError::InvalidInput(e.summary))?;
+
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| PairingError::InvalidInput(format!("create host data dir: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let id_path = data_dir.join(HOST_IDENTITY_FILENAME);
+    if id_path.exists() {
+        return read_host_identity_file(&id_path);
+    }
+
+    struct TempCleanupGuard {
+        path: std::path::PathBuf,
+        armed: bool,
+    }
+    impl Drop for TempCleanupGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let identity = DeviceIdentity::generate()?;
+    let payload = PersistedDeviceIdentityFile {
+        ed25519_seed_hex: encode_hex(&identity.ed25519_seed()),
+        x25519_seed_hex: encode_hex(&identity.x25519_seed()),
+    };
+    let json = serde_json::to_string_pretty(&payload)
+        .map_err(|e| PairingError::InvalidInput(format!("encode host_identity.json: {e}")))?;
+    let tmp_path = data_dir.join(format!(
+        ".{HOST_IDENTITY_FILENAME}.tmp-{}",
+        Uuid::now_v7().simple()
+    ));
+    let mut cleanup = TempCleanupGuard {
+        path: tmp_path.clone(),
+        armed: true,
+    };
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| PairingError::InvalidInput(format!("create temp host_identity: {e}")))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| PairingError::InvalidInput(format!("write temp host_identity: {e}")))?;
+        f.sync_all()
+            .map_err(|e| PairingError::InvalidInput(format!("sync temp host_identity: {e}")))?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| PairingError::InvalidInput(format!("create temp host_identity: {e}")))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| PairingError::InvalidInput(format!("write temp host_identity: {e}")))?;
+        f.sync_all()
+            .map_err(|e| PairingError::InvalidInput(format!("sync temp host_identity: {e}")))?;
+    }
+
+    // Publish without clobbering a concurrent creator (`S-35` §三 "不覆盖已有身份文件"):
+    // `hard_link` fails atomically with `AlreadyExists` if another process won the race.
+    match std::fs::hard_link(&tmp_path, &id_path) {
+        Ok(()) => {
+            // Drop guard removes `tmp_path` while leaving `id_path` intact.
+            Ok(identity)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            drop(cleanup);
+            read_host_identity_file(&id_path)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            if id_path.exists() {
+                drop(cleanup);
+                return read_host_identity_file(&id_path);
+            }
+            std::fs::rename(&tmp_path, &id_path)
+                .map_err(|e| PairingError::InvalidInput(format!("rename host_identity.json: {e}")))?;
+            cleanup.armed = false;
+            Ok(identity)
+        }
+        Err(err) => Err(PairingError::InvalidInput(format!(
+            "link host_identity.json: {err}"
+        ))),
+    }
+}
+
+fn read_host_identity_file(id_path: &Path) -> Result<DeviceIdentity, PairingError> {
+    let raw = std::fs::read_to_string(id_path)
+        .map_err(|e| PairingError::InvalidInput(format!("read host_identity.json: {e}")))?;
+    let parsed: PersistedDeviceIdentityFile = serde_json::from_str(&raw)
+        .map_err(|e| PairingError::InvalidInput(format!("parse host_identity.json: {e}")))?;
+    let ed_seed = decode_hex_array::<32>(&parsed.ed25519_seed_hex)?;
+    let x_seed = decode_hex_array::<32>(&parsed.x25519_seed_hex)?;
+    Ok(DeviceIdentity::from_seeds(ed_seed, x_seed))
+}
+
+async fn persist_pairing_slot_to_store<S: HostStore>(
+    store: &S,
+    offer: &PairingOfferV2,
+    now_ms: i64,
+) -> Result<(), PairingError> {
+    let mut records: Vec<PersistedPairingSlotRecord> = store
+        .get_raw_host_setting(ACTIVE_PAIRING_SLOTS_SETTING_KEY)
+        .await?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    records.retain(|r| !r.burned && !r.consumed && r.expires_at_ms >= now_ms);
+    records.push(PersistedPairingSlotRecord {
+        slot_id: offer.pairing_slot_id.clone(),
+        one_time_token: offer.one_time_token.clone(),
+        expires_at_ms: offer.expires_at_ms,
+        failed_attempts: 0,
+        consumed: false,
+        burned: false,
+    });
+    if records.len() > 16 {
+        let drain_count = records.len() - 16;
+        records.drain(0..drain_count);
+    }
+    let encoded = serde_json::to_string(&records)
+        .map_err(|e| PairingError::InvalidInput(format!("encode pairing slots: {e}")))?;
+    store
+        .put_raw_host_setting(ACTIVE_PAIRING_SLOTS_SETTING_KEY, &encoded, now_ms)
+        .await?;
+    Ok(())
+}
+
+/// Async version of `generate_cli_pairing_offer` for in-process async callers and tests (`S-35`).
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_cli_pairing_offer_async(
+    db_path: Option<&Path>,
+    host_id: &str,
+    host_alias: &str,
+    now_ms: i64,
+    iroh_node_id: Option<String>,
+    lan_addrs: Vec<String>,
+    relay_url: Option<String>,
+) -> Result<(PairingOfferV2, String), PairingError> {
+    let (store, identity) = match db_path {
+        Some(path) => {
+            crate::daemon_runtime::validate_path_not_legacy_v1(path, "db_path", Some(host_id))
+                .map_err(|e| PairingError::InvalidInput(e.summary))?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let id = load_or_create_host_identity(parent)?;
+            let st = SqliteHostStore::open_file(path, host_id)?;
+            (st, id)
+        }
+        None => (
+            SqliteHostStore::open_in_memory(host_id)?,
+            DeviceIdentity::generate()?,
+        ),
+    };
+    let coordinator = HostPairingCoordinator::new(host_id, host_alias, identity, store);
+    let offer = coordinator.create_pairing_offer(now_ms, iroh_node_id, lan_addrs, relay_url)?;
+    if db_path.is_some() {
+        persist_pairing_slot_to_store(coordinator.store(), &offer, now_ms).await?;
+    }
+    let banner = format_cli_pair_banner(&offer);
+    Ok((offer, banner))
+}
+
 /// High-level CLI entrypoint helper used by `bins/cc-daemon` (`cc-daemon pair`) so `cc-daemon`
 /// preserves the strict §1.2 DAG (`cc-daemon -> cc-engine + cc-transport + cc-protocol`).
 pub fn generate_cli_pairing_offer(
@@ -309,15 +523,57 @@ pub fn generate_cli_pairing_offer(
     lan_addrs: Vec<String>,
     relay_url: Option<String>,
 ) -> Result<(PairingOfferV2, String), PairingError> {
-    let store = match db_path {
-        Some(path) => SqliteHostStore::open_file(path, host_id)?,
-        None => SqliteHostStore::open_in_memory(host_id)?,
-    };
-    let identity = DeviceIdentity::generate()?;
-    let coordinator = HostPairingCoordinator::new(host_id, host_alias, identity, store);
-    let offer = coordinator.create_pairing_offer(now_ms, iroh_node_id, lan_addrs, relay_url)?;
-    let banner = format_cli_pair_banner(&offer);
-    Ok((offer, banner))
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            return tokio::task::block_in_place(|| {
+                handle.block_on(generate_cli_pairing_offer_async(
+                    db_path,
+                    host_id,
+                    host_alias,
+                    now_ms,
+                    iroh_node_id,
+                    lan_addrs,
+                    relay_url,
+                ))
+            });
+        }
+        // Safe on `current_thread` Tokio runtimes: run isolated current_thread runtime on a scoped OS thread.
+        return std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            PairingError::InvalidInput(format!("init pairing runtime: {e}"))
+                        })?;
+                    rt.block_on(generate_cli_pairing_offer_async(
+                        db_path,
+                        host_id,
+                        host_alias,
+                        now_ms,
+                        iroh_node_id,
+                        lan_addrs,
+                        relay_url,
+                    ))
+                })
+                .join()
+                .map_err(|_| PairingError::InvalidInput("pairing worker thread panicked".into()))?
+        });
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| PairingError::InvalidInput(format!("init pairing runtime: {e}")))?;
+    rt.block_on(generate_cli_pairing_offer_async(
+        db_path,
+        host_id,
+        host_alias,
+        now_ms,
+        iroh_node_id,
+        lan_addrs,
+        relay_url,
+    ))
 }
 
 /// Host-side E2EE pairing & instant revocation coordinator backed by `HostStore` (`S-04`).
@@ -358,6 +614,197 @@ impl<S: HostStore> HostPairingCoordinator<S> {
 
     pub fn store(&self) -> &S {
         &self.store
+    }
+
+    /// Syncs any active pairing slots created by out-of-process `cc-daemon pair` invocations
+    /// from `host_settings["active_pairing_slots_json"]` into memory (`S-35`).
+    pub async fn reload_persisted_pairing_slots(&self, now_ms: i64) -> Result<(), PairingError> {
+        let Some(raw) = self
+            .store
+            .get_raw_host_setting(ACTIVE_PAIRING_SLOTS_SETTING_KEY)
+            .await?
+        else {
+            return Ok(());
+        };
+        let records: Vec<PersistedPairingSlotRecord> =
+            serde_json::from_str(&raw).unwrap_or_default();
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| PairingError::InvalidInput("pairing state poisoned".into()))?;
+        for rec in records {
+            if rec.burned || rec.consumed || now_ms > rec.expires_at_ms {
+                continue;
+            }
+            guard.slots.entry(rec.slot_id).or_insert(PairingSlot {
+                one_time_token: rec.one_time_token,
+                expires_at_ms: rec.expires_at_ms,
+                failed_attempts: rec.failed_attempts,
+                consumed: rec.consumed,
+                burned: rec.burned,
+            });
+        }
+        Ok(())
+    }
+
+    /// Persists updated pairing slot states back to `host_settings`, merging concurrently added
+    /// out-of-process `cc-daemon pair` slots so sibling slots are never wiped (`S-35`).
+    pub async fn save_persisted_pairing_slots(&self, now_ms: i64) -> Result<(), PairingError> {
+        let existing_on_disk: Vec<PersistedPairingSlotRecord> = self
+            .store
+            .get_raw_host_setting(ACTIVE_PAIRING_SLOTS_SETTING_KEY)
+            .await?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        let merged: Vec<PersistedPairingSlotRecord> = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| PairingError::InvalidInput("pairing state poisoned".into()))?;
+            let mut by_id: HashMap<String, PersistedPairingSlotRecord> = HashMap::new();
+            for rec in existing_on_disk {
+                if !rec.burned
+                    && !rec.consumed
+                    && rec.expires_at_ms >= now_ms
+                    && !guard.slots.contains_key(&rec.slot_id)
+                {
+                    by_id.insert(rec.slot_id.clone(), rec);
+                }
+            }
+            for (slot_id, s) in &guard.slots {
+                if !s.burned && !s.consumed && s.expires_at_ms >= now_ms {
+                    by_id.insert(
+                        slot_id.clone(),
+                        PersistedPairingSlotRecord {
+                            slot_id: slot_id.clone(),
+                            one_time_token: s.one_time_token.clone(),
+                            expires_at_ms: s.expires_at_ms,
+                            failed_attempts: s.failed_attempts,
+                            consumed: s.consumed,
+                            burned: s.burned,
+                        },
+                    );
+                }
+            }
+            by_id.into_values().collect()
+        };
+        let encoded = serde_json::to_string(&merged)
+            .map_err(|e| PairingError::InvalidInput(format!("encode pairing slots: {e}")))?;
+        self.store
+            .put_raw_host_setting(ACTIVE_PAIRING_SLOTS_SETTING_KEY, &encoded, now_ms)
+            .await?;
+        Ok(())
+    }
+
+    /// End-to-end live daemon pairing command handler (`S-35`): reloads persisted `cc-daemon pair`
+    /// slots, rejects explicitly revoked clients, validates TTL/token/3-strike lockout, durably
+    /// persists updated slot state before authorizing, and commits `AuthorizedClient`.
+    pub async fn handle_complete_pairing_handshake(
+        &self,
+        cmd_id: Uuid,
+        req: PairingHandshakeRequest,
+        auto_confirm_sas: bool,
+        now_ms: i64,
+    ) -> Result<(PairingChallenge, Option<(AuthorizedClientSummary, u64)>), PairingError> {
+        if !auto_confirm_sas {
+            return Err(PairingError::InvalidInput(
+                "interactive SAS confirmation over RPC is not supported yet; pass autoConfirmSas=true"
+                    .into(),
+            ));
+        }
+
+        let _gate = self.revoke_gate.lock().await;
+
+        // Never allow an explicitly revoked Ed25519 client identity to resurrect itself via re-pairing.
+        let req_pub_norm = req.client_ed25519_pub_hex.trim().to_ascii_lowercase();
+        let existing_clients = self.store.list_authorized_clients().await?;
+        if existing_clients.iter().any(|c| {
+            c.revoked_at_ms.is_some() && c.client_pubkey_hex.eq_ignore_ascii_case(&req_pub_norm)
+        }) {
+            return Err(PairingError::DeviceRevoked(req_pub_norm));
+        }
+
+        self.reload_persisted_pairing_slots(now_ms).await?;
+        let challenge_res = self.begin_handshake(req, now_ms);
+        let save_res = self.save_persisted_pairing_slots(now_ms).await;
+        let challenge = match challenge_res {
+            Ok(ch) => {
+                // Fail closed: never authorize if consuming the single-use slot failed to persist!
+                save_res?;
+                ch
+            }
+            Err(err) => {
+                // Best-effort persist of failed_attempts/3-strike burn, then return original pairing error.
+                if let Err(save_err) = save_res {
+                    eprintln!("[cc-engine] WARN: persist pairing slot strike count failed: {save_err}");
+                }
+                return Err(err);
+            }
+        };
+
+        let session = {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| PairingError::InvalidInput("pairing state poisoned".into()))?;
+            guard
+                .pending_sas
+                .remove(&challenge.pairing_session_id)
+                .ok_or_else(|| PairingError::TokenExpired("pairing session not found".into()))?
+        };
+        if now_ms > session.expires_at_ms {
+            return Err(PairingError::TokenExpired(
+                "SAS confirmation window expired".into(),
+            ));
+        }
+        let outcome = self
+            .store
+            .commit_idempotent(
+                cmd_id,
+                &session.client_ed25519_pub_hex,
+                HostMutation::PairAuthorizedClient {
+                    client_pubkey_hex: session.client_ed25519_pub_hex.clone(),
+                    x25519_pubkey_hex: session.client_x25519_pub_hex.clone(),
+                    device_alias: session.device_alias.clone(),
+                    client_form: session.client_form,
+                    paired_at_ms: now_ms,
+                    vapid_sub_json: None,
+                },
+            )
+            .await?;
+        let event_seq = match outcome {
+            cc_db::CommitOutcome::Applied { envelope } => envelope.event_seq,
+            cc_db::CommitOutcome::Duplicate { result_seq } => result_seq,
+        };
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .map_err(|_| PairingError::InvalidInput("pairing state poisoned".into()))?;
+            guard.audit_log.push(PairingAuditEntry {
+                ts_ms: now_ms,
+                event: PairingAuditEvent::ClientPaired {
+                    client_pubkey_hex: session.client_ed25519_pub_hex.clone(),
+                    device_alias: session.device_alias.clone(),
+                },
+            });
+        }
+        Ok((
+            challenge,
+            Some((
+                AuthorizedClientSummary {
+                    client_pubkey_hex: session.client_ed25519_pub_hex,
+                    x25519_pubkey_hex: session.client_x25519_pub_hex,
+                    device_alias: session.device_alias,
+                    client_form: session.client_form,
+                    paired_at_ms: now_ms,
+                    revoked_at_ms: None,
+                    is_current_device: false,
+                },
+                event_seq,
+            )),
+        ))
     }
 
     /// Generates a new 5-minute single-use `PairingOfferV2` slot.

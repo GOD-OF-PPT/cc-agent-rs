@@ -6,9 +6,10 @@ use crate::types::{
     CommandAck, RouteState, TransportHandshakeHello, TransportHandshakeWelcome, TransportRpcReply,
 };
 use cc_crypto::{
-    DeviceIdentity, SessionCipher, SessionRole, open_offline_frame, seal_offline_frame,
-    sign_mailbox_ack_burn, sign_mailbox_enqueue, sign_mailbox_pull, sign_mailbox_revoke,
-    sign_relay_host_register,
+    DeviceIdentity, SessionCipher, SessionRole, encode_hex, open_offline_frame,
+    seal_offline_frame, sign_mailbox_ack_burn, sign_mailbox_enqueue, sign_mailbox_pull,
+    sign_mailbox_revoke, sign_relay_host_register, sign_relay_wss_handshake,
+    verify_command_envelope, verify_relay_wss_handshake,
 };
 use cc_protocol::{
     AppError, ClientCommandEnvelope, ConnectionPhase, EventEnvelope, FrameCodec, PtyControlFrame,
@@ -16,6 +17,7 @@ use cc_protocol::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -40,12 +42,21 @@ enum RelayWssRpcEnvelope {
     Handshake {
         hello: TransportHandshakeHello,
         reply_x25519_pub: [u8; 32],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sig_hex: Option<String>,
     },
     Command {
         hello: TransportHandshakeHello,
         command: Box<ClientCommandEnvelope>,
         reply_x25519_pub: [u8; 32],
     },
+}
+
+fn current_wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Connects to `cc-relay` `/ws/e2ee` with optional private `X-CC-Relay-Token` header.
@@ -163,6 +174,14 @@ pub async fn probe_relay_wss_handshake(
     }
 
     let req_id = next_wss_req_id();
+    let reply_x25519_pub = client_identity.x25519_pubkey_bytes();
+    let sig_hex = sign_relay_wss_handshake(
+        client_identity,
+        &target_key_prefix,
+        client_major,
+        client_minor,
+        &reply_x25519_pub,
+    );
     let ctrl_req = RelayWssRpcEnvelope::Handshake {
         hello: TransportHandshakeHello {
             client_major,
@@ -170,8 +189,11 @@ pub async fn probe_relay_wss_handshake(
             client_ed25519_pub_hex: client_identity.ed25519_pubkey_hex(),
             client_x25519_pub_hex: client_identity.x25519_pubkey_hex(),
             since_seq: u64::MAX,
+            pairing_handshake_only: false,
+            handshake_sig_hex: None,
         },
-        reply_x25519_pub: client_identity.x25519_pubkey_bytes(),
+        reply_x25519_pub,
+        sig_hex: Some(sig_hex),
     };
     let (payload, compressed) = FrameCodec::encode_named(&ctrl_req)?;
     let sealed = seal_offline_frame(
@@ -292,6 +314,11 @@ pub async fn send_command_via_relay_wss(
             client_ed25519_pub_hex: client_identity.ed25519_pubkey_hex(),
             client_x25519_pub_hex: client_identity.x25519_pubkey_hex(),
             since_seq: u64::MAX,
+            pairing_handshake_only: matches!(
+                env.command,
+                cc_protocol::ClientCommand::CompletePairingHandshake { .. }
+            ),
+            handshake_sig_hex: None,
         },
         command: Box::new(env),
         reply_x25519_pub: client_identity.x25519_pubkey_bytes(),
@@ -489,7 +516,16 @@ impl RelayWssHostServer {
         timeout: Duration,
     ) -> Result<Self, TransportError> {
         let prefix = state.identity.target_key_prefix();
+        let started_at = Instant::now();
+        let use_wall_clock = (current_wall_ms().saturating_sub(now_ms)).abs() <= 60_000;
         let mut ws = connect_relay_ws(ws_url, auth_token, timeout).await?;
+        // Subscribe BEFORE snapshotting `initial_events` and `initial_allowlist` (in that exact order)
+        // so every event in `initial_events` is reflected in `initial_allowlist`, while any pairing or
+        // revocation committed during the `RegisterHost` RTT strictly arrives on `bcast_rx`/`revoke_rx` (`S-35` R4).
+        let mut bcast_rx = state.subscribe_broadcast();
+        let mut revoke_rx = state.subscribe_revocations();
+        let initial_events = state.events_since(0).await;
+        let initial_allowlist = state.authorized_clients_snapshot().await;
         let sig = sign_relay_host_register(&state.identity, &prefix, now_ms);
         send_relay_packet(
             &mut ws,
@@ -498,7 +534,7 @@ impl RelayWssHostServer {
                 host_ed25519_pub_hex: state.identity.ed25519_pubkey_hex(),
                 ts_ms: now_ms,
                 sig_hex: sig,
-                authorized_client_pubkeys: None,
+                authorized_client_pubkeys: initial_allowlist,
                 dnd_window_utc: None,
             },
         )
@@ -511,11 +547,11 @@ impl RelayWssHostServer {
             _ => return Err(TransportError::Protocol("host registration rejected".into())),
         }
 
-        let mut bcast_rx = state.subscribe_broadcast();
+        let mut stream_session_key_hex = encode_hex(&session_key);
         let mut cipher = SessionCipher::from_raw_key(session_key, SessionRole::Host);
         let mut published_seq = 0u64;
 
-        for ev in state.events_since(0).await {
+        for ev in initial_events {
             published_seq = published_seq.max(ev.event_seq);
             let (payload, compressed) = FrameCodec::encode_named(&ev)?;
             let wf =
@@ -533,6 +569,17 @@ impl RelayWssHostServer {
         let (pty_out_tx, mut pty_out_rx) = mpsc::channel::<PtyControlFrame>(4);
         let mut pty_out_seq = 1u64;
         let join = tokio::spawn(async move {
+            let next_sync_ts = |base_now_ms: i64, started: Instant, wall_mode: bool| -> i64 {
+                if wall_mode {
+                    current_wall_ms()
+                } else {
+                    base_now_ms + started.elapsed().as_millis() as i64
+                }
+            };
+            // Tracks revoked client pubkeys whose stream key rotation & Relay allowlist sync
+            // have already been executed so `revoke_rx`, `bcast_rx`, and inline `Command`
+            // never double-rotate and orphan an emitted event's key (`S-35` R2).
+            let mut handled_revocations: HashSet<String> = HashSet::new();
             loop {
                 tokio::select! {
                     biased;
@@ -540,19 +587,226 @@ impl RelayWssHostServer {
                         let _ = ws.close(None).await;
                         break;
                     }
-                    live = bcast_rx.recv() => {
-                        match live {
-                            Ok(ev) if ev.event_seq > published_seq => {
-                                published_seq = ev.event_seq;
-                                if let Ok((payload, compressed)) = FrameCodec::encode_named(&ev)
-                                    && let Ok(wf) = cipher.seal_frame(StreamKind::Event, prefix, ev.event_seq, &payload, compressed)
-                                    && let Ok(raw) = wf.encode_wire()
-                                {
-                                    let _ = send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await;
+                    revoked_res = revoke_rx.recv() => {
+                        match revoked_res {
+                            Ok(pk) => {
+                                let norm = pk.trim().to_ascii_lowercase();
+                                if handled_revocations.insert(norm) {
+                                    let Ok(fresh) = DeviceIdentity::generate() else {
+                                        break;
+                                    };
+                                    let rotated_key = fresh.x25519_seed();
+                                    cipher = SessionCipher::from_raw_key(rotated_key, SessionRole::Host);
+                                    stream_session_key_hex = encode_hex(&rotated_key);
+                                    if let Some(allowlist) = state.authorized_clients_snapshot().await {
+                                        let sync_ts = next_sync_ts(now_ms, started_at, use_wall_clock);
+                                        let sync_sig = sign_relay_host_register(&state.identity, &prefix, sync_ts);
+                                        if send_relay_packet(
+                                            &mut ws,
+                                            &RelayPacket::RegisterHost {
+                                                target_key_prefix: prefix,
+                                                host_ed25519_pub_hex: state.identity.ed25519_pubkey_hex(),
+                                                ts_ms: sync_ts,
+                                                sig_hex: sync_sig,
+                                                authorized_client_pubkeys: Some(allowlist),
+                                                dnd_window_utc: None,
+                                            },
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                // Fail closed on lagged revocations: rotate stream key immediately and
+                                // resync authoritative allowlist to `cc-relay` (`S-35` R3).
+                                let Ok(fresh) = DeviceIdentity::generate() else {
+                                    break;
+                                };
+                                let rotated_key = fresh.x25519_seed();
+                                cipher = SessionCipher::from_raw_key(rotated_key, SessionRole::Host);
+                                stream_session_key_hex = encode_hex(&rotated_key);
+                                if let Some(allowlist) = state.authorized_clients_snapshot().await {
+                                    let sync_ts = next_sync_ts(now_ms, started_at, use_wall_clock);
+                                    let sync_sig = sign_relay_host_register(&state.identity, &prefix, sync_ts);
+                                    if send_relay_packet(
+                                        &mut ws,
+                                        &RelayPacket::RegisterHost {
+                                            target_key_prefix: prefix,
+                                            host_ed25519_pub_hex: state.identity.ed25519_pubkey_hex(),
+                                            ts_ms: sync_ts,
+                                            sig_hex: sync_sig,
+                                            authorized_client_pubkeys: Some(allowlist),
+                                            dnd_window_utc: None,
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                             Err(broadcast::error::RecvError::Closed) => break,
-                            _ => {}
+                        }
+                    }
+                    live = bcast_rx.recv() => {
+                        match live {
+                            Ok(ev) => {
+                                // Always process `AuthorizedClientUpdated` (even if `event_seq <= published_seq`
+                                // from out-of-order concurrent IPC vs WSS RPC), gating only `BlindWireFrame`
+                                // republishing on `event_seq > published_seq` (`S-35` R4).
+                                if let cc_protocol::DomainEvent::AuthorizedClientUpdated {
+                                    ref client_pubkey_hex,
+                                    revoked,
+                                    ..
+                                } = ev.event
+                                {
+                                    let should_sync = if revoked {
+                                        let norm = client_pubkey_hex.trim().to_ascii_lowercase();
+                                        if handled_revocations.insert(norm) {
+                                            let Ok(fresh) = DeviceIdentity::generate() else {
+                                                break;
+                                            };
+                                            let rotated_key = fresh.x25519_seed();
+                                            cipher = SessionCipher::from_raw_key(rotated_key, SessionRole::Host);
+                                            stream_session_key_hex = encode_hex(&rotated_key);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        true
+                                    };
+                                    if should_sync
+                                        && let Some(allowlist) = state.authorized_clients_snapshot().await
+                                    {
+                                        let sync_ts = next_sync_ts(now_ms, started_at, use_wall_clock);
+                                        let sync_sig = sign_relay_host_register(&state.identity, &prefix, sync_ts);
+                                        if send_relay_packet(
+                                            &mut ws,
+                                            &RelayPacket::RegisterHost {
+                                                target_key_prefix: prefix,
+                                                host_ed25519_pub_hex: state.identity.ed25519_pubkey_hex(),
+                                                ts_ms: sync_ts,
+                                                sig_hex: sync_sig,
+                                                authorized_client_pubkeys: Some(allowlist),
+                                                dnd_window_utc: None,
+                                            },
+                                        )
+                                        .await
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if ev.event_seq > published_seq {
+                                    published_seq = ev.event_seq;
+                                    if let Ok((payload, compressed)) = FrameCodec::encode_named(&ev)
+                                        && let Ok(wf) = cipher.seal_frame(StreamKind::Event, prefix, ev.event_seq, &payload, compressed)
+                                        && let Ok(raw) = wf.encode_wire()
+                                        && send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let missed = state.events_since(published_seq).await;
+                                let mut send_failed = false;
+                                let mut allowlist_synced = false;
+                                for ev in missed {
+                                    published_seq = published_seq.max(ev.event_seq);
+                                    if let cc_protocol::DomainEvent::AuthorizedClientUpdated {
+                                        ref client_pubkey_hex,
+                                        revoked,
+                                        ..
+                                    } = ev.event
+                                    {
+                                        let should_sync = if revoked {
+                                            let norm = client_pubkey_hex.trim().to_ascii_lowercase();
+                                            if handled_revocations.insert(norm) {
+                                                let Ok(fresh) = DeviceIdentity::generate() else {
+                                                    send_failed = true;
+                                                    break;
+                                                };
+                                                let rotated_key = fresh.x25519_seed();
+                                                cipher = SessionCipher::from_raw_key(rotated_key, SessionRole::Host);
+                                                stream_session_key_hex = encode_hex(&rotated_key);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            true
+                                        };
+                                        if should_sync
+                                            && let Some(allowlist) = state.authorized_clients_snapshot().await
+                                        {
+                                            let sync_ts = next_sync_ts(now_ms, started_at, use_wall_clock);
+                                            let sync_sig = sign_relay_host_register(&state.identity, &prefix, sync_ts);
+                                            if send_relay_packet(
+                                                &mut ws,
+                                                &RelayPacket::RegisterHost {
+                                                    target_key_prefix: prefix,
+                                                    host_ed25519_pub_hex: state.identity.ed25519_pubkey_hex(),
+                                                    ts_ms: sync_ts,
+                                                    sig_hex: sync_sig,
+                                                    authorized_client_pubkeys: Some(allowlist),
+                                                    dnd_window_utc: None,
+                                                },
+                                            )
+                                            .await
+                                            .is_err()
+                                            {
+                                                send_failed = true;
+                                                break;
+                                            }
+                                            allowlist_synced = true;
+                                        }
+                                    }
+                                    if let Ok((payload, compressed)) = FrameCodec::encode_named(&ev)
+                                        && let Ok(wf) = cipher.seal_frame(StreamKind::Event, prefix, ev.event_seq, &payload, compressed)
+                                        && let Ok(raw) = wf.encode_wire()
+                                        && send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await.is_err()
+                                    {
+                                        send_failed = true;
+                                        break;
+                                    }
+                                }
+                                // Always resync authoritative allowlist on `bcast_rx` lag even if `missed` was empty (`S-35` R4).
+                                if !send_failed
+                                    && !allowlist_synced
+                                    && let Some(allowlist) = state.authorized_clients_snapshot().await
+                                {
+                                    let sync_ts = next_sync_ts(now_ms, started_at, use_wall_clock);
+                                    let sync_sig = sign_relay_host_register(&state.identity, &prefix, sync_ts);
+                                    if send_relay_packet(
+                                        &mut ws,
+                                        &RelayPacket::RegisterHost {
+                                            target_key_prefix: prefix,
+                                            host_ed25519_pub_hex: state.identity.ed25519_pubkey_hex(),
+                                            ts_ms: sync_ts,
+                                            sig_hex: sync_sig,
+                                            authorized_client_pubkeys: Some(allowlist),
+                                            dnd_window_utc: None,
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        send_failed = true;
+                                    }
+                                }
+                                if send_failed {
+                                    break;
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
                     incoming = ws.next() => {
@@ -572,12 +826,12 @@ impl RelayWssHostServer {
                             continue;
                         }
                         if wf.header.stream_kind == StreamKind::Pty {
-                            let pt_res = if wf.header.is_sealed_offline() {
-                                open_offline_frame(&state.identity.x25519_seed(), &wf)
-                            } else {
-                                cipher.open_frame(&wf)
-                            };
-                            if let Ok(pt) = pt_res
+                            // Never accept unauthenticated `flags.bit1 = 1` sealed frames for PTY execution:
+                            // only clients holding the active authenticated `SessionCipher` may drive PTY I/O.
+                            if wf.header.is_sealed_offline() {
+                                continue;
+                            }
+                            if let Ok(pt) = cipher.open_frame(&wf)
                                 && let Ok(pty_frame) = FrameCodec::decode_named::<PtyControlFrame>(&pt, wf.header.is_compressed())
                                 && let Some(handler) = &state.on_pty_frame
                             {
@@ -598,7 +852,22 @@ impl RelayWssHostServer {
                             continue;
                         };
                         match req {
-                            RelayWssRpcEnvelope::Handshake { hello, reply_x25519_pub } => {
+                            RelayWssRpcEnvelope::Handshake { hello, reply_x25519_pub, sig_hex } => {
+                                let reply_x_hex = encode_hex(&reply_x25519_pub);
+                                let pop_ok = sig_hex.as_deref().is_some_and(|sig| {
+                                    verify_relay_wss_handshake(
+                                        &hello.client_ed25519_pub_hex,
+                                        &prefix,
+                                        hello.client_major,
+                                        hello.client_minor,
+                                        &reply_x25519_pub,
+                                        sig,
+                                    )
+                                    .is_ok()
+                                }) && hello
+                                    .client_x25519_pub_hex
+                                    .trim()
+                                    .eq_ignore_ascii_case(&reply_x_hex);
                                 let err_opt = if hello.client_major != state.capabilities.protocol_major {
                                     Some(AppError::protocol_major_mismatch(
                                         hello.client_major,
@@ -606,6 +875,12 @@ impl RelayWssHostServer {
                                         state.capabilities.protocol_major,
                                         state.capabilities.protocol_minor,
                                         Some(state.host_id.clone()),
+                                    ))
+                                } else if !pop_ok {
+                                    Some(AppError::from_code(
+                                        cc_protocol::ErrorCode::FrameIntegrityFailed,
+                                        Some(state.host_id.clone()),
+                                        None,
                                     ))
                                 } else {
                                     state.verify_client_pubkey(&hello.client_ed25519_pub_hex).await.err()
@@ -615,6 +890,11 @@ impl RelayWssHostServer {
                                     host_alias: state.host_alias.clone(),
                                     capabilities: state.capabilities.clone(),
                                     session_salt: [0u8; 32],
+                                    relay_session_key_hex: if err_opt.is_none() {
+                                        Some(stream_session_key_hex.clone())
+                                    } else {
+                                        None
+                                    },
                                     error: err_opt,
                                 };
                                 if let Ok((rep_p, rep_c)) = FrameCodec::encode_named(&welcome)
@@ -627,17 +907,43 @@ impl RelayWssHostServer {
                                         rep_c,
                                     )
                                     && let Ok(raw) = rep_wf.encode_wire()
+                                    && send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await.is_err()
                                 {
-                                    let _ = send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await;
+                                    break;
                                 }
                             }
                             RelayWssRpcEnvelope::Command { hello, command, reply_x25519_pub } => {
-                                let auth_err = if command.host_id != state.host_id {
+                                let reply_x_hex = encode_hex(&reply_x25519_pub);
+                                let sig_valid = verify_command_envelope(&command).is_ok();
+                                let pairing_req = match &command.command {
+                                    cc_protocol::ClientCommand::CompletePairingHandshake { request, .. } => Some(request),
+                                    _ => None,
+                                };
+                                let auth_err = if command.host_id != state.host_id || !sig_valid {
                                     Some(AppError::from_code(
                                         cc_protocol::ErrorCode::FrameIntegrityFailed,
                                         Some(state.host_id.clone()),
                                         None,
                                     ))
+                                } else if let Some(req) = pairing_req {
+                                    let req_ed = req.client_ed25519_pub_hex.trim();
+                                    let req_x = req.client_x25519_pub_hex.trim();
+                                    if state.is_client_explicitly_revoked(&hello.client_ed25519_pub_hex).await
+                                        || state.is_client_explicitly_revoked(&command.client_pubkey_hex).await
+                                        || state.is_client_explicitly_revoked(req_ed).await
+                                        || !command.client_pubkey_hex.trim().eq_ignore_ascii_case(hello.client_ed25519_pub_hex.trim())
+                                        || !req_ed.eq_ignore_ascii_case(hello.client_ed25519_pub_hex.trim())
+                                        || !req_x.eq_ignore_ascii_case(hello.client_x25519_pub_hex.trim())
+                                        || !req_x.eq_ignore_ascii_case(&reply_x_hex)
+                                    {
+                                        Some(AppError::from_code(
+                                            cc_protocol::ErrorCode::DeviceRevoked,
+                                            Some(state.host_id.clone()),
+                                            None,
+                                        ))
+                                    } else {
+                                        None
+                                    }
                                 } else if let Err(err) = state.verify_client_pubkey(&hello.client_ed25519_pub_hex).await {
                                     Some(err)
                                 } else if let Err(err) = state.verify_client_pubkey(&command.client_pubkey_hex).await {
@@ -666,14 +972,65 @@ impl RelayWssHostServer {
                                 } else {
                                     match (state.on_command)(*command) {
                                         Ok((ack, emitted)) => {
+                                            let mut auth_changed = false;
+                                            let mut send_failed = false;
                                             for ev in emitted {
+                                                let mut rotate_now = false;
+                                                if let cc_protocol::DomainEvent::AuthorizedClientUpdated {
+                                                    ref client_pubkey_hex,
+                                                    revoked,
+                                                    ..
+                                                } = ev.event
+                                                {
+                                                    auth_changed = true;
+                                                    if revoked {
+                                                        let norm = client_pubkey_hex.trim().to_ascii_lowercase();
+                                                        rotate_now = handled_revocations.insert(norm);
+                                                    }
+                                                }
                                                 published_seq = published_seq.max(ev.event_seq);
                                                 state.push_event(ev.clone()).await;
+                                                if rotate_now {
+                                                    let Ok(fresh) = DeviceIdentity::generate() else {
+                                                        send_failed = true;
+                                                        break;
+                                                    };
+                                                    let rotated_key = fresh.x25519_seed();
+                                                    cipher = SessionCipher::from_raw_key(rotated_key, SessionRole::Host);
+                                                    stream_session_key_hex = encode_hex(&rotated_key);
+                                                }
                                                 if let Ok((ep, ec)) = FrameCodec::encode_named(&ev)
                                                     && let Ok(ewf) = cipher.seal_frame(StreamKind::Event, prefix, ev.event_seq, &ep, ec)
                                                     && let Ok(raw) = ewf.encode_wire()
+                                                    && send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await.is_err()
                                                 {
-                                                    let _ = send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await;
+                                                    send_failed = true;
+                                                    break;
+                                                }
+                                            }
+                                            if send_failed {
+                                                break;
+                                            }
+                                            if auth_changed
+                                                && let Some(allowlist) = state.authorized_clients_snapshot().await
+                                            {
+                                                let sync_ts = next_sync_ts(now_ms, started_at, use_wall_clock);
+                                                let sync_sig = sign_relay_host_register(&state.identity, &prefix, sync_ts);
+                                                if send_relay_packet(
+                                                    &mut ws,
+                                                    &RelayPacket::RegisterHost {
+                                                        target_key_prefix: prefix,
+                                                        host_ed25519_pub_hex: state.identity.ed25519_pubkey_hex(),
+                                                        ts_ms: sync_ts,
+                                                        sig_hex: sync_sig,
+                                                        authorized_client_pubkeys: Some(allowlist),
+                                                        dnd_window_utc: None,
+                                                    },
+                                                )
+                                                .await
+                                                .is_err()
+                                                {
+                                                    break;
                                                 }
                                             }
                                             TransportRpcReply::Ack(ack)
@@ -691,8 +1048,9 @@ impl RelayWssHostServer {
                                         rep_c,
                                     )
                                     && let Ok(raw) = rep_wf.encode_wire()
+                                    && send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await.is_err()
                                 {
-                                    let _ = send_relay_packet(&mut ws, &RelayPacket::BlindWireFrame { raw_wire_frame: raw }).await;
+                                    break;
                                 }
                             }
                         }
@@ -709,13 +1067,17 @@ impl RelayWssHostServer {
                             && let Ok(raw) = wf.encode_wire()
                         {
                             pty_out_seq = pty_out_seq.saturating_add(1);
-                            let _ = send_relay_packet(
+                            if send_relay_packet(
                                 &mut ws,
                                 &RelayPacket::BlindWireFrame {
                                     raw_wire_frame: raw,
                                 },
                             )
-                            .await;
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
@@ -726,6 +1088,11 @@ impl RelayWssHostServer {
             shutdown_tx: Some(shutdown_tx),
             join,
         })
+    }
+
+    /// Returns `true` if the underlying Relay WebSocket forwarding loop has exited (e.g. remote close/error).
+    pub fn is_finished(&self) -> bool {
+        self.join.is_finished()
     }
 
     pub async fn shutdown(mut self) {

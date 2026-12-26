@@ -402,3 +402,113 @@ pub fn verify_relay_host_register(
     let digest = canonical_relay_host_register_digest(target_key_prefix, ts_ms);
     verify_ed25519(&pubkey, &digest, &sig)
 }
+
+/// Canonical digest signed by a Client proving Ed25519 possession during Tier-3 Relay WSS
+/// handshake before the Host discloses the active `relay_session_key_hex` (`S-35` / `S-36`).
+pub fn canonical_relay_wss_handshake_digest(
+    target_key_prefix: &[u8; 16],
+    client_major: u8,
+    client_minor: u8,
+    reply_x25519_pub: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cc-relay-wss-handshake-v2");
+    hasher.update(target_key_prefix);
+    hasher.update(&[client_major, client_minor]);
+    hasher.update(reply_x25519_pub);
+    *hasher.finalize().as_bytes()
+}
+
+pub fn sign_relay_wss_handshake(
+    client_identity: &DeviceIdentity,
+    target_key_prefix: &[u8; 16],
+    client_major: u8,
+    client_minor: u8,
+    reply_x25519_pub: &[u8; 32],
+) -> String {
+    let digest = canonical_relay_wss_handshake_digest(
+        target_key_prefix,
+        client_major,
+        client_minor,
+        reply_x25519_pub,
+    );
+    encode_hex(&client_identity.sign(&digest))
+}
+
+pub fn verify_relay_wss_handshake(
+    client_pubkey_hex: &str,
+    target_key_prefix: &[u8; 16],
+    client_major: u8,
+    client_minor: u8,
+    reply_x25519_pub: &[u8; 32],
+    sig_hex: &str,
+) -> Result<(), CryptoError> {
+    let pubkey: [u8; 32] = decode_hex_array(client_pubkey_hex)?;
+    validate_ed25519_pubkey(&pubkey)?;
+    let sig: [u8; 64] = decode_hex_array(sig_hex)?;
+    let digest = canonical_relay_wss_handshake_digest(
+        target_key_prefix,
+        client_major,
+        client_minor,
+        reply_x25519_pub,
+    );
+    verify_ed25519(&pubkey, &digest, &sig)
+}
+
+/// Canonical digest signed by a Client proving Ed25519 possession during direct stream
+/// (`Tier-0 IPC` / `Tier-1 LAN` / `Tier-2 iroh QUIC`) handshakes (`S-35` R2).
+pub fn canonical_transport_stream_handshake_digest(
+    host_x25519_pub: &[u8; 32],
+    client_major: u8,
+    client_minor: u8,
+    pairing_handshake_only: bool,
+    client_x25519_pub: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cc-transport-stream-handshake-v2");
+    hasher.update(host_x25519_pub);
+    hasher.update(&[client_major, client_minor, u8::from(pairing_handshake_only)]);
+    hasher.update(client_x25519_pub);
+    *hasher.finalize().as_bytes()
+}
+
+pub fn sign_transport_stream_handshake(
+    client_identity: &DeviceIdentity,
+    host_x25519_pub: &[u8; 32],
+    client_major: u8,
+    client_minor: u8,
+    pairing_handshake_only: bool,
+    client_x25519_pub: &[u8; 32],
+) -> String {
+    let digest = canonical_transport_stream_handshake_digest(
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        pairing_handshake_only,
+        client_x25519_pub,
+    );
+    encode_hex(&client_identity.sign(&digest))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_transport_stream_handshake(
+    client_pubkey_hex: &str,
+    host_x25519_pub: &[u8; 32],
+    client_major: u8,
+    client_minor: u8,
+    pairing_handshake_only: bool,
+    client_x25519_pub: &[u8; 32],
+    sig_hex: &str,
+) -> Result<(), CryptoError> {
+    let pubkey: [u8; 32] = decode_hex_array(client_pubkey_hex)?;
+    validate_ed25519_pubkey(&pubkey)?;
+    let sig: [u8; 64] = decode_hex_array(sig_hex)?;
+    let digest = canonical_transport_stream_handshake_digest(
+        host_x25519_pub,
+        client_major,
+        client_minor,
+        pairing_handshake_only,
+        client_x25519_pub,
+    );
+    verify_ed25519(&pubkey, &digest, &sig)
+}

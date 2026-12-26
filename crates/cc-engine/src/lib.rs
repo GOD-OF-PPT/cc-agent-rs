@@ -6,6 +6,7 @@ pub mod asset_store;
 pub mod burnin_telemetry;
 pub mod checkpoint;
 pub mod cron_scheduler;
+pub mod daemon_runtime;
 pub mod design_pipeline;
 pub mod disposal;
 pub mod external_takeover;
@@ -67,6 +68,13 @@ pub use cron_scheduler::{
     preview_cron_schedule, recompute_next_fire_for_enable, redact_cron_job_summary,
     validate_and_prepare_cron_job_upsert,
 };
+pub use daemon_runtime::{
+    HostRuntimeConfig, HostRuntimeDispatch, LOCAL_HOST_DESCRIPTOR_FILENAME, LocalHostDescriptor,
+    ProductionHostRuntimeDispatch, daemon_now_ms, default_live_host_capabilities,
+    derive_relay_stream_session_key, generate_ephemeral_relay_stream_key,
+    read_local_host_descriptor, remove_local_host_descriptor, validate_path_not_legacy_v1,
+    write_local_host_descriptor,
+};
 pub use disposal::{
     DisposalExecutionOutcome, GhPrAttemptOutcome, GhPrCreateRequest, GhPrProvider,
     ScriptedGhPrProvider, SystemGhPrProvider, build_compare_pr_url,
@@ -121,10 +129,12 @@ pub use plan_manager::{
     validate_scoped_artifact_rel_path, write_scoped_task_artifact, write_workspace_plan_json,
 };
 pub use pairing::{
-    CROCKFORD_ALPHABET, HostPairingCoordinator, MAX_WRONG_CODE_ATTEMPTS, PAIRING_TTL_MS,
-    PairingAuditEntry, PairingAuditEvent, PairingError, decode_pairing_uri, encode_pairing_uri,
+    ACTIVE_PAIRING_SLOTS_SETTING_KEY, CROCKFORD_ALPHABET, HOST_IDENTITY_FILENAME,
+    HostPairingCoordinator, MAX_WRONG_CODE_ATTEMPTS, PAIRING_TTL_MS, PairingAuditEntry,
+    PairingAuditEvent, PairingError, decode_pairing_uri, encode_pairing_uri,
     format_cli_pair_banner, format_short_code_grouped, generate_cli_pairing_offer,
-    generate_short_code, normalize_short_code,
+    generate_cli_pairing_offer_async, generate_short_code, load_or_create_host_identity,
+    normalize_short_code,
 };
 pub use project_manager::{
     ProjectCommandOutcome, ProjectManager, ProjectManagerConfig, check_layer0_dangerous_command,

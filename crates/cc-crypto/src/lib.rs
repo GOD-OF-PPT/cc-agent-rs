@@ -13,11 +13,14 @@ pub use cipher::{
 pub use identity::{
     DeviceIdentity, canonical_command_signing_bytes, canonical_mailbox_ack_digest,
     canonical_mailbox_enqueue_digest, canonical_mailbox_pull_digest,
-    canonical_mailbox_revoke_digest, canonical_relay_host_register_digest, decode_hex,
+    canonical_mailbox_revoke_digest, canonical_relay_host_register_digest,
+    canonical_relay_wss_handshake_digest, canonical_transport_stream_handshake_digest, decode_hex,
     decode_hex_array, encode_hex, sign_mailbox_ack_burn, sign_mailbox_enqueue, sign_mailbox_pull,
-    sign_mailbox_revoke, sign_relay_host_register, validate_ed25519_pubkey,
-    verify_command_envelope, verify_ed25519, verify_mailbox_ack_burn, verify_mailbox_enqueue,
-    verify_mailbox_pull, verify_mailbox_revoke, verify_relay_host_register,
+    sign_mailbox_revoke, sign_relay_host_register, sign_relay_wss_handshake,
+    sign_transport_stream_handshake, validate_ed25519_pubkey, verify_command_envelope,
+    verify_ed25519, verify_mailbox_ack_burn, verify_mailbox_enqueue, verify_mailbox_pull,
+    verify_mailbox_revoke, verify_relay_host_register, verify_relay_wss_handshake,
+    verify_transport_stream_handshake,
 };
 pub use redactor::SecretRedactor;
 pub use sas::{derive_sas_6digit, format_sas_grouped, sas_domain_tag};

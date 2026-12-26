@@ -129,6 +129,10 @@ pub struct TransportHandshakeHello {
     pub client_ed25519_pub_hex: String,
     pub client_x25519_pub_hex: String,
     pub since_seq: u64,
+    #[serde(default)]
+    pub pairing_handshake_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_sig_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,6 +143,8 @@ pub struct TransportHandshakeWelcome {
     pub session_salt: [u8; 32],
     #[serde(default)]
     pub error: Option<AppError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_session_key_hex: Option<String>,
 }
 
 /// Inner RPC reply encrypted inside a `StreamKind::Rpc` `WireFrame`.
