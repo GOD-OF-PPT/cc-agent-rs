@@ -1723,6 +1723,57 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 redact_in_place(run_id, redactor);
             }
         }
+        DomainEvent::OptimizationRunUpdated { run } => {
+            redact_in_place(&mut run.run_id, redactor);
+            redact_in_place(&mut run.project_id, redactor);
+            redact_in_place(&mut run.node_key, redactor);
+            if let Some(v) = &mut run.parent_l2_key {
+                redact_in_place(v, redactor);
+            }
+            if let Some(v) = &mut run.parent_l1_key {
+                redact_in_place(v, redactor);
+            }
+            if let Some(v) = &mut run.base_commit_sha {
+                redact_in_place(v, redactor);
+            }
+            if let Some(v) = &mut run.worktree_branch {
+                redact_in_place(v, redactor);
+            }
+            for id in &mut run.claimed_finding_ids {
+                redact_in_place(id, redactor);
+            }
+            for p in &mut run.touched_paths {
+                redact_in_place(p, redactor);
+            }
+            for rc in &mut run.role_receipts {
+                redact_in_place(&mut rc.triple.model_id, redactor);
+                if let Some(v) = &mut rc.blake3_before {
+                    redact_in_place(v, redactor);
+                }
+                if let Some(v) = &mut rc.blake3_after {
+                    redact_in_place(v, redactor);
+                }
+                redact_in_place(&mut rc.summary, redactor);
+            }
+            if let Some(ge) = &mut run.gate_evaluation {
+                for chk in &mut ge.checks {
+                    redact_in_place(&mut chk.gate_name, redactor);
+                    redact_in_place(&mut chk.detail, redactor);
+                }
+                if let Some(v) = &mut ge.root_cause_excerpt {
+                    redact_in_place(v, redactor);
+                }
+            }
+            if let Some(v) = &mut run.merge_commit_sha {
+                redact_in_place(v, redactor);
+            }
+            if let Some(v) = &mut run.pending_approval_id {
+                redact_in_place(v, redactor);
+            }
+            if let Some(v) = &mut run.root_cause_excerpt {
+                redact_in_place(v, redactor);
+            }
+        }
         DomainEvent::CutoverSignOffUpdated {
             checklist_digest_blake3,
             note,

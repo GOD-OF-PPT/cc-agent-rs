@@ -956,6 +956,57 @@ impl ScriptedMockHarness {
                     *run_id = self.redact(run_id);
                 }
             }
+            DomainEvent::OptimizationRunUpdated { run } => {
+                run.run_id = self.redact(&run.run_id);
+                run.project_id = self.redact(&run.project_id);
+                run.node_key = self.redact(&run.node_key);
+                if let Some(v) = &mut run.parent_l2_key {
+                    *v = self.redact(v);
+                }
+                if let Some(v) = &mut run.parent_l1_key {
+                    *v = self.redact(v);
+                }
+                if let Some(v) = &mut run.base_commit_sha {
+                    *v = self.redact(v);
+                }
+                if let Some(v) = &mut run.worktree_branch {
+                    *v = self.redact(v);
+                }
+                for id in &mut run.claimed_finding_ids {
+                    *id = self.redact(id);
+                }
+                for p in &mut run.touched_paths {
+                    *p = self.redact(p);
+                }
+                for rc in &mut run.role_receipts {
+                    rc.triple.model_id = self.redact(&rc.triple.model_id);
+                    if let Some(v) = &mut rc.blake3_before {
+                        *v = self.redact(v);
+                    }
+                    if let Some(v) = &mut rc.blake3_after {
+                        *v = self.redact(v);
+                    }
+                    rc.summary = self.redact(&rc.summary);
+                }
+                if let Some(ge) = &mut run.gate_evaluation {
+                    for chk in &mut ge.checks {
+                        chk.gate_name = self.redact(&chk.gate_name);
+                        chk.detail = self.redact(&chk.detail);
+                    }
+                    if let Some(v) = &mut ge.root_cause_excerpt {
+                        *v = self.redact(v);
+                    }
+                }
+                if let Some(v) = &mut run.merge_commit_sha {
+                    *v = self.redact(v);
+                }
+                if let Some(v) = &mut run.pending_approval_id {
+                    *v = self.redact(v);
+                }
+                if let Some(v) = &mut run.root_cause_excerpt {
+                    *v = self.redact(v);
+                }
+            }
             DomainEvent::CutoverSignOffUpdated {
                 checklist_digest_blake3,
                 note,

@@ -357,6 +357,22 @@ pub enum ClientCommand {
         severity: Option<crate::domain::OptimizationFindingSeverity>,
         body: String,
     },
+    /// Launches a single-worktree 6-role System 2 self-optimization run (`S-41` / `FD-9 §9.3`).
+    StartOptimizationRun {
+        input: crate::domain::StartOptimizationRunInput,
+    },
+    /// Approves and merges a `review_ready` isolated optimization branch into the project default branch (`S-41` / `FD-9 §9.3`).
+    ApproveOptimizationMerge {
+        project_id: String,
+        run_id: String,
+    },
+    /// Discards an unmerged optimization run, cleans up its sandbox worktree, and releases findings (`S-41` / `FD-9 §9.3`).
+    DiscardOptimizationRun {
+        project_id: String,
+        run_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 /// Complete v2.0 normalized domain event primitives (`roadmap-rs.md` §2.1 & `domain-spec.md` §1.4).
@@ -725,6 +741,9 @@ pub enum DomainEvent {
         finding: Box<crate::domain::OptimizationFindingDto>,
         deduplicated: bool,
     },
+    OptimizationRunUpdated {
+        run: Box<crate::domain::OptimizationRunDto>,
+    },
 }
 
 impl DomainEvent {
@@ -792,6 +811,7 @@ impl DomainEvent {
             Self::OptimizationFeatureTreeUpdated { .. } => "optimization_feature_tree_updated",
             Self::OptimizationConfigUpdated { .. } => "optimization_config_updated",
             Self::OptimizationFindingUpserted { .. } => "optimization_finding_upserted",
+            Self::OptimizationRunUpdated { .. } => "optimization_run_updated",
         }
     }
 
@@ -1041,6 +1061,12 @@ impl DomainEvent {
             Self::OptimizationFindingUpserted { finding, .. } => Some(format!(
                 "{} {} {}",
                 finding.file_path, finding.title, finding.evidence
+            )),
+            Self::OptimizationRunUpdated { run } => Some(format!(
+                "{} {} {}",
+                run.project_id,
+                run.node_key,
+                run.root_cause_excerpt.as_deref().unwrap_or("")
             )),
             Self::LearningEpisodeCaptured { .. }
             | Self::LearningItemDeleted { .. }

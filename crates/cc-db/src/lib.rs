@@ -16,9 +16,9 @@ pub use memory_store::{
     strip_project_specific_paths,
 };
 pub use optimizer_store::{
-    FeatureNodeScheduleOutcomeUpdate, ReplaceFeatureTreeOutcome, SettleFindingsOutcome,
-    StoredOptimizationRunRecord, UpdateOptimizationConfigOutcome, UpsertOptimizationFindingOutcome,
-    validate_feature_tree_nodes,
+    CommitOptimizationRunOutcome, FeatureNodeScheduleOutcomeUpdate, ReplaceFeatureTreeOutcome,
+    SettleFindingsOutcome, StoredOptimizationRunRecord, UpdateOptimizationConfigOutcome,
+    UpsertOptimizationFindingOutcome, validate_feature_tree_nodes,
 };
 pub use host_store::{
     AdoptAssetCommitOutcome, AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome,

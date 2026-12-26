@@ -19,6 +19,8 @@ pub mod memory_distiller;
 pub mod memory_kernel;
 pub mod offline_guard;
 pub mod optimizer_catalog;
+pub mod optimizer_gates;
+pub mod optimizer_pipeline;
 pub mod optimizer_scheduler;
 pub mod pairing;
 pub mod plan_manager;
@@ -125,6 +127,23 @@ pub use optimizer_catalog::{
     build_cc_agent_rs_feature_tree, build_feature_tree_for_project, is_cc_agent_rs_repo,
     match_file_to_l3_node, synthesize_third_party_feature_tree,
 };
+pub use optimizer_gates::{
+    ChangedFileDiffStat, FourGateInput, GateCommandOutput, GateCommandRunner,
+    HeartbeatTimeoutVerdict, SystemGateCommandRunner, compute_worktree_blake3_snapshot,
+    compute_worktree_blake3_snapshot_sync, evaluate_four_gates, evaluate_run_timeout,
+    evaluate_stage_timeout, extract_root_cause_excerpt, extract_tagged_json_lenient,
+    is_frontend_prod_file, is_path_covered_by_gate1_whitelist, is_sensitive_blocked_path,
+    is_test_file_path, redact_and_cap_diff_snapshot, repair_unescaped_json_quotes,
+    truncate_utf8_bytes_safe, validate_architect_whitelist, validate_non_empty_role_output,
+};
+pub use optimizer_pipeline::{
+    DefaultConservativeRoleRunner, OptimizationPipelineOutcome, OptimizerPipelineRuntimeState,
+    OptimizerRoleRunner, RoleExecutionOutput, RoleInvocationContext, RoleTripleCandidate,
+    build_optimization_console_snapshot, compute_incremental_diff_hunks,
+    execute_approve_optimization_merge, execute_discard_optimization_run,
+    execute_start_optimization_run, get_optimization_diff, select_role_triple_candidates,
+    stored_run_to_dto,
+};
 pub use optimizer_scheduler::{
     BroadScanObserver, BroadScanSummary, DefaultReadonlyStaticScanner, RawBroadScanFinding,
     RemoteBaselineAlignment, align_remote_baseline_non_destructive,
@@ -132,8 +151,9 @@ pub use optimizer_scheduler::{
     build_healthy_noop_node_update, build_patch_landed_node_update, compute_finding_fingerprint,
     execute_init_optimization_feature_tree, execute_submit_optimization_feedback,
     execute_update_optimization_config, is_node_in_cooldown, redact_optimization_event,
-    run_isolated_readonly_broad_scan, sanitize_optimizer_text, select_next_optimization_node,
-    validate_optimization_config, validate_repo_relative_path,
+    redact_optimization_run_dto, run_isolated_readonly_broad_scan, sanitize_optimizer_text,
+    select_next_optimization_node, validate_git_branch_name, validate_optimization_config,
+    validate_repo_relative_path,
 };
 pub use memory_distiller::{
     DISTILLATION_PRIMARY_QUOTA_CEILING_PCT, DISTILLATION_SPARE_QUOTA_CEILING_PCT,

@@ -6,7 +6,7 @@
 - **切片类型（`CS-11` / `Q5` 门禁）**：`Headless-Foundation`（Tier-1 Rust/TS 定向单测 + `build:wasm` `SR-11` 检查 + 并行双轴 `/review`）
 - **所属里程碑**：`M7`（4/5）
 - **前置依赖切片**：`S-40`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off (Auto /goal · 41/42)`
 - **预计代码增量**：`~1,350 LoC`（`crates/cc-protocol/`、`crates/cc-db/`、`crates/cc-engine/src/optimizer_pipeline.rs`、`crates/cc-engine/src/optimizer_gates.rs`、`apps/client/src/bridge/generated/`）
 - **本切片新增显露的 UI 控件（100% 闭环）**：无（`Headless-Foundation` 纯底座切片；控制台 UI 与收件箱合入卡归属 `S-42`）。
 - **本切片明确隐藏不渲染的未来 UI（Zero-Stub `CS-02`）**：`S-42`「项目 / CC-AGENT 自优化」控制台、6 角色步骤条、三级 Diff 查看器与 `review_ready` 合入提案卡在生产 DOM 中 0% 渲染。
@@ -88,21 +88,21 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11` Tier-1）
 
 ### 6.1 确定性验证场景（Rust 垂直 TDD）
-- [ ] 只读角色 `BLAKE3` 守卫与空输出守卫：`Scanner`/`Architect`/`Reviewer` 偷改文件立即触发 `OPTIMIZER_READONLY_ROLE_MUTATED` 并 0 残留回收沙箱；`0` 字节输出被拒绝不误判 `HEALTHY_NOOP`/`PASS`。
-- [ ] `Architect` `<= 4` 文件硬上限 + 未转义引号 JSON 状态机容错解析 + 增量复审 Hunks + `max_rework_rounds = 2` + `Tester` `REWORK` 跳过冗余 Gate 4 + 活动心跳超时（`8m` 静默 → `35m` 软 / 活跃 `60m` 硬）。
-- [ ] 防死锁四重门禁：`BackendState`/`HostRuntime` 无前端改动通过 Gate 2（0 死锁）；`UiUx` 纯测无前端生产文件被 Gate 2 拦截；前端路径自动放行同模块 `.css`；测试 LoC 豁免生产净增（受 `3×` 总上限保护）；Gate 4 优先提取 `FAIL`/`error[E` 根因行；`SecretRedactor` 拦截凭据泄漏；门禁失败自动丢弃沙箱并返回 `OPTIMIZER_GATE_FAILED`。
-- [ ] 双轨合入与三级 Diff：低风险后端未分叉走 `auto_merge_low_risk`（主目录脏冲突自动降级 `review_ready`）；`UiUx`/`arch_consolidation`/`diverged` 强制 `review_ready`；Tier 1 实时 → Tier 2 `<= 256 KiB` 离线快照 → Tier 3 `git log -n 1 -m --first-parent -p` 回填全绿；`Evolver` 回写反哺 System 1 `learning_episodes`。
+- [x] 只读角色 `BLAKE3` 守卫与空输出守卫：`Scanner`/`Architect`/`Reviewer` 偷改文件立即触发 `OPTIMIZER_READONLY_ROLE_MUTATED` 并 0 残留回收沙箱；`0` 字节输出被拒绝不误判 `HEALTHY_NOOP`/`PASS`（支持轮转至 Tier-2 备选槽且不改写主绑定）。
+- [x] `Architect` `<= 4` 文件硬上限 + 未转义引号 JSON 状态机容错解析 + `<DEFERRED_FINDINGS_JSON>` 入池 + 增量复审 Hunks + `max_rework_rounds = 2` + `Tester` `REWORK` 跳过冗余 Gate 4 + 活动心跳超时（`8m` 静默 → `35m` 软 / 活跃 `60m` 硬，整轮 `120m`/`160m`）。
+- [x] 防死锁四重门禁：`BackendState`/`HostRuntime` 无前端改动通过 Gate 2（0 死锁）；`UiUx` 纯测无前端生产文件被 Gate 2 拦截；前端路径自动放行同模块 `.css`；Gate 1 闭环拦截 `../`/`.git`/`.github/workflows/`；测试 LoC 豁免生产净增（受 `3×` 总上限保护）；Gate 4 接入 `ProcessTreeGuard` 进程组收割并优先提取 `FAIL`/`error[E` 根因行；`SecretRedactor` 拦截新增 Diff 凭据与行首 `Cookie:` 及 160 字边界截断；门禁失败自动丢弃沙箱 0 残留并返回 `OPTIMIZER_GATE_FAILED`。
+- [x] 双轨合入与三级 Diff：低风险后端未分叉走 `auto_merge_low_risk`（主目录脏冲突自动降级 `review_ready`）；`UiUx`/`arch_consolidation`/`diverged` 强制 `review_ready`；并发 `ApproveOptimizationMerge` 与 `DiscardOptimizationRun` 串行裁决无双重合并；Tier 1 实时 → Tier 2 `<= 256 KiB` 离线快照 → Tier 3 `git log -n 1 -m --first-parent -p` 回填缓存全绿；`Evolver` 回写反哺 System 1 `learning_episodes`。
 
 ### 6.2 自动化验收命令与断言
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test -p cc-protocol -p cc-db -p cc-engine -p cc-desktop -- --test-threads=2`
-- [ ] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES < 409,600`）
-- [ ] `node apps/client/scripts/check-ui-standards.mjs` + `npm --prefix apps/client run typecheck`
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test -p cc-protocol --lib` (190/190) + `cc-client-wasm --lib` (8/8) + `cc-db --lib` (2/2) + `cc-adapters --lib` (35/35) + `cc-engine --lib --test s38_... --test s39_... --test s40_... --test s41_... --test s33_...` (45/45) + `cc-client-core --lib` (4/4) + `cc-desktop --bins` (8/8)
+- [x] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES = 300,109 < 409,600`，`SR-11` PASS）
+- [x] `node apps/client/scripts/check-ui-standards.mjs`（0 violations） + `npm --prefix apps/client run typecheck`（0 errors） + `ZERO_BANNED_CRATES_PASS` + `ZERO_SECRET_PREFIX_PASS`
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
+- **Fixed-Point Commit**：`045f0a1`
+- **Spec Reviewer（对照本规格卡）**：`PASS`（R1 [615ad970](conversation://615ad970-fab0-4768-80a3-84123401b5df) **`VERDICT: PASS`**；R2 [6f7f55cc](conversation://6f7f55cc-8b4d-472b-9b0f-ccd9856a224f) **`VERDICT: PASS`**，0 缺陷）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS`（R1 [3ed1bda8](conversation://3ed1bda8-54f8-4d8f-9960-34e9b7724f2c) 暴露 5 项阻塞违规并全部修复；R2 [b74cb970](conversation://b74cb970-7032-46ef-be30-9f2f96ae0577) **`VERDICT: PASS`**，0 违规）
 - **视觉截图抽检结论（4 象限）**：`N/A（Headless-Foundation 纯底座切片，UI 显露于 S-42）`

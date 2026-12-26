@@ -12,9 +12,11 @@ use crate::memory_store::{
     update_self_evolution_config_idempotent_tx, upsert_learning_item_idempotent_tx,
 };
 use crate::optimizer_store::{
-    FeatureNodeScheduleOutcomeUpdate, ReplaceFeatureTreeOutcome, SettleFindingsOutcome,
-    StoredOptimizationRunRecord, UpdateOptimizationConfigOutcome, UpsertOptimizationFindingOutcome,
-    claim_findings_for_node_tx, get_project_optimization_config_conn,
+    CommitOptimizationRunOutcome, FeatureNodeScheduleOutcomeUpdate, ReplaceFeatureTreeOutcome,
+    SettleFindingsOutcome, StoredOptimizationRunRecord, UpdateOptimizationConfigOutcome,
+    UpsertOptimizationFindingOutcome, backfill_optimization_run_diff_snapshot_tx,
+    claim_findings_for_node_tx, commit_optimization_run_event_idempotent_tx,
+    get_optimization_run_conn, get_project_optimization_config_conn,
     list_optimization_findings_conn, list_optimization_runs_conn, list_project_feature_nodes_conn,
     replace_project_feature_tree_idempotent_tx, settle_claimed_findings_for_run_tx,
     update_feature_node_schedule_outcome_tx, update_project_optimization_config_idempotent_tx,
@@ -1755,6 +1757,41 @@ pub trait HostStore: Send + Sync + 'static {
         async { Ok(()) }
     }
 
+    /// Atomically persists an optimization run transition and appends `OptimizationRunUpdated` (`S-41`).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_optimization_run_event_idempotent(
+        &self,
+        _cmd_id: Option<Uuid>,
+        _client_pubkey: &str,
+        _run: StoredOptimizationRunRecord,
+        _dto: cc_protocol::OptimizationRunDto,
+        _expected_prior_dispositions: Option<Vec<cc_protocol::OptimizationRunDisposition>>,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<CommitOptimizationRunOutcome, DbError>> + Send {
+        async {
+            Err(DbError::WriteFailed(
+                "commit_optimization_run_event_idempotent not implemented".into(),
+            ))
+        }
+    }
+
+    /// Caches a Tier-3 backfilled unified diff snapshot onto a completed run (`S-41`).
+    fn backfill_optimization_run_diff_snapshot(
+        &self,
+        _run_id: &str,
+        _diff_snapshot: String,
+    ) -> impl Future<Output = Result<bool, DbError>> + Send {
+        async { Ok(false) }
+    }
+
+    /// Fetches a single `project_optimization_runs` row by `run_id` (`S-41`–`S-42`).
+    fn get_optimization_run(
+        &self,
+        _run_id: &str,
+    ) -> impl Future<Output = Result<Option<StoredOptimizationRunRecord>, DbError>> + Send {
+        async { Ok(None) }
+    }
+
     /// Lists recent `project_optimization_runs` rows for a project (`S-40`–`S-42`).
     fn list_optimization_runs(
         &self,
@@ -2147,6 +2184,20 @@ enum WriterCommand {
         run: Box<StoredOptimizationRunRecord>,
         reply: oneshot::Sender<Result<(), DbError>>,
     },
+    CommitOptimizationRunEventIdempotent {
+        cmd_id: Option<Uuid>,
+        client_pubkey: String,
+        run: Box<StoredOptimizationRunRecord>,
+        dto: Box<cc_protocol::OptimizationRunDto>,
+        expected_prior_dispositions: Option<Vec<cc_protocol::OptimizationRunDisposition>>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<CommitOptimizationRunOutcome, DbError>>,
+    },
+    BackfillOptimizationRunDiffSnapshot {
+        run_id: String,
+        diff_snapshot: String,
+        reply: oneshot::Sender<Result<bool, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -2393,6 +2444,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<(), DbError>>,
         result: Result<(), DbError>,
     },
+    CommitOptimizationRunEventIdempotent {
+        reply: oneshot::Sender<Result<CommitOptimizationRunOutcome, DbError>>,
+        result: Result<CommitOptimizationRunOutcome, DbError>,
+    },
+    BackfillOptimizationRunDiffSnapshot {
+        reply: oneshot::Sender<Result<bool, DbError>>,
+        result: Result<bool, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -2573,6 +2632,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::UpsertOptimizationRun { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::CommitOptimizationRunEventIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::BackfillOptimizationRunDiffSnapshot { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -2987,6 +3052,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::UpsertOptimizationRun { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::CommitOptimizationRunEventIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::BackfillOptimizationRunDiffSnapshot { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -5761,6 +5840,58 @@ impl HostStore for SqliteHostStore {
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
 
+    async fn commit_optimization_run_event_idempotent(
+        &self,
+        cmd_id: Option<Uuid>,
+        client_pubkey: &str,
+        run: StoredOptimizationRunRecord,
+        dto: cc_protocol::OptimizationRunDto,
+        expected_prior_dispositions: Option<Vec<cc_protocol::OptimizationRunDisposition>>,
+        ts_ms: i64,
+    ) -> Result<CommitOptimizationRunOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::CommitOptimizationRunEventIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            run: Box::new(run),
+            dto: Box::new(dto),
+            expected_prior_dispositions,
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn backfill_optimization_run_diff_snapshot(
+        &self,
+        run_id: &str,
+        diff_snapshot: String,
+    ) -> Result<bool, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::BackfillOptimizationRunDiffSnapshot {
+            run_id: run_id.to_owned(),
+            diff_snapshot,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn get_optimization_run(
+        &self,
+        run_id: &str,
+    ) -> Result<Option<StoredOptimizationRunRecord>, DbError> {
+        let inner = Arc::clone(&self.inner);
+        let rid = run_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let conn = inner.acquire_reader()?;
+            get_optimization_run_conn(&conn, &rid)
+        })
+        .await
+        .map_err(|e| DbError::WriteFailed(format!("get_optimization_run join: {e}")))?
+    }
+
     async fn list_optimization_runs(
         &self,
         project_id: &str,
@@ -7327,6 +7458,43 @@ fn execute_live_write_batch(
             WriterCommand::UpsertOptimizationRun { run, reply } => {
                 let result = upsert_optimization_run_tx(&mut tx, &run);
                 pending_replies.push(PendingReply::UpsertOptimizationRun { reply, result });
+            }
+            WriterCommand::CommitOptimizationRunEventIdempotent {
+                cmd_id,
+                client_pubkey,
+                run,
+                dto,
+                expected_prior_dispositions,
+                ts_ms,
+                reply,
+            } => {
+                let result = commit_optimization_run_event_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    &run,
+                    *dto,
+                    expected_prior_dispositions.as_deref(),
+                    ts_ms,
+                );
+                if matches!(result, Ok(CommitOptimizationRunOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::CommitOptimizationRunEventIdempotent {
+                    reply,
+                    result,
+                });
+            }
+            WriterCommand::BackfillOptimizationRunDiffSnapshot {
+                run_id,
+                diff_snapshot,
+                reply,
+            } => {
+                let result =
+                    backfill_optimization_run_diff_snapshot_tx(&mut tx, &run_id, &diff_snapshot);
+                pending_replies
+                    .push(PendingReply::BackfillOptimizationRunDiffSnapshot { reply, result });
             }
             _ => {}
         }
@@ -13003,6 +13171,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertOptimizationRun { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::CommitOptimizationRunEventIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::BackfillOptimizationRunDiffSnapshot { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

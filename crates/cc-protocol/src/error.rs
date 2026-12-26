@@ -76,6 +76,8 @@ pub enum ErrorCode {
     LearningPathOutsideWhitelist,
     DistillationAllModelsExhausted,
     OptimizerNodeInCooldown,
+    OptimizerReadonlyRoleMutated,
+    OptimizerGateFailed,
     InternalError,
 }
 
@@ -146,6 +148,8 @@ const ERROR_CODE_PAIRS: &[(ErrorCode, &str)] = &[
     (ErrorCode::LearningPathOutsideWhitelist, "LEARNING_PATH_OUTSIDE_WHITELIST"),
     (ErrorCode::DistillationAllModelsExhausted, "DISTILLATION_ALL_MODELS_EXHAUSTED"),
     (ErrorCode::OptimizerNodeInCooldown, "OPTIMIZER_NODE_IN_COOLDOWN"),
+    (ErrorCode::OptimizerReadonlyRoleMutated, "OPTIMIZER_READONLY_ROLE_MUTATED"),
+    (ErrorCode::OptimizerGateFailed, "OPTIMIZER_GATE_FAILED"),
     (ErrorCode::InternalError, "INTERNAL_ERROR"),
 ];
 
@@ -219,6 +223,8 @@ impl ErrorCode {
             Self::LearningPathOutsideWhitelist => "LEARNING_PATH_OUTSIDE_WHITELIST",
             Self::DistillationAllModelsExhausted => "DISTILLATION_ALL_MODELS_EXHAUSTED",
             Self::OptimizerNodeInCooldown => "OPTIMIZER_NODE_IN_COOLDOWN",
+            Self::OptimizerReadonlyRoleMutated => "OPTIMIZER_READONLY_ROLE_MUTATED",
+            Self::OptimizerGateFailed => "OPTIMIZER_GATE_FAILED",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -630,6 +636,16 @@ impl AppError {
                 "该功能切片当前处于退避冷却期，避免重复空转消耗额度",
                 "switch_cold_optimization_node",
                 "切换冷区切片",
+            ),
+            ErrorCode::OptimizerReadonlyRoleMutated => (
+                "只读角色违反不可变契约修改了工作区，已中止本轮并回收沙箱",
+                "view_gate_report",
+                "查看门禁报告",
+            ),
+            ErrorCode::OptimizerGateFailed => (
+                "沙箱补丁未通过四重验收门禁，已自动丢弃沙箱保护主分支干净",
+                "view_gate_report_and_diff",
+                "查看根因摘要与 Diff",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

@@ -1317,7 +1317,7 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
                     role: cc_protocol::OptimizationRole::Architect,
                     triple: poisoned_triple.clone(),
                 }],
-                fallback_triples: vec![poisoned_triple],
+                fallback_triples: vec![poisoned_triple.clone()],
                 allow_host_spare_pool: true,
                 updated_at_ms: 1_760_700_000_000,
             }),
@@ -1340,6 +1340,62 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
                 updated_at_ms: 1_760_700_000_000,
             }),
             deduplicated: false,
+        },
+        DomainEvent::OptimizationRunUpdated {
+            run: Box::new(cc_protocol::OptimizationRunDto {
+                run_id: format!("run-{poison}"),
+                project_id: format!("proj-{poison}"),
+                node_key: format!("l3-{poison}"),
+                parent_l2_key: Some(format!("l2-{poison}")),
+                parent_l1_key: Some(format!("l1-{poison}")),
+                surface_kind: cc_protocol::OptimizationSurfaceKind::BackendState,
+                arch_consolidation: false,
+                baseline_state: cc_protocol::RemoteBaselineState::Synced,
+                base_commit_sha: Some(format!("sha-{poison}")),
+                worktree_branch: Some(format!("cc/opt-{poison}")),
+                disposition: cc_protocol::OptimizationRunDisposition::ReviewReady,
+                current_role: Some(cc_protocol::OptimizationRole::Reviewer),
+                rework_round: 1,
+                claimed_finding_ids: vec![format!("find-{poison}")],
+                touched_paths: vec![format!("src/{poison}.rs")],
+                role_receipts: vec![cc_protocol::OptimizationRoleReceiptDto {
+                    role: cc_protocol::OptimizationRole::Reviewer,
+                    status: cc_protocol::OptimizationRoleStatus::Passed,
+                    triple: poisoned_triple,
+                    tier_used: 1,
+                    rework_round: 1,
+                    incremental_hunks_only: true,
+                    blake3_before: Some(format!("b0-{poison}")),
+                    blake3_after: Some(format!("b1-{poison}")),
+                    output_bytes: 128,
+                    summary: format!("review {poison}"),
+                    started_at_ms: 1_760_700_000_000,
+                    completed_at_ms: 1_760_700_001_000,
+                }],
+                gate_evaluation: Some(cc_protocol::FourGateEvaluationDto {
+                    all_passed: false,
+                    production_files_changed: 1,
+                    test_files_changed: 1,
+                    frontend_prod_files_changed: 0,
+                    net_prod_loc: 20,
+                    total_changed_loc: 50,
+                    checks: vec![cc_protocol::SingleGateCheckDto {
+                        gate_no: 4,
+                        gate_name: format!("gate-{poison}"),
+                        passed: false,
+                        detail: format!("detail-{poison}"),
+                    }],
+                    root_cause_excerpt: Some(format!("FAIL {poison}")),
+                }),
+                has_diff_snapshot: true,
+                merge_commit_sha: Some(format!("merge-{poison}")),
+                pending_approval_id: Some(format!("appr-{poison}")),
+                root_cause_excerpt: Some(format!("root-{poison}")),
+                error_code: Some(cc_protocol::ErrorCode::OptimizerGateFailed),
+                last_heartbeat_ms: 1_760_700_001_000,
+                started_at_ms: 1_760_700_000_000,
+                completed_at_ms: Some(1_760_700_002_000),
+            }),
         },
     ];
 
@@ -1408,10 +1464,11 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
             DomainEvent::OptimizationFeatureTreeUpdated { .. } => "OptimizationFeatureTreeUpdated",
             DomainEvent::OptimizationConfigUpdated { .. } => "OptimizationConfigUpdated",
             DomainEvent::OptimizationFindingUpserted { .. } => "OptimizationFindingUpserted",
+            DomainEvent::OptimizationRunUpdated { .. } => "OptimizationRunUpdated",
         };
         assert!(seen_kinds.insert(tag), "duplicate variant in test vector: {tag}");
     }
-    assert_eq!(seen_kinds.len(), 61);
+    assert_eq!(seen_kinds.len(), 62);
 
     let store = Arc::new(SqliteHostStore::open_in_memory("host-s33-redact").expect("mem db"));
 

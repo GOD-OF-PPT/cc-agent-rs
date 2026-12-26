@@ -36,12 +36,19 @@ pub use domain::{
     LearningRevisionDto, LearningRevisionOp, LearningScope, MgmRoutingSuggestionDto,
     NativeTrayBadgeState, OPTIMIZER_ARCH_CONSOLIDATION_THRESHOLD, OPTIMIZER_DEFAULT_CRON_EXPR,
     OPTIMIZER_DEFAULT_FAILURE_COOLDOWN_HOURS, OPTIMIZER_DEFAULT_HEALTHY_COOLDOWN_HOURS,
-    OPTIMIZER_FINDING_JACCARD_THRESHOLD, OPTIMIZER_MAX_FAILURE_COOLDOWN_HOURS,
-    OPTIMIZER_MAX_TREE_LEVEL, OPTIMIZER_MIN_FAILURE_COOLDOWN_HOURS, OPTIMIZER_POISON_PILL_ATTEMPTS,
+    OPTIMIZER_DIFF_SNAPSHOT_MAX_BYTES, OPTIMIZER_FINDING_JACCARD_THRESHOLD,
+    OPTIMIZER_MAX_FAILURE_COOLDOWN_HOURS, OPTIMIZER_MAX_NET_PROD_LOC_CONSOLIDATION,
+    OPTIMIZER_MAX_NET_PROD_LOC_NORMAL, OPTIMIZER_MAX_PRODUCTION_FILES, OPTIMIZER_MAX_TREE_LEVEL,
+    OPTIMIZER_MIN_FAILURE_COOLDOWN_HOURS, OPTIMIZER_POISON_PILL_ATTEMPTS,
+    OPTIMIZER_RUN_HARD_TIMEOUT_MS, OPTIMIZER_RUN_SOFT_TIMEOUT_MS,
+    OPTIMIZER_STAGE_HARD_TIMEOUT_MS, OPTIMIZER_STAGE_SILENCE_MS, OPTIMIZER_STAGE_SOFT_TIMEOUT_MS,
     OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason, OfflineSkippedNotice,
-    OptimizationFindingDto, OptimizationFindingSeverity, OptimizationFindingSource,
-    OptimizationFindingStatus, OptimizationRole, OptimizationRoleOverrideDto,
-    OptimizationRunDisposition, OptimizationSurfaceKind, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
+    FourGateEvaluationDto, OptimizationConsoleSnapshotDto, OptimizationDiffResultDto,
+    OptimizationDiffTier, OptimizationFindingDto, OptimizationFindingSeverity,
+    OptimizationFindingSource, OptimizationFindingStatus, OptimizationRole,
+    OptimizationRoleOverrideDto, OptimizationRoleReceiptDto, OptimizationRoleStatus,
+    OptimizationRunDisposition, OptimizationRunDto, OptimizationSurfaceKind, PairingChallenge,
+    PairingHandshakeRequest, PairingHostEvent, SingleGateCheckDto, StartOptimizationRunInput,
     PairingOfferV2, PairingRevokedNotice, PendingApprovalSummary, PermissionLevel, PinnedDraft,
     PlanDagSnapshot, PlanDecisionStatus, PlanStepNode, PlanStepStatus, ProactiveGuardrailTrigger,
     ProjectFeatureNodeDto, ProjectOptimizationConfigDto, ProjectPathPreflight,
@@ -371,6 +378,16 @@ mod tests {
         OptimizationFindingDto::export_all(&cfg).expect("export OptimizationFindingDto");
         FoundationBridgeSummaryDto::export_all(&cfg).expect("export FoundationBridgeSummaryDto");
         ScheduleSelectionDto::export_all(&cfg).expect("export ScheduleSelectionDto");
+        OptimizationRoleStatus::export_all(&cfg).expect("export OptimizationRoleStatus");
+        OptimizationDiffTier::export_all(&cfg).expect("export OptimizationDiffTier");
+        OptimizationRoleReceiptDto::export_all(&cfg).expect("export OptimizationRoleReceiptDto");
+        SingleGateCheckDto::export_all(&cfg).expect("export SingleGateCheckDto");
+        FourGateEvaluationDto::export_all(&cfg).expect("export FourGateEvaluationDto");
+        StartOptimizationRunInput::export_all(&cfg).expect("export StartOptimizationRunInput");
+        OptimizationRunDto::export_all(&cfg).expect("export OptimizationRunDto");
+        OptimizationDiffResultDto::export_all(&cfg).expect("export OptimizationDiffResultDto");
+        OptimizationConsoleSnapshotDto::export_all(&cfg)
+            .expect("export OptimizationConsoleSnapshotDto");
 
         // Dynamically discover every generated `.ts` declaration so barrel index never drifts.
         let mut names: Vec<String> = std::fs::read_dir(&export_dir)

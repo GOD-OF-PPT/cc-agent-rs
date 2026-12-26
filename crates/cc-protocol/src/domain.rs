@@ -2513,3 +2513,194 @@ pub struct ScheduleSelectionDto {
     pub failure_blacklist: Vec<String>,
     pub foundation_bridge: FoundationBridgeSummaryDto,
 }
+
+// ============================================================================
+// System 2: Single-Worktree 6-Role Pipeline, 4-Gate Verifier & 3-Tier Diff (`S-41` / `FD-9 §9.3`)
+// ============================================================================
+
+/// Hard maximum production (non-test) files allowed in `Architect` whitelist & Gate 3 (`FD-9 §9.3`).
+pub const OPTIMIZER_MAX_PRODUCTION_FILES: usize = 4;
+/// Standard net added production LoC ceiling per run (`FD-9 §9.3`).
+pub const OPTIMIZER_MAX_NET_PROD_LOC_NORMAL: usize = 250;
+/// Architectural consolidation net added production LoC ceiling (`FD-9 §9.3`).
+pub const OPTIMIZER_MAX_NET_PROD_LOC_CONSOLIDATION: usize = 800;
+/// Maximum byte budget for persisted redacted offline `diff_snapshot` (`256 KiB`, `FD-9 §9.3`).
+pub const OPTIMIZER_DIFF_SNAPSHOT_MAX_BYTES: usize = 256 * 1024;
+/// Stage activity silence threshold (`8 min`) triggering soft timeout evaluation (`FD-9 §9.3`).
+pub const OPTIMIZER_STAGE_SILENCE_MS: i64 = 8 * 60 * 1000;
+/// Stage soft timeout (`35 min`) applied when silent `>= 8 min` (`FD-9 §9.3`).
+pub const OPTIMIZER_STAGE_SOFT_TIMEOUT_MS: i64 = 35 * 60 * 1000;
+/// Stage hard timeout (`60 min`) even while actively streaming (`FD-9 §9.3`).
+pub const OPTIMIZER_STAGE_HARD_TIMEOUT_MS: i64 = 60 * 60 * 1000;
+/// Whole-run soft timeout (`120 min`) when silent `>= 8 min` (`FD-9 §9.3`).
+pub const OPTIMIZER_RUN_SOFT_TIMEOUT_MS: i64 = 120 * 60 * 1000;
+/// Whole-run hard timeout (`160 min`) (`FD-9 §9.3`).
+pub const OPTIMIZER_RUN_HARD_TIMEOUT_MS: i64 = 160 * 60 * 1000;
+
+/// Execution outcome of an individual role stage inside the 6-role pipeline (`S-41`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationRoleStatus {
+    Pending,
+    Running,
+    Passed,
+    ReworkRequested,
+    HealthyNoop,
+    Failed,
+    MutatedViolation,
+}
+
+/// Resolution tier used when serving an optimization run's unified diff (`FD-9 §9.3` / `S-41`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum OptimizationDiffTier {
+    LiveWorktree,
+    OfflineSnapshot,
+    MergeCommitBackfill,
+}
+
+/// Receipt recorded for one role invocation inside a System 2 6-role pipeline run (`S-41 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationRoleReceiptDto {
+    pub role: OptimizationRole,
+    pub status: OptimizationRoleStatus,
+    pub triple: ExecutorTriple,
+    pub tier_used: u8,
+    pub rework_round: u8,
+    #[serde(default)]
+    pub incremental_hunks_only: bool,
+    #[serde(default)]
+    pub blake3_before: Option<String>,
+    #[serde(default)]
+    pub blake3_after: Option<String>,
+    pub output_bytes: u32,
+    pub summary: String,
+    pub started_at_ms: i64,
+    pub completed_at_ms: i64,
+}
+
+/// Result of one individual gate inside the 4-Gate Verifier (`S-41 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleGateCheckDto {
+    pub gate_no: u8,
+    pub gate_name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// Complete anti-deadlock 4-Gate evaluation record (`FD-9 §9.3` / `S-41 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct FourGateEvaluationDto {
+    pub all_passed: bool,
+    pub production_files_changed: u32,
+    pub test_files_changed: u32,
+    pub frontend_prod_files_changed: u32,
+    pub net_prod_loc: i32,
+    pub total_changed_loc: u32,
+    #[serde(default)]
+    pub checks: Vec<SingleGateCheckDto>,
+    #[serde(default)]
+    pub root_cause_excerpt: Option<String>,
+}
+
+/// Payload for `ClientCommand::StartOptimizationRun` (`S-41 §三`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct StartOptimizationRunInput {
+    pub project_id: String,
+    #[serde(default)]
+    pub target_node_key: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Wire & console projection of a System 2 6-role optimization run (`S-41 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationRunDto {
+    pub run_id: String,
+    pub project_id: String,
+    pub node_key: String,
+    #[serde(default)]
+    pub parent_l2_key: Option<String>,
+    #[serde(default)]
+    pub parent_l1_key: Option<String>,
+    pub surface_kind: OptimizationSurfaceKind,
+    #[serde(default)]
+    pub arch_consolidation: bool,
+    pub baseline_state: RemoteBaselineState,
+    #[serde(default)]
+    pub base_commit_sha: Option<String>,
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    pub disposition: OptimizationRunDisposition,
+    #[serde(default)]
+    pub current_role: Option<OptimizationRole>,
+    #[serde(default)]
+    pub rework_round: u8,
+    #[serde(default)]
+    pub claimed_finding_ids: Vec<String>,
+    #[serde(default)]
+    pub touched_paths: Vec<String>,
+    #[serde(default)]
+    pub role_receipts: Vec<OptimizationRoleReceiptDto>,
+    #[serde(default)]
+    pub gate_evaluation: Option<FourGateEvaluationDto>,
+    #[serde(default)]
+    pub has_diff_snapshot: bool,
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
+    #[serde(default)]
+    pub pending_approval_id: Option<String>,
+    #[serde(default)]
+    pub root_cause_excerpt: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<ErrorCode>,
+    pub last_heartbeat_ms: i64,
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+}
+
+/// 3-tier unified diff response (`LiveWorktree` -> `OfflineSnapshot` -> `MergeCommitBackfill`, `S-41 §五`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationDiffResultDto {
+    pub run_id: String,
+    pub project_id: String,
+    pub tier: OptimizationDiffTier,
+    pub truncated: bool,
+    pub byte_len: u32,
+    pub unified_diff: String,
+}
+
+/// Complete project-scoped System 2 console snapshot pre-exported for `S-42` dual-viewport UI (`S-41`/`S-42`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimizationConsoleSnapshotDto {
+    pub project_id: String,
+    pub config: ProjectOptimizationConfigDto,
+    pub foundation_bridge: FoundationBridgeSummaryDto,
+    #[serde(default)]
+    pub feature_nodes: Vec<ProjectFeatureNodeDto>,
+    #[serde(default)]
+    pub findings: Vec<OptimizationFindingDto>,
+    #[serde(default)]
+    pub recent_runs: Vec<OptimizationRunDto>,
+    #[serde(default)]
+    pub next_candidate: Option<ScheduleSelectionDto>,
+    #[serde(default)]
+    pub run_in_flight: bool,
+}

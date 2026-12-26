@@ -475,6 +475,9 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     learning_home_dir: PathBuf,
     distiller_runner: Arc<dyn crate::memory_distiller::DistillationSlotRunner>,
     distiller_runtime: Arc<Mutex<crate::memory_distiller::MemoryDistillerRuntimeState>>,
+    optimizer_role_runner: Arc<dyn crate::optimizer_pipeline::OptimizerRoleRunner>,
+    optimizer_gate_runner: Arc<dyn crate::optimizer_gates::GateCommandRunner>,
+    optimizer_runtime: Arc<crate::optimizer_pipeline::OptimizerPipelineRuntimeState>,
     queued_cron_prompts: Arc<Mutex<VecDeque<(String, String, String)>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -516,6 +519,9 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             learning_home_dir: self.learning_home_dir.clone(),
             distiller_runner: Arc::clone(&self.distiller_runner),
             distiller_runtime: Arc::clone(&self.distiller_runtime),
+            optimizer_role_runner: Arc::clone(&self.optimizer_role_runner),
+            optimizer_gate_runner: Arc::clone(&self.optimizer_gate_runner),
+            optimizer_runtime: Arc::clone(&self.optimizer_runtime),
             queued_cron_prompts: Arc::clone(&self.queued_cron_prompts),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
@@ -578,6 +584,13 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             distiller_runtime: Arc::new(Mutex::new(
                 crate::memory_distiller::MemoryDistillerRuntimeState::default(),
             )),
+            optimizer_role_runner: Arc::new(
+                crate::optimizer_pipeline::DefaultConservativeRoleRunner,
+            ),
+            optimizer_gate_runner: Arc::new(crate::optimizer_gates::SystemGateCommandRunner),
+            optimizer_runtime: Arc::new(
+                crate::optimizer_pipeline::OptimizerPipelineRuntimeState::new(),
+            ),
             queued_cron_prompts: Arc::new(Mutex::new(VecDeque::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -615,6 +628,48 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
     ) -> Self {
         self.distiller_runner = runner;
         self
+    }
+
+    /// Configures custom System 2 6-role & Gate 4 command runners (`S-41` vertical TDD / live CLI hook).
+    pub fn with_optimizer_runners(
+        mut self,
+        role_runner: Arc<dyn crate::optimizer_pipeline::OptimizerRoleRunner>,
+        gate_runner: Arc<dyn crate::optimizer_gates::GateCommandRunner>,
+    ) -> Self {
+        self.optimizer_role_runner = role_runner;
+        self.optimizer_gate_runner = gate_runner;
+        self
+    }
+
+    /// Reads the live redacted `OptimizationConsoleSnapshotDto` for a project (`S-41`/`S-42`).
+    pub async fn optimization_console_snapshot(
+        &self,
+        project_id: &str,
+        now_ms: i64,
+    ) -> Result<cc_protocol::OptimizationConsoleSnapshotDto, AppError> {
+        crate::optimizer_pipeline::build_optimization_console_snapshot(
+            self.store.as_ref(),
+            self.optimizer_runtime.as_ref(),
+            self.redactor.as_ref(),
+            &self.host_id,
+            project_id,
+            now_ms,
+        )
+        .await
+    }
+
+    /// Resolves 3-tier unified diff for a System 2 optimization run (`S-41`/`S-42`).
+    pub async fn optimization_run_diff(
+        &self,
+        run_id: &str,
+    ) -> Result<cc_protocol::OptimizationDiffResultDto, AppError> {
+        crate::optimizer_pipeline::get_optimization_diff(
+            self.store.as_ref(),
+            self.redactor.as_ref(),
+            &self.host_id,
+            run_id,
+        )
+        .await
     }
 
     /// Reads the live redacted `SelfEvolutionSnapshotDto` for Desktop / iOS PWA (`S-39 §五`).
@@ -2492,6 +2547,114 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                     }
                     cc_db::UpsertOptimizationFindingOutcome::Duplicate { result_seq } => {
                         Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::StartOptimizationRun { input } => {
+                match crate::optimizer_pipeline::execute_start_optimization_run(
+                    self.store.as_ref(),
+                    &self.optimizer_runtime,
+                    self.optimizer_role_runner.as_ref(),
+                    self.optimizer_gate_runner.as_ref(),
+                    self.safety_guard.as_ref(),
+                    self.redactor.as_ref(),
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    input,
+                    &self.default_triple,
+                    now_ms,
+                )
+                .await?
+                {
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::Applied {
+                        mut envelope,
+                        ..
+                    } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq })
+                    }
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::Duplicate {
+                        result_seq,
+                    } => Ok(StreamCommandOutcome::DuplicateIgnored { result_seq }),
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::NoEligibleNode
+                    | crate::optimizer_pipeline::OptimizationPipelineOutcome::AlreadySettled {
+                        ..
+                    } => Ok(StreamCommandOutcome::OptimizationMutated { event_seq: 0 }),
+                }
+            }
+            ClientCommand::ApproveOptimizationMerge { project_id, run_id } => {
+                match crate::optimizer_pipeline::execute_approve_optimization_merge(
+                    self.store.as_ref(),
+                    &self.optimizer_runtime,
+                    self.redactor.as_ref(),
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &project_id,
+                    &run_id,
+                    now_ms,
+                )
+                .await?
+                {
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::Applied {
+                        mut envelope,
+                        ..
+                    } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq })
+                    }
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::Duplicate {
+                        result_seq,
+                    } => Ok(StreamCommandOutcome::DuplicateIgnored { result_seq }),
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::AlreadySettled {
+                        ..
+                    }
+                    | crate::optimizer_pipeline::OptimizationPipelineOutcome::NoEligibleNode => {
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq: 0 })
+                    }
+                }
+            }
+            ClientCommand::DiscardOptimizationRun {
+                project_id,
+                run_id,
+                reason,
+            } => {
+                match crate::optimizer_pipeline::execute_discard_optimization_run(
+                    self.store.as_ref(),
+                    &self.optimizer_runtime,
+                    self.redactor.as_ref(),
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    &project_id,
+                    &run_id,
+                    reason.as_deref(),
+                    now_ms,
+                )
+                .await?
+                {
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::Applied {
+                        mut envelope,
+                        ..
+                    } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq })
+                    }
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::Duplicate {
+                        result_seq,
+                    } => Ok(StreamCommandOutcome::DuplicateIgnored { result_seq }),
+                    crate::optimizer_pipeline::OptimizationPipelineOutcome::AlreadySettled {
+                        ..
+                    }
+                    | crate::optimizer_pipeline::OptimizationPipelineOutcome::NoEligibleNode => {
+                        Ok(StreamCommandOutcome::OptimizationMutated { event_seq: 0 })
                     }
                 }
             }
@@ -11799,7 +11962,8 @@ pub fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
         }
         DomainEvent::OptimizationFeatureTreeUpdated { .. }
         | DomainEvent::OptimizationConfigUpdated { .. }
-        | DomainEvent::OptimizationFindingUpserted { .. } => {
+        | DomainEvent::OptimizationFindingUpserted { .. }
+        | DomainEvent::OptimizationRunUpdated { .. } => {
             crate::optimizer_scheduler::redact_optimization_event(event, redactor);
         }
         DomainEvent::CutoverSignOffUpdated {

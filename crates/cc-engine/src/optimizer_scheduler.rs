@@ -226,7 +226,66 @@ pub fn redact_optimization_event(event: &mut DomainEvent, redactor: &SecretRedac
                 *run_id = sanitize_optimizer_text(run_id, redactor);
             }
         }
+        DomainEvent::OptimizationRunUpdated { run } => {
+            redact_optimization_run_dto(run, redactor);
+        }
         _ => {}
+    }
+}
+
+/// Scrubs every string field on an `OptimizationRunDto` in place (`CS-10`).
+pub fn redact_optimization_run_dto(
+    run: &mut cc_protocol::OptimizationRunDto,
+    redactor: &SecretRedactor,
+) {
+    run.run_id = sanitize_optimizer_text(&run.run_id, redactor);
+    run.project_id = sanitize_optimizer_text(&run.project_id, redactor);
+    run.node_key = sanitize_optimizer_text(&run.node_key, redactor);
+    if let Some(v) = &mut run.parent_l2_key {
+        *v = sanitize_optimizer_text(v, redactor);
+    }
+    if let Some(v) = &mut run.parent_l1_key {
+        *v = sanitize_optimizer_text(v, redactor);
+    }
+    if let Some(v) = &mut run.base_commit_sha {
+        *v = sanitize_optimizer_text(v, redactor);
+    }
+    if let Some(v) = &mut run.worktree_branch {
+        *v = sanitize_optimizer_text(v, redactor);
+    }
+    for id in &mut run.claimed_finding_ids {
+        *id = sanitize_optimizer_text(id, redactor);
+    }
+    for p in &mut run.touched_paths {
+        *p = sanitize_optimizer_text(p, redactor);
+    }
+    for rc in &mut run.role_receipts {
+        rc.triple.model_id = sanitize_optimizer_text(&rc.triple.model_id, redactor);
+        if let Some(v) = &mut rc.blake3_before {
+            *v = sanitize_optimizer_text(v, redactor);
+        }
+        if let Some(v) = &mut rc.blake3_after {
+            *v = sanitize_optimizer_text(v, redactor);
+        }
+        rc.summary = sanitize_optimizer_text(&rc.summary, redactor);
+    }
+    if let Some(ge) = &mut run.gate_evaluation {
+        for chk in &mut ge.checks {
+            chk.gate_name = sanitize_optimizer_text(&chk.gate_name, redactor);
+            chk.detail = sanitize_optimizer_text(&chk.detail, redactor);
+        }
+        if let Some(v) = &mut ge.root_cause_excerpt {
+            *v = sanitize_optimizer_text(v, redactor);
+        }
+    }
+    if let Some(v) = &mut run.merge_commit_sha {
+        *v = sanitize_optimizer_text(v, redactor);
+    }
+    if let Some(v) = &mut run.pending_approval_id {
+        *v = sanitize_optimizer_text(v, redactor);
+    }
+    if let Some(v) = &mut run.root_cause_excerpt {
+        *v = sanitize_optimizer_text(v, redactor);
     }
 }
 

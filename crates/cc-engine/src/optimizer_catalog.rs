@@ -258,7 +258,7 @@ pub fn build_cc_agent_rs_feature_tree(project_id: &str, now_ms: i64) -> Vec<Proj
             surface_kind: OptimizationSurfaceKind::BackendState,
             allowed_paths: vec![
                 "crates/cc-adapters/src/".into(),
-                "crates/cc-engine/src/handoff_engine.rs".into(),
+                "crates/cc-engine/src/handoff.rs".into(),
             ],
             neighbor_invariants: vec![
                 "所有适配器输出事件必经 SecretRedactor 脱敏".into(),
@@ -322,7 +322,7 @@ pub fn build_cc_agent_rs_feature_tree(project_id: &str, now_ms: i64) -> Vec<Proj
         OptimizationSurfaceKind::BackendState,
         vec![
             "crates/cc-adapters/src/".into(),
-            "crates/cc-engine/src/handoff_engine.rs".into(),
+            "crates/cc-engine/src/handoff.rs".into(),
         ],
         Vec::new(),
         now_ms,

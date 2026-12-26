@@ -9,8 +9,8 @@ use cc_protocol::{
     DomainEvent, EventEnvelope, FeatureMicroSpecCardDto, OPTIMIZER_FINDING_JACCARD_THRESHOLD,
     OPTIMIZER_MAX_TREE_LEVEL, OPTIMIZER_POISON_PILL_ATTEMPTS, OptimizationFindingDto,
     OptimizationFindingSeverity, OptimizationFindingSource, OptimizationFindingStatus,
-    OptimizationRole, OptimizationRunDisposition, OptimizationSurfaceKind, ProjectFeatureNodeDto,
-    ProjectOptimizationConfigDto, RemoteBaselineState,
+    OptimizationRole, OptimizationRunDisposition, OptimizationRunDto, OptimizationSurfaceKind,
+    ProjectFeatureNodeDto, ProjectOptimizationConfigDto, RemoteBaselineState,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::{HashMap, HashSet};
@@ -59,6 +59,20 @@ pub struct SettleFindingsOutcome {
     pub resolved_ids: Vec<String>,
     pub released_ids: Vec<String>,
     pub poison_pilled_ids: Vec<String>,
+}
+
+/// Outcome of atomically persisting a `project_optimization_runs` transition + `OptimizationRunUpdated` event (`S-41`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommitOptimizationRunOutcome {
+    Applied {
+        envelope: Box<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+    DispositionConflict {
+        current_disposition: OptimizationRunDisposition,
+    },
 }
 
 /// Persisted row model for `project_optimization_runs` (used by `S-40` anti-collision & `S-41` 6-role pipeline).
@@ -1091,16 +1105,15 @@ fn normalize_rel_path(path: &str) -> String {
         .to_owned()
 }
 
-pub(crate) fn upsert_optimization_run_tx(
-    tx: &mut Transaction<'_>,
+fn upsert_optimization_run_conn(
+    conn: &Connection,
     run: &StoredOptimizationRunRecord,
 ) -> Result<(), DbError> {
-    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
     let claimed_json = serde_json::to_string(&run.claimed_finding_ids)
         .map_err(|e| DbError::WriteFailed(e.to_string()))?;
     let touched_json = serde_json::to_string(&run.touched_paths)
         .map_err(|e| DbError::WriteFailed(e.to_string()))?;
-    sp.execute(
+    conn.execute(
         "INSERT INTO project_optimization_runs(
             run_id, project_id, node_key, parent_l2_key, parent_l1_key, surface_kind,
             arch_consolidation, baseline_state, base_commit_sha, worktree_branch, worktree_path,
@@ -1115,6 +1128,9 @@ pub(crate) fn upsert_optimization_run_tx(
             ?21, ?22, ?23, ?24, ?25
          )
          ON CONFLICT(run_id) DO UPDATE SET
+            base_commit_sha = excluded.base_commit_sha,
+            worktree_branch = excluded.worktree_branch,
+            worktree_path = excluded.worktree_path,
             disposition = excluded.disposition,
             current_role = excluded.current_role,
             rework_round = excluded.rework_round,
@@ -1157,8 +1173,153 @@ pub(crate) fn upsert_optimization_run_tx(
         ],
     )
     .map_err(map_rusqlite_error)?;
+    Ok(())
+}
+
+pub(crate) fn upsert_optimization_run_tx(
+    tx: &mut Transaction<'_>,
+    run: &StoredOptimizationRunRecord,
+) -> Result<(), DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    upsert_optimization_run_conn(&sp, run)?;
     sp.commit().map_err(map_rusqlite_error)?;
     Ok(())
+}
+
+/// Atomically upserts an optimization run row, checks optional expected prior dispositions (for
+/// race-safe `ApproveOptimizationMerge` vs `DiscardOptimizationRun`), appends `OptimizationRunUpdated`
+/// to `event_log`, and optionally records `cmd_dedup_log` idempotency (`S-41 §4.2`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_optimization_run_event_idempotent_tx(
+    tx: &mut Transaction<'_>,
+    host_id: &str,
+    cmd_id: Option<Uuid>,
+    client_pubkey: &str,
+    run: &StoredOptimizationRunRecord,
+    dto: OptimizationRunDto,
+    expected_prior_dispositions: Option<&[OptimizationRunDisposition]>,
+    ts_ms: i64,
+) -> Result<CommitOptimizationRunOutcome, DbError> {
+    if let Some(cid) = cmd_id
+        && let Some(result_seq) = check_cmd_dedup_sp(tx, cid)?
+    {
+        return Ok(CommitOptimizationRunOutcome::Duplicate { result_seq });
+    }
+
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    if let Some(allowed) = expected_prior_dispositions {
+        let existing_disp_str: Option<String> = sp
+            .query_row(
+                "SELECT disposition FROM project_optimization_runs WHERE run_id = ?1",
+                params![run.run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_rusqlite_error)?;
+        let Some(disp_str) = existing_disp_str else {
+            return Err(DbError::InvalidArgument(format!(
+                "optimization run '{}' not found",
+                run.run_id
+            )));
+        };
+        let current = parse_disposition(&disp_str);
+        if !allowed.contains(&current) {
+            return Ok(CommitOptimizationRunOutcome::DispositionConflict {
+                current_disposition: current,
+            });
+        }
+    }
+
+    upsert_optimization_run_conn(&sp, run)?;
+    let envelope = append_opt_event_sp(
+        &sp,
+        host_id,
+        Some(&run.project_id),
+        cmd_id,
+        ts_ms,
+        DomainEvent::OptimizationRunUpdated { run: Box::new(dto) },
+    )?;
+    if let Some(cid) = cmd_id {
+        record_cmd_dedup_sp(&sp, cid, client_pubkey, envelope.event_seq, ts_ms)?;
+    }
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(CommitOptimizationRunOutcome::Applied {
+        envelope: Box::new(envelope),
+    })
+}
+
+/// Caches a Tier-3 backfilled unified diff snapshot onto a completed run row (`FD-9 §9.3`).
+pub(crate) fn backfill_optimization_run_diff_snapshot_tx(
+    tx: &mut Transaction<'_>,
+    run_id: &str,
+    diff_snapshot: &str,
+) -> Result<bool, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let changed = sp
+        .execute(
+            "UPDATE project_optimization_runs SET diff_snapshot = ?1 WHERE run_id = ?2",
+            params![diff_snapshot, run_id],
+        )
+        .map_err(map_rusqlite_error)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(changed > 0)
+}
+
+fn parse_optimization_run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredOptimizationRunRecord> {
+    let surface_s: String = r.get(5)?;
+    let arch_i: i32 = r.get(6)?;
+    let base_s: String = r.get(7)?;
+    let disp_s: String = r.get(11)?;
+    let role_opt: Option<String> = r.get(12)?;
+    let rework_i: i64 = r.get(13)?;
+    let claimed_raw: String = r.get(14)?;
+    let touched_raw: String = r.get(15)?;
+    Ok(StoredOptimizationRunRecord {
+        run_id: r.get(0)?,
+        project_id: r.get(1)?,
+        node_key: r.get(2)?,
+        parent_l2_key: r.get(3)?,
+        parent_l1_key: r.get(4)?,
+        surface_kind: parse_surface_kind(&surface_s),
+        arch_consolidation: arch_i != 0,
+        baseline_state: parse_baseline_state(&base_s),
+        base_commit_sha: r.get(8)?,
+        worktree_branch: r.get(9)?,
+        worktree_path: r.get(10)?,
+        disposition: parse_disposition(&disp_s),
+        current_role: role_opt.as_deref().and_then(parse_role),
+        rework_round: u8::try_from(rework_i.max(0)).unwrap_or(0),
+        claimed_finding_ids: serde_json::from_str::<Vec<String>>(&claimed_raw).unwrap_or_default(),
+        touched_paths: serde_json::from_str::<Vec<String>>(&touched_raw).unwrap_or_default(),
+        role_receipts_json: r.get(16)?,
+        gate_eval_json: r.get(17)?,
+        diff_snapshot: r.get(18)?,
+        merge_commit_sha: r.get(19)?,
+        pending_approval_id: r.get(20)?,
+        root_cause_excerpt: r.get(21)?,
+        last_heartbeat_ms: r.get(22)?,
+        started_at_ms: r.get(23)?,
+        completed_at_ms: r.get(24)?,
+    })
+}
+
+pub(crate) fn get_optimization_run_conn(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<StoredOptimizationRunRecord>, DbError> {
+    conn.query_row(
+        "SELECT run_id, project_id, node_key, parent_l2_key, parent_l1_key, surface_kind,
+                arch_consolidation, baseline_state, base_commit_sha, worktree_branch, worktree_path,
+                disposition, current_role, rework_round, claimed_finding_ids_json, touched_paths_json,
+                role_receipts_json, gate_eval_json, diff_snapshot, merge_commit_sha,
+                pending_approval_id, root_cause_excerpt, last_heartbeat_ms, started_at_ms, completed_at_ms
+         FROM project_optimization_runs
+         WHERE run_id = ?1",
+        params![run_id],
+        parse_optimization_run_row,
+    )
+    .optional()
+    .map_err(map_rusqlite_error)
 }
 
 pub(crate) fn list_optimization_runs_conn(
@@ -1181,45 +1342,7 @@ pub(crate) fn list_optimization_runs_conn(
         .map_err(map_rusqlite_error)?;
     let clamped_limit = i64::try_from(limit).unwrap_or(i64::MAX).min(1000);
     let rows = stmt
-        .query_map(params![project_id, clamped_limit], |r| {
-            let surface_s: String = r.get(5)?;
-            let arch_i: i32 = r.get(6)?;
-            let base_s: String = r.get(7)?;
-            let disp_s: String = r.get(11)?;
-            let role_opt: Option<String> = r.get(12)?;
-            let rework_i: i64 = r.get(13)?;
-            let claimed_raw: String = r.get(14)?;
-            let touched_raw: String = r.get(15)?;
-            Ok(StoredOptimizationRunRecord {
-                run_id: r.get(0)?,
-                project_id: r.get(1)?,
-                node_key: r.get(2)?,
-                parent_l2_key: r.get(3)?,
-                parent_l1_key: r.get(4)?,
-                surface_kind: parse_surface_kind(&surface_s),
-                arch_consolidation: arch_i != 0,
-                baseline_state: parse_baseline_state(&base_s),
-                base_commit_sha: r.get(8)?,
-                worktree_branch: r.get(9)?,
-                worktree_path: r.get(10)?,
-                disposition: parse_disposition(&disp_s),
-                current_role: role_opt.as_deref().and_then(parse_role),
-                rework_round: u8::try_from(rework_i.max(0)).unwrap_or(0),
-                claimed_finding_ids: serde_json::from_str::<Vec<String>>(&claimed_raw)
-                    .unwrap_or_default(),
-                touched_paths: serde_json::from_str::<Vec<String>>(&touched_raw)
-                    .unwrap_or_default(),
-                role_receipts_json: r.get(16)?,
-                gate_eval_json: r.get(17)?,
-                diff_snapshot: r.get(18)?,
-                merge_commit_sha: r.get(19)?,
-                pending_approval_id: r.get(20)?,
-                root_cause_excerpt: r.get(21)?,
-                last_heartbeat_ms: r.get(22)?,
-                started_at_ms: r.get(23)?,
-                completed_at_ms: r.get(24)?,
-            })
-        })
+        .query_map(params![project_id, clamped_limit], parse_optimization_run_row)
         .map_err(map_rusqlite_error)?;
     let mut out = Vec::new();
     for r in rows {
