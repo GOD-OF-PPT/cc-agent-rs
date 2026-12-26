@@ -69,7 +69,7 @@ import type {
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
-import type { ClientBridge, OpenPtyOptions, PtySessionHandle } from './types';
+import type { ClientBridge, LocalDaemonDescriptor, OpenPtyOptions, PtySessionHandle } from './types';
 
 const MAILBOX_QUOTA_BYTES = 8 * 1024 * 1024;
 const LIVE_HOSTS_STORAGE_KEY = 'cc-agent-live-hosts-v2';
@@ -190,12 +190,64 @@ type DecodedRelayStreamPacket =
     }
   | { kind: 'ignored' };
 
-interface DecodedRevokeAck {
+type DecodedRevokeAck = {
   cmdId: string;
   removed: boolean;
   alreadyConsumed: boolean;
   remainingBytes: number;
   error: AppError | null;
+};
+
+type DesktopChannelPayload =
+  | { kind: 'events'; hostId: string; events: EventEnvelope[] }
+  | { kind: 'connection'; event: ConnectionHostEvent }
+  | { kind: 'pairing'; event: PairingHostEvent };
+
+/**
+ * Creates a Tauri v2 `tauri::ipc::Channel` callback adapter that unwraps `{ message, index }`
+ * and `{ end: true, index }` envelopes in strict `index` order (handling out-of-order async
+ * `plugin:__TAURI_CHANNEL__|fetch` deliveries for payloads `>= 8 KiB`), while tolerating direct
+ * unwrapped payloads in mocks.
+ */
+function createOrderedTauriChannelCallback(
+  onMessage: (payload: unknown) => void,
+  onEnd?: () => void,
+): (raw: unknown) => void {
+  let nextIndex = 0;
+  let ended = false;
+  const buffered = new Map<number, { message?: unknown; end?: boolean }>();
+
+  return (raw: unknown) => {
+    if (ended) return;
+    if (
+      typeof raw === 'object' &&
+      raw !== null &&
+      typeof (raw as { index?: unknown }).index === 'number' &&
+      ('message' in raw || 'end' in raw)
+    ) {
+      const env = raw as { index: number; message?: unknown; end?: boolean };
+      if (env.index < nextIndex) {
+        return;
+      }
+      buffered.set(env.index, env);
+      while (buffered.has(nextIndex)) {
+        const current = buffered.get(nextIndex)!;
+        buffered.delete(nextIndex);
+        nextIndex += 1;
+        if (current.end) {
+          ended = true;
+          buffered.clear();
+          onEnd?.();
+          return;
+        }
+        if ('message' in current && current.message !== undefined) {
+          onMessage(current.message);
+        }
+      }
+      return;
+    }
+    onMessage(raw);
+  };
 }
 
 type DecodedWssRpcReply =
@@ -967,6 +1019,128 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const iosAssetStorage = new IosThreeTableStorage();
   let activeIosTaskScope: { hostId: string; taskId: string } | null = null;
   let lastSyncedTrayBadge: NativeTrayBadgeState | null = null;
+  let desktopChannelCallbackId: number | null = null;
+  let desktopChannelSubscribePromise: Promise<void> | null = null;
+  let desktopChannelResubTimer: number | null = null;
+  let desktopChannelResubDelayMs = 250;
+  let desktopChannelEpoch = 0;
+  let isResettingLocalCache = false;
+
+  function hasDesktopListeners(): boolean {
+    return (
+      eventSubscribers.size > 0 ||
+      connectionListeners.size > 0 ||
+      pairingListeners.size > 0
+    );
+  }
+
+  function clearDesktopResubTimer(): void {
+    if (desktopChannelResubTimer !== null) {
+      window.clearTimeout(desktopChannelResubTimer);
+      desktopChannelResubTimer = null;
+    }
+  }
+
+  function teardownDesktopEventChannel(): void {
+    desktopChannelEpoch += 1;
+    desktopChannelSubscribePromise = null;
+    desktopChannelResubDelayMs = 250;
+    clearDesktopResubTimer();
+    if (desktopChannelCallbackId !== null && typeof window !== 'undefined') {
+      const internals = (window as unknown as TauriInternalsWindow).__TAURI_INTERNALS__;
+      internals?.unregisterCallback?.(desktopChannelCallbackId);
+      desktopChannelCallbackId = null;
+    }
+  }
+
+  function maybeTeardownDesktopEventChannel(): void {
+    if (!hasDesktopListeners()) {
+      teardownDesktopEventChannel();
+    }
+  }
+
+  function scheduleDesktopEventChannelResubscribe(expectedEpoch: number): void {
+    if (
+      expectedEpoch !== desktopChannelEpoch ||
+      isResettingLocalCache ||
+      !hasDesktopListeners() ||
+      desktopChannelResubTimer !== null
+    ) {
+      return;
+    }
+    const delayMs = desktopChannelResubDelayMs;
+    desktopChannelResubDelayMs = Math.min(5_000, desktopChannelResubDelayMs * 2);
+    desktopChannelResubTimer = window.setTimeout(() => {
+      desktopChannelResubTimer = null;
+      if (
+        expectedEpoch === desktopChannelEpoch &&
+        !isResettingLocalCache &&
+        hasDesktopListeners()
+      ) {
+        ensureDesktopEventChannelSubscribed();
+      }
+    }, delayMs);
+  }
+
+  function ensureDesktopEventChannelSubscribed(): void {
+    const invoke = getTauriInvoke();
+    if (!invoke || isResettingLocalCache || !hasDesktopListeners()) return;
+    if (desktopChannelCallbackId !== null || desktopChannelSubscribePromise !== null) return;
+    const internals =
+      typeof window !== 'undefined'
+        ? (window as unknown as TauriInternalsWindow).__TAURI_INTERNALS__
+        : undefined;
+    if (typeof internals?.transformCallback !== 'function') return;
+
+    clearDesktopResubTimer();
+    const subEpoch = desktopChannelEpoch;
+    let cbId = -1;
+    const orderedHandler = createOrderedTauriChannelCallback(
+      (payload: unknown) => {
+        if (subEpoch !== desktopChannelEpoch || isResettingLocalCache) return;
+        desktopChannelResubDelayMs = 250;
+        if (typeof payload !== 'object' || payload === null) return;
+        const msg = payload as Partial<DesktopChannelPayload>;
+        if (msg.kind === 'events' && typeof msg.hostId === 'string' && Array.isArray(msg.events)) {
+          dispatchEventBatch(msg.hostId, msg.events);
+        } else if (msg.kind === 'connection' && msg.event && typeof msg.event === 'object') {
+          emitConnectionEvent(msg.event);
+        } else if (msg.kind === 'pairing' && msg.event && typeof msg.event === 'object') {
+          emitPairingEvent(msg.event);
+        }
+      },
+      () => {
+        // Channel ended (`{ end: true }`): release old callback and auto-resubscribe if listeners remain
+        if (subEpoch !== desktopChannelEpoch) return;
+        if (desktopChannelCallbackId === cbId) {
+          internals.unregisterCallback?.(cbId);
+          desktopChannelCallbackId = null;
+        }
+        desktopChannelSubscribePromise = null;
+        scheduleDesktopEventChannelResubscribe(subEpoch);
+      },
+    );
+    cbId = internals.transformCallback(orderedHandler, false);
+    desktopChannelCallbackId = cbId;
+    desktopChannelSubscribePromise = invoke<void>('cc_subscribe_desktop_events', {
+      onEvent: `__CHANNEL__:${cbId}`,
+    })
+      .then(() => {
+        if (subEpoch !== desktopChannelEpoch) {
+          internals.unregisterCallback?.(cbId);
+        }
+      })
+      .catch(() => {
+        if (subEpoch === desktopChannelEpoch) {
+          if (desktopChannelCallbackId === cbId) {
+            internals.unregisterCallback?.(cbId);
+            desktopChannelCallbackId = null;
+          }
+          desktopChannelSubscribePromise = null;
+          scheduleDesktopEventChannelResubscribe(subEpoch);
+        }
+      });
+  }
 
   const syncIosAdoptedPins = (
     hostId: string,
@@ -2746,8 +2920,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     },
     subscribePairingEvents(onEvent: (event: PairingHostEvent) => void): () => void {
       pairingListeners.add(onEvent);
+      ensureDesktopEventChannelSubscribed();
       return () => {
         pairingListeners.delete(onEvent);
+        maybeTeardownDesktopEventChannel();
       };
     },
     async getConnectionSnapshot(hostId: string): Promise<HostConnectionSnapshot> {
@@ -2985,7 +3161,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       return trackedTask;
     },
     async resetLocalDeviceCache(): Promise<void> {
-      resetEpoch += 1;
+      const epochAtReset = ++resetEpoch;
+      isResettingLocalCache = true;
+      teardownDesktopEventChannel();
       inflightLanProbes.clear();
       for (const timerId of pendingPairingTimers.values()) {
         window.clearTimeout(timerId);
@@ -3049,6 +3227,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         }
       }
       await iosAssetStorage.clearAll();
+      if (epochAtReset !== resetEpoch) {
+        return;
+      }
       const invoke = getTauriInvoke();
       if (invoke) {
         try {
@@ -3056,6 +3237,13 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         } catch {
           // Graceful no-op if desktop host command is unavailable
         }
+      }
+      if (epochAtReset !== resetEpoch) {
+        return;
+      }
+      isResettingLocalCache = false;
+      if (invoke && hasDesktopListeners()) {
+        ensureDesktopEventChannelSubscribed();
       }
     },
     async listOfflineQueue(hostId: string): Promise<OfflineQueueItem[]> {
@@ -3067,8 +3255,10 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
     },
     subscribeConnectionEvents(onEvent: (event: ConnectionHostEvent) => void): () => void {
       connectionListeners.add(onEvent);
+      ensureDesktopEventChannelSubscribed();
       return () => {
         connectionListeners.delete(onEvent);
+        maybeTeardownDesktopEventChannel();
       };
     },
     async fetchEventsBefore(
@@ -3703,7 +3893,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         eventSubscribers.set(hostId, bucket);
       }
       bucket.add(onBatch);
-      if (hostId === '*') {
+      if (getTauriInvoke()) {
+        ensureDesktopEventChannelSubscribed();
+      } else if (hostId === '*') {
         for (const rec of readStoredHosts()) {
           void connectBrowserRelayStream(rec);
         }
@@ -3719,7 +3911,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         set.delete(onBatch);
         if (set.size === 0) {
           eventSubscribers.delete(hostId);
-          if (hostId === '*') {
+          if (getTauriInvoke()) {
+            maybeTeardownDesktopEventChannel();
+          } else if (hostId === '*') {
             for (const openHostId of Array.from(activeSockets.keys())) {
               if (!eventSubscribers.has(openHostId)) {
                 closeHostSocket(openHostId);
@@ -4420,6 +4614,56 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         state: lastSyncedTrayBadge,
       });
     },
+    async detectLocalDaemon(): Promise<LocalDaemonDescriptor | null> {
+      const tauriInvoke = getTauriInvoke();
+      if (!tauriInvoke) {
+        return null;
+      }
+      try {
+        const detected = await tauriInvoke<LocalDaemonDescriptor | null>(
+          'cc_detect_local_daemon',
+        );
+        return detected ?? null;
+      } catch {
+        return null;
+      }
+    },
+    async attachLocalDaemon(): Promise<HostSummary> {
+      const tauriInvoke = getTauriInvoke();
+      if (!tauriInvoke) {
+        throw makeAppError(
+          'DAEMON_IPC_UNREACHABLE',
+          '未连接到本机 cc-daemon 守护服务，请启动服务后重试',
+          'copy_start_daemon_cmd',
+          '复制启动命令',
+          '本机守护',
+        );
+      }
+      const attachEpoch = resetEpoch;
+      if (hasDesktopListeners()) {
+        ensureDesktopEventChannelSubscribed();
+      }
+      try {
+        const host = await tauriInvoke<HostSummary>('cc_attach_local_daemon');
+        if (attachEpoch === resetEpoch && desktopChannelCallbackId === null) {
+          emitPairingEvent({
+            type: 'sas_confirmed',
+            host,
+            authorizedClients: null,
+          });
+        }
+        return host;
+      } catch (err) {
+        if (isStructuredAppError(err)) throw err;
+        throw makeAppError(
+          'DAEMON_IPC_UNREACHABLE',
+          '未连接到本机 cc-daemon 守护服务，请启动服务后重试',
+          'copy_start_daemon_cmd',
+          '复制启动命令',
+          '本机守护',
+        );
+      }
+    },
     async openInExternalIde(
       hostId: string,
       worktreePath: string,
@@ -4579,13 +4823,13 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             });
           }
         };
-        const onChannelPayload = (raw: unknown) => {
+        const onChannelPayload = createOrderedTauriChannelCallback((raw: unknown) => {
           if (!readyDispatched) {
             preReadyPayloads.push(raw);
             return;
           }
           dispatchChannelPayload(raw);
-        };
+        });
 
         if (typeof internals?.transformCallback === 'function') {
           channelCallbackId = internals.transformCallback(onChannelPayload, false);

@@ -4,6 +4,7 @@ node_modules/
 apps/client/dist/
 apps/client/dist-lab/
 apps/client/public/wasm/
+apps/client/src-tauri/gen/
 apps/client/test-results/
 apps/client/playwright-report/
 .DS_Store

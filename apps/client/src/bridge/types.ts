@@ -178,6 +178,14 @@ export interface PtySessionHandle {
   close(opts?: { terminateProcess?: boolean }): void;
 }
 
+/** Local same-machine `cc-daemon` discovery payload returned on Desktop Tauri (`S-37` §五). */
+export interface LocalDaemonDescriptor {
+  hostId: string;
+  hostAlias: string;
+  ipcSocketPath: string;
+  pubkeyEd25519Hex: string;
+}
+
 export interface ClientBridge {
   readonly mode: 'desktop_tauri' | 'mobile_pwa';
 
@@ -310,6 +318,10 @@ export interface ClientBridge {
 
   /** Desktop OS system tray live badge synchronization (`S-31` §五 / `D2-11`). */
   syncNativeTrayBadge?(state: NativeTrayBadgeState): Promise<void>;
+
+  /** Desktop Tier-0 local same-machine `cc-daemon` probe & 1-click attach (`S-37` §五). */
+  detectLocalDaemon?(): Promise<LocalDaemonDescriptor | null>;
+  attachLocalDaemon?(): Promise<HostSummary>;
 
   /** External IDE handoff, OS native browser URL handoff (`B-06`), & safe Worktree GC preview. */
   openInExternalIde(

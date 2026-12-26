@@ -6,7 +6,7 @@
 - **切片类型（`CS-11` / `Q5` 门禁）**：`UI-Visible`（**`M6` 里程碑 Tier-3 总检**：全量工作区测试 + 真实 `.app`/`.dmg` 构建与 `--self-check` RSS `< 80 MB` 实测 + 四象限 Playwright 回归与高清实机截图抽检 + 双轴 `/review`）
 - **所属里程碑**：`M6`（3/3，`M6` 里程碑总收官）
 - **前置依赖切片**：`S-31`, `S-35`, `S-36`
-- **状态**：`Grilled`
+- **状态**：`Implemented & Signed Off`
 - **预计代码增量**：`~1,400 LoC`（`apps/client/src-tauri/`、`apps/client/src/bridge/{types.ts,live-bridge.ts,fixture-bridge.ts}`、`apps/client/src/features/pairing/PairingWorkspaceView.tsx`、`scripts/package-macos-app.sh`、`apps/client/e2e/s37-desktop-local-attach.spec.ts`）
 - **涉及包与目录**：`Cargo.toml`、`.gitignore`、`apps/client/src-tauri/`、`apps/client/src/bridge/`、`apps/client/src/features/pairing/`、`scripts/package-macos-app.sh`
 - **本切片新增显露的 UI 控件（100% 闭环）**：
@@ -80,20 +80,20 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11` M6 Tier-3 总检）
 
 ### 6.1 确定性剧本与打包验收
-- [ ] `s37-desktop-local-attach.spec.ts`：覆盖桌面空态探测本机 `cc-daemon` 显露一键直连按钮、点击直连进入就绪态、`DAEMON_IPC_UNREACHABLE` 错误三要素与一键复制启动命令、以及 iOS 视口 0% 渲染本机直连入口；
-- [ ] `scripts/package-macos-app.sh` 实机打包验收：产出 `target/release/bundle/macos/CC-AGENT-RS.app`（`codesign --verify` 通过、`cc-desktop --self-check` 退出码 `0` 且 `idleRssBytes < 83,886,080`）与 `target/release/bundle/dmg/CC-AGENT-RS-0.1.0-macos.dmg`（`hdiutil verify` 通过）。
+- [x] `s37-desktop-local-attach.spec.ts`：覆盖桌面空态探测本机 `cc-daemon` 显露一键直连按钮、点击直连进入就绪态、`DAEMON_IPC_UNREACHABLE` 错误三要素与一键复制启动命令、以及 iOS 视口 0% 渲染本机直连入口；
+- [x] `scripts/package-macos-app.sh` 实机打包验收：产出 `target/release/bundle/macos/CC-AGENT-RS.app`（`47M`，`codesign --verify` 通过、`cc-desktop --self-check` 退出码 `0` 且 `idleRssBytes=30,769,152 < 83,886,080`，`29.34 MiB`）与 `target/release/bundle/dmg/CC-AGENT-RS-0.1.0-macos.dmg`（`24M`，`hdiutil verify` 通过）。
 
 ### 6.2 `M6` Tier-3 全量自动化验收门禁
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `cargo test --workspace -- --test-threads=2`（100% 通过）
-- [ ] `ZERO_BANNED_CRATES_PASS` + `WASM_GZIP_BYTES < 409,600` + `ZERO_SECRET_PREFIX_PASS`
-- [ ] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck` + `(cd apps/client && npx vitest run --maxWorkers=4)` + `npm --prefix apps/client run build` (`ZERO_PROD_LEAK_PASS`)
-- [ ] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）并行回归（`s36-pwa-live-wasm.spec.ts`、`s37-desktop-local-attach.spec.ts`、`s34-shadow-burnin-cutover.spec.ts`）+ 高清 `@2x` 四象限视觉抽检通过
+- [x] `cargo clippy --workspace --all-targets -- -D warnings`（0 警告）+ `cargo test --workspace -- --test-threads=2`（100% 通过）
+- [x] `ZERO_BANNED_CRATES_PASS` + `WASM_GZIP_BYTES=409,327 < 409,600` + `ZERO_SECRET_PREFIX_PASS`
+- [x] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck` + `(cd apps/client && npx vitest run --maxWorkers=4)`（37/37 文件，239/239 用例）+ `npm --prefix apps/client run build` (`ZERO_PROD_LEAK_PASS`)
+- [x] Playwright 四象限（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light`）并行回归（`s36-pwa-live-wasm.spec.ts`、`s37-desktop-local-attach.spec.ts`、`s34-shadow-burnin-cutover.spec.ts` `10/10` 通过）+ 高清 `@2x` 四象限视觉抽检通过
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
-- **视觉截图抽检结论（4 象限）**：`Pending`
+- **Fixed-Point Commit**：`3c2bfa4`
+- **Spec Reviewer（对照本规格卡）**：`PASS (0 defects)` — 终审 [S-37 Spec Reviewer R4](conversation://76fb3603-bb05-41ba-be03-42098b64d9fc)（历经 [R1](conversation://b35b4910-1084-4f80-982f-fcddc20848b1) / [R2](conversation://2baa79b6-e58c-44d7-87ab-61848d41b1bc) / [R3](conversation://63a4d6e8-17db-4246-a8c0-1f7152107108) 全量闭环整改）
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS (0 blocking violations)` — 终审 [S-37 Standards Reviewer R4](conversation://3e656d4b-3c7b-428e-a8a3-d6692dd9282b)（历经 [R1](conversation://44e499a0-9f53-49c1-bd24-7195ddba7222) / [R2](conversation://d0741af4-fcfa-4f33-b543-9b82cb2b6e80) / [R3](conversation://9aab8d4c-1ae7-4012-83d0-86469683ae26) 全量闭环整改）
+- **视觉截图抽检结论（4 象限）**：`PASS`（`Desktop 1440×900 Dark/Light` + `iOS 390×844 Dark/Light` `@2x` 6 张截图目视审检通过；`CC-AGENT-RS.app=47M`、`CC-AGENT-RS-0.1.0-macos.dmg=24M`、`idleRssBytes=30,769,152` `29.34 MiB < 80 MiB`）

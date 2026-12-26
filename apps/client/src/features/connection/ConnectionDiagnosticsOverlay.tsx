@@ -1,5 +1,6 @@
 import type { RefObject } from 'react';
 import type { HostConnectionSnapshot, HostSummary } from '../../bridge/generated';
+import type { LocalDaemonDescriptor } from '../../bridge/types';
 import { Badge, Button, ResponsiveOverlay } from '../../design-system';
 import {
   badgeToneForConnection,
@@ -26,6 +27,9 @@ export interface ConnectionDiagnosticsOverlayProps {
   onProbeLanDirect?: () => void;
   onOpenOfflineQueue: () => void;
   onPairNewDevice: () => void;
+  localDaemon?: LocalDaemonDescriptor | null;
+  localDaemonAttachPhase?: 'idle' | 'silent' | 'inline' | 'stalled';
+  onAttachLocalDaemon?: () => void;
 }
 
 export function ConnectionDiagnosticsOverlay({
@@ -43,6 +47,9 @@ export function ConnectionDiagnosticsOverlay({
   onProbeLanDirect,
   onOpenOfflineQueue,
   onPairNewDevice,
+  localDaemon = null,
+  localDaemonAttachPhase = 'idle',
+  onAttachLocalDaemon,
 }: ConnectionDiagnosticsOverlayProps) {
   const tierLabel = snapshot
     ? formatRouteTierLabel(snapshot.routeTier, snapshot.lanTransportKind)
@@ -275,6 +282,26 @@ export function ConnectionDiagnosticsOverlay({
               </span>
             </Button>
           ))}
+          {localDaemon && onAttachLocalDaemon ? (
+            <Button
+              variant="secondary"
+              size="md"
+              className="cc-host-popover-item"
+              disabled={localDaemonAttachPhase !== 'idle'}
+              disabledReason={
+                localDaemonAttachPhase !== 'idle' ? '正在连接本机守护进程…' : undefined
+              }
+              onClick={() => {
+                onClose();
+                onAttachLocalDaemon();
+              }}
+              data-testid="host-popover-local-daemon-attach-btn"
+            >
+              {localDaemonAttachPhase === 'inline' || localDaemonAttachPhase === 'stalled'
+                ? '正在连接本机守护进程…'
+                : '一键直连本机 cc-daemon（Tier-0 IPC）'}
+            </Button>
+          ) : null}
           <Button
             variant="ghost"
             size="md"

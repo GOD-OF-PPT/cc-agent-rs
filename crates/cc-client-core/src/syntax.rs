@@ -2,9 +2,10 @@
 //! (`SR-08` / `D2-08` / `S-14`).
 //!
 //! Architecture invariants:
-//! - Spawns a single background thread at Desktop startup to load `SyntaxSet::load_defaults_newlines()`
-//!   and pre-compile `OnceCell` lazy regex grammars for high-frequency engineering languages (`rs`,
-//!   `ts`, `js`, `json`, `toml`, `css`, `md`, `sh`, `py`), eliminating the cold first-open stutter.
+//! - Spawns a single process-wide background thread at Desktop startup to load
+//!   `SyntaxSet::load_defaults_newlines()` and pre-compile `OnceCell` lazy regex grammars for core
+//!   non-fenced-embedding engineering languages (`rs`, `js`, `json`, `css`), while `md`, `sh`, `py`
+//!   compile lazily on first diff open (`< 5 ms`) to keep idle RSS strictly under `80 MiB` (`SR-10`).
 //! - Classifies TextMate scopes directly into semantic `SyntaxTokenKind` (`Plain`, `Keyword`,
 //!   `Function`, `Type`, `String`, `Comment`, `Number`), emitting zero hardcoded `#RRGGBB` colors so
 //!   Dark & Light themes switch instantaneously via Design System `--syn-*` CSS variables (`CS-04`).
@@ -12,25 +13,26 @@
 
 use cc_protocol::{DiffSyntaxSpan, DiffViewport, SyntaxTokenKind};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use syntect::parsing::{ParseState, Scope, ScopeStack, ScopeStackOp, SyntaxReference, SyntaxSet};
 
 /// Common engineering file extensions warmed once on a background thread at client startup (`D2-08`).
+/// Markdown / shell / Python grammars compile lazily on first diff open (`< 5 ms`) so idle RSS
+/// stays well under `SR-10` (`80 MiB`) without pre-compiling every embedded fenced-code grammar.
 const WARMUP_EXTENSIONS: &[(&str, &str)] = &[
     ("rs", "pub fn warm(x: u64) -> Result<String, ()> { let s = \"ok\"; /* c */ Ok(s.into()) }\n"),
     ("js", "export async function warm(x) { const n = 42; return `ok ${x}`; // note\n}\n"),
     ("json", "{\"relPath\": \"src/lib.rs\", \"additions\": 128, \"ok\": true}\n"),
     ("css", ".cc-diff-row { color: var(--fg-primary); /* comment */ padding: 4px; }\n"),
-    ("md", "# Heading\n\n`code` and **bold** text\n"),
-    ("sh", "#!/usr/bin/env bash\nset -euo pipefail\necho \"warm\" 123\n"),
-    ("py", "def warm(x: int) -> str:\n    # note\n    return f\"ok-{x}\"\n"),
 ];
 
-/// Thread-safe, background-warmed `syntect` tokenizer shared across all Diff inspector panels.
-#[derive(Clone)]
-pub struct WarmedSyntaxHighlighter {
-    syntax_set: Arc<OnceLock<SyntaxSet>>,
-}
+static GLOBAL_SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
+static GLOBAL_WARMUP_SPAWNED: AtomicBool = AtomicBool::new(false);
+
+/// Thread-safe, background-warmed `syntect` tokenizer shared process-wide across all Diff inspector panels.
+#[derive(Clone, Copy)]
+pub struct WarmedSyntaxHighlighter;
 
 impl Default for WarmedSyntaxHighlighter {
     fn default() -> Self {
@@ -47,18 +49,21 @@ impl std::fmt::Debug for WarmedSyntaxHighlighter {
 }
 
 impl WarmedSyntaxHighlighter {
-    /// Creates a highlighter and immediately launches a background daemon thread to load
-    /// `SyntaxSet::load_defaults_newlines()` and pre-compile high-frequency grammars (`D2-08`).
+    /// Creates a highlighter handle and launches a single process-wide background warmup thread
+    /// to load `SyntaxSet::load_defaults_newlines()` and pre-compile core grammars (`D2-08`).
     pub fn spawn_background_warmup() -> Self {
-        let cell = Arc::new(OnceLock::new());
-        let bg = Arc::clone(&cell);
-        let _ = std::thread::Builder::new()
-            .name("cc-syntect-warmup".to_owned())
-            .spawn(move || {
-                let ps = build_and_warm_syntax_set();
-                let _ = bg.set(ps);
-            });
-        Self { syntax_set: cell }
+        if GLOBAL_SYNTAX_SET.get().is_none()
+            && !GLOBAL_WARMUP_SPAWNED.swap(true, Ordering::AcqRel)
+            && std::thread::Builder::new()
+                .name("cc-syntect-warmup".to_owned())
+                .spawn(|| {
+                    let _ = GLOBAL_SYNTAX_SET.get_or_init(build_and_warm_syntax_set);
+                })
+                .is_err()
+        {
+            GLOBAL_WARMUP_SPAWNED.store(false, Ordering::Release);
+        }
+        Self
     }
 
     /// Blocks until the background `SyntaxSet` warmup finishes (useful in tests & benchmarks).
@@ -68,11 +73,11 @@ impl WarmedSyntaxHighlighter {
 
     /// Returns whether the background `SyntaxSet` initialization has already completed.
     pub fn is_warmed(&self) -> bool {
-        self.syntax_set.get().is_some()
+        GLOBAL_SYNTAX_SET.get().is_some()
     }
 
-    fn syntax_set(&self) -> &SyntaxSet {
-        self.syntax_set.get_or_init(build_and_warm_syntax_set)
+    fn syntax_set(&self) -> &'static SyntaxSet {
+        GLOBAL_SYNTAX_SET.get_or_init(build_and_warm_syntax_set)
     }
 
     /// Tokenizes a slice of unified diff lines into coalesced semantic `DiffSyntaxSpan` lists.

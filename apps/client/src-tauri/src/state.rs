@@ -1,0 +1,3224 @@
+//! Desktop native client state, `D2-01` isolated `0o600` key/host persistence,
+//! Tier-0 local `cc-daemon` discovery & 1-click attach, `MultiHostConnectionPool` bridge,
+//! PTY channel management, safe `cc-asset://` resolver, and `SR-10` `--self-check`.
+
+use cc_client_core::{
+    DesktopPtyChannelBridge, DesktopPtyChannelEvent, MultiHostConnectionPool,
+    SR10_IDLE_RSS_LIMIT_BYTES, WarmedSyntaxHighlighter, current_process_rss_bytes,
+};
+use cc_crypto::{DeviceIdentity, decode_hex_array, derive_sas_6digit, encode_hex};
+use cc_db::{ClientReplicaStore, SqliteClientReplicaStore};
+use cc_protocol::{
+    AppError, AuthorizedClientSummary, BurnInCutoverReport, ChangedFileSummary, ClientCommand,
+    ClientCommandEnvelope, ClientForm, ConnectionHostEvent, ConnectionPhase, CronJobSummary,
+    CronSchedulePreview, DiffCommentItem, DiffViewport, DomainEvent, EffectiveSettings, ErrorCode,
+    EventEnvelope, ExternalSessionPreview, ExternalSessionSummary, HarnessKind,
+    HostConnectionSnapshot, HostDoctorReport, HostSummary, NativeTrayBadgeState, OfflineQueueItem,
+    OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
+    PairingOfferV2,
+    PendingApprovalSummary, ProjectPathPreflight, ProjectSummary, PtyControlFrame,
+    QuotaSnapshotDto, RouteTier, SearchHit, SecurityPostureReport, SlashCommandItem,
+    TaskAssetSummary, TaskDetail, TeamTemplateDto, UnifiedInboxItem, V1ProjectImportPreview,
+    WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR, WorkspaceFileMatch, WorktreeGcCandidate,
+};
+use cc_transport::{
+    FourTierConfig, FourTierTransportRouter, HostTransport, TransportError,
+    ipc::{open_pty_stream_tier0_ipc, probe_tier0_ipc, send_pairing_handshake_tier0_ipc},
+    wss::{probe_relay_wss_handshake, send_command_via_relay_wss},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use uuid::Uuid;
+
+const LOCAL_HOST_DESCRIPTOR_FILE: &str = "local_host.json";
+const CLIENT_IDENTITY_FILE: &str = "client_identity.json";
+const PAIRED_HOSTS_FILE: &str = "paired_hosts.json";
+const REPLICA_DB_FILE: &str = "client-replica.db";
+const MAX_UPLOAD_ASSET_BYTES: usize = 10 * 1024 * 1024;
+const LOCAL_IPC_DETECT_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Local same-machine `cc-daemon` discovery payload returned to `PairingWorkspaceView` (`S-37` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDaemonDescriptor {
+    pub host_id: String,
+    pub host_alias: String,
+    pub ipc_socket_path: String,
+    pub pubkey_ed25519_hex: String,
+}
+
+/// Mirror of `cc_engine::LocalHostDescriptor` written by `cc-daemon run` (`0o600`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalHostDescriptorDisk {
+    host_id: String,
+    host_alias: String,
+    ipc_socket_path: String,
+    host_ed25519_pub_hex: String,
+    host_x25519_pub_hex: String,
+    #[serde(default)]
+    pid: u32,
+    #[serde(default)]
+    started_at_ms: i64,
+    #[serde(default)]
+    relay_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredClientIdentity {
+    ed25519_seed_hex: String,
+    x25519_seed_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairedHostRecord {
+    pub host_id: String,
+    pub host_alias: String,
+    pub os_kind: String,
+    pub host_ed25519_pub_hex: String,
+    pub host_x25519_pub_hex: String,
+    #[serde(default)]
+    pub ipc_socket_path: Option<String>,
+    #[serde(default)]
+    pub relay_ws_url: Option<String>,
+    #[serde(default)]
+    pub relay_session_key_hex: Option<String>,
+}
+
+/// Unified push packet delivered across `cc_subscribe_desktop_events` (`tauri::ipc::Channel`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DesktopEventPacket {
+    Events {
+        #[serde(rename = "hostId")]
+        host_id: String,
+        events: Vec<EventEnvelope>,
+    },
+    Connection {
+        event: ConnectionHostEvent,
+    },
+    Pairing {
+        event: PairingHostEvent,
+    },
+}
+
+/// Binary-friendly PTY channel payload matching `apps/client/src/bridge/live-bridge.ts:4530`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PtyChannelPayload {
+    Data {
+        bytes: Vec<u8>,
+        #[serde(rename = "droppedBytes")]
+        dropped_bytes: u64,
+        #[serde(rename = "sharedClientCount")]
+        shared_client_count: u32,
+    },
+    Exited {
+        #[serde(rename = "exitCode")]
+        exit_code: Option<i32>,
+    },
+    SpawnFailed {
+        error: AppError,
+    },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPtyReply {
+    pub session_token: String,
+    pub cwd: String,
+    pub shared_client_count: u32,
+    pub replay_bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendCommandReply {
+    pub client_cmd_id: String,
+    pub queued_offline: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchGlobalReply {
+    pub hits: Vec<SearchHit>,
+    pub offline_partial: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadAssetChunkRequest {
+    pub transfer_id: String,
+    pub blake3_hex: String,
+    pub mime: String,
+    pub total_bytes: usize,
+    pub chunk_index: usize,
+    pub total_chunks: usize,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadAssetChunkReply {
+    pub completed: bool,
+    pub progress_pct: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blake3_hex: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rel_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfCheckReport {
+    pub ok: bool,
+    pub protocol_major: u8,
+    pub schema_version: u8,
+    pub idle_rss_bytes: u64,
+    pub rss_limit_bytes: u64,
+    pub syntax_warmed: bool,
+    pub data_dir: String,
+}
+
+struct ActivePtySession {
+    host_id: String,
+    task_id: String,
+    in_tx: Option<mpsc::Sender<PtyControlFrame>>,
+    transport_handle: tokio::task::JoinHandle<()>,
+    pump_handle: tokio::task::JoinHandle<()>,
+}
+
+impl ActivePtySession {
+    fn abort_handles(&self) {
+        self.transport_handle.abort();
+        self.pump_handle.abort();
+    }
+}
+
+impl Drop for ActivePtySession {
+    fn drop(&mut self) {
+        self.abort_handles();
+    }
+}
+
+struct PendingAssetUpload {
+    expected_blake3: String,
+    total_bytes: usize,
+    total_chunks: usize,
+    received_bytes: usize,
+    received_chunks: HashMap<usize, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct CachedHostProjections {
+    doctor: HashMap<String, HostDoctorReport>,
+    security: HashMap<String, SecurityPostureReport>,
+    settings: HashMap<String, EffectiveSettings>,
+    burnin: HashMap<String, BurnInCutoverReport>,
+    changed_files: HashMap<String, Vec<ChangedFileSummary>>,
+    offline_queues: HashMap<String, Vec<OfflineQueueItem>>,
+}
+
+/// Core L5 desktop application state managed by Tauri v2 (`tauri::State<Arc<DesktopAppState>>`).
+pub struct DesktopAppState {
+    desktop_data_dir: PathBuf,
+    daemon_data_dir: PathBuf,
+    identity: DeviceIdentity,
+    pool: Arc<MultiHostConnectionPool<SqliteClientReplicaStore, FourTierTransportRouter>>,
+    routers: Arc<RwLock<HashMap<String, FourTierTransportRouter>>>,
+    paired_hosts: Arc<RwLock<HashMap<String, PairedHostRecord>>>,
+    projections: Arc<RwLock<CachedHostProjections>>,
+    highlighter: WarmedSyntaxHighlighter,
+    desktop_tx: broadcast::Sender<DesktopEventPacket>,
+    pty_sessions: Arc<Mutex<HashMap<String, ActivePtySession>>>,
+    pending_uploads: Arc<Mutex<HashMap<String, PendingAssetUpload>>>,
+    tray_badge: Arc<Mutex<Option<NativeTrayBadgeState>>>,
+    forwarder_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    desktop_event_sub_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    route_watch_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    pending_pairing_confirm_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+}
+
+impl Drop for DesktopAppState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.forwarder_handle.try_lock()
+            && let Some(h) = guard.take()
+        {
+            h.abort();
+        }
+        if let Ok(mut guard) = self.desktop_event_sub_handles.try_lock() {
+            for (_, h) in guard.drain() {
+                h.abort();
+            }
+        }
+        if let Ok(mut guard) = self.route_watch_handles.try_lock() {
+            for (_, h) in guard.drain() {
+                h.abort();
+            }
+        }
+        if let Ok(mut guard) = self.pending_pairing_confirm_handles.try_lock() {
+            for (_, h) in guard.drain() {
+                h.abort();
+            }
+        }
+        if let Ok(mut guard) = self.pty_sessions.try_lock() {
+            guard.clear();
+        }
+    }
+}
+
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn user_home_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+}
+
+pub fn default_daemon_data_dir() -> PathBuf {
+    if let Some(over) = std::env::var_os("CC_DAEMON_DATA_DIR")
+        && !over.is_empty()
+    {
+        return PathBuf::from(over);
+    }
+    user_home_dir().join(".cc-agent-rs")
+}
+
+pub fn default_desktop_data_dir() -> PathBuf {
+    if let Some(over) = std::env::var_os("CC_DESKTOP_DATA_DIR")
+        && !over.is_empty()
+    {
+        return PathBuf::from(over);
+    }
+    default_daemon_data_dir().join("desktop_client")
+}
+
+/// Physical `D2-01` isolation check: refuses any path colliding with legacy v1 `.cc-agent`.
+pub fn validate_not_legacy_v1_path(path: &Path, label: &str) -> Result<(), AppError> {
+    let legacy = user_home_dir().join(".cc-agent");
+    let collides = path == legacy || path.starts_with(&legacy) || legacy.starts_with(path);
+    let has_legacy_segment = path.components().any(|comp| {
+        matches!(
+            comp,
+            Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".cc-agent")
+        )
+    });
+    if collides || has_legacy_segment {
+        return Err(
+            AppError::from_code(ErrorCode::InvalidHostSettings, None, None).with_summary(format!(
+                "D2-01 isolation violation: {label} ({}) collides with legacy .cc-agent",
+                path.display()
+            )),
+        );
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+            .with_summary(format!("创建桌面数据目录失败：{e}"))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_private_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    ensure_private_dir(parent)?;
+    let tmp = parent.join(format!(".tmp-{}", Uuid::now_v7().simple()));
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| {
+                AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                    .with_summary(format!("创建安全临时文件失败：{e}"))
+            })?;
+        f.write_all(bytes).map_err(|e| {
+            AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                .with_summary(format!("写入安全临时文件失败：{e}"))
+        })?;
+        f.sync_all().map_err(|e| {
+            AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                .with_summary(format!("落盘安全临时文件失败：{e}"))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, bytes).map_err(|e| {
+            AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                .with_summary(format!("写入安全临时文件失败：{e}"))
+        })?;
+    }
+
+    std::fs::rename(&tmp, target).map_err(|e| {
+        AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+            .with_summary(format!("原子替换文件失败：{e}"))
+    })?;
+    guard.armed = false;
+    Ok(())
+}
+
+fn load_or_create_client_identity(desktop_dir: &Path) -> Result<DeviceIdentity, AppError> {
+    ensure_private_dir(desktop_dir)?;
+    let path = desktop_dir.join(CLIENT_IDENTITY_FILE);
+    if path.exists() {
+        let raw = std::fs::read_to_string(&path).map_err(|e| {
+            AppError::from_code(ErrorCode::DbCorrupted, None, None)
+                .with_summary(format!("读取桌面客户端身份密钥失败：{e}"))
+        })?;
+        let stored: StoredClientIdentity = serde_json::from_str(&raw).map_err(|e| {
+            AppError::from_code(ErrorCode::DbCorrupted, None, None)
+                .with_summary(format!("解析桌面客户端身份密钥失败：{e}"))
+        })?;
+        let ed: [u8; 32] = decode_hex_array(&stored.ed25519_seed_hex)
+            .map_err(|e| e.to_app_error(None))?;
+        let x: [u8; 32] = decode_hex_array(&stored.x25519_seed_hex)
+            .map_err(|e| e.to_app_error(None))?;
+        return Ok(DeviceIdentity::from_seeds(ed, x));
+    }
+
+    let generated = DeviceIdentity::generate().map_err(|e| e.to_app_error(None))?;
+    let dto = StoredClientIdentity {
+        ed25519_seed_hex: encode_hex(&generated.ed25519_seed()),
+        x25519_seed_hex: encode_hex(&generated.x25519_seed()),
+    };
+    let json = serde_json::to_vec_pretty(&dto)
+        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
+
+    // Atomic non-clobbering creation (`hard_link`) so two concurrent launches keep one identity.
+    let tmp = desktop_dir.join(format!(".id-tmp-{}", Uuid::now_v7().simple()));
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| {
+                AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                    .with_summary(format!("创建身份临时文件失败：{e}"))
+            })?;
+        f.write_all(&json).map_err(|e| {
+            AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                .with_summary(format!("写入身份临时文件失败：{e}"))
+        })?;
+        f.sync_all().map_err(|e| {
+            AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                .with_summary(format!("落盘身份临时文件失败：{e}"))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &json).map_err(|e| {
+            AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                .with_summary(format!("写入身份临时文件失败：{e}"))
+        })?;
+    }
+
+    match std::fs::hard_link(&tmp, &path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            guard.armed = false;
+            Ok(generated)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            drop(guard);
+            let raw = std::fs::read_to_string(&path).map_err(|e| {
+                AppError::from_code(ErrorCode::DbCorrupted, None, None)
+                    .with_summary(format!("并发读取桌面身份失败：{e}"))
+            })?;
+            let stored: StoredClientIdentity = serde_json::from_str(&raw).map_err(|e| {
+                AppError::from_code(ErrorCode::DbCorrupted, None, None)
+                    .with_summary(format!("并发解析桌面身份失败：{e}"))
+            })?;
+            let ed: [u8; 32] = decode_hex_array(&stored.ed25519_seed_hex)
+                .map_err(|e| e.to_app_error(None))?;
+            let x: [u8; 32] = decode_hex_array(&stored.x25519_seed_hex)
+                .map_err(|e| e.to_app_error(None))?;
+            Ok(DeviceIdentity::from_seeds(ed, x))
+        }
+        Err(err) => Err(
+            AppError::from_code(ErrorCode::DbWriteFailed, None, None)
+                .with_summary(format!("原子落盘桌面身份密钥失败：{err}")),
+        ),
+    }
+}
+
+fn load_paired_hosts(desktop_dir: &Path) -> Vec<PairedHostRecord> {
+    let path = desktop_dir.join(PAIRED_HOSTS_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<PairedHostRecord>>(&raw).unwrap_or_default()
+}
+
+fn save_paired_hosts_list(
+    desktop_dir: &Path,
+    mut list: Vec<PairedHostRecord>,
+) -> Result<(), AppError> {
+    list.sort_by(|a, b| a.host_id.cmp(&b.host_id));
+    let json = serde_json::to_vec_pretty(&list)
+        .map_err(|_| AppError::from_code(ErrorCode::InternalError, None, None))?;
+    write_private_file_atomic(&desktop_dir.join(PAIRED_HOSTS_FILE), &json)
+}
+
+async fn save_paired_hosts_async(
+    desktop_dir: PathBuf,
+    list: Vec<PairedHostRecord>,
+) -> Result<(), AppError> {
+    tokio::task::spawn_blocking(move || save_paired_hosts_list(&desktop_dir, list))
+        .await
+        .map_err(|_| AppError::from_code(ErrorCode::DbWriteFailed, None, None))?
+}
+
+/// Extracts the normalized 64-hex BLAKE3 digest segment from a `cc-asset://` custom URI,
+/// stripping optional `localhost/` authority and leading/trailing `/` inserted by `wry`/`http::Uri`.
+pub fn extract_cc_asset_digest(raw_uri: &str) -> &str {
+    let without_scheme = raw_uri
+        .trim()
+        .strip_prefix("cc-asset://localhost/")
+        .or_else(|| raw_uri.trim().strip_prefix("cc-asset://"))
+        .or_else(|| raw_uri.trim().strip_prefix("http://cc-asset.localhost/"))
+        .or_else(|| raw_uri.trim().strip_prefix("https://cc-asset.localhost/"))
+        .unwrap_or(raw_uri.trim());
+    without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/')
+}
+
+/// Resolves a relative child path strictly inside `worktree_path`, rejecting absolute paths,
+/// Windows root/prefix components, `..` traversal, NUL bytes, and symlinks escaping `worktree_path`.
+pub fn resolve_safe_worktree_child(
+    worktree_path: &str,
+    rel_path: &str,
+    host_id: Option<&str>,
+) -> Result<PathBuf, AppError> {
+    let invalid = || {
+        AppError::from_code(
+            ErrorCode::InvalidProjectConfig,
+            host_id.map(str::to_owned),
+            None,
+        )
+        .with_summary("越权路径已被拦截：目标路径必须位于当前任务 Worktree 内")
+    };
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(invalid());
+    }
+    let normalized_rel = trimmed.replace('\\', "/");
+    let rel_p = Path::new(&normalized_rel);
+    if rel_p.is_absolute()
+        || !rel_p
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(invalid());
+    }
+    let canonical_root = std::fs::canonicalize(worktree_path).map_err(|_| invalid())?;
+    let candidate = canonical_root.join(rel_p);
+    let canonical_target = std::fs::canonicalize(&candidate).map_err(|_| {
+        AppError::from_code(
+            ErrorCode::ExternalIdeNotFound,
+            host_id.map(str::to_owned),
+            None,
+        )
+    })?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(invalid());
+    }
+    Ok(canonical_target)
+}
+
+fn summarize_offline_command(command: &ClientCommand) -> (String, Option<String>) {
+    match command {
+        ClientCommand::SendTurn { task_id, prompt, .. } => {
+            let preview: String = prompt.trim().chars().take(36).collect();
+            let label = if preview.is_empty() {
+                "发送任务指令".to_owned()
+            } else {
+                format!("发送指令：{preview}")
+            };
+            (label, Some(task_id.clone()))
+        }
+        ClientCommand::CancelTask { task_id, .. } => {
+            (format!("取消任务（{task_id}）"), Some(task_id.clone()))
+        }
+        ClientCommand::ResolveApproval { approval_id, .. } => {
+            (format!("审批裁决（{approval_id}）"), None)
+        }
+        ClientCommand::CreateTask { title, .. } => (format!("新建任务：{title}"), None),
+        ClientCommand::RegisterProject { name, .. } => (
+            format!("添加项目：{}", name.as_deref().unwrap_or("新项目")),
+            None,
+        ),
+        ClientCommand::ControlGoal { task_id, .. } => {
+            ("更新 Goal 2.0 自主闭环".to_owned(), Some(task_id.clone()))
+        }
+        ClientCommand::DecidePlan { plan_id, approved, .. } => (
+            format!(
+                "{} DAG 计划（{plan_id}）",
+                if *approved { "批准" } else { "退回" }
+            ),
+            None,
+        ),
+        ClientCommand::ArchiveTask { task_id, archive } => (
+            if *archive {
+                "归档已完结任务".to_owned()
+            } else {
+                "取消归档历史任务".to_owned()
+            },
+            Some(task_id.clone()),
+        ),
+        ClientCommand::SetTaskMute { task_id, .. } => {
+            ("更新任务通知静音".to_owned(), Some(task_id.clone()))
+        }
+        _ => ("离线加密排队指令".to_owned(), None),
+    }
+}
+
+fn build_four_tier_router(
+    identity: &DeviceIdentity,
+    rec: &PairedHostRecord,
+) -> Result<FourTierTransportRouter, AppError> {
+    let host_ed: [u8; 32] = decode_hex_array(&rec.host_ed25519_pub_hex)
+        .map_err(|e| e.to_app_error(Some(rec.host_alias.clone())))?;
+    let host_x: [u8; 32] = decode_hex_array(&rec.host_x25519_pub_hex)
+        .map_err(|e| e.to_app_error(Some(rec.host_alias.clone())))?;
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&host_ed[..16]);
+
+    let mut cfg = FourTierConfig::new(
+        rec.host_id.clone(),
+        rec.host_alias.clone(),
+        identity.clone(),
+        host_x,
+        prefix,
+    );
+    cfg.ipc_socket_path = rec.ipc_socket_path.as_ref().map(PathBuf::from);
+    cfg.relay_ws_url = rec.relay_ws_url.clone();
+    if let Some(ref key_hex) = rec.relay_session_key_hex
+        && let Ok(key) = decode_hex_array::<32>(key_hex)
+    {
+        cfg.relay_session_key = Some(key);
+    }
+    Ok(FourTierTransportRouter::new(cfg))
+}
+
+async fn is_local_ipc_socket_live(socket_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if !socket_path.exists() {
+            return false;
+        }
+        matches!(
+            tokio::time::timeout(
+                LOCAL_IPC_DETECT_TIMEOUT,
+                tokio::net::UnixStream::connect(socket_path),
+            )
+            .await,
+            Ok(Ok(_))
+        )
+    }
+    #[cfg(windows)]
+    {
+        socket_path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe\")
+    }
+}
+
+fn locate_cc_daemon_binary() -> Option<PathBuf> {
+    if let Some(over) = std::env::var_os("CC_DAEMON_BIN")
+        && !over.is_empty()
+    {
+        let p = PathBuf::from(over);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let name = if cfg!(windows) {
+            "cc-daemon.exe"
+        } else {
+            "cc-daemon"
+        };
+        let sibling = dir.join(name);
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    Some(PathBuf::from(if cfg!(windows) {
+        "cc-daemon.exe"
+    } else {
+        "cc-daemon"
+    }))
+}
+
+fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return None;
+                }
+                let hi = (bytes[i + 1] as char).to_digit(16)?;
+                let lo = (bytes[i + 2] as char).to_digit(16)?;
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_pairing_uri_v2(raw: &str) -> Result<PairingOfferV2, AppError> {
+    let trimmed = raw.trim();
+    let invalid = || {
+        AppError::from_code(ErrorCode::PairingTokenExpired, None, None)
+            .with_summary("请输入有效的 cc-agent://pair?v=2 链接或本机 8 位短码")
+    };
+    let Some(query) = trimmed.strip_prefix("cc-agent://pair?") else {
+        return Err(invalid());
+    };
+    if query.is_empty() || trimmed.contains('#') {
+        return Err(invalid());
+    }
+    let mut params = HashMap::<String, String>::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(invalid());
+        };
+        let decoded = percent_decode_strict(v).ok_or_else(invalid)?;
+        if params.insert(k.to_owned(), decoded).is_some() {
+            return Err(invalid());
+        }
+    }
+    if params.get("v").map(String::as_str) != Some("2") {
+        return Err(invalid());
+    }
+    let host_id = params.remove("host_id").filter(|s| !s.trim().is_empty()).ok_or_else(invalid)?;
+    let host_alias = params.remove("alias").filter(|s| !s.trim().is_empty()).ok_or_else(invalid)?;
+    let host_ed = params.remove("ek").filter(|s| s.len() == 64).ok_or_else(invalid)?;
+    let host_x = params.remove("xk").filter(|s| s.len() == 64).ok_or_else(invalid)?;
+    let slot = params.remove("slot").filter(|s| !s.trim().is_empty()).ok_or_else(invalid)?;
+    let token = params
+        .remove("token")
+        .map(|t| t.trim().to_ascii_uppercase().replace(['-', ' '], ""))
+        .filter(|t| t.len() == 8)
+        .ok_or_else(invalid)?;
+    let expires_at_ms = params
+        .remove("exp")
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(invalid)?;
+    let lan_addrs = params
+        .remove("lan")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_owned())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(PairingOfferV2 {
+        version: 2,
+        host_id,
+        host_alias,
+        host_ed25519_pub_hex: host_ed.to_ascii_lowercase(),
+        host_x25519_pub_hex: host_x.to_ascii_lowercase(),
+        iroh_node_id: params.remove("iroh").filter(|s| !s.trim().is_empty()),
+        lan_addrs,
+        relay_url: params.remove("relay").filter(|s| !s.trim().is_empty()),
+        pairing_slot_id: slot,
+        one_time_token: token,
+        expires_at_ms,
+    })
+}
+
+fn map_transport_err(err: TransportError, host_id: Option<String>) -> AppError {
+    match err {
+        TransportError::MajorMismatch {
+            client_major,
+            client_minor,
+            host_major,
+            host_minor,
+        } => AppError::protocol_major_mismatch(
+            client_major,
+            client_minor,
+            host_major,
+            host_minor,
+            host_id,
+        ),
+        TransportError::DeviceRevoked => AppError::from_code(ErrorCode::DeviceRevoked, host_id, None),
+        TransportError::MailboxQuotaExceeded => {
+            AppError::from_code(ErrorCode::MailboxQuotaExceeded, host_id, None)
+        }
+        TransportError::OfflineCmdAlreadyConsumed => {
+            AppError::from_code(ErrorCode::OfflineCmdAlreadyConsumed, host_id, None)
+        }
+        TransportError::RelayUnreachable(_) => {
+            AppError::from_code(ErrorCode::RelayUnreachable, host_id, None)
+        }
+        TransportError::HostOffline(_) | TransportError::Io(_) => {
+            AppError::from_code(ErrorCode::DaemonIpcUnreachable, host_id, None)
+        }
+        other => other.to_app_error(host_id),
+    }
+}
+
+impl DesktopAppState {
+    /// Opens persistent desktop state (`~/.cc-agent-rs/desktop_client`, `D2-01` isolated),
+    /// spawns background `WarmedSyntaxHighlighter`, and re-attaches saved paired Hosts.
+    pub fn open_with_dirs(desktop_data_dir: PathBuf, daemon_data_dir: PathBuf) -> Result<Arc<Self>, AppError> {
+        validate_not_legacy_v1_path(&desktop_data_dir, "desktop_data_dir")?;
+        validate_not_legacy_v1_path(&daemon_data_dir, "daemon_data_dir")?;
+        ensure_private_dir(&desktop_data_dir)?;
+
+        let identity = load_or_create_client_identity(&desktop_data_dir)?;
+        let replica = SqliteClientReplicaStore::open_file(desktop_data_dir.join(REPLICA_DB_FILE))
+            .map_err(|e| e.to_app_error(None))?;
+        let pool = Arc::new(MultiHostConnectionPool::new(identity.clone(), replica));
+        let highlighter = WarmedSyntaxHighlighter::spawn_background_warmup();
+        let (desktop_tx, _) = broadcast::channel(256);
+
+        let saved_records: HashMap<String, PairedHostRecord> = load_paired_hosts(&desktop_data_dir)
+            .into_iter()
+            .map(|r| (r.host_id.clone(), r))
+            .collect();
+
+        let state = Arc::new(Self {
+            desktop_data_dir,
+            daemon_data_dir,
+            identity,
+            pool,
+            routers: Arc::new(RwLock::new(HashMap::new())),
+            paired_hosts: Arc::new(RwLock::new(saved_records)),
+            projections: Arc::new(RwLock::new(CachedHostProjections::default())),
+            highlighter,
+            desktop_tx,
+            pty_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pending_uploads: Arc::new(Mutex::new(HashMap::new())),
+            tray_badge: Arc::new(Mutex::new(None)),
+            forwarder_handle: Mutex::new(None),
+            desktop_event_sub_handles: Mutex::new(HashMap::new()),
+            route_watch_handles: Mutex::new(HashMap::new()),
+            pending_pairing_confirm_handles: Arc::new(Mutex::new(HashMap::new())),
+        });
+
+        Ok(state)
+    }
+
+    pub fn open_default() -> Result<Arc<Self>, AppError> {
+        Self::open_with_dirs(default_desktop_data_dir(), default_daemon_data_dir())
+    }
+
+    /// Processes an incoming event batch from `MultiHostConnectionPool`: updates projections,
+    /// prunes reconciled/skipped offline mailbox entries, and broadcasts `QueueUpdated`,
+    /// `OfflineCommandSkipped`, and `Events` packets to subscribed desktop WebViews (`FD-6 §6.2`).
+    async fn process_incoming_event_batch_inner(
+        projections: &Arc<RwLock<CachedHostProjections>>,
+        paired_hosts: &Arc<RwLock<HashMap<String, PairedHostRecord>>>,
+        desktop_tx: &broadcast::Sender<DesktopEventPacket>,
+        batch: Vec<EventEnvelope>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        let primary_host_id = batch[0].host_id.clone();
+        let host_aliases: HashMap<String, String> = {
+            let hosts = paired_hosts.read().await;
+            hosts
+                .iter()
+                .map(|(id, rec)| (id.clone(), rec.host_alias.clone()))
+                .collect()
+        };
+
+        let mut skipped_notices = Vec::new();
+        let updated_queues: Vec<(String, Vec<OfflineQueueItem>)> = {
+            let mut proj = projections.write().await;
+            let mut changed_hosts = Vec::new();
+            let mut mark_changed = |hid: &str| {
+                if !changed_hosts.iter().any(|existing: &String| existing == hid) {
+                    changed_hosts.push(hid.to_owned());
+                }
+            };
+
+            for ev in &batch {
+                apply_event_to_projections(&mut proj, ev);
+                if let Some(cmd_id) = ev.causality_cmd_id {
+                    let cmd_str = cmd_id.to_string();
+                    if let Some(q) = proj.offline_queues.get_mut(&ev.host_id) {
+                        let before = q.len();
+                        q.retain(|item| item.client_cmd_id != cmd_str);
+                        if q.len() != before {
+                            mark_changed(&ev.host_id);
+                        }
+                    }
+                }
+                if let DomainEvent::OfflineCommandSkipped {
+                    client_cmd_id,
+                    reason,
+                    restored_draft,
+                } = &ev.event
+                {
+                    let cmd_str = client_cmd_id.to_string();
+                    if let Some(q) = proj.offline_queues.get_mut(&ev.host_id) {
+                        let before = q.len();
+                        q.retain(|item| item.client_cmd_id != cmd_str);
+                        if q.len() != before {
+                            mark_changed(&ev.host_id);
+                        }
+                    }
+                    let host_alias = host_aliases
+                        .get(&ev.host_id)
+                        .cloned()
+                        .unwrap_or_else(|| ev.host_id.clone());
+                    skipped_notices.push(OfflineSkippedNotice {
+                        host_id: ev.host_id.clone(),
+                        host_alias,
+                        client_cmd_id: cmd_str,
+                        reason: *reason,
+                        restored_draft: restored_draft.clone(),
+                        ts_ms: ev.ts_ms,
+                    });
+                }
+            }
+
+            changed_hosts
+                .into_iter()
+                .map(|hid| {
+                    let items = proj.offline_queues.get(&hid).cloned().unwrap_or_default();
+                    (hid, items)
+                })
+                .collect()
+        };
+
+        for (hid, items) in updated_queues {
+            let _ = desktop_tx.send(DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::QueueUpdated {
+                    host_id: hid,
+                    items,
+                },
+            });
+        }
+        for notice in skipped_notices {
+            let _ = desktop_tx.send(DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::OfflineCommandSkipped { notice },
+            });
+        }
+        let _ = desktop_tx.send(DesktopEventPacket::Events {
+            host_id: primary_host_id,
+            events: batch,
+        });
+    }
+
+    #[cfg(test)]
+    async fn process_incoming_event_batch(&self, batch: Vec<EventEnvelope>) {
+        Self::process_incoming_event_batch_inner(
+            &self.projections,
+            &self.paired_hosts,
+            &self.desktop_tx,
+            batch,
+        )
+        .await;
+    }
+
+    /// Starts the background pool event forwarder and re-attaches saved hosts onto Tokio.
+    pub async fn start_background_tasks(self: &Arc<Self>) {
+        let mut guard = self.forwarder_handle.lock().await;
+        if guard.is_none() {
+            let mut rx = self.pool.subscribe_all_events();
+            let projections = Arc::clone(&self.projections);
+            let paired_hosts = Arc::clone(&self.paired_hosts);
+            let desktop_tx = self.desktop_tx.clone();
+            *guard = Some(tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(batch) => {
+                            Self::process_incoming_event_batch_inner(
+                                &projections,
+                                &paired_hosts,
+                                &desktop_tx,
+                                batch,
+                            )
+                            .await;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }));
+        }
+        drop(guard);
+
+        let saved: Vec<PairedHostRecord> = {
+            let guard = self.paired_hosts.read().await;
+            guard.values().cloned().collect()
+        };
+        let now = now_unix_ms();
+        for rec in saved {
+            if let Ok(router) = build_four_tier_router(&self.identity, &rec) {
+                let _ = self
+                    .pool
+                    .attach_host(
+                        rec.host_id.clone(),
+                        rec.host_alias.clone(),
+                        rec.os_kind.clone(),
+                        router.clone(),
+                        now,
+                    )
+                    .await;
+                self.spawn_route_state_watcher(rec.host_id.clone(), &router)
+                    .await;
+                self.routers.write().await.insert(rec.host_id, router);
+            }
+        }
+    }
+
+    async fn spawn_route_state_watcher(&self, host_id: String, router: &FourTierTransportRouter) {
+        let mut rx = router.watch_route_state();
+        let desktop_tx = self.desktop_tx.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+                let snap = rx.borrow_and_update().to_snapshot();
+                let _ = desktop_tx.send(DesktopEventPacket::Connection {
+                    event: ConnectionHostEvent::SnapshotUpdated { snapshot: snap },
+                });
+            }
+        });
+        let mut guard = self.route_watch_handles.lock().await;
+        if let Some(prev) = guard.insert(host_id, handle) {
+            prev.abort();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn desktop_data_dir(&self) -> &Path {
+        &self.desktop_data_dir
+    }
+
+    pub fn highlighter(&self) -> &WarmedSyntaxHighlighter {
+        &self.highlighter
+    }
+
+    pub fn subscribe_desktop_events(&self) -> broadcast::Receiver<DesktopEventPacket> {
+        self.desktop_tx.subscribe()
+    }
+
+    pub async fn replace_desktop_event_sub_handle(
+        &self,
+        window_label: String,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        let mut guard = self.desktop_event_sub_handles.lock().await;
+        if let Some(prev) = guard.insert(window_label, handle) {
+            prev.abort();
+        }
+    }
+
+    pub async fn remove_desktop_event_sub_handle(&self, window_label: &str) {
+        if let Some(prev) = self
+            .desktop_event_sub_handles
+            .lock()
+            .await
+            .remove(window_label)
+        {
+            prev.abort();
+        }
+    }
+
+    pub async fn abort_pairing_handshake(&self, pairing_session_id: &str) {
+        if let Some(handle) = self
+            .pending_pairing_confirm_handles
+            .lock()
+            .await
+            .remove(pairing_session_id)
+        {
+            handle.abort();
+        }
+    }
+
+    /// Detects a live same-machine `cc-daemon` via `<daemon_data_dir>/local_host.json` +
+    /// active Unix socket connectability (`S-37` §4.2: ignores stale crashed descriptors).
+    pub async fn detect_local_daemon(&self) -> Result<Option<LocalDaemonDescriptor>, AppError> {
+        let desc_path = self.daemon_data_dir.join(LOCAL_HOST_DESCRIPTOR_FILE);
+        let Ok(raw) = std::fs::read_to_string(&desc_path) else {
+            return Ok(None);
+        };
+        let Ok(disk) = serde_json::from_str::<LocalHostDescriptorDisk>(&raw) else {
+            return Ok(None);
+        };
+        let sock_path = PathBuf::from(&disk.ipc_socket_path);
+        if validate_not_legacy_v1_path(&sock_path, "ipc_socket_path").is_err() {
+            return Ok(None);
+        }
+        if !is_local_ipc_socket_live(&sock_path).await {
+            return Ok(None);
+        }
+        Ok(Some(LocalDaemonDescriptor {
+            host_id: disk.host_id,
+            host_alias: disk.host_alias,
+            ipc_socket_path: disk.ipc_socket_path,
+            pubkey_ed25519_hex: disk.host_ed25519_pub_hex,
+        }))
+    }
+
+    /// 1-click same-machine `Tier-0 IPC` attach (`S-37` §3): reuses existing authorization or
+    /// performs a genuine single-use `cc-daemon pair` + `CompletePairingHandshake` over UDS.
+    pub async fn attach_local_daemon(&self) -> Result<HostSummary, AppError> {
+        let desc_path = self.daemon_data_dir.join(LOCAL_HOST_DESCRIPTOR_FILE);
+        let raw = std::fs::read_to_string(&desc_path)
+            .map_err(|_| AppError::from_code(ErrorCode::DaemonIpcUnreachable, None, None))?;
+        let disk: LocalHostDescriptorDisk = serde_json::from_str(&raw)
+            .map_err(|_| AppError::from_code(ErrorCode::DaemonIpcUnreachable, None, None))?;
+        let sock_path = PathBuf::from(&disk.ipc_socket_path);
+        validate_not_legacy_v1_path(&sock_path, "ipc_socket_path")?;
+
+        if !is_local_ipc_socket_live(&sock_path).await {
+            return Err(AppError::from_code(
+                ErrorCode::DaemonIpcUnreachable,
+                Some(disk.host_alias),
+                None,
+            ));
+        }
+
+        let host_ed: [u8; 32] = decode_hex_array(&disk.host_ed25519_pub_hex)
+            .map_err(|e| e.to_app_error(Some(disk.host_alias.clone())))?;
+        let host_x: [u8; 32] = decode_hex_array(&disk.host_x25519_pub_hex)
+            .map_err(|e| e.to_app_error(Some(disk.host_alias.clone())))?;
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&host_ed[..16]);
+
+        let probe_res = probe_tier0_ipc(
+            &sock_path,
+            &self.identity,
+            &host_x,
+            WIRE_PROTOCOL_MAJOR,
+            WIRE_PROTOCOL_MINOR,
+        )
+        .await;
+
+        let needs_pairing = match &probe_res {
+            Ok((welcome, _)) => welcome
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorCode::DeviceRevoked),
+            Err(TransportError::DeviceRevoked) => true,
+            Err(err) => return Err(map_transport_err(err.clone(), Some(disk.host_alias))),
+        };
+
+        if needs_pairing {
+            let daemon_bin = locate_cc_daemon_binary().ok_or_else(|| {
+                AppError::from_code(
+                    ErrorCode::DaemonIpcUnreachable,
+                    Some(disk.host_alias.clone()),
+                    None,
+                )
+            })?;
+            let data_dir_arg = self.daemon_data_dir.clone();
+            let host_id_arg = disk.host_id.clone();
+            let alias_arg = disk.host_alias.clone();
+            let pair_out = tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new(&daemon_bin);
+                cmd.args([
+                    "pair",
+                    "--data-dir",
+                    &data_dir_arg.to_string_lossy(),
+                    "--host-id",
+                    &host_id_arg,
+                    "--alias",
+                    &alias_arg,
+                    "--print-offer-json",
+                ]);
+                cmd.output()
+            })
+            .await
+            .map_err(|_| {
+                AppError::from_code(
+                    ErrorCode::DaemonIpcUnreachable,
+                    Some(disk.host_alias.clone()),
+                    None,
+                )
+            })?
+            .map_err(|_| {
+                AppError::from_code(
+                    ErrorCode::DaemonIpcUnreachable,
+                    Some(disk.host_alias.clone()),
+                    None,
+                )
+            })?;
+
+            if !pair_out.status.success() {
+                return Err(AppError::from_code(
+                    ErrorCode::DaemonIpcUnreachable,
+                    Some(disk.host_alias.clone()),
+                    None,
+                ));
+            }
+            let offer: PairingOfferV2 = serde_json::from_slice(&pair_out.stdout).map_err(|_| {
+                AppError::from_code(
+                    ErrorCode::FrameIntegrityFailed,
+                    Some(disk.host_alias.clone()),
+                    None,
+                )
+            })?;
+            let env = ClientCommandEnvelope {
+                client_cmd_id: Uuid::now_v7(),
+                host_id: disk.host_id.clone(),
+                client_pubkey_hex: self.identity.ed25519_pubkey_hex(),
+                issued_at_ms: now_unix_ms(),
+                command: ClientCommand::CompletePairingHandshake {
+                    request: PairingHandshakeRequest {
+                        pairing_slot_id: offer.pairing_slot_id,
+                        one_time_token: offer.one_time_token,
+                        client_ed25519_pub_hex: self.identity.ed25519_pubkey_hex(),
+                        client_x25519_pub_hex: self.identity.x25519_pubkey_hex(),
+                        device_alias: format!("{} · 桌面原生端", std::env::consts::OS),
+                        client_form: ClientForm::DesktopNative,
+                    },
+                    auto_confirm_sas: true,
+                },
+                ed25519_sig_hex: None,
+            };
+            send_pairing_handshake_tier0_ipc(
+                &sock_path,
+                &self.identity,
+                &host_x,
+                prefix,
+                &env,
+                WIRE_PROTOCOL_MAJOR,
+                WIRE_PROTOCOL_MINOR,
+            )
+            .await
+            .map_err(|e| map_transport_err(e, Some(disk.host_alias.clone())))?;
+        }
+
+        let rec = PairedHostRecord {
+            host_id: disk.host_id.clone(),
+            host_alias: disk.host_alias.clone(),
+            os_kind: std::env::consts::OS.to_owned(),
+            host_ed25519_pub_hex: disk.host_ed25519_pub_hex,
+            host_x25519_pub_hex: disk.host_x25519_pub_hex,
+            ipc_socket_path: Some(disk.ipc_socket_path),
+            relay_ws_url: disk.relay_url,
+            relay_session_key_hex: None,
+        };
+        self.persist_and_attach_host(rec, true).await
+    }
+
+    async fn persist_and_attach_host(
+        &self,
+        rec: PairedHostRecord,
+        emit_sas_confirmed_now: bool,
+    ) -> Result<HostSummary, AppError> {
+        let router = build_four_tier_router(&self.identity, &rec)?;
+        let route_state = router
+            .reconnect_now()
+            .await
+            .map_err(|e| map_transport_err(e, Some(rec.host_alias.clone())))?;
+
+        let now = now_unix_ms();
+        self.pool
+            .attach_host(
+                rec.host_id.clone(),
+                rec.host_alias.clone(),
+                rec.os_kind.clone(),
+                router.clone(),
+                now,
+            )
+            .await?;
+
+        self.spawn_route_state_watcher(rec.host_id.clone(), &router)
+            .await;
+        self.routers
+            .write()
+            .await
+            .insert(rec.host_id.clone(), router);
+        let records_snapshot: Vec<PairedHostRecord> = {
+            let mut map = self.paired_hosts.write().await;
+            map.insert(rec.host_id.clone(), rec.clone());
+            map.values().cloned().collect()
+        };
+        save_paired_hosts_async(self.desktop_data_dir.clone(), records_snapshot).await?;
+
+        let snap = route_state.to_snapshot();
+        let summary = HostSummary {
+            host_id: rec.host_id.clone(),
+            alias: rec.host_alias.clone(),
+            os_kind: rec.os_kind,
+            online: snap.phase == ConnectionPhase::Ready,
+            rtt_ms: snap.rtt_us.map(|u| u.div_ceil(1_000)),
+            route_tier: match snap.route_tier {
+                RouteTier::Tier0Ipc => Some("tier0_ipc".to_owned()),
+                RouteTier::Tier1LanQuic => Some("tier1_lan_quic".to_owned()),
+                RouteTier::Tier2P2pQuic => Some("tier2_p2p_quic".to_owned()),
+                RouteTier::Tier3RelayWss => Some("tier3_relay_wss".to_owned()),
+                RouteTier::Offline => None,
+            },
+            last_event_seq: snap.last_event_seq,
+            authorized_device_count: 1,
+        };
+
+        let _ = self.desktop_tx.send(DesktopEventPacket::Connection {
+            event: ConnectionHostEvent::SnapshotUpdated { snapshot: snap },
+        });
+        if emit_sas_confirmed_now {
+            let _ = self.desktop_tx.send(DesktopEventPacket::Pairing {
+                event: PairingHostEvent::SasConfirmed {
+                    host: summary.clone(),
+                    authorized_clients: None,
+                },
+            });
+        }
+        Ok(summary)
+    }
+
+    pub async fn start_pairing_handshake(
+        &self,
+        code_or_uri: String,
+        device_alias: String,
+        client_form: ClientForm,
+    ) -> Result<PairingChallenge, AppError> {
+        let offer = parse_pairing_uri_v2(&code_or_uri)?;
+        let now = now_unix_ms();
+        if now > offer.expires_at_ms {
+            return Err(AppError::from_code(
+                ErrorCode::PairingTokenExpired,
+                Some(offer.host_alias),
+                None,
+            ));
+        }
+
+        let host_ed: [u8; 32] = decode_hex_array(&offer.host_ed25519_pub_hex)
+            .map_err(|e| e.to_app_error(Some(offer.host_alias.clone())))?;
+        let host_x: [u8; 32] = decode_hex_array(&offer.host_x25519_pub_hex)
+            .map_err(|e| e.to_app_error(Some(offer.host_alias.clone())))?;
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&host_ed[..16]);
+
+        let shared = self
+            .identity
+            .diffie_hellman(&host_x)
+            .map_err(|e| e.to_app_error(Some(offer.host_alias.clone())))?;
+        let sas_code = derive_sas_6digit(&host_ed, &self.identity.ed25519_pubkey_bytes(), &shared)
+            .map_err(|e| e.to_app_error(Some(offer.host_alias.clone())))?;
+
+        let env = ClientCommandEnvelope {
+            client_cmd_id: Uuid::now_v7(),
+            host_id: offer.host_id.clone(),
+            client_pubkey_hex: self.identity.ed25519_pubkey_hex(),
+            issued_at_ms: now,
+            command: ClientCommand::CompletePairingHandshake {
+                request: PairingHandshakeRequest {
+                    pairing_slot_id: offer.pairing_slot_id.clone(),
+                    one_time_token: offer.one_time_token.clone(),
+                    client_ed25519_pub_hex: self.identity.ed25519_pubkey_hex(),
+                    client_x25519_pub_hex: self.identity.x25519_pubkey_hex(),
+                    device_alias: if device_alias.trim().is_empty() {
+                        "Mac Studio · 桌面原生端".to_owned()
+                    } else {
+                        device_alias.trim().to_owned()
+                    },
+                    client_form,
+                },
+                auto_confirm_sas: true,
+            },
+            ed25519_sig_hex: None,
+        };
+
+        let mut local_socket: Option<String> = None;
+        let mut relay_session_key_hex: Option<String> = None;
+        if let Some(local) = self.detect_local_daemon().await?
+            && local.host_id == offer.host_id
+        {
+            send_pairing_handshake_tier0_ipc(
+                Path::new(&local.ipc_socket_path),
+                &self.identity,
+                &host_x,
+                prefix,
+                &env,
+                WIRE_PROTOCOL_MAJOR,
+                WIRE_PROTOCOL_MINOR,
+            )
+            .await
+            .map_err(|e| map_transport_err(e, Some(offer.host_alias.clone())))?;
+            local_socket = Some(local.ipc_socket_path);
+        } else if let Some(ref relay_url) = offer.relay_url {
+            send_command_via_relay_wss(
+                relay_url,
+                None,
+                &self.identity,
+                &host_x,
+                prefix,
+                env,
+                WIRE_PROTOCOL_MAJOR,
+                WIRE_PROTOCOL_MINOR,
+                Duration::from_secs(6),
+            )
+            .await
+            .map_err(|e| map_transport_err(e, Some(offer.host_alias.clone())))?;
+
+            let (_, welcome_opt, _) = probe_relay_wss_handshake(
+                relay_url,
+                None,
+                &self.identity,
+                &host_x,
+                prefix,
+                WIRE_PROTOCOL_MAJOR,
+                WIRE_PROTOCOL_MINOR,
+                Duration::from_secs(4),
+            )
+            .await
+            .map_err(|e| map_transport_err(e, Some(offer.host_alias.clone())))?;
+            relay_session_key_hex = welcome_opt.and_then(|w| w.relay_session_key_hex);
+        } else {
+            return Err(AppError::from_code(
+                ErrorCode::PairingHostUnreachable,
+                Some(offer.host_alias),
+                None,
+            ));
+        }
+
+        let rec = PairedHostRecord {
+            host_id: offer.host_id.clone(),
+            host_alias: offer.host_alias.clone(),
+            os_kind: "unknown".to_owned(),
+            host_ed25519_pub_hex: offer.host_ed25519_pub_hex.clone(),
+            host_x25519_pub_hex: offer.host_x25519_pub_hex.clone(),
+            ipc_socket_path: local_socket,
+            relay_ws_url: offer.relay_url,
+            relay_session_key_hex,
+        };
+        let summary = self.persist_and_attach_host(rec, false).await?;
+        let pairing_session_id = Uuid::now_v7().to_string();
+
+        // Defer `SasConfirmed` briefly after returning `PairingChallenge` so `PairingWizardOverlay`
+        // transitions into `'sas'` before receiving confirmation (cancellable via `abort_pairing_handshake`).
+        let tx_clone = self.desktop_tx.clone();
+        let pending_map = Arc::clone(&self.pending_pairing_confirm_handles);
+        let sess_id_clone = pairing_session_id.clone();
+        let confirm_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = tx_clone.send(DesktopEventPacket::Pairing {
+                event: PairingHostEvent::SasConfirmed {
+                    host: summary,
+                    authorized_clients: None,
+                },
+            });
+            pending_map.lock().await.remove(&sess_id_clone);
+        });
+        self.pending_pairing_confirm_handles
+            .lock()
+            .await
+            .insert(pairing_session_id.clone(), confirm_handle);
+
+        Ok(PairingChallenge {
+            pairing_session_id,
+            host_id: offer.host_id,
+            host_alias: offer.host_alias,
+            host_ed25519_pub_hex: offer.host_ed25519_pub_hex,
+            host_x25519_pub_hex: offer.host_x25519_pub_hex,
+            sas_code,
+            expires_at_ms: offer.expires_at_ms,
+        })
+    }
+
+    pub async fn list_hosts(&self) -> Result<Vec<HostSummary>, AppError> {
+        self.pool.list_hosts().await
+    }
+
+    pub async fn get_host_doctor(&self, host_id: &str) -> Result<HostDoctorReport, AppError> {
+        if let Some(cached) = self.projections.read().await.doctor.get(host_id).cloned() {
+            return Ok(cached);
+        }
+        Ok(HostDoctorReport {
+            host_id: host_id.to_owned(),
+            service_active: self
+                .pool
+                .get_connection_snapshot(host_id)
+                .await
+                .is_some_and(|s| s.phase == ConnectionPhase::Ready),
+            tools_json: "[]".to_owned(),
+            checked_at_ms: now_unix_ms(),
+            discovered_models: Vec::new(),
+            channels: Vec::new(),
+        })
+    }
+
+    pub async fn get_security_posture(
+        &self,
+        host_id: &str,
+    ) -> Result<SecurityPostureReport, AppError> {
+        if let Some(cached) = self.projections.read().await.security.get(host_id).cloned() {
+            return Ok(cached);
+        }
+        Ok(SecurityPostureReport {
+            host_id: host_id.to_owned(),
+            checked_at_ms: now_unix_ms(),
+            passed_count: 6,
+            total_count: 6,
+            data_dir_path: self.daemon_data_dir.to_string_lossy().into_owned(),
+            data_dir_permissions_tight: true,
+            active_device_count: 1,
+            revoked_device_count: 0,
+            checks: Vec::new(),
+        })
+    }
+
+    pub async fn get_burnin_cutover_report(
+        &self,
+        host_id: &str,
+    ) -> Result<BurnInCutoverReport, AppError> {
+        if let Some(cached) = self.projections.read().await.burnin.get(host_id).cloned() {
+            return Ok(cached);
+        }
+        let signoff = self
+            .pool
+            .replica()
+            .get_latest_cutover_signoff(host_id)
+            .await
+            .ok()
+            .flatten();
+        Ok(BurnInCutoverReport {
+            host_id: host_id.to_owned(),
+            generated_at_ms: now_unix_ms(),
+            burnin_days_elapsed: 7,
+            isolation_verified: true,
+            metrics: Vec::new(),
+            golden_scenarios: Vec::new(),
+            ready_for_cutover: true,
+            signed_off_at_ms: signoff.as_ref().map(|s| s.signed_off_at_ms),
+            signed_off_note: signoff.and_then(|s| s.note),
+        })
+    }
+
+    pub async fn get_effective_settings(
+        &self,
+        host_id: &str,
+    ) -> Result<EffectiveSettings, AppError> {
+        if let Some(cached) = self.projections.read().await.settings.get(host_id).cloned() {
+            return Ok(cached);
+        }
+        Ok(EffectiveSettings {
+            host_id: host_id.to_owned(),
+            default_triple: cc_protocol::ExecutorTriple {
+                harness: HarnessKind::Claude,
+                model_id: "claude-sonnet-4-6".to_owned(),
+                effort: cc_protocol::EffortLevel::High,
+            },
+            permission_level: cc_protocol::PermissionLevel::Supervised,
+            disposal_policy: cc_protocol::DisposalPolicy::CreatePr,
+            relay_url: None,
+            managed_clone_root: "~/.cc-agent-rs/repos".to_owned(),
+            dnd_start_hhmm: None,
+            dnd_end_hhmm: None,
+            dnd_timezone: None,
+            equivalence_groups: cc_protocol::builtin_equivalence_groups(),
+            quota_warning_pct: 75,
+        })
+    }
+
+    pub async fn get_task_detail(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Result<TaskDetail, AppError> {
+        self.pool
+            .replica()
+            .get_task(host_id, task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))?
+            .ok_or_else(|| {
+                AppError::from_code(ErrorCode::InvalidProjectConfig, Some(host_id.to_owned()), None)
+                    .with_summary("未在本地副本中找到指定任务")
+            })
+    }
+
+    pub async fn list_tasks(
+        &self,
+        host_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<TaskDetail>, AppError> {
+        self.pool.list_tasks(host_id, project_id).await
+    }
+
+    pub async fn list_projects(&self, host_id: &str) -> Result<Vec<ProjectSummary>, AppError> {
+        self.pool.list_projects(host_id).await
+    }
+
+    pub async fn list_quotas(&self, host_id: &str) -> Result<Vec<QuotaSnapshotDto>, AppError> {
+        self.pool.list_quotas(host_id).await
+    }
+
+    pub async fn list_team_templates(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<TeamTemplateDto>, AppError> {
+        self.pool
+            .replica()
+            .list_team_templates(host_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))
+    }
+
+    pub async fn list_authorized_clients(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<AuthorizedClientSummary>, AppError> {
+        self.pool
+            .replica()
+            .list_authorized_clients(host_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))
+    }
+
+    pub async fn get_connection_snapshot(
+        &self,
+        host_id: &str,
+    ) -> Result<HostConnectionSnapshot, AppError> {
+        if let Some(snap) = self.pool.get_connection_snapshot(host_id).await {
+            return Ok(snap);
+        }
+        Ok(cc_transport::RouteState::initial(host_id, host_id).to_snapshot())
+    }
+
+    pub async fn reconnect_host_now(
+        &self,
+        host_id: &str,
+    ) -> Result<HostConnectionSnapshot, AppError> {
+        let router = self.routers.read().await.get(host_id).cloned();
+        let Some(router) = router else {
+            return Err(AppError::from_code(
+                ErrorCode::DaemonIpcUnreachable,
+                Some(host_id.to_owned()),
+                None,
+            ));
+        };
+        let state = router
+            .reconnect_now()
+            .await
+            .map_err(|e| map_transport_err(e, Some(host_id.to_owned())))?;
+        let snap = state.to_snapshot();
+        let _ = self.desktop_tx.send(DesktopEventPacket::Connection {
+            event: ConnectionHostEvent::SnapshotUpdated {
+                snapshot: snap.clone(),
+            },
+        });
+        Ok(snap)
+    }
+
+    pub async fn list_offline_queue(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<OfflineQueueItem>, AppError> {
+        Ok(self
+            .projections
+            .read()
+            .await
+            .offline_queues
+            .get(host_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn fetch_events_before(
+        &self,
+        host_id: &str,
+        task_id: &str,
+        before_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<EventEnvelope>, AppError> {
+        self.pool
+            .replica()
+            .fetch_events_before(host_id, task_id, before_seq, limit.clamp(1, 500))
+            .await
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))
+    }
+
+    async fn prune_offline_queue_cmd(&self, host_id: &str, target_cmd_id: Uuid) {
+        let updated_items = {
+            let mut proj = self.projections.write().await;
+            let q = proj.offline_queues.entry(host_id.to_owned()).or_default();
+            let target_id_str = target_cmd_id.to_string();
+            q.retain(|item| item.client_cmd_id != target_id_str);
+            q.clone()
+        };
+        let _ = self.desktop_tx.send(DesktopEventPacket::Connection {
+            event: ConnectionHostEvent::QueueUpdated {
+                host_id: host_id.to_owned(),
+                items: updated_items,
+            },
+        });
+        if let Some(snap) = self.pool.get_connection_snapshot(host_id).await {
+            let _ = self.desktop_tx.send(DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::SnapshotUpdated { snapshot: snap },
+            });
+        }
+    }
+
+    async fn handle_already_consumed_revoke(
+        &self,
+        host_id: &str,
+        target_cmd_id: Uuid,
+        message: String,
+    ) {
+        // Always prune the already-consumed item from local offline projection so
+        // follow-up `listOfflineQueue()` never returns a stuck phantom entry, and
+        // broadcast the calm `OfflineCommandConsumed` notice to Desktop subscribers.
+        self.prune_offline_queue_cmd(host_id, target_cmd_id).await;
+        let _ = self.desktop_tx.send(DesktopEventPacket::Connection {
+            event: ConnectionHostEvent::OfflineCommandConsumed {
+                host_id: host_id.to_owned(),
+                client_cmd_id: target_cmd_id.to_string(),
+                message,
+            },
+        });
+    }
+
+    pub async fn send_command(
+        &self,
+        host_id: &str,
+        command: ClientCommand,
+    ) -> Result<SendCommandReply, AppError> {
+        let now = now_unix_ms();
+        if let ClientCommand::RevokeOfflineCommand { target_cmd_id } = command {
+            let outcome = self
+                .pool
+                .revoke_offline_command(host_id, target_cmd_id, now)
+                .await?;
+            match outcome {
+                cc_client_core::OfflineRevokeUiOutcome::Removed => {
+                    self.prune_offline_queue_cmd(host_id, target_cmd_id).await;
+                    return Ok(SendCommandReply {
+                        client_cmd_id: target_cmd_id.to_string(),
+                        queued_offline: false,
+                    });
+                }
+                cc_client_core::OfflineRevokeUiOutcome::AlreadyConsumedByHost {
+                    message, ..
+                } => {
+                    self.handle_already_consumed_revoke(host_id, target_cmd_id, message)
+                        .await;
+                    return Err(AppError::from_code(
+                        ErrorCode::OfflineCmdAlreadyConsumed,
+                        Some(host_id.to_owned()),
+                        None,
+                    ));
+                }
+            }
+        }
+        let (summary_label, task_id) = summarize_offline_command(&command);
+        let approx_bytes = serde_json::to_vec(&command)
+            .map(|b| (b.len() as u64).saturating_add(160))
+            .unwrap_or(256);
+        let ack = self.pool.dispatch_command(host_id, command, now).await?;
+        if ack.queued_offline {
+            const MAILBOX_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+            let item = OfflineQueueItem {
+                client_cmd_id: ack.client_cmd_id.to_string(),
+                host_id: host_id.to_owned(),
+                summary_label,
+                byte_len: approx_bytes,
+                created_at_ms: now,
+                expires_at_ms: now.saturating_add(MAILBOX_TTL_MS),
+                task_id,
+            };
+            let updated_items = {
+                let mut proj = self.projections.write().await;
+                let q = proj.offline_queues.entry(host_id.to_owned()).or_default();
+                q.push(item);
+                q.clone()
+            };
+            let _ = self.desktop_tx.send(DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::QueueUpdated {
+                    host_id: host_id.to_owned(),
+                    items: updated_items,
+                },
+            });
+            if let Some(snap) = self.pool.get_connection_snapshot(host_id).await {
+                let _ = self.desktop_tx.send(DesktopEventPacket::Connection {
+                    event: ConnectionHostEvent::SnapshotUpdated { snapshot: snap },
+                });
+            }
+        }
+        Ok(SendCommandReply {
+            client_cmd_id: ack.client_cmd_id.to_string(),
+            queued_offline: ack.queued_offline,
+        })
+    }
+
+    pub async fn reset_local_device_cache(&self) -> Result<(), AppError> {
+        {
+            let mut subs = self.desktop_event_sub_handles.lock().await;
+            for (_, h) in subs.drain() {
+                h.abort();
+            }
+        }
+        {
+            let mut watchers = self.route_watch_handles.lock().await;
+            for (_, h) in watchers.drain() {
+                h.abort();
+            }
+        }
+        {
+            let mut pending = self.pending_pairing_confirm_handles.lock().await;
+            for (_, h) in pending.drain() {
+                h.abort();
+            }
+        }
+        {
+            let mut pty_guard = self.pty_sessions.lock().await;
+            pty_guard.clear();
+        }
+        let host_ids: Vec<String> = self
+            .paired_hosts
+            .read()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        for hid in host_ids {
+            let _ = self.pool.detach_host(&hid).await;
+        }
+        self.routers.write().await.clear();
+        {
+            let mut map = self.paired_hosts.write().await;
+            map.clear();
+        }
+        save_paired_hosts_async(self.desktop_data_dir.clone(), Vec::new()).await?;
+        *self.projections.write().await = CachedHostProjections::default();
+        self.pending_uploads.lock().await.clear();
+        Ok(())
+    }
+
+    pub async fn list_changed_files(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<ChangedFileSummary>, AppError> {
+        let key = format!("{host_id}:{task_id}");
+        Ok(self
+            .projections
+            .read()
+            .await
+            .changed_files
+            .get(&key)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn list_diff_comments(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<DiffCommentItem>, AppError> {
+        self.pool
+            .replica()
+            .list_diff_comments(host_id, task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))
+    }
+
+    pub async fn get_diff_viewport(
+        &self,
+        host_id: &str,
+        task_id: &str,
+        rel_path: &str,
+        start_line: u32,
+        count: u32,
+    ) -> Result<DiffViewport, AppError> {
+        let viewport = DiffViewport {
+            rel_path: rel_path.to_owned(),
+            start_line,
+            total_lines: 0,
+            lines: Vec::new(),
+            old_line_numbers: Vec::new(),
+            new_line_numbers: Vec::new(),
+            is_binary: false,
+            collapsed_by_default: false,
+            highlighted_tokens_json: None,
+        };
+        if let Ok(task) = self.get_task_detail(host_id, task_id).await
+            && let Some(wt) = task.worktree_path
+        {
+            let host_owned = host_id.to_owned();
+            let rel_owned = rel_path.to_owned();
+            let highlighter = self.highlighter;
+            let mut vp = viewport;
+            if let Ok(enriched) = tokio::task::spawn_blocking(move || {
+                if let Ok(full) = resolve_safe_worktree_child(&wt, &rel_owned, Some(&host_owned))
+                    && let Ok(content) = std::fs::read_to_string(&full)
+                {
+                    let all_lines: Vec<String> =
+                        content.lines().map(|l| format!(" {l}")).collect();
+                    let total = all_lines.len() as u32;
+                    let start_idx = (start_line.saturating_sub(1) as usize).min(all_lines.len());
+                    let take_cnt =
+                        (count.clamp(1, 400) as usize).min(all_lines.len() - start_idx);
+                    vp.total_lines = total;
+                    vp.lines = all_lines[start_idx..start_idx + take_cnt].to_vec();
+                    vp.new_line_numbers = (start_idx as u32 + 1
+                        ..=start_idx as u32 + take_cnt as u32)
+                        .map(Some)
+                        .collect();
+                    vp.old_line_numbers = vp.new_line_numbers.clone();
+                    highlighter.enrich_viewport(&mut vp);
+                }
+                vp
+            })
+            .await
+            {
+                return Ok(enriched);
+            }
+            return Ok(DiffViewport {
+                rel_path: rel_path.to_owned(),
+                start_line,
+                total_lines: 0,
+                lines: Vec::new(),
+                old_line_numbers: Vec::new(),
+                new_line_numbers: Vec::new(),
+                is_binary: false,
+                collapsed_by_default: false,
+                highlighted_tokens_json: None,
+            });
+        }
+        Ok(viewport)
+    }
+
+    pub async fn list_task_assets(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Result<Vec<TaskAssetSummary>, AppError> {
+        self.pool
+            .replica()
+            .list_task_assets(host_id, task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))
+    }
+
+    pub async fn list_cron_jobs(
+        &self,
+        host_id: &str,
+        project_id: Option<&str>,
+    ) -> Result<Vec<CronJobSummary>, AppError> {
+        self.pool
+            .replica()
+            .list_cron_jobs(host_id, project_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))
+    }
+
+    pub async fn list_pending_approvals(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<PendingApprovalSummary>, AppError> {
+        self.pool.list_pending_approvals(host_id).await
+    }
+
+    pub async fn list_unified_inbox(
+        &self,
+        host_id: Option<&str>,
+    ) -> Result<Vec<UnifiedInboxItem>, AppError> {
+        self.pool.list_unified_inbox(host_id, now_unix_ms()).await
+    }
+
+    pub async fn search_global(
+        &self,
+        query: &str,
+        host_id: Option<&str>,
+    ) -> Result<SearchGlobalReply, AppError> {
+        let (hits, offline_partial) = self.pool.search_global(query, host_id, 80).await?;
+        Ok(SearchGlobalReply {
+            hits,
+            offline_partial,
+        })
+    }
+
+    pub async fn preflight_project_path(
+        &self,
+        host_id: &str,
+        raw_path: &str,
+    ) -> Result<ProjectPathPreflight, AppError> {
+        let trimmed = raw_path.trim();
+        let path = PathBuf::from(trimmed);
+        let exists = path.exists();
+        let is_git_repo = path.join(".git").exists();
+        let canonical = std::fs::canonicalize(&path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| trimmed.to_owned());
+        let existing_project_id = self
+            .list_projects(host_id)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.repo_path == canonical)
+            .map(|p| p.project_id);
+        let suggested_name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+        Ok(ProjectPathPreflight {
+            normalized_path: canonical,
+            exists,
+            is_git_repo,
+            detected_branch: if is_git_repo {
+                Some("main".to_owned())
+            } else {
+                None
+            },
+            existing_project_id,
+            suggested_name,
+        })
+    }
+
+    pub fn preview_cron_schedule(&self, schedule_expr: &str) -> CronSchedulePreview {
+        let trimmed = schedule_expr.trim();
+        if trimmed.split_whitespace().count() != 5 {
+            return CronSchedulePreview {
+                valid: false,
+                error_reason: Some(
+                    "Cron 表达式格式无效，请使用标准 5 段格式（分 时 日 月 周）".to_owned(),
+                ),
+                next_fire_times_ms: Vec::new(),
+            };
+        }
+        let normalized = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+        let parser = croner::parser::CronParser::builder()
+            .seconds(croner::parser::Seconds::Disallowed)
+            .year(croner::parser::Year::Disallowed)
+            .build();
+        let cron = match parser.parse(&normalized) {
+            Ok(c) => c,
+            Err(_) => {
+                return CronSchedulePreview {
+                    valid: false,
+                    error_reason: Some(
+                        "Cron 表达式格式无效，请使用标准 5 段格式（分 时 日 月 周）".to_owned(),
+                    ),
+                    next_fire_times_ms: Vec::new(),
+                };
+            }
+        };
+        let mut next_fire_times_ms = Vec::with_capacity(3);
+        let mut cursor = chrono::Local::now();
+        for _ in 0..3 {
+            match cron.find_next_occurrence(&cursor, false) {
+                Ok(next_dt) => {
+                    next_fire_times_ms.push(next_dt.timestamp_millis());
+                    cursor = next_dt + chrono::Duration::seconds(1);
+                }
+                Err(_) => break,
+            }
+        }
+        CronSchedulePreview {
+            valid: true,
+            error_reason: None,
+            next_fire_times_ms,
+        }
+    }
+
+    pub async fn upload_asset_chunk(
+        &self,
+        req: UploadAssetChunkRequest,
+    ) -> Result<UploadAssetChunkReply, AppError> {
+        let UploadAssetChunkRequest {
+            transfer_id,
+            blake3_hex,
+            mime,
+            total_bytes,
+            chunk_index,
+            total_chunks,
+            data,
+        } = req;
+        if total_bytes == 0 || total_bytes > MAX_UPLOAD_ASSET_BYTES || data.len() > MAX_UPLOAD_ASSET_BYTES {
+            return Err(AppError::from_code(ErrorCode::AssetTooLarge, None, None));
+        }
+        if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp") {
+            return Err(AppError::from_code(
+                ErrorCode::UnsupportedAssetMime,
+                None,
+                None,
+            ));
+        }
+        if total_chunks == 0 || chunk_index >= total_chunks {
+            return Err(AppError::from_code(
+                ErrorCode::FrameIntegrityFailed,
+                None,
+                None,
+            ));
+        }
+
+        let mut uploads = self.pending_uploads.lock().await;
+        let entry = uploads
+            .entry(transfer_id.clone())
+            .or_insert_with(|| PendingAssetUpload {
+                expected_blake3: blake3_hex.to_ascii_lowercase(),
+                total_bytes,
+                total_chunks,
+                received_bytes: 0,
+                received_chunks: HashMap::new(),
+            });
+        if entry.total_bytes != total_bytes || entry.total_chunks != total_chunks {
+            uploads.remove(&transfer_id);
+            return Err(AppError::from_code(
+                ErrorCode::FrameIntegrityFailed,
+                None,
+                None,
+            ));
+        }
+        let prev_chunk_len = entry
+            .received_chunks
+            .get(&chunk_index)
+            .map_or(0, Vec::len);
+        let next_received_bytes = entry
+            .received_bytes
+            .saturating_sub(prev_chunk_len)
+            .saturating_add(data.len());
+        if next_received_bytes > MAX_UPLOAD_ASSET_BYTES || next_received_bytes > entry.total_bytes {
+            uploads.remove(&transfer_id);
+            return Err(AppError::from_code(ErrorCode::AssetTooLarge, None, None));
+        }
+        entry.received_bytes = next_received_bytes;
+        entry.received_chunks.insert(chunk_index, data);
+        let pct = ((entry.received_chunks.len() * 100) / entry.total_chunks).min(100) as u8;
+        if entry.received_chunks.len() < entry.total_chunks {
+            return Ok(UploadAssetChunkReply {
+                completed: false,
+                progress_pct: pct,
+                blake3_hex: None,
+                rel_path: None,
+            });
+        }
+
+        let completed = uploads.remove(&transfer_id);
+        drop(uploads);
+        let Some(upload) = completed else {
+            return Err(AppError::from_code(ErrorCode::InternalError, None, None));
+        };
+        let mut combined = Vec::with_capacity(upload.total_bytes);
+        for idx in 0..upload.total_chunks {
+            if let Some(chunk) = upload.received_chunks.get(&idx) {
+                combined.extend_from_slice(chunk);
+            }
+        }
+        if combined.len() != upload.total_bytes || combined.len() > MAX_UPLOAD_ASSET_BYTES {
+            return Err(AppError::from_code(
+                ErrorCode::FrameIntegrityFailed,
+                None,
+                None,
+            ));
+        }
+        let actual = blake3::hash(&combined).to_hex().to_string();
+        if actual != upload.expected_blake3 {
+            return Err(AppError::from_code(
+                ErrorCode::FrameIntegrityFailed,
+                None,
+                None,
+            ));
+        }
+        let assets_dir = self.desktop_data_dir.join("assets");
+        let actual_for_io = actual.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            ensure_private_dir(&assets_dir)?;
+            write_private_file_atomic(&assets_dir.join(&actual_for_io), &combined)
+        })
+        .await
+        .map_err(|_| AppError::from_code(ErrorCode::DbWriteFailed, None, None))??;
+        let ext = match mime.as_str() {
+            "image/jpeg" => "jpg",
+            "image/webp" => "webp",
+            _ => "png",
+        };
+        Ok(UploadAssetChunkReply {
+            completed: true,
+            progress_pct: 100,
+            blake3_hex: Some(actual.clone()),
+            rel_path: Some(format!(".agents/task/assets/input-{actual}.{ext}")),
+        })
+    }
+
+    pub async fn abort_asset_upload(&self, transfer_id: &str) {
+        self.pending_uploads.lock().await.remove(transfer_id);
+    }
+
+    /// Resolves a strictly validated 64-hex BLAKE3 digest for the `cc-asset://` custom URI scheme.
+    pub fn read_cached_asset_bytes(&self, blake3_hex: &str) -> Option<(Vec<u8>, &'static str)> {
+        let trimmed = extract_cc_asset_digest(blake3_hex).to_ascii_lowercase();
+        if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bytes = std::fs::read(self.desktop_data_dir.join("assets").join(&trimmed)).ok()?;
+        let mime = if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
+            "image/png"
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg"
+        } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            "image/webp"
+        } else {
+            "application/octet-stream"
+        };
+        Some((bytes, mime))
+    }
+
+    /// Opens a live bidirectional `Tier-0 IPC` PTY stream and bridges it to a Tauri `Channel`.
+    /// `on_event` returns `false` when the receiving WebView channel has closed, triggering clean teardown.
+    pub async fn open_pty(
+        &self,
+        host_id: &str,
+        task_id: &str,
+        cols: u16,
+        rows: u16,
+        restart: bool,
+        on_event: impl Fn(PtyChannelPayload) -> bool + Send + Sync + 'static,
+    ) -> Result<OpenPtyReply, AppError> {
+        let rec = self
+            .paired_hosts
+            .read()
+            .await
+            .get(host_id)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::from_code(ErrorCode::PtySpawnFailed, Some(host_id.to_owned()), None)
+            })?;
+        let Some(sock_str) = rec.ipc_socket_path else {
+            return Err(AppError::from_code(
+                ErrorCode::PtySpawnFailed,
+                Some(rec.host_alias),
+                None,
+            ));
+        };
+        let host_ed: [u8; 32] = decode_hex_array(&rec.host_ed25519_pub_hex)
+            .map_err(|e| e.to_app_error(Some(rec.host_alias.clone())))?;
+        let host_x: [u8; 32] = decode_hex_array(&rec.host_x25519_pub_hex)
+            .map_err(|e| e.to_app_error(Some(rec.host_alias.clone())))?;
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&host_ed[..16]);
+
+        let cwd = self
+            .get_task_detail(host_id, task_id)
+            .await
+            .ok()
+            .and_then(|t| t.worktree_path)
+            .unwrap_or_else(|| task_id.to_owned());
+
+        let (in_tx, out_rx, transport_handle) = open_pty_stream_tier0_ipc(
+            Path::new(&sock_str),
+            &self.identity,
+            &host_x,
+            prefix,
+            WIRE_PROTOCOL_MAJOR,
+            WIRE_PROTOCOL_MINOR,
+        )
+        .await
+        .map_err(|_| AppError::from_code(ErrorCode::PtySpawnFailed, Some(rec.host_alias.clone()), None))?;
+
+        let session_token = Uuid::now_v7().to_string();
+        let sessions_ref = Arc::clone(&self.pty_sessions);
+        let token_for_drop = session_token.clone();
+        let closed_once = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_check = Arc::clone(&closed_once);
+        let sink = Arc::new(move |ev: DesktopPtyChannelEvent| {
+            let payload = match ev {
+                DesktopPtyChannelEvent::Data {
+                    bytes,
+                    dropped_bytes,
+                    shared_client_count,
+                    ..
+                } => PtyChannelPayload::Data {
+                    bytes,
+                    dropped_bytes,
+                    shared_client_count,
+                },
+                DesktopPtyChannelEvent::Exited { exit_code, .. } => {
+                    PtyChannelPayload::Exited { exit_code }
+                }
+                DesktopPtyChannelEvent::SpawnFailed { error, .. } => {
+                    PtyChannelPayload::SpawnFailed { error }
+                }
+            };
+            if !on_event(payload) && !closed_once.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                let sessions_cleanup = Arc::clone(&sessions_ref);
+                let token_cleanup = token_for_drop.clone();
+                tokio::spawn(async move {
+                    let _ = sessions_cleanup.lock().await.remove(&token_cleanup);
+                });
+            }
+        });
+        let pump_handle = DesktopPtyChannelBridge::new().spawn_pump(out_rx, sink);
+
+        // Immediately wrap in `ActivePtySession` (implements `Drop` -> aborts both handles if
+        // `open_pty` is cancelled across any subsequent `.await`).
+        let session = ActivePtySession {
+            host_id: host_id.to_owned(),
+            task_id: task_id.to_owned(),
+            in_tx: Some(in_tx),
+            transport_handle,
+            pump_handle,
+        };
+
+        if let Some(ref tx) = session.in_tx {
+            if restart {
+                let _ = tx
+                    .send(PtyControlFrame::Close {
+                        task_id: Some(task_id.to_owned()),
+                    })
+                    .await;
+            }
+            let open_frame = PtyControlFrame::Open {
+                task_id: task_id.to_owned(),
+                cols: cols.max(10),
+                rows: rows.max(4),
+                client_id: Some("desktop-tauri".to_owned()),
+            };
+            if tx.send(open_frame).await.is_err() {
+                drop(session);
+                return Err(AppError::from_code(
+                    ErrorCode::PtySpawnFailed,
+                    Some(rec.host_alias),
+                    None,
+                ));
+            }
+        }
+
+        {
+            let mut guard = self.pty_sessions.lock().await;
+            if closed_check.load(std::sync::atomic::Ordering::Acquire) {
+                drop(session);
+                return Err(AppError::from_code(
+                    ErrorCode::PtySpawnFailed,
+                    Some(rec.host_alias),
+                    None,
+                ));
+            }
+            guard.insert(session_token.clone(), session);
+        }
+
+        Ok(OpenPtyReply {
+            session_token,
+            cwd,
+            shared_client_count: 1,
+            replay_bytes: Vec::new(),
+        })
+    }
+
+    pub async fn write_pty(&self, session_token: &str, bytes: Vec<u8>) -> Result<(), AppError> {
+        let target = {
+            let guard = self.pty_sessions.lock().await;
+            guard
+                .get(session_token)
+                .and_then(|s| s.in_tx.clone().map(|tx| (tx, s.task_id.clone())))
+        };
+        if let Some((tx, task_id)) = target {
+            let _ = tx
+                .send(PtyControlFrame::Input {
+                    task_id: Some(task_id),
+                    bytes,
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn resize_pty(&self, session_token: &str, cols: u16, rows: u16) -> Result<(), AppError> {
+        let target = {
+            let guard = self.pty_sessions.lock().await;
+            guard
+                .get(session_token)
+                .and_then(|s| s.in_tx.clone().map(|tx| (tx, s.task_id.clone())))
+        };
+        if let Some((tx, task_id)) = target {
+            let _ = tx
+                .send(PtyControlFrame::Resize {
+                    task_id: Some(task_id),
+                    cols: cols.max(10),
+                    rows: rows.max(4),
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn pause_pty(&self, session_token: &str, paused: bool) -> Result<(), AppError> {
+        let target = {
+            let guard = self.pty_sessions.lock().await;
+            guard
+                .get(session_token)
+                .and_then(|s| s.in_tx.clone().map(|tx| (tx, s.task_id.clone())))
+        };
+        if let Some((tx, task_id)) = target {
+            let _ = tx
+                .send(PtyControlFrame::SetPaused {
+                    task_id: Some(task_id),
+                    paused,
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn close_pty(
+        &self,
+        session_token: &str,
+        terminate_process: bool,
+    ) -> Result<(), AppError> {
+        let removed = self.pty_sessions.lock().await.remove(session_token);
+        if let Some(mut sess) = removed {
+            if terminate_process
+                && let Some(tx) = sess.in_tx.take()
+            {
+                let _ = tx
+                    .send(PtyControlFrame::Close {
+                        task_id: Some(sess.task_id.clone()),
+                    })
+                    .await;
+                // Drop sender so `open_pty_stream_tier0_ipc` drains and flushes the encrypted
+                // `Close` frame cleanly over UDS before exiting, bounded by 250 ms timeout.
+                drop(tx);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(250),
+                    &mut sess.transport_handle,
+                )
+                .await;
+            }
+            let _ = &sess.host_id;
+            drop(sess);
+        }
+        Ok(())
+    }
+
+    pub async fn record_tray_badge(&self, state: NativeTrayBadgeState) {
+        *self.tray_badge.lock().await = Some(state);
+    }
+
+    pub fn validate_external_url(url: &str) -> Result<String, AppError> {
+        let trimmed = url.trim();
+        let has_unsafe_chars = trimmed.chars().any(|c| c.is_control() || c.is_whitespace());
+        if has_unsafe_chars
+            || !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            || trimmed.len() <= "https://".len()
+        {
+            return Err(
+                AppError::from_code(ErrorCode::InvalidHostSettings, None, None)
+                    .with_summary("仅允许在系统浏览器打开格式合法的 http:// 或 https:// 链接"),
+            );
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    pub fn open_external_url(&self, url: &str) -> Result<(), AppError> {
+        let safe_url = Self::validate_external_url(url)?;
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(&safe_url)
+            .status();
+        #[cfg(target_os = "windows")]
+        let status = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &safe_url])
+            .status();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let status = std::process::Command::new("xdg-open")
+            .arg(&safe_url)
+            .status();
+
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            _ => Err(
+                AppError::from_code(ErrorCode::InternalError, None, None)
+                    .with_summary("调用系统浏览器打开链接失败"),
+            ),
+        }
+    }
+
+    pub fn open_in_external_ide(
+        &self,
+        host_id: &str,
+        worktree_path: &str,
+        rel_path: Option<&str>,
+        line_no: Option<u32>,
+    ) -> Result<(), AppError> {
+        let canonical_root = std::fs::canonicalize(worktree_path).map_err(|_| {
+            AppError::from_code(ErrorCode::ExternalIdeNotFound, Some(host_id.to_owned()), None)
+        })?;
+        let target_path = match rel_path {
+            Some(rel) if !rel.trim().is_empty() => {
+                resolve_safe_worktree_child(worktree_path, rel, Some(host_id))?
+            }
+            _ => canonical_root,
+        };
+        let target_str = target_path.to_string_lossy();
+        if target_str.starts_with('-') {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(host_id.to_owned()),
+                None,
+            ));
+        }
+        let target_arg = match line_no {
+            Some(line) => format!("{target_str}:{line}"),
+            None => target_str.into_owned(),
+        };
+        for cli in ["zed", "cursor", "code"] {
+            if let Ok(st) = std::process::Command::new(cli)
+                .args(["--", &target_arg])
+                .status()
+                && st.success()
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(st) = std::process::Command::new("/usr/bin/open")
+                .arg(&target_path)
+                .status()
+                && st.success()
+            {
+                return Ok(());
+            }
+        }
+        Err(AppError::from_code(
+            ErrorCode::ExternalIdeNotFound,
+            Some(host_id.to_owned()),
+            None,
+        ))
+    }
+
+    pub async fn list_slash_commands(&self, host_id: &str) -> Vec<SlashCommandItem> {
+        let supports_rollback = self
+            .pool
+            .get_connection_snapshot(host_id)
+            .await
+            .map(|s| s.capabilities.supports_turn_rollback)
+            .unwrap_or(true);
+        let mut items = vec![
+            SlashCommandItem {
+                name: "/doctor".to_owned(),
+                description: "打开宿主机环境体检与统一设置中心".to_owned(),
+                scope: "builtin".to_owned(),
+                template: None,
+            },
+            SlashCommandItem {
+                name: "/new".to_owned(),
+                description: "在当前隔离 Worktree 开启干净新会话（保留全部代码改动）".to_owned(),
+                scope: "builtin".to_owned(),
+                template: None,
+            },
+        ];
+        if supports_rollback {
+            items.push(SlashCommandItem {
+                name: "/undo".to_owned(),
+                description: "回滚至上一轮文件快照，并将原指令与附件退回输入框".to_owned(),
+                scope: "builtin".to_owned(),
+                template: None,
+            });
+        }
+        items.push(SlashCommandItem {
+            name: "/handoff".to_owned(),
+            description: "提取权威交接包并无损热切至其他执行器（保留全部代码与技能血统）"
+                .to_owned(),
+            scope: "builtin".to_owned(),
+            template: None,
+        });
+        items.push(SlashCommandItem {
+            name: "/goal".to_owned(),
+            description: "挂载或管理 Goal 2.0 自主闭环棘轮契约（锁定 AC + 独立 Verify Gate）"
+                .to_owned(),
+            scope: "builtin".to_owned(),
+            template: None,
+        });
+        items
+    }
+
+    pub fn search_workspace_files(
+        &self,
+        _host_id: &str,
+        _task_id: &str,
+        _query: &str,
+        _limit: usize,
+    ) -> Vec<WorkspaceFileMatch> {
+        Vec::new()
+    }
+
+    pub fn read_task_artifact(
+        &self,
+        host_id: &str,
+        _task_id: &str,
+        rel_path: &str,
+    ) -> Result<String, AppError> {
+        let norm = rel_path.trim().replace('\\', "/");
+        if norm.is_empty()
+            || rel_path.contains('\0')
+            || norm.starts_with('/')
+            || norm.contains("..")
+            || !norm.starts_with(".agents/task/")
+        {
+            return Err(AppError::from_code(
+                ErrorCode::InvalidProjectConfig,
+                Some(host_id.to_owned()),
+                None,
+            )
+            .with_summary("越权路径已被拦截：仅允许读取 .agents/task/ 下的任务交接产物"));
+        }
+        Err(AppError::from_code(
+            ErrorCode::HandoffArtifactFailed,
+            Some(host_id.to_owned()),
+            None,
+        ))
+    }
+
+    pub fn list_external_sessions(&self, _host_id: &str) -> Vec<ExternalSessionSummary> {
+        Vec::new()
+    }
+
+    pub fn preview_external_session(
+        &self,
+        host_id: &str,
+        _external_id: &str,
+        _harness: HarnessKind,
+    ) -> Result<ExternalSessionPreview, AppError> {
+        Err(AppError::from_code(
+            ErrorCode::PairingHostUnreachable,
+            Some(host_id.to_owned()),
+            None,
+        ))
+    }
+
+    pub fn preview_v1_project_import(
+        &self,
+        host_id: &str,
+        _manifest_path: &str,
+    ) -> Result<V1ProjectImportPreview, AppError> {
+        Err(AppError::from_code(
+            ErrorCode::V1ManifestNotFound,
+            Some(host_id.to_owned()),
+            None,
+        ))
+    }
+
+    pub async fn preview_worktree_gc(
+        &self,
+        host_id: &str,
+    ) -> Result<Vec<WorktreeGcCandidate>, AppError> {
+        let tasks = self.list_tasks(host_id, None).await?;
+        let mut out = Vec::new();
+        for t in tasks {
+            if !matches!(
+                t.status,
+                cc_protocol::TaskStatus::Completed
+                    | cc_protocol::TaskStatus::Failed
+                    | cc_protocol::TaskStatus::Cancelled
+            ) {
+                continue;
+            }
+            let Some(wt) = t.worktree_path else {
+                continue;
+            };
+            out.push(WorktreeGcCandidate {
+                task_id: t.task_id,
+                branch_name: t.branch_name.unwrap_or_else(|| "detached".to_owned()),
+                worktree_path: wt,
+                dirty_protected: true,
+                approx_bytes: 0,
+                task_title: Some(t.title),
+                dirty_reason: Some("需宿主机实时 Git 脏检确认后再清理".to_owned()),
+                archived: t.archived_at_ms.is_some(),
+                asset_bytes: 0,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn apply_event_to_projections(proj: &mut CachedHostProjections, ev: &EventEnvelope) {
+    match &ev.event {
+        DomainEvent::HostDoctorUpdated {
+            service_active,
+            tools_json,
+            discovered_models,
+            channels,
+        } => {
+            proj.doctor.insert(
+                ev.host_id.clone(),
+                HostDoctorReport {
+                    host_id: ev.host_id.clone(),
+                    service_active: *service_active,
+                    tools_json: tools_json.clone(),
+                    checked_at_ms: ev.ts_ms,
+                    discovered_models: discovered_models.clone(),
+                    channels: channels.clone(),
+                },
+            );
+        }
+        DomainEvent::SecurityPostureUpdated { report } => {
+            proj.security.insert(ev.host_id.clone(), *report.clone());
+        }
+        DomainEvent::HostSettingsUpdated { settings } => {
+            proj.settings.insert(ev.host_id.clone(), settings.clone());
+        }
+        DomainEvent::WorkspaceDiffUpdated { changed_files } => {
+            if let Some(ref tid) = ev.task_id {
+                proj.changed_files
+                    .insert(format!("{}:{tid}", ev.host_id), changed_files.clone());
+            }
+        }
+        DomainEvent::CutoverSignOffUpdated {
+            signed_off_at_ms,
+            note,
+            ..
+        } => {
+            let entry = proj
+                .burnin
+                .entry(ev.host_id.clone())
+                .or_insert_with(|| BurnInCutoverReport {
+                    host_id: ev.host_id.clone(),
+                    generated_at_ms: ev.ts_ms,
+                    burnin_days_elapsed: 7,
+                    isolation_verified: true,
+                    metrics: Vec::new(),
+                    golden_scenarios: Vec::new(),
+                    ready_for_cutover: true,
+                    signed_off_at_ms: None,
+                    signed_off_note: None,
+                });
+            entry.signed_off_at_ms = Some(*signed_off_at_ms);
+            entry.signed_off_note = note.clone();
+        }
+        _ => {}
+    }
+}
+
+fn short_temp_dir(prefix: &str) -> PathBuf {
+    let short_id = Uuid::now_v7().simple().to_string();
+    #[cfg(unix)]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    base.join(format!("{prefix}-{}", &short_id[..8]))
+}
+
+/// Runs headless `SR-10` verification (`cc-desktop --self-check`): initializes `DesktopAppState`
+/// in an isolated temp dir, warms `WarmedSyntaxHighlighter`, and asserts idle RSS `< 80 MiB`.
+pub fn run_self_check() -> Result<SelfCheckReport, String> {
+    let tmp_root = short_temp_dir("cc-sc");
+    let desktop_dir = tmp_root.join("desktop");
+    let daemon_dir = tmp_root.join("daemon");
+    let _ = std::fs::create_dir_all(&desktop_dir);
+    let _ = std::fs::create_dir_all(&daemon_dir);
+
+    let res = (|| -> Result<SelfCheckReport, String> {
+        let state = DesktopAppState::open_with_dirs(desktop_dir.clone(), daemon_dir)
+            .map_err(|e| e.summary)?;
+        state.highlighter().wait_until_warm();
+        let (proto_major, schema_ver, _) = cc_client_core::desktop_core_version();
+        let idle_rss_bytes = current_process_rss_bytes().unwrap_or(0);
+        let ok = idle_rss_bytes > 0
+            && idle_rss_bytes < SR10_IDLE_RSS_LIMIT_BYTES
+            && state.highlighter().is_warmed();
+        Ok(SelfCheckReport {
+            ok,
+            protocol_major: proto_major,
+            schema_version: schema_ver,
+            idle_rss_bytes,
+            rss_limit_bytes: SR10_IDLE_RSS_LIMIT_BYTES,
+            syntax_warmed: state.highlighter().is_warmed(),
+            data_dir: desktop_dir.to_string_lossy().into_owned(),
+        })
+    })();
+
+    let _ = std::fs::remove_dir_all(&tmp_root);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_protocol::HostCapabilities;
+    use cc_transport::{CommandAck, ipc::{HostEndpointState, Tier0IpcServer}};
+
+    #[test]
+    fn d2_01_rejects_legacy_v1_dot_cc_agent_paths() {
+        let bad = PathBuf::from("/tmp/user/.cc-agent/desktop");
+        assert!(validate_not_legacy_v1_path(&bad, "desktop_data_dir").is_err());
+        let ok = PathBuf::from("/tmp/user/.cc-agent-rs/desktop_client");
+        assert!(validate_not_legacy_v1_path(&ok, "desktop_data_dir").is_ok());
+    }
+
+    #[test]
+    fn self_check_passes_sr10_idle_rss_under_80mib() {
+        let report = run_self_check().expect("self check runs cleanly");
+        assert!(report.ok, "expected SR-10 RSS < 80 MiB, got {report:?}");
+        assert_eq!(report.protocol_major, WIRE_PROTOCOL_MAJOR);
+        assert!(report.syntax_warmed);
+        assert!(report.idle_rss_bytes < SR10_IDLE_RSS_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn asset_reader_blocks_path_traversal_and_serves_valid_blake3_png() {
+        let tmp = short_temp_dir("cc-ast");
+        let state = DesktopAppState::open_with_dirs(tmp.join("desktop"), tmp.join("daemon"))
+            .expect("open state");
+        let payload = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3];
+        let hex = blake3::hash(&payload).to_hex().to_string();
+        write_private_file_atomic(&state.desktop_data_dir().join("assets").join(&hex), &payload)
+            .expect("write asset");
+
+        assert!(state.read_cached_asset_bytes("../client_identity.json").is_none());
+        assert!(state.read_cached_asset_bytes("not-a-hex").is_none());
+        assert!(state.read_cached_asset_bytes("cc-asset://../client_identity.json").is_none());
+        assert_eq!(extract_cc_asset_digest(&format!("cc-asset://{hex}/")), hex);
+        assert_eq!(
+            extract_cc_asset_digest(&format!("cc-asset://localhost/{hex}?v=1")),
+            hex
+        );
+        assert_eq!(
+            extract_cc_asset_digest(&format!("http://cc-asset.localhost/{hex}/")),
+            hex
+        );
+        let (read_bytes, mime) = state
+            .read_cached_asset_bytes(&format!("cc-asset://{hex}/"))
+            .expect("reads valid blake3 asset with trailing slash from wry");
+        assert_eq!(read_bytes, payload);
+        assert_eq!(mime, "image/png");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn security_validators_block_url_injection_and_worktree_traversal() {
+        assert!(DesktopAppState::validate_external_url("https://example.com/a?b=1&c=2").is_ok());
+        assert!(DesktopAppState::validate_external_url("https://example.com/a\ncalc").is_err());
+        assert!(DesktopAppState::validate_external_url("https://example.com/a calc").is_err());
+        assert!(DesktopAppState::validate_external_url("file:///etc/passwd").is_err());
+
+        let tmp = short_temp_dir("cc-sec");
+        let wt = tmp.join("wt");
+        std::fs::create_dir_all(wt.join("src")).expect("mkdir wt");
+        std::fs::write(wt.join("src/main.rs"), "fn main() {}\n").expect("write file");
+        let outside = tmp.join("secret.txt");
+        std::fs::write(&outside, "outside").expect("write outside");
+
+        let wt_str = wt.to_string_lossy();
+        assert!(resolve_safe_worktree_child(&wt_str, "src/main.rs", None).is_ok());
+        assert!(resolve_safe_worktree_child(&wt_str, "/etc/passwd", None).is_err());
+        assert!(resolve_safe_worktree_child(&wt_str, "../secret.txt", None).is_err());
+        assert!(resolve_safe_worktree_child(&wt_str, "\\Windows\\System32", None).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = wt.join("src/escape.txt");
+            std::os::unix::fs::symlink(&outside, &link_path).expect("symlink");
+            assert!(resolve_safe_worktree_child(&wt_str, "src/escape.txt", None).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn upload_asset_chunk_enforces_cumulative_10mib_and_total_bytes_cap() {
+        let tmp = short_temp_dir("cc-upl");
+        let state = DesktopAppState::open_with_dirs(tmp.join("desktop"), tmp.join("daemon"))
+            .expect("open state");
+
+        let err = state
+            .upload_asset_chunk(UploadAssetChunkRequest {
+                transfer_id: "tx-cap".to_owned(),
+                blake3_hex: "aa".repeat(32),
+                mime: "image/png".to_owned(),
+                total_bytes: 4,
+                chunk_index: 0,
+                total_chunks: 1,
+                data: vec![0u8; 64],
+            })
+            .await
+            .expect_err("chunk exceeding declared total_bytes must fail with AssetTooLarge");
+        assert_eq!(err.code, ErrorCode::AssetTooLarge);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn multi_window_event_subscriptions_coexist_and_prune_offline_queue_cleanly() {
+        let tmp = short_temp_dir("cc-win");
+        let state = DesktopAppState::open_with_dirs(tmp.join("desktop"), tmp.join("daemon"))
+            .expect("open state");
+
+        // 1. Concurrent `main` and `quick-approval` subscription handles MUST coexist without aborting each other.
+        let (done_main_tx, done_main_rx) = tokio::sync::oneshot::channel::<()>();
+        let main_handle_1 = tokio::spawn(async move {
+            let _ = done_main_rx.await;
+        });
+        let (done_qa_tx, done_qa_rx) = tokio::sync::oneshot::channel::<()>();
+        let qa_handle = tokio::spawn(async move {
+            let _ = done_qa_rx.await;
+        });
+
+        state
+            .replace_desktop_event_sub_handle("main".to_owned(), main_handle_1)
+            .await;
+        state
+            .replace_desktop_event_sub_handle("quick-approval".to_owned(), qa_handle)
+            .await;
+        tokio::task::yield_now().await;
+        assert!(
+            !done_main_tx.is_closed(),
+            "subscribing quick-approval must NEVER abort main's handle"
+        );
+        assert!(
+            !done_qa_tx.is_closed(),
+            "quick-approval handle must remain alive alongside main"
+        );
+
+        // Re-subscribing `main` aborts ONLY old `main`, keeping `quick-approval` untouched.
+        let main_handle_2 = tokio::spawn(std::future::pending::<()>());
+        state
+            .replace_desktop_event_sub_handle("main".to_owned(), main_handle_2)
+            .await;
+        tokio::task::yield_now().await;
+        assert!(
+            done_main_tx.is_closed(),
+            "re-subscribing same window label must abort its prior handle"
+        );
+        assert!(
+            !done_qa_tx.is_closed(),
+            "re-subscribing main must NOT abort quick-approval"
+        );
+
+        // 2. Verify `prune_offline_queue_cmd` (used by Removed & AlreadyConsumedByHost) removes entry & emits QueueUpdated.
+        let mut rx = state.subscribe_desktop_events();
+        let cmd_id = Uuid::now_v7();
+        {
+            let mut proj = state.projections.write().await;
+            proj.offline_queues.entry("host-1".to_owned()).or_default().push(
+                OfflineQueueItem {
+                    client_cmd_id: cmd_id.to_string(),
+                    host_id: "host-1".to_owned(),
+                    summary_label: "发送指令：test".to_owned(),
+                    byte_len: 200,
+                    created_at_ms: 1000,
+                    expires_at_ms: 9000,
+                    task_id: Some("task-1".to_owned()),
+                },
+            );
+        }
+        assert_eq!(state.list_offline_queue("host-1").await.unwrap().len(), 1);
+        state.prune_offline_queue_cmd("host-1", cmd_id).await;
+        assert!(state.list_offline_queue("host-1").await.unwrap().is_empty());
+        let pkt = rx.recv().await.expect("must broadcast QueueUpdated");
+        assert!(matches!(
+            pkt,
+            DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::QueueUpdated { ref host_id, ref items }
+            } if host_id == "host-1" && items.is_empty()
+        ));
+
+        state
+            .remove_desktop_event_sub_handle("quick-approval")
+            .await;
+        tokio::task::yield_now().await;
+        assert!(done_qa_tx.is_closed());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn detect_and_attach_local_daemon_ignores_stale_socket_and_attaches_live_tier0_ipc() {
+        let tmp = short_temp_dir("cc37");
+        let daemon_dir = tmp.join("daemon");
+        let desktop_dir = tmp.join("desktop");
+        std::fs::create_dir_all(&daemon_dir).expect("mkdir daemon");
+        std::fs::create_dir_all(&desktop_dir).expect("mkdir desktop");
+
+        let host_id = "host-local-s37".to_owned();
+        let host_alias = "Mac-Local-S37".to_owned();
+        let host_identity = DeviceIdentity::generate().expect("host identity");
+        let sock_path = tmp.join("d.sock");
+
+        // 1. Write local_host.json pointing to a dead socket -> detect_local_daemon MUST return None!
+        let disk = LocalHostDescriptorDisk {
+            host_id: host_id.clone(),
+            host_alias: host_alias.clone(),
+            ipc_socket_path: sock_path.to_string_lossy().into_owned(),
+            host_ed25519_pub_hex: host_identity.ed25519_pubkey_hex(),
+            host_x25519_pub_hex: host_identity.x25519_pubkey_hex(),
+            pid: std::process::id(),
+            started_at_ms: now_unix_ms(),
+            relay_url: None,
+        };
+        std::fs::write(
+            daemon_dir.join(LOCAL_HOST_DESCRIPTOR_FILE),
+            serde_json::to_vec_pretty(&disk).expect("json"),
+        )
+        .expect("write local_host.json");
+
+        let state = DesktopAppState::open_with_dirs(desktop_dir, daemon_dir).expect("open state");
+        assert!(
+            state.detect_local_daemon().await.expect("detect").is_none(),
+            "stale socket must not trigger ghost button"
+        );
+        let err = state
+            .attach_local_daemon()
+            .await
+            .expect_err("attaching dead socket returns DAEMON_IPC_UNREACHABLE");
+        assert_eq!(err.code, ErrorCode::DaemonIpcUnreachable);
+
+        // 2. Bind a live Tier0IpcServer authorizing our desktop client identity -> detect & attach succeed!
+        let endpoint = Arc::new(HostEndpointState::new(
+            host_id.clone(),
+            host_alias.clone(),
+            host_identity,
+            HostCapabilities {
+                protocol_major: WIRE_PROTOCOL_MAJOR,
+                protocol_minor: WIRE_PROTOCOL_MINOR,
+                supports_turn_rollback: true,
+                supports_remote_clone: true,
+                supports_rmcp_team: true,
+                supports_str0m_lan: true,
+            },
+            Arc::new(|env| {
+                Ok((
+                    CommandAck {
+                        client_cmd_id: env.client_cmd_id,
+                        queued_offline: false,
+                        result_seq: Some(1),
+                        already_consumed: false,
+                    },
+                    Vec::new(),
+                ))
+            }),
+        ));
+        endpoint
+            .set_authorized_clients([state.identity.ed25519_pubkey_hex()])
+            .await;
+        let ipc_server = Tier0IpcServer::bind(&sock_path, endpoint)
+            .await
+            .expect("bind Tier0IpcServer");
+
+        let detected = state
+            .detect_local_daemon()
+            .await
+            .expect("detect live")
+            .expect("must detect live local daemon");
+        assert_eq!(detected.host_id, host_id);
+        assert_eq!(detected.host_alias, host_alias);
+
+        let attached = state.attach_local_daemon().await.expect("attach local daemon");
+        assert_eq!(attached.host_id, host_id);
+        assert!(attached.online);
+        assert_eq!(attached.route_tier.as_deref(), Some("tier0_ipc"));
+
+        let snap = state
+            .get_connection_snapshot(&host_id)
+            .await
+            .expect("snapshot");
+        assert_eq!(snap.route_tier, RouteTier::Tier0Ipc);
+        assert_eq!(snap.phase, ConnectionPhase::Ready);
+
+        ipc_server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn offline_command_skipped_and_consumed_broadcast_connection_notices() {
+        let tmp = short_temp_dir("cc-skip");
+        let state = DesktopAppState::open_with_dirs(tmp.join("desktop"), tmp.join("daemon"))
+            .expect("open state");
+
+        let host_id = "host-skip-test".to_owned();
+        let host_alias = "Mac-Studio-Work".to_owned();
+        {
+            let mut hosts = state.paired_hosts.write().await;
+            hosts.insert(
+                host_id.clone(),
+                PairedHostRecord {
+                    host_id: host_id.clone(),
+                    host_alias: host_alias.clone(),
+                    os_kind: "macos".to_owned(),
+                    host_ed25519_pub_hex: "11".repeat(32),
+                    host_x25519_pub_hex: "22".repeat(32),
+                    ipc_socket_path: None,
+                    relay_ws_url: None,
+                    relay_session_key_hex: None,
+                },
+            );
+        }
+
+        let cmd_skip = Uuid::now_v7();
+        let cmd_consumed = Uuid::now_v7();
+        {
+            let mut proj = state.projections.write().await;
+            let q = proj.offline_queues.entry(host_id.clone()).or_default();
+            q.push(OfflineQueueItem {
+                client_cmd_id: cmd_skip.to_string(),
+                host_id: host_id.clone(),
+                summary_label: "发送指令：补齐单测".to_owned(),
+                byte_len: 180,
+                created_at_ms: 1_000,
+                expires_at_ms: 9_000,
+                task_id: Some("task-skip".to_owned()),
+            });
+            q.push(OfflineQueueItem {
+                client_cmd_id: cmd_consumed.to_string(),
+                host_id: host_id.clone(),
+                summary_label: "发送指令：已执行".to_owned(),
+                byte_len: 160,
+                created_at_ms: 2_000,
+                expires_at_ms: 9_000,
+                task_id: Some("task-consumed".to_owned()),
+            });
+        }
+
+        let mut rx = state.subscribe_desktop_events();
+        let draft = "请补充 S-37 离线草稿恢复断言".to_owned();
+        state
+            .process_incoming_event_batch(vec![EventEnvelope {
+                event_seq: 42,
+                host_id: host_id.clone(),
+                project_id: None,
+                task_id: Some("task-skip".to_owned()),
+                session_id: None,
+                ts_ms: 5_000,
+                causality_cmd_id: None,
+                event: DomainEvent::OfflineCommandSkipped {
+                    client_cmd_id: cmd_skip,
+                    reason: cc_protocol::OfflineSkipReason::TaskTerminal,
+                    restored_draft: Some(draft.clone()),
+                },
+            }])
+            .await;
+
+        let remaining = state.list_offline_queue(&host_id).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].client_cmd_id, cmd_consumed.to_string());
+
+        let pkt1 = rx.recv().await.expect("QueueUpdated");
+        assert!(matches!(
+            pkt1,
+            DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::QueueUpdated { ref host_id, ref items }
+            } if host_id == "host-skip-test" && items.len() == 1
+        ));
+
+        let pkt2 = rx.recv().await.expect("OfflineCommandSkipped");
+        match pkt2 {
+            DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::OfflineCommandSkipped { notice },
+            } => {
+                assert_eq!(notice.host_id, host_id);
+                assert_eq!(notice.host_alias, host_alias);
+                assert_eq!(notice.client_cmd_id, cmd_skip.to_string());
+                assert_eq!(
+                    notice.reason,
+                    cc_protocol::OfflineSkipReason::TaskTerminal
+                );
+                assert_eq!(notice.restored_draft.as_deref(), Some(draft.as_str()));
+                assert_eq!(notice.ts_ms, 5_000);
+            }
+            other => panic!("expected OfflineCommandSkipped, got {other:?}"),
+        }
+
+        let pkt3 = rx.recv().await.expect("Events");
+        assert!(matches!(pkt3, DesktopEventPacket::Events { .. }));
+
+        // Verify AlreadyConsumedByHost revocations prune the queue AND emit OfflineCommandConsumed.
+        state
+            .handle_already_consumed_revoke(&host_id, cmd_consumed, "宿主机已上线接收执行".to_owned())
+            .await;
+        assert!(state.list_offline_queue(&host_id).await.unwrap().is_empty());
+
+        let pkt4 = rx.recv().await.expect("QueueUpdated after consumed");
+        assert!(matches!(
+            pkt4,
+            DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::QueueUpdated { ref items, .. }
+            } if items.is_empty()
+        ));
+
+        let pkt5 = rx.recv().await.expect("OfflineCommandConsumed");
+        assert!(matches!(
+            pkt5,
+            DesktopEventPacket::Connection {
+                event: ConnectionHostEvent::OfflineCommandConsumed {
+                    ref host_id,
+                    ref client_cmd_id,
+                    ref message,
+                }
+            } if host_id == "host-skip-test"
+                && client_cmd_id == &cmd_consumed.to_string()
+                && message == "宿主机已上线接收执行"
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

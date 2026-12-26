@@ -28,6 +28,7 @@ import type {
   UnifiedInboxItem,
 } from '../../bridge/generated';
 import { useClientBridge } from '../../bridge/BridgeContext';
+import type { LocalDaemonDescriptor } from '../../bridge/types';
 import {
   Badge,
   Button,
@@ -367,6 +368,18 @@ export function PairingWorkspaceView() {
     null,
   );
   const [loadError, setLoadError] = useState<AppError | null>(null);
+  const [localDaemon, setLocalDaemon] = useState<LocalDaemonDescriptor | null>(null);
+  const [localAttachPhase, setLocalAttachPhase] = useState<
+    'idle' | 'silent' | 'inline' | 'stalled'
+  >('idle');
+  const [localAttachError, setLocalAttachError] = useState<AppError | null>(null);
+  const [localStartCmdCopied, setLocalStartCmdCopied] = useState(false);
+  const localDaemonProbeSeqRef = useRef(0);
+  const localAttachAttemptRef = useRef(0);
+  const localAttachInFlightRef = useRef(false);
+  const localAttachInlineTimerRef = useRef<number | null>(null);
+  const localAttachStalledTimerRef = useRef<number | null>(null);
+  const localCopyFeedbackTimerRef = useRef<number | null>(null);
   const [revokedNotice, setRevokedNotice] = useState<PairingRevokedNotice | null>(null);
   const [consumedNotice, setConsumedNotice] = useState<string | null>(null);
   const [skippedNotice, setSkippedNotice] = useState<OfflineSkippedNotice | null>(null);
@@ -675,6 +688,144 @@ export function PairingWorkspaceView() {
     }
   }, [bridge]);
 
+  const clearLocalAttachTimers = useCallback(() => {
+    if (localAttachInlineTimerRef.current !== null) {
+      window.clearTimeout(localAttachInlineTimerRef.current);
+      localAttachInlineTimerRef.current = null;
+    }
+    if (localAttachStalledTimerRef.current !== null) {
+      window.clearTimeout(localAttachStalledTimerRef.current);
+      localAttachStalledTimerRef.current = null;
+    }
+  }, []);
+
+  const resetLocalDaemonUiState = useCallback(() => {
+    localDaemonProbeSeqRef.current += 1;
+    localAttachAttemptRef.current += 1;
+    localAttachInFlightRef.current = false;
+    clearLocalAttachTimers();
+    if (localCopyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(localCopyFeedbackTimerRef.current);
+      localCopyFeedbackTimerRef.current = null;
+    }
+    setLocalAttachPhase('idle');
+    setLocalAttachError(null);
+    setLocalStartCmdCopied(false);
+  }, [clearLocalAttachTimers]);
+
+  const probeLocalDaemon = useCallback(async () => {
+    if (isMobileRef.current || !bridge.detectLocalDaemon) {
+      setLocalDaemon(null);
+      return;
+    }
+    const seq = ++localDaemonProbeSeqRef.current;
+    try {
+      const detected = await bridge.detectLocalDaemon();
+      if (!unmountedRef.current && localDaemonProbeSeqRef.current === seq) {
+        setLocalDaemon(isMobileRef.current ? null : (detected ?? null));
+      }
+    } catch {
+      if (!unmountedRef.current && localDaemonProbeSeqRef.current === seq) {
+        setLocalDaemon(null);
+      }
+    }
+  }, [bridge]);
+
+  const handleCopyStartDaemonCmd = useCallback(() => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText('cc-daemon run').catch(() => {});
+    }
+    setLocalStartCmdCopied(true);
+    if (localCopyFeedbackTimerRef.current !== null) {
+      window.clearTimeout(localCopyFeedbackTimerRef.current);
+    }
+    localCopyFeedbackTimerRef.current = window.setTimeout(() => {
+      localCopyFeedbackTimerRef.current = null;
+      if (!unmountedRef.current) {
+        setLocalStartCmdCopied(false);
+      }
+    }, 2500);
+  }, []);
+
+  const handleCancelLocalAttach = useCallback(() => {
+    localAttachAttemptRef.current += 1;
+    localAttachInFlightRef.current = false;
+    clearLocalAttachTimers();
+    setLocalAttachPhase('idle');
+  }, [clearLocalAttachTimers]);
+
+  const handleAttachLocalDaemon = useCallback(async () => {
+    if (isMobileRef.current || !bridge.attachLocalDaemon) return;
+    if (localAttachInFlightRef.current) return;
+    localAttachInFlightRef.current = true;
+    const attemptId = ++localAttachAttemptRef.current;
+    const resetEpochAtStart = workspaceResetEpochRef.current;
+    clearLocalAttachTimers();
+    setLocalAttachError(null);
+    setLocalStartCmdCopied(false);
+    setLocalAttachPhase('silent');
+    localAttachInlineTimerRef.current = window.setTimeout(() => {
+      localAttachInlineTimerRef.current = null;
+      if (
+        !unmountedRef.current &&
+        localAttachAttemptRef.current === attemptId &&
+        workspaceResetEpochRef.current === resetEpochAtStart
+      ) {
+        setLocalAttachPhase('inline');
+      }
+    }, 150);
+    localAttachStalledTimerRef.current = window.setTimeout(() => {
+      localAttachStalledTimerRef.current = null;
+      if (
+        !unmountedRef.current &&
+        localAttachAttemptRef.current === attemptId &&
+        workspaceResetEpochRef.current === resetEpochAtStart
+      ) {
+        setLocalAttachPhase('stalled');
+      }
+    }, 5000);
+    try {
+      const attached = await bridge.attachLocalDaemon();
+      if (
+        unmountedRef.current ||
+        localAttachAttemptRef.current !== attemptId ||
+        workspaceResetEpochRef.current !== resetEpochAtStart
+      ) {
+        return;
+      }
+      clearLocalAttachTimers();
+      localAttachInFlightRef.current = false;
+      setLocalAttachPhase('idle');
+      setLocalAttachError(null);
+      setHosts((prev) =>
+        prev.some((h) => h.hostId === attached.hostId) ? prev : [attached, ...prev],
+      );
+      setSelectedHostId(attached.hostId);
+    } catch (err) {
+      if (
+        unmountedRef.current ||
+        localAttachAttemptRef.current !== attemptId ||
+        workspaceResetEpochRef.current !== resetEpochAtStart
+      ) {
+        return;
+      }
+      clearLocalAttachTimers();
+      localAttachInFlightRef.current = false;
+      setLocalAttachPhase('idle');
+      setLocalAttachError(
+        isStructuredAppError(err)
+          ? err
+          : {
+              code: 'DAEMON_IPC_UNREACHABLE',
+              hostId: localDaemon?.hostAlias ?? '本机守护',
+              harness: null,
+              summary: '未连接到本机 cc-daemon 守护服务，请启动服务后重试',
+              recovery: { kind: 'copy_start_daemon_cmd', label: '复制启动命令' },
+            },
+      );
+    }
+  }, [bridge, clearLocalAttachTimers, localDaemon?.hostAlias]);
+
   useEffect(() => {
     unmountedRef.current = false;
     return () => {
@@ -682,8 +833,27 @@ export function PairingWorkspaceView() {
       inboxRefreshSeqRef.current += 1;
       bridgeInboxSeqRef.current += 1;
       unknownHostRefreshSeqRef.current += 1;
+      localDaemonProbeSeqRef.current += 1;
+      localAttachAttemptRef.current += 1;
+      localAttachInFlightRef.current = false;
+      clearLocalAttachTimers();
+      if (localCopyFeedbackTimerRef.current !== null) {
+        window.clearTimeout(localCopyFeedbackTimerRef.current);
+        localCopyFeedbackTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [clearLocalAttachTimers]);
+
+  useEffect(() => {
+    if (isMobile) {
+      resetLocalDaemonUiState();
+      setLocalDaemon(null);
+      return;
+    }
+    if (hosts.length === 0 || hostPopoverOpen) {
+      void probeLocalDaemon();
+    }
+  }, [isMobile, hosts.length, hostPopoverOpen, probeLocalDaemon, resetLocalDaemonUiState]);
 
   const hydrateBackgroundHostSummary = useCallback(
     async (hostId: string, options?: { strict?: boolean; shouldCommit?: () => boolean }) => {
@@ -2723,6 +2893,7 @@ export function PairingWorkspaceView() {
     pendingCopiedDraftRef.current = null;
     pendingCloneDirByUrlRef.current = {};
     cancelPendingLanProbe();
+    resetLocalDaemonUiState();
     setReconnecting(false);
     setProbingLan(false);
     setLanProbeFeedback(null);
@@ -2820,7 +2991,7 @@ export function PairingWorkspaceView() {
     setCreateTaskProjectId(null);
     setPreviewExternalSession(null);
     setNarrowInspectorDrawerOpen(false);
-  }, [cancelPendingLanProbe]);
+  }, [cancelPendingLanProbe, resetLocalDaemonUiState]);
 
   useEffect(() => {
     const unsubSync = subscribeBiometricCrossWindowSync((update) => {
@@ -3022,6 +3193,7 @@ export function PairingWorkspaceView() {
     handlingLocalVaultResetRef.current = true;
     try {
       workspaceResetEpochRef.current += 1;
+      resetLocalDaemonUiState();
       clearLocalDeviceCacheForReset();
       clearWorkspaceLocalState();
       try {
@@ -3030,10 +3202,12 @@ export function PairingWorkspaceView() {
         // Best-effort bridge cache wipe
       }
       clearWorkspaceLocalState();
+      resetLocalDaemonUiState();
+      void probeLocalDaemon();
     } finally {
       handlingLocalVaultResetRef.current = false;
     }
-  }, [bridge, clearWorkspaceLocalState]);
+  }, [bridge, clearWorkspaceLocalState, probeLocalDaemon, resetLocalDaemonUiState]);
 
   const handleRevokeOfflineItem = useCallback(
     async (clientCmdId: string): Promise<InlineOfflineRevokeOutcome> => {
@@ -5334,6 +5508,58 @@ export function PairingWorkspaceView() {
       ) : null}
 
       <div className="cc-conn-banner-stack">
+        {!isMobile && (localAttachPhase === 'inline' || localAttachPhase === 'stalled') ? (
+          <div
+            className="cc-empty-inline-status"
+            role="status"
+            data-testid="local-daemon-inline-status"
+          >
+            <span>正在通过本机 Tier-0 IPC 连接 cc-daemon…</span>
+            {localAttachPhase === 'stalled' ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleCancelLocalAttach}
+                data-testid="local-daemon-cancel-btn"
+              >
+                取消直连
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {!isMobile && localAttachError ? (
+          <ErrorBanner
+            summary={localAttachError.summary}
+            hostLabel={localAttachError.hostId ?? localDaemon?.hostAlias ?? '本机守护'}
+            data-testid="local-daemon-error-banner"
+            data-error-code={localAttachError.code}
+            actions={
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleCopyStartDaemonCmd}
+                  data-testid="local-daemon-copy-cmd-btn"
+                >
+                  {localStartCmdCopied ? '已复制启动命令' : '复制启动命令'}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={localAttachPhase !== 'idle'}
+                  onClick={() => {
+                    void handleAttachLocalDaemon();
+                  }}
+                  data-testid="local-daemon-retry-btn"
+                >
+                  立即重连
+                </Button>
+              </>
+            }
+          />
+        ) : null}
+
         <ConnectionErrorBanners
           statusError={activeSnapshot?.statusError ?? connectionActionError}
           onManageOfflineQueue={() => setMailboxOpen(true)}
@@ -6089,13 +6315,101 @@ export function PairingWorkspaceView() {
               </div>
             ) : null}
 
-            <EmptyState
-              title="尚未配对宿主机"
-              description="在宿主机运行 cc-daemon pair 后扫码或输入 8 位短码即可建立零知识加密连接。"
-              actionLabel="配对第一台宿主机"
-              onAction={() => setWizardOpen(true)}
-              data-testid="home-empty-state"
-            />
+            {!isMobile && localAttachError ? (
+              <div className="cc-pairing-revoked-wrap">
+                <ErrorBanner
+                  summary={localAttachError.summary}
+                  hostLabel={localAttachError.hostId ?? localDaemon?.hostAlias ?? '本机守护'}
+                  data-testid="local-daemon-error-banner"
+                  data-error-code={localAttachError.code}
+                  actions={
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={handleCopyStartDaemonCmd}
+                        data-testid="local-daemon-copy-cmd-btn"
+                      >
+                        {localStartCmdCopied ? '已复制启动命令' : '复制启动命令'}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={localAttachPhase !== 'idle'}
+                        onClick={() => {
+                          void handleAttachLocalDaemon();
+                        }}
+                        data-testid="local-daemon-retry-btn"
+                      >
+                        立即重连
+                      </Button>
+                    </>
+                  }
+                />
+              </div>
+            ) : null}
+
+            {!isMobile && localDaemon ? (
+              <EmptyState
+                title="尚未配对宿主机"
+                description={`检测到本机 cc-daemon（${localDaemon.hostAlias}）正在运行，可一键毫秒级直连或配对其他远程宿主机。`}
+                data-testid="home-empty-state"
+                actions={
+                  <>
+                    <div className="cc-empty-actions-row">
+                      <Button
+                        variant="primary"
+                        size="md"
+                        disabled={localAttachPhase !== 'idle'}
+                        onClick={() => {
+                          void handleAttachLocalDaemon();
+                        }}
+                        data-testid="local-daemon-attach-btn"
+                      >
+                        {localAttachPhase === 'inline' || localAttachPhase === 'stalled'
+                          ? '正在连接本机守护进程…'
+                          : '一键直连本机 cc-daemon（Tier-0 IPC）'}
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="md"
+                        onClick={() => setWizardOpen(true)}
+                        data-testid="empty-state-cta"
+                      >
+                        扫码或输入配对码
+                      </Button>
+                    </div>
+                    {localAttachPhase === 'inline' || localAttachPhase === 'stalled' ? (
+                      <div
+                        className="cc-empty-inline-status"
+                        role="status"
+                        data-testid="local-daemon-inline-status"
+                      >
+                        <span>正在通过本机 Tier-0 IPC 连接 cc-daemon…</span>
+                        {localAttachPhase === 'stalled' ? (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={handleCancelLocalAttach}
+                            data-testid="local-daemon-cancel-btn"
+                          >
+                            取消直连
+                          </Button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </>
+                }
+              />
+            ) : (
+              <EmptyState
+                title="尚未配对宿主机"
+                description="在宿主机运行 cc-daemon pair 后扫码或输入 8 位短码即可建立零知识加密连接。"
+                actionLabel="配对第一台宿主机"
+                onAction={() => setWizardOpen(true)}
+                data-testid="home-empty-state"
+              />
+            )}
           </>
         )}
       </main>
@@ -6393,6 +6707,21 @@ export function PairingWorkspaceView() {
         }
         onOpenOfflineQueue={() => setMailboxOpen(true)}
         onPairNewDevice={() => setWizardOpen(true)}
+        localDaemon={
+          !isMobile &&
+          localDaemon &&
+          !hosts.some((h) => h.hostId === localDaemon.hostId)
+            ? localDaemon
+            : null
+        }
+        localDaemonAttachPhase={localAttachPhase}
+        onAttachLocalDaemon={
+          !isMobile && bridge.attachLocalDaemon
+            ? () => {
+                void handleAttachLocalDaemon();
+              }
+            : undefined
+        }
       />
 
       <OfflineMailboxOverlay

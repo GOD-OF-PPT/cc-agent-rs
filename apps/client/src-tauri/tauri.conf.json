@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "CC-AGENT-RS",
+  "version": "0.1.0",
+  "identifier": "com.ccagent.rs.desktop",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "macOSPrivateApi": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "CC-AGENT-RS",
+        "width": 1280,
+        "height": 840,
+        "minWidth": 960,
+        "minHeight": 640,
+        "resizable": true,
+        "visible": true
+      },
+      {
+        "label": "quick-approval",
+        "title": "CC-AGENT-RS · 快捷审批",
+        "url": "index.html?window=quick-approval",
+        "width": 480,
+        "height": 360,
+        "minWidth": 420,
+        "minHeight": 300,
+        "alwaysOnTop": true,
+        "visible": false,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' cc-asset:; img-src 'self' data: blob: cc-asset: https://cc-asset.localhost http://cc-asset.localhost; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws: wss: http://127.0.0.1:* http://localhost:* https:;"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}

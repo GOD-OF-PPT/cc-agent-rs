@@ -127,7 +127,7 @@ import type {
   WorkspaceFileMatch,
   WorktreeGcCandidate,
 } from './generated';
-import type { ClientBridge, OpenPtyOptions, PtySessionHandle } from './types';
+import type { ClientBridge, LocalDaemonDescriptor, OpenPtyOptions, PtySessionHandle } from './types';
 
 export type S05TierScenarioStep =
   | 'tier0'
@@ -392,6 +392,11 @@ export interface PairingFixtureController {
   runScenarioS34V1ReadonlyImportAndGuardStrip(): void;
   runScenarioS34BurninTelemetryGas0104AndCutoverSignoff(): void;
   runScenarioS34FinalProjectExit34Of34(): void;
+  // S-37 Tauri v2 Desktop local same-machine cc-daemon Tier-0 IPC attach scenarios
+  setLocalDaemonScenario(
+    mode: 'none' | 'ready' | 'unreachable' | 'slow',
+    delayMs?: number,
+  ): void;
 }
 
 interface PendingPairingState {
@@ -820,6 +825,35 @@ export function createFixtureBridge(): ClientBridge {
   let cutoverTelemetryLatencyMs = 40;
   let nextV1PreviewError: 'V1_MANIFEST_NOT_FOUND' | 'V1_MANIFEST_INVALID' | null = null;
   let failNextBurnInRefresh = false;
+
+  type LocalDaemonScenarioMode = 'none' | 'ready' | 'unreachable' | 'slow';
+  const readInitialLocalDaemonScenario = (): {
+    mode: LocalDaemonScenarioMode;
+    delayMs: number;
+  } => {
+    if (typeof window === 'undefined') return { mode: 'none', delayMs: 40 };
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawMode = params.get('s37_local_daemon');
+      const rawDelay = params.get('s37_attach_delay_ms');
+      const parsedDelay = rawDelay !== null ? Number(rawDelay) : Number.NaN;
+      if (rawMode === 'ready' || rawMode === 'unreachable' || rawMode === 'slow') {
+        const defaultDelay = rawMode === 'slow' ? 450 : 40;
+        return {
+          mode: rawMode,
+          delayMs: Number.isFinite(parsedDelay) && parsedDelay >= 0 ? parsedDelay : defaultDelay,
+        };
+      }
+    } catch {
+      // Ignore malformed query string
+    }
+    return { mode: 'none', delayMs: 40 };
+  };
+  const initialLocalDaemon = readInitialLocalDaemonScenario();
+  let localDaemonMode: LocalDaemonScenarioMode = initialLocalDaemon.mode;
+  let localDaemonAttachDelayMs = initialLocalDaemon.delayMs;
+  const LOCAL_DAEMON_HOST_ID = 'host-local-mac-s37';
+  const LOCAL_DAEMON_HOST_ALIAS = 'Mac Studio · 本机守护';
 
   function buildFixtureV1Candidates(hostId: string): V1ProjectImportCandidate[] {
     const existing = projectsByHost.get(hostId) ?? [];
@@ -7949,6 +7983,103 @@ export function createFixtureBridge(): ClientBridge {
       });
     },
 
+    async detectLocalDaemon(): Promise<LocalDaemonDescriptor | null> {
+      if (localDaemonMode === 'none') {
+        return null;
+      }
+      return {
+        hostId: LOCAL_DAEMON_HOST_ID,
+        hostAlias: LOCAL_DAEMON_HOST_ALIAS,
+        ipcSocketPath: '~/.cc-agent-rs/daemon.sock',
+        pubkeyEd25519Hex: 'aa'.repeat(32),
+      };
+    },
+
+    async attachLocalDaemon(): Promise<HostSummary> {
+      await delay(localDaemonAttachDelayMs);
+      if (localDaemonMode === 'none' || localDaemonMode === 'unreachable') {
+        throw makeError(
+          'DAEMON_IPC_UNREACHABLE',
+          '未连接到本机 cc-daemon 守护服务，请启动服务后重试',
+          'copy_start_daemon_cmd',
+          '复制启动命令',
+          LOCAL_DAEMON_HOST_ALIAS,
+        );
+      }
+      const now = Date.now();
+      const summary: HostSummary = {
+        hostId: LOCAL_DAEMON_HOST_ID,
+        alias: LOCAL_DAEMON_HOST_ALIAS,
+        osKind: 'macos',
+        online: true,
+        rttMs: 1,
+        routeTier: 'tier0_ipc',
+        lastEventSeq: 12,
+        authorizedDeviceCount: 1,
+      };
+      hosts = [summary, ...hosts.filter((h) => h.hostId !== LOCAL_DAEMON_HOST_ID)];
+      const localClients: AuthorizedClientSummary[] = [
+        {
+          clientPubkeyHex: CURRENT_PUBKEY,
+          x25519PubkeyHex: '1a'.repeat(32),
+          deviceAlias: 'Mac Studio · 本机桌面端',
+          clientForm: 'desktop_native',
+          pairedAtMs: now,
+          revokedAtMs: null,
+          isCurrentDevice: true,
+        },
+      ];
+      clientsByHost.set(LOCAL_DAEMON_HOST_ID, localClients);
+      const localSnap: HostConnectionSnapshot = {
+        ...makeHealthySnapshot(LOCAL_DAEMON_HOST_ID, LOCAL_DAEMON_HOST_ALIAS, 'tier0_ipc', 420),
+        lastEventSeq: 12,
+      };
+      snapshotsByHost.set(LOCAL_DAEMON_HOST_ID, localSnap);
+      if (!projectsByHost.has(LOCAL_DAEMON_HOST_ID)) {
+        const localProj: ProjectSummary = {
+          projectId: 'proj-s37-local',
+          name: 'cc-agent-rs',
+          repoPath: '/Users/gordon/githome/cc-agent-rs',
+          githubRepo: 'GOD-OF-PPT/cc-agent-rs',
+          defaultBranch: 'main',
+          safeCommands: ['cargo test --workspace', 'npm run typecheck'],
+          deployCommand: null,
+          maxConcurrent: 2,
+          fallbackChain: [],
+          createdAtMs: now - 120_000,
+        };
+        const localTask: TaskDetail = {
+          hostId: LOCAL_DAEMON_HOST_ID,
+          taskId: 'task-s37-local-01',
+          projectId: localProj.projectId,
+          title: '本机 Tier-0 IPC 毫秒级直连就绪',
+          workMode: 'worktree',
+          branchName: 'cc/s37-tier0-ipc',
+          baseBranch: 'main',
+          worktreePath: '/Users/gordon/.cc-agent-rs/worktrees/proj-s37-local/task-s37-local-01',
+          status: 'paused_standby',
+          lastTurnSeq: 1,
+          permissionLevel: 'supervised',
+          defaultTriple: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'high' },
+          channelId: 'default',
+          disposalPolicy: 'create_pr',
+          pendingApprovalCount: 0,
+          sessionTrustRules: [],
+          createdAtMs: now - 60_000,
+          updatedAtMs: now - 5_000,
+        };
+        projectsByHost.set(LOCAL_DAEMON_HOST_ID, [localProj]);
+        tasksByHost.set(LOCAL_DAEMON_HOST_ID, [localTask]);
+      }
+      emitPairingEvent({
+        type: 'sas_confirmed',
+        host: { ...summary },
+        authorizedClients: localClients.map((c) => ({ ...c })),
+      });
+      emitConnectionEvent({ type: 'snapshot_updated', snapshot: { ...localSnap } });
+      return { ...summary };
+    },
+
     async openInExternalIde(
       hostId: string,
       worktreePath: string,
@@ -12732,6 +12863,18 @@ export function createFixtureBridge(): ClientBridge {
         buildFixtureSecurityPosture(DEFAULT_HOST_ID, true, now),
       );
       burnInReportByHost.set(DEFAULT_HOST_ID, buildFixtureBurnInReport(DEFAULT_HOST_ID, now));
+    },
+
+    setLocalDaemonScenario(
+      mode: 'none' | 'ready' | 'unreachable' | 'slow',
+      delayMs?: number,
+    ) {
+      localDaemonMode = mode;
+      if (typeof delayMs === 'number' && Number.isFinite(delayMs) && delayMs >= 0) {
+        localDaemonAttachDelayMs = delayMs;
+      } else {
+        localDaemonAttachDelayMs = mode === 'slow' ? 450 : 40;
+      }
     },
   };
 

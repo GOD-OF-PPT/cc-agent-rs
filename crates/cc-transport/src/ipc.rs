@@ -1406,16 +1406,18 @@ mod pty_multiplex_tests {
             supports_str0m_lan: false,
         };
 
-        let on_cmd: HostCommandHandler = Arc::new(|env| {
+        let next_seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let on_cmd: HostCommandHandler = Arc::new(move |env| {
+            let seq = next_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let ack = CommandAck {
                 client_cmd_id: env.client_cmd_id,
                 queued_offline: false,
-                result_seq: Some(1),
+                result_seq: Some(seq),
                 already_consumed: false,
             };
             let ev = EventEnvelope {
                 host_id: env.host_id,
-                event_seq: 1,
+                event_seq: seq,
                 project_id: Some("proj-1".into()),
                 task_id: Some("task-15".into()),
                 session_id: None,
@@ -1459,9 +1461,10 @@ mod pty_multiplex_tests {
                 .with_pty_handler(pty_handler),
         );
 
+        let short_id = Uuid::now_v7().simple().to_string();
         let sock_path = std::env::temp_dir().join(format!(
-            "cc-s15-pty-mux-{}.sock",
-            Uuid::now_v7().simple()
+            "cc-s15-mux-{}.sock",
+            &short_id[..8]
         ));
         let server = Tier0IpcServer::bind(&sock_path, Arc::clone(&state))
             .await

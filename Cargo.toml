@@ -12,6 +12,7 @@ members = [
     "bins/cc-daemon",
     "bins/cc-relay",
     "bins/cc-wasm-gen",
+    "apps/client/src-tauri",
 ]
 exclude = ["spikes"]
 
@@ -103,10 +104,12 @@ schemars = "1"
 croner = { version = "5.1.2", default-features = false, features = ["std", "chrono"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
-# L5: iOS E2EE PWA WASM runtime
+# L5: iOS E2EE PWA WASM runtime & Tauri v2 desktop native shell
 wasm-bindgen = "0.2.130"
 wasm-bindgen-cli-support = "=0.2.130"
 getrandom = { version = "0.4", features = ["wasm_js"] }
+tauri = { version = "2", default-features = false, features = ["wry", "tray-icon", "image-png"] }
+tauri-build = { version = "2", default-features = false }
 
 [profile.release]
 lto = true
