@@ -386,6 +386,8 @@ export interface EngineeringStreamViewProps {
   /** Cross-host FTS5 `Cmd+K` jump target anchor (`S-31` §一 #1 & §三 row 4). */
   focusEventAnchor?: { eventSeq: number; nonce: number } | null;
   onConsumeFocusEventAnchor?: () => void;
+  /** Non-intrusive slot rendered immediately above `ComposerInput` (e.g. `S-39` *MGM* routing pill). */
+  composerHeaderSlot?: ReactNode;
 }
 
 /**
@@ -423,6 +425,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   onOpenMobileTerminalPane,
   focusEventAnchor = null,
   onConsumeFocusEventAnchor,
+  composerHeaderSlot = null,
 }: EngineeringStreamViewProps) {
   const bridge = useClientBridge();
   const taskId = explicitTaskId ?? task?.taskId ?? DEFAULT_TASK_ID;
@@ -5836,6 +5839,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
             data-testid="stream-action-error-banner"
           />
         ) : null}
+
+        {composerHeaderSlot}
 
         <ComposerInput
           value={draft}

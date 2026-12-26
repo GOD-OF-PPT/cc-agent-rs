@@ -15,6 +15,7 @@ pub mod goal_engine;
 pub mod handoff;
 pub mod lease;
 pub mod mcp_server;
+pub mod memory_distiller;
 pub mod memory_kernel;
 pub mod offline_guard;
 pub mod pairing;
@@ -117,6 +118,16 @@ pub use lease::{ExclusiveWriteLeaseGuard, SharedReadLeaseGuard, WorktreeLeaseMan
 pub use mcp_server::{
     LocalScopedMcpServerHandle, ScopedMcpMetrics, ScopedMcpServerConfig, TaskRoleScopedMcpHandler,
     bridge_io_to_local_mcp_endpoint, run_mcp_stdio_bridge, spawn_local_scoped_mcp_server,
+};
+pub use memory_distiller::{
+    DISTILLATION_PRIMARY_QUOTA_CEILING_PCT, DISTILLATION_SPARE_QUOTA_CEILING_PCT,
+    DefaultStructuredDistiller, DistillationSlotAttempt, DistillationSlotCandidate,
+    DistillationSlotRunner, HIDDEN_DISTILLER_CARRIER_TASK_PREFIX, MGM_MIN_SAMPLE_COUNT,
+    MemoryDistillerRuntimeState, build_self_evolution_snapshot, compute_mgm_routing_suggestion,
+    execute_update_self_evolution_config, redact_distillation_event,
+    run_single_flight_distillation, select_distillation_candidates,
+    should_trigger_cron_distillation, should_trigger_idle_weight_distillation,
+    validate_self_evolution_config,
 };
 pub use memory_kernel::{
     MANAGED_BLOCK_END, MANAGED_BLOCK_START, assemble_turn1_memory_preamble,

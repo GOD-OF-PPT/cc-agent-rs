@@ -1678,6 +1678,26 @@ pub(crate) fn redact_domain_event(event: &mut DomainEvent, redactor: &SecretReda
                 redact_in_place(glob, redactor);
             }
         }
+        DomainEvent::SelfEvolutionConfigUpdated { config } => {
+            if let Some(p) = &mut config.primary_distiller {
+                redact_in_place(&mut p.model_id, redactor);
+            }
+            for fb in &mut config.fallback_distillers {
+                redact_in_place(&mut fb.model_id, redactor);
+            }
+            redact_in_place(&mut config.cron_expr, redactor);
+        }
+        DomainEvent::MemoryDistillationStarted {
+            selected_triple, ..
+        } => {
+            redact_in_place(&mut selected_triple.model_id, redactor);
+        }
+        DomainEvent::MemoryDistillationCompleted { summary } => {
+            if let Some(t) = &mut summary.selected_triple {
+                redact_in_place(&mut t.model_id, redactor);
+            }
+            redact_in_place(&mut summary.stage_label, redactor);
+        }
         DomainEvent::CutoverSignOffUpdated {
             checklist_digest_blake3,
             note,

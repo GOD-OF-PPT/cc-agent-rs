@@ -147,6 +147,8 @@ fn main() -> ExitCode {
             commands::cc_get_security_posture,
             commands::cc_preview_v1_project_import,
             commands::cc_get_burnin_cutover_report,
+            commands::cc_get_self_evolution_snapshot,
+            commands::cc_list_learning_revisions,
             commands::cc_get_effective_settings,
             commands::cc_get_task_detail,
             commands::cc_list_tasks,

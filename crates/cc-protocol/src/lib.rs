@@ -15,7 +15,8 @@ pub use domain::{
     ConnectionPhase, ContextMention, CronJobPayload, CronJobSummary, CronMissedPolicy,
     CronRunRecord, CronSchedulePreview, CronTriggerKind, DEFAULT_QUOTA_WARNING_PCT,
     DiffCommentItem, DiffSide,
-    DiffSyntaxSpan, DiffViewport, DisposalPolicy, DriftConflictDetail, EffectiveSettings,
+    DiffSyntaxSpan, DiffViewport, DisposalPolicy, DistillationRunStatus, DistillationRunSummaryDto,
+    DistillationTriggerKind, DriftConflictDetail, EffectiveSettings,
     EffortLevel, EquivalenceGroup, ExecutorTriple, ExternalPreviewEntry, ExternalSessionPreview,
     ExternalSessionSummary, ExternalTakeoverInfo, GeneratedDeviceIdentity,
     GoalAcceptanceCriterion, GoalContractDto, GoalControlAction, GoalRunStatus, GoalStateSnapshot,
@@ -31,7 +32,8 @@ pub use domain::{
     LEARNING_TURN1_MAX_PERSONA_SLOTS, LEARNING_TURN1_MAX_PREAMBLE_CHARS,
     LEARNING_TURN1_MAX_TOTAL_SLOTS, LearningCategory, LearningEpisodeDto, LearningEpisodeSignal,
     LearningEpisodeStatus, LearningItemDto, LearningItemUpsertInput, LearningMountTier,
-    LearningRevisionDto, LearningRevisionOp, LearningScope, NativeTrayBadgeState,
+    LearningRevisionDto, LearningRevisionOp, LearningScope, MgmRoutingSuggestionDto,
+    NativeTrayBadgeState,
     OfflineMailboxEntry, OfflineQueueItem, OfflineSkipReason,
     OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
     PairingOfferV2, PairingRevokedNotice, PendingApprovalSummary, PermissionLevel, PinnedDraft,
@@ -40,7 +42,8 @@ pub use domain::{
     ProjectSummary, QuotaHealth, QuotaSnapshotDto, QuotaUsageSnapshot, RiskLevel,
     RoleSessionRuntimeSummary, RoleSlot, RoleSlotBinding, RollbackStrategy, RouteTier,
     SafeSwitchbackState, SearchHit, SecurityCheckItem, SecurityCheckStatus,
-    SecurityPostureReport, SelfEvolutionConfigDto, SessionLearningAttributionDto,
+    SecurityPostureReport, SelfEvolutionConfigDto, SelfEvolutionSnapshotDto,
+    SessionLearningAttributionDto,
     SessionTrustRule, SlashCommandItem, SteerMode,
     SubtaskDispatchSummary, SupervisorEscalationDto, SupervisorEscalationSeverity,
     SupervisorNoteEntry, SupervisorStatusSnapshot, SupervisorTrigger, SyntaxTokenKind,
@@ -249,6 +252,9 @@ mod tests {
         DiffCommentItem::export_all(&cfg).expect("export DiffCommentItem");
         DiffSyntaxSpan::export_all(&cfg).expect("export DiffSyntaxSpan");
         DiffViewport::export_all(&cfg).expect("export DiffViewport");
+        DistillationRunStatus::export_all(&cfg).expect("export DistillationRunStatus");
+        DistillationRunSummaryDto::export_all(&cfg).expect("export DistillationRunSummaryDto");
+        DistillationTriggerKind::export_all(&cfg).expect("export DistillationTriggerKind");
         DriftConflictDetail::export_all(&cfg).expect("export DriftConflictDetail");
         EffectiveSettings::export_all(&cfg).expect("export EffectiveSettings");
         EquivalenceGroup::export_all(&cfg).expect("export EquivalenceGroup");
@@ -285,6 +291,7 @@ mod tests {
         LearningRevisionDto::export_all(&cfg).expect("export LearningRevisionDto");
         LearningRevisionOp::export_all(&cfg).expect("export LearningRevisionOp");
         LearningScope::export_all(&cfg).expect("export LearningScope");
+        MgmRoutingSuggestionDto::export_all(&cfg).expect("export MgmRoutingSuggestionDto");
         NativeTrayBadgeState::export_all(&cfg).expect("export NativeTrayBadgeState");
         OfflineMailboxEntry::export_all(&cfg).expect("export OfflineMailboxEntry");
         OfflineQueueItem::export_all(&cfg).expect("export OfflineQueueItem");
@@ -332,6 +339,7 @@ mod tests {
         Turn1MemoryBundleDto::export_all(&cfg).expect("export Turn1MemoryBundleDto");
         ProactiveGuardrailTrigger::export_all(&cfg).expect("export ProactiveGuardrailTrigger");
         SelfEvolutionConfigDto::export_all(&cfg).expect("export SelfEvolutionConfigDto");
+        SelfEvolutionSnapshotDto::export_all(&cfg).expect("export SelfEvolutionSnapshotDto");
         SessionLearningAttributionDto::export_all(&cfg)
             .expect("export SessionLearningAttributionDto");
         UnifiedInboxItem::export_all(&cfg).expect("export UnifiedInboxItem");
@@ -2266,5 +2274,57 @@ mod tests {
         let (eb, ec) = FrameCodec::encode_named(&ev).expect("encode s38 ev");
         let ed: DomainEvent = FrameCodec::decode_named(&eb, ec).expect("decode s38 ev");
         assert_eq!(ed, ev);
+
+        // 4. S-39 DistillationAllModelsExhausted & distillation protocol round-trip.
+        let err_ex = AppError::from_code(ErrorCode::DistillationAllModelsExhausted, None, None);
+        assert_eq!(err_ex.code, ErrorCode::DistillationAllModelsExhausted);
+        assert_eq!(
+            err_ex.summary,
+            "自进化洗炼主备模型额度均已耗尽，待处理物料已无损保留"
+        );
+        assert_eq!(err_ex.recovery.label, "配置轮转备选链");
+
+        let s39_cmds = [
+            ClientCommand::UpdateSelfEvolutionConfig {
+                config: Box::new(SelfEvolutionConfigDto::default()),
+            },
+            ClientCommand::TriggerMemoryDistillation {
+                project_id: Some("proj-1".into()),
+            },
+        ];
+        for cmd in s39_cmds {
+            let (cb, cc) = FrameCodec::encode_named(&cmd).expect("encode s39 cmd");
+            let cd: ClientCommand = FrameCodec::decode_named(&cb, cc).expect("decode s39 cmd");
+            assert_eq!(cd, cmd);
+        }
+
+        let summary = DistillationRunSummaryDto {
+            run_id: "dist-1".into(),
+            trigger: DistillationTriggerKind::ManualImmediate,
+            status: DistillationRunStatus::Completed,
+            selected_triple: Some(ExecutorTriple {
+                harness: HarnessKind::Claude,
+                model_id: "claude-sonnet-4-6".into(),
+                effort: EffortLevel::Medium,
+            }),
+            tier_used: 2,
+            carrier_task_id: Some("task-carrier".into()),
+            carrier_turn_count: 8,
+            rotated_handoff: true,
+            processed_episodes: 4,
+            upserted_items: 2,
+            pending_episodes_remaining: 0,
+            stage_label: "已完成 4 条物料洗炼".into(),
+            error_code: None,
+            started_at_ms: 1_760_700_000_000,
+            completed_at_ms: Some(1_760_700_002_000),
+        };
+        let ev_done = DomainEvent::MemoryDistillationCompleted {
+            summary: Box::new(summary),
+        };
+        assert_eq!(ev_done.kind_name(), "memory_distillation_completed");
+        let (db, dc) = FrameCodec::encode_named(&ev_done).expect("encode s39 ev");
+        let dd: DomainEvent = FrameCodec::decode_named(&db, dc).expect("decode s39 ev");
+        assert_eq!(dd, ev_done);
     }
 }

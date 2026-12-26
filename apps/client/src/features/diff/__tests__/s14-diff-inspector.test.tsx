@@ -216,6 +216,8 @@ function makeMockBridge(opts: MockBridgeOptions = {}): {
       signedOffAtMs: null,
       signedOffNote: null,
     })),
+    getSelfEvolutionSnapshot: vi.fn(),
+    listLearningRevisions: vi.fn(async () => []),
     getEffectiveSettings: vi.fn(
       async (): Promise<EffectiveSettings> => ({
         hostId: 'host-mac-studio',

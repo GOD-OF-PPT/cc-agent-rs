@@ -11,7 +11,8 @@ pub use error::DbError;
 pub use fts::{build_matched_snippet, build_snippet, escape_fts5_phrase, escape_like_contains};
 pub use memory_store::{
     DeleteLearningItemOutcome, RollbackLearningRevisionOutcome, SyncGlobalMemoryBundleOutcome,
-    UpsertLearningItemOutcome, compute_semantic_similarity, strip_project_specific_paths,
+    UpdateSelfEvolutionConfigOutcome, UpsertLearningItemOutcome, compute_semantic_similarity,
+    strip_project_specific_paths,
 };
 pub use host_store::{
     AdoptAssetCommitOutcome, AgentsMdDecisionCommit, AgentsMdDecisionOutcome, CommitOutcome,

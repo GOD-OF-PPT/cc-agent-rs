@@ -1101,7 +1101,7 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
         DomainEvent::HostSettingsUpdated {
             settings: EffectiveSettings {
                 host_id: format!("host-{poison}"),
-                default_triple: poisoned_triple,
+                default_triple: poisoned_triple.clone(),
                 permission_level: PermissionLevel::Supervised,
                 disposal_policy: DisposalPolicy::CreatePr,
                 relay_url: Some(format!("wss://relay.example.com/{poison}")),
@@ -1260,6 +1260,46 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
             scope: cc_protocol::LearningScope::Global,
             slug: "concise-zh".into(),
         },
+        DomainEvent::SelfEvolutionConfigUpdated {
+            config: Box::new(cc_protocol::SelfEvolutionConfigDto {
+                enabled: true,
+                primary_distiller: Some(poisoned_triple.clone()),
+                fallback_distillers: vec![poisoned_triple.clone()],
+                allow_host_spare_pool: true,
+                cron_expr: format!("30 * * * * {poison}"),
+                idle_trigger_secs: 90,
+                min_pending_weight: 5,
+                auto_sync_global_whitelist: true,
+                auto_sync_project_instructions: true,
+                updated_at_ms: 1_760_700_000_003,
+            }),
+        },
+        DomainEvent::MemoryDistillationStarted {
+            run_id: "dist-1".into(),
+            trigger: cc_protocol::DistillationTriggerKind::ManualImmediate,
+            pending_episodes: 3,
+            selected_triple: poisoned_triple.clone(),
+            tier_used: 1,
+        },
+        DomainEvent::MemoryDistillationCompleted {
+            summary: Box::new(cc_protocol::DistillationRunSummaryDto {
+                run_id: "dist-1".into(),
+                trigger: cc_protocol::DistillationTriggerKind::ManualImmediate,
+                status: cc_protocol::DistillationRunStatus::Completed,
+                selected_triple: Some(poisoned_triple.clone()),
+                tier_used: 2,
+                carrier_task_id: Some("sys-carrier-1".into()),
+                carrier_turn_count: 1,
+                rotated_handoff: false,
+                processed_episodes: 3,
+                upserted_items: 2,
+                pending_episodes_remaining: 0,
+                stage_label: format!("distilled {poison}"),
+                error_code: None,
+                started_at_ms: 1_760_700_000_000,
+                completed_at_ms: Some(1_760_700_001_000),
+            }),
+        },
     ];
 
     // Compile-time exhaustive match asserting our vector covers 100% of DomainEvent variants!
@@ -1321,10 +1361,13 @@ async fn s33_exhaustive_all_domain_event_variants_and_fts5_secret_redactor_zero_
             DomainEvent::LearningItemUpserted { .. } => "LearningItemUpserted",
             DomainEvent::LearningRevisionRolledBack { .. } => "LearningRevisionRolledBack",
             DomainEvent::LearningItemDeleted { .. } => "LearningItemDeleted",
+            DomainEvent::SelfEvolutionConfigUpdated { .. } => "SelfEvolutionConfigUpdated",
+            DomainEvent::MemoryDistillationStarted { .. } => "MemoryDistillationStarted",
+            DomainEvent::MemoryDistillationCompleted { .. } => "MemoryDistillationCompleted",
         };
         assert!(seen_kinds.insert(tag), "duplicate variant in test vector: {tag}");
     }
-    assert_eq!(seen_kinds.len(), 55);
+    assert_eq!(seen_kinds.len(), 58);
 
     let store = Arc::new(SqliteHostStore::open_in_memory("host-s33-redact").expect("mem db"));
 

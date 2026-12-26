@@ -115,6 +115,8 @@ function makeMockBridge(overrides: Partial<ClientBridge> = {}): ClientBridge {
     getSecurityPosture: vi.fn(),
     previewV1ProjectImport: vi.fn(),
     getBurnInCutoverReport: vi.fn(),
+    getSelfEvolutionSnapshot: vi.fn(),
+    listLearningRevisions: vi.fn(async () => []),
     getEffectiveSettings: vi.fn(),
     getTaskDetail: vi.fn(),
     listTasks: vi.fn(async () => []),

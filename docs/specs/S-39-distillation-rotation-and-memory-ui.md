@@ -6,7 +6,7 @@
 - **切片类型（`CS-11` / `Q5` 门禁）**：`UI-Visible`（Tier-1 快内环：Rust + Vitest/Fake-Timer 七态与三段延迟包络回归 + 并行双轴 `/review`；四象限浏览器总检于 `M7` 收官切片 `S-42` 批处理）
 - **所属里程碑**：`M7`（2/5）
 - **前置依赖切片**：`S-38`
-- **状态**：`Grilled`
+- **状态**：`Signed-Off (Auto /goal · 39/42)`
 - **预计代码增量**：`~1,300 LoC`（`crates/cc-protocol/`、`crates/cc-db/`、`crates/cc-engine/src/memory_distiller.rs`、`apps/client/src-tauri/`、`apps/client/src/bridge/`、`apps/client/src/features/memory/`、`apps/client/src/features/stream/`、`apps/client/src/features/pairing/PairingWorkspaceView.tsx`）
 - **本切片新增显露的 UI 控件（100% 闭环）**：
   - 顶栏/移动导航新增「自进化记忆」入口，打开双端独立控制台（Desktop Modal / Drawer + iOS Bottom Sheet / Tab）：
@@ -93,19 +93,19 @@
 ## 六、 确定性回放剧本与自动化验收清单（`CS-11` Tier-1）
 
 ### 6.1 确定性剧本与单测覆盖
-- [ ] Rust 垂直 TDD：三层轮转链选槽、临时兜底不改写主绑定、`mcp_write_count == 0` 严禁标 `skipped` 并自动切槽、全耗尽返回 `DISTILLATION_ALL_MODELS_EXHAUSTED`、`>= 8` 轮自动便携交接、3 类触发时机（终态 / `weight>=5 && idle>=90s` / `croner`）与 `system_hidden` 任务过滤。
-- [ ] Vitest + Fake-Timer 组件单测（`s39-self-evolution-memory.test.tsx`）：覆盖全部 7 态、三段延迟包络（`0–150ms` / `150ms–5s` / `>5s`）、`14` 槽 `3,200` 字预算条、五类记忆切换与 `Arm-to-Confirm` 删除/回滚、三层轮转链 `<= 5` 校验与 `isDirty` 关闭保护、Composer *MGM* 胶囊切换/忽略、以及 0% System 2 DOM 渲染断言。
+- [x] Rust 垂直 TDD：三层轮转链选槽、临时兜底不改写主绑定、`mcp_write_count == 0` 严禁标 `skipped` 并自动切槽、全耗尽返回 `DISTILLATION_ALL_MODELS_EXHAUSTED`、`>= 8` 轮自动便携交接、3 类触发时机（终态 / `weight>=5 && idle>=90s` / `croner`）与 `system_hidden` 任务过滤。
+- [x] Vitest + Fake-Timer 组件单测（`s39-self-evolution-memory.test.tsx`）：覆盖全部 7 态、三段延迟包络（`0–150ms` / `150ms–5s` / `>5s`）、`14` 槽 `3,200` 字预算条、五类记忆切换与 `Arm-to-Confirm` 删除/回滚、三层轮转链 `<= 5` 校验与 `isDirty` 关闭保护、Composer *MGM* 胶囊切换/忽略、以及 0% System 2 DOM 渲染断言。
 
 ### 6.2 自动化验收命令与断言
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test -p cc-protocol -p cc-db -p cc-engine -p cc-desktop -- --test-threads=2`
-- [ ] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES < 409,600`）
-- [ ] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck` + `(cd apps/client && npx vitest run --maxWorkers=4)`
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` + `cargo test -p cc-protocol -p cc-db -p cc-engine -p cc-desktop -- --test-threads=2`
+- [x] `npm --prefix apps/client run build:wasm`（`WASM_GZIP_BYTES = 292,371 < 409,600`）
+- [x] `node apps/client/scripts/check-ui-standards.mjs`（0 违规）+ `npm --prefix apps/client run typecheck` + `(cd apps/client && npx vitest run --maxWorkers=4)`（38/38 文件、247/247 用例全通过）
 
 ---
 
 ## 七、 双轴独立审查签收单（Two-Axis `/review` Gate · `CS-12`）
 
-- **Fixed-Point Commit**：`<pending>`
-- **Spec Reviewer（对照本规格卡）**：`Pending`
-- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`Pending`
+- **Fixed-Point Commit**：`fc918bd`
+- **Spec Reviewer（对照本规格卡）**：`PASS (R3 · 0 阻塞缺陷)` — [S-39 Spec Reviewer R3](conversation://0283d636-0c8b-41a7-9612-231b9529d5a9)
+- **Standards Reviewer（对照 `CODING_STANDARDS.md` & `docs/ui-design-spec.md`）**：`PASS (R3 · 0 阻塞违规)` — [S-39 Standards Reviewer R3](conversation://de650d9a-1ffb-447e-b25d-ec5ba8932ccb)
 - **视觉截图抽检结论（4 象限）**：`Deferred to M7 Tier-3 Exit (S-42) per CS-11 v1.2`

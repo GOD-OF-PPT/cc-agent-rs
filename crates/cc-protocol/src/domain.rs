@@ -2160,3 +2160,94 @@ pub struct Turn1MemoryBundleDto {
     pub proactive_hint: Option<String>,
     pub preamble_text: String,
 }
+
+/// Non-blocking trigger reason for a System 1 asynchronous distillation run (`S-39` / `FD-8 §8.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum DistillationTriggerKind {
+    TaskTerminal,
+    IdleWeightThreshold,
+    CronScheduled,
+    ManualImmediate,
+}
+
+/// Lifecycle outcome of a System 1 asynchronous distillation run (`S-39` / `FD-8 §8.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "snake_case")]
+pub enum DistillationRunStatus {
+    Running,
+    Completed,
+    NoopEmpty,
+    Exhausted,
+    Failed,
+}
+
+/// Authoritative summary of a System 1 hidden-carrier distillation run (`S-39` §五).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct DistillationRunSummaryDto {
+    pub run_id: String,
+    pub trigger: DistillationTriggerKind,
+    pub status: DistillationRunStatus,
+    #[serde(default)]
+    pub selected_triple: Option<ExecutorTriple>,
+    pub tier_used: u8,
+    #[serde(default)]
+    pub carrier_task_id: Option<String>,
+    #[serde(default)]
+    pub carrier_turn_count: u32,
+    #[serde(default)]
+    pub rotated_handoff: bool,
+    #[serde(default)]
+    pub processed_episodes: u32,
+    #[serde(default)]
+    pub upserted_items: u32,
+    #[serde(default)]
+    pub pending_episodes_remaining: u32,
+    #[serde(default)]
+    pub stage_label: String,
+    #[serde(default)]
+    pub error_code: Option<crate::error::ErrorCode>,
+    pub started_at_ms: i64,
+    #[serde(default)]
+    pub completed_at_ms: Option<i64>,
+}
+
+/// Non-intrusive Composer *MGM* cross-Harness routing recommendation (`S-39` §五 / `FD-8`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct MgmRoutingSuggestionDto {
+    pub domain_key: String,
+    pub recommended_triple: ExecutorTriple,
+    pub win_rate_pct: f32,
+    pub sample_count: u32,
+    pub rationale: String,
+}
+
+/// Full Host-scoped System 1 self-evolution console snapshot (`S-39` §五).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+#[serde(rename_all = "camelCase")]
+pub struct SelfEvolutionSnapshotDto {
+    pub host_id: String,
+    pub config: SelfEvolutionConfigDto,
+    pub turn1_bundle: Turn1MemoryBundleDto,
+    #[serde(default)]
+    pub items: Vec<LearningItemDto>,
+    #[serde(default)]
+    pub recent_episodes: Vec<LearningEpisodeDto>,
+    #[serde(default)]
+    pub pending_episode_count: u32,
+    #[serde(default)]
+    pub pending_weight_sum: u32,
+    #[serde(default)]
+    pub distillation_in_flight: bool,
+    #[serde(default)]
+    pub last_distillation: Option<DistillationRunSummaryDto>,
+    #[serde(default)]
+    pub mgm_suggestion: Option<MgmRoutingSuggestionDto>,
+}

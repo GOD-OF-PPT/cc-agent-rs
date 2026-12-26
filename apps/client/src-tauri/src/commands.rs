@@ -9,9 +9,11 @@ use cc_protocol::{
     AppError, AuthorizedClientSummary, BurnInCutoverReport, ChangedFileSummary, ClientCommand,
     ClientForm, CronJobSummary, CronSchedulePreview, DiffCommentItem, DiffViewport,
     EffectiveSettings, EventEnvelope, ExternalSessionPreview, ExternalSessionSummary, HarnessKind,
-    HostConnectionSnapshot, HostDoctorReport, HostSummary, NativeTrayBadgeState, OfflineQueueItem,
+    HostConnectionSnapshot, HostDoctorReport, HostSummary, LearningRevisionDto,
+    NativeTrayBadgeState, OfflineQueueItem,
     PairingChallenge, PendingApprovalSummary, ProjectPathPreflight, ProjectSummary,
-    QuotaSnapshotDto, SecurityPostureReport, SlashCommandItem, TaskAssetSummary, TaskDetail,
+    QuotaSnapshotDto, SecurityPostureReport, SelfEvolutionSnapshotDto, SlashCommandItem,
+    TaskAssetSummary, TaskDetail,
     TeamTemplateDto, UnifiedInboxItem, V1ProjectImportPreview, WorkspaceFileMatch,
     WorktreeGcCandidate,
 };
@@ -95,6 +97,27 @@ pub async fn cc_get_burnin_cutover_report(
     host_id: String,
 ) -> Result<BurnInCutoverReport, AppError> {
     state.get_burnin_cutover_report(&host_id).await
+}
+
+#[tauri::command]
+pub async fn cc_get_self_evolution_snapshot(
+    state: DesktopState<'_>,
+    host_id: String,
+    project_id: Option<String>,
+    task_id: Option<String>,
+) -> Result<SelfEvolutionSnapshotDto, AppError> {
+    state
+        .get_self_evolution_snapshot(&host_id, project_id.as_deref(), task_id.as_deref())
+        .await
+}
+
+#[tauri::command]
+pub async fn cc_list_learning_revisions(
+    state: DesktopState<'_>,
+    host_id: String,
+    item_id: String,
+) -> Result<Vec<LearningRevisionDto>, AppError> {
+    state.list_learning_revisions(&host_id, &item_id).await
 }
 
 #[tauri::command]

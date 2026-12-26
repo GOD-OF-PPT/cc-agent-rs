@@ -2,13 +2,14 @@ use crate::error::{DbError, map_rusqlite_error};
 use crate::fts::{build_matched_snippet, escape_fts5_phrase, escape_like_contains};
 use crate::memory_store::{
     DeleteLearningItemOutcome, RollbackLearningRevisionOutcome, SyncGlobalMemoryBundleOutcome,
-    UpsertLearningItemOutcome, append_learning_episode_tx, delete_learning_item_idempotent_tx,
-    ensure_tasks_system_hidden_column, get_self_evolution_config_conn,
-    list_harness_routing_priors_conn, list_learning_episodes_conn, list_learning_items_conn,
-    list_learning_revisions_conn, pending_episode_weight_for_task_conn,
-    put_self_evolution_config_tx, record_harness_routing_outcome_tx,
-    record_session_learning_attribution_tx, rollback_learning_revision_idempotent_tx,
-    sync_global_memory_bundle_idempotent_tx, upsert_learning_item_idempotent_tx,
+    UpdateSelfEvolutionConfigOutcome, UpsertLearningItemOutcome, append_learning_episode_tx,
+    delete_learning_item_idempotent_tx, ensure_tasks_system_hidden_column,
+    get_self_evolution_config_conn, list_harness_routing_priors_conn, list_learning_episodes_conn,
+    list_learning_items_conn, list_learning_revisions_conn, mark_learning_episodes_status_tx,
+    pending_episode_weight_for_task_conn, put_self_evolution_config_tx,
+    record_harness_routing_outcome_tx, record_session_learning_attribution_tx,
+    rollback_learning_revision_idempotent_tx, sync_global_memory_bundle_idempotent_tx,
+    update_self_evolution_config_idempotent_tx, upsert_learning_item_idempotent_tx,
 };
 use cc_protocol::{
     AgentsMdSyncProposalDto, AppError, ApprovalResolution, AssetState, AuthorizedClientSummary,
@@ -1613,6 +1614,26 @@ pub trait HostStore: Send + Sync + 'static {
         async { Ok(SelfEvolutionConfigDto::default()) }
     }
 
+    /// Idempotently updates Host-local System 1 self-evolution configuration (`S-39`).
+    fn update_self_evolution_config_idempotent(
+        &self,
+        _cmd_id: Uuid,
+        _client_pubkey: &str,
+        _config: SelfEvolutionConfigDto,
+        _ts_ms: i64,
+    ) -> impl Future<Output = Result<UpdateSelfEvolutionConfigOutcome, DbError>> + Send {
+        async { Err(DbError::InvalidArgument("unsupported".into())) }
+    }
+
+    /// Atomically transitions a batch of `learning_episodes` to `next_status` (`S-39`).
+    fn mark_learning_episodes_status(
+        &self,
+        _episode_ids: Vec<String>,
+        _next_status: LearningEpisodeStatus,
+    ) -> impl Future<Output = Result<u32, DbError>> + Send {
+        async { Ok(0) }
+    }
+
     /// Persists Host-local System 1 self-evolution configuration (`S-38`).
     fn put_self_evolution_config(
         &self,
@@ -1947,6 +1968,18 @@ enum WriterCommand {
         config: Box<SelfEvolutionConfigDto>,
         reply: oneshot::Sender<Result<(), DbError>>,
     },
+    UpdateSelfEvolutionConfigIdempotent {
+        cmd_id: Uuid,
+        client_pubkey: String,
+        config: Box<SelfEvolutionConfigDto>,
+        ts_ms: i64,
+        reply: oneshot::Sender<Result<UpdateSelfEvolutionConfigOutcome, DbError>>,
+    },
+    MarkLearningEpisodesStatus {
+        episode_ids: Vec<String>,
+        next_status: LearningEpisodeStatus,
+        reply: oneshot::Sender<Result<u32, DbError>>,
+    },
     IndexFtsBatch {
         max_rows: i64,
         reply: Option<oneshot::Sender<Result<u64, DbError>>>,
@@ -2157,6 +2190,14 @@ enum PendingReply {
         reply: oneshot::Sender<Result<(), DbError>>,
         result: Result<(), DbError>,
     },
+    UpdateSelfEvolutionConfigIdempotent {
+        reply: oneshot::Sender<Result<UpdateSelfEvolutionConfigOutcome, DbError>>,
+        result: Result<UpdateSelfEvolutionConfigOutcome, DbError>,
+    },
+    MarkLearningEpisodesStatus {
+        reply: oneshot::Sender<Result<u32, DbError>>,
+        result: Result<u32, DbError>,
+    },
 }
 
 impl PendingReply {
@@ -2310,6 +2351,12 @@ impl PendingReply {
                 let _ = reply.send(result);
             }
             Self::PutSelfEvolutionConfig { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::UpdateSelfEvolutionConfigIdempotent { reply, result } => {
+                let _ = reply.send(result);
+            }
+            Self::MarkLearningEpisodesStatus { reply, result } => {
                 let _ = reply.send(result);
             }
         }
@@ -2661,6 +2708,20 @@ impl PendingReply {
                 let _ = reply.send(Err(err));
             }
             Self::PutSelfEvolutionConfig { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::UpdateSelfEvolutionConfigIdempotent { reply, result } => {
+                let err = match result {
+                    Ok(_) => commit_err.clone(),
+                    Err(orig) => orig,
+                };
+                let _ = reply.send(Err(err));
+            }
+            Self::MarkLearningEpisodesStatus { reply, result } => {
                 let err = match result {
                     Ok(_) => commit_err.clone(),
                     Err(orig) => orig,
@@ -5230,6 +5291,40 @@ impl HostStore for SqliteHostStore {
         .await?;
         reply_rx.await.map_err(|_| DbError::ActorClosed)?
     }
+
+    async fn update_self_evolution_config_idempotent(
+        &self,
+        cmd_id: Uuid,
+        client_pubkey: &str,
+        config: SelfEvolutionConfigDto,
+        ts_ms: i64,
+    ) -> Result<UpdateSelfEvolutionConfigOutcome, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::UpdateSelfEvolutionConfigIdempotent {
+            cmd_id,
+            client_pubkey: client_pubkey.to_owned(),
+            config: Box::new(config),
+            ts_ms,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
+
+    async fn mark_learning_episodes_status(
+        &self,
+        episode_ids: Vec<String>,
+        next_status: LearningEpisodeStatus,
+    ) -> Result<u32, DbError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.send_writer(WriterCommand::MarkLearningEpisodesStatus {
+            episode_ids,
+            next_status,
+            reply: reply_tx,
+        })
+        .await?;
+        reply_rx.await.map_err(|_| DbError::ActorClosed)?
+    }
 }
 
 fn parse_turn_checkpoint_row(
@@ -6636,6 +6731,37 @@ fn execute_live_write_batch(
                 let result = put_self_evolution_config_tx(&tx, &config);
                 pending_replies.push(PendingReply::PutSelfEvolutionConfig { reply, result });
             }
+            WriterCommand::UpdateSelfEvolutionConfigIdempotent {
+                cmd_id,
+                client_pubkey,
+                config,
+                ts_ms,
+                reply,
+            } => {
+                let result = update_self_evolution_config_idempotent_tx(
+                    &mut tx,
+                    host_id,
+                    cmd_id,
+                    &client_pubkey,
+                    *config,
+                    ts_ms,
+                );
+                if matches!(result, Ok(UpdateSelfEvolutionConfigOutcome::Applied { .. })) {
+                    appended_any = true;
+                }
+                pending_replies.push(PendingReply::UpdateSelfEvolutionConfigIdempotent {
+                    reply,
+                    result,
+                });
+            }
+            WriterCommand::MarkLearningEpisodesStatus {
+                episode_ids,
+                next_status,
+                reply,
+            } => {
+                let result = mark_learning_episodes_status_tx(&mut tx, &episode_ids, next_status);
+                pending_replies.push(PendingReply::MarkLearningEpisodesStatus { reply, result });
+            }
             _ => {}
         }
     }
@@ -7007,9 +7133,19 @@ fn apply_mutation_inner(
                 .to_owned();
             let triple_json = serde_json::to_string(&default_triple)
                 .map_err(|e| DbError::WriteFailed(e.to_string()))?;
+            let system_hidden = i32::from(
+                task_id.starts_with("sys-mem-distiller-")
+                    || matches!(
+                        &event,
+                        DomainEvent::TaskStatusChanged {
+                            reason: Some(r),
+                            ..
+                        } if r == "system_hidden_distiller_carrier"
+                    ),
+            );
             conn.execute(
-                "INSERT INTO tasks(task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, permission_level, team_template_json, default_triple_json, disposal_policy, created_at_ms, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                "INSERT INTO tasks(task_id, project_id, title, work_mode, branch_name, base_branch, worktree_path, status, permission_level, team_template_json, default_triple_json, disposal_policy, system_hidden, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
                 params![
                     task_id,
                     project_id,
@@ -7023,6 +7159,7 @@ fn apply_mutation_inner(
                     team_template_json,
                     triple_json,
                     disposal_policy_str(disposal_policy),
+                    system_hidden,
                     created_at_ms
                 ],
             )
@@ -12273,6 +12410,12 @@ fn fail_writer_cmd(cmd: WriterCommand, err: DbError) {
             let _ = reply.send(Err(err));
         }
         WriterCommand::PutSelfEvolutionConfig { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::UpdateSelfEvolutionConfigIdempotent { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WriterCommand::MarkLearningEpisodesStatus { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WriterCommand::UpsertTurnCheckpoint { reply, .. } => {

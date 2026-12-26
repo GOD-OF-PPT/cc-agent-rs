@@ -1550,8 +1550,19 @@ pub(crate) fn get_self_evolution_config_conn(
         .unwrap_or_default())
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum UpdateSelfEvolutionConfigOutcome {
+    Applied {
+        config: Box<SelfEvolutionConfigDto>,
+        envelope: Box<EventEnvelope>,
+    },
+    Duplicate {
+        result_seq: u64,
+    },
+}
+
 pub(crate) fn put_self_evolution_config_tx(
-    tx: &Transaction<'_>,
+    tx: &Connection,
     cfg: &SelfEvolutionConfigDto,
 ) -> Result<(), DbError> {
     let json = serde_json::to_string(cfg)
@@ -1566,6 +1577,64 @@ pub(crate) fn put_self_evolution_config_tx(
     )
     .map_err(map_rusqlite_error)?;
     Ok(())
+}
+
+pub(crate) fn update_self_evolution_config_idempotent_tx(
+    tx: &mut Transaction<'_>,
+    host_id: &str,
+    cmd_id: Uuid,
+    client_pubkey: &str,
+    mut cfg: SelfEvolutionConfigDto,
+    ts_ms: i64,
+) -> Result<UpdateSelfEvolutionConfigOutcome, DbError> {
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    if let Some(result_seq) = check_cmd_dedup_tx(&sp, cmd_id)? {
+        return Ok(UpdateSelfEvolutionConfigOutcome::Duplicate { result_seq });
+    }
+    cfg.updated_at_ms = ts_ms;
+    put_self_evolution_config_tx(&sp, &cfg)?;
+    let env = append_event_log_in_tx(
+        &sp,
+        host_id,
+        None,
+        None,
+        None,
+        ts_ms,
+        Some(cmd_id),
+        DomainEvent::SelfEvolutionConfigUpdated {
+            config: Box::new(cfg.clone()),
+        },
+    )?;
+    record_cmd_dedup_tx(&sp, cmd_id, client_pubkey, env.event_seq, ts_ms)?;
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(UpdateSelfEvolutionConfigOutcome::Applied {
+        config: Box::new(cfg),
+        envelope: Box::new(env),
+    })
+}
+
+pub(crate) fn mark_learning_episodes_status_tx(
+    tx: &mut Transaction<'_>,
+    episode_ids: &[String],
+    next_status: LearningEpisodeStatus,
+) -> Result<u32, DbError> {
+    if episode_ids.is_empty() {
+        return Ok(0);
+    }
+    let sp = tx.savepoint().map_err(map_rusqlite_error)?;
+    let st = status_to_str(next_status);
+    let mut updated = 0u32;
+    for ep_id in episode_ids {
+        let rows = sp
+            .execute(
+                "UPDATE learning_episodes SET status = ?1 WHERE episode_id = ?2",
+                params![st, ep_id],
+            )
+            .map_err(map_rusqlite_error)?;
+        updated = updated.saturating_add(u32::try_from(rows).unwrap_or(0));
+    }
+    sp.commit().map_err(map_rusqlite_error)?;
+    Ok(updated)
 }
 
 #[cfg(test)]

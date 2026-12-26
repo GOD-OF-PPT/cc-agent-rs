@@ -40,6 +40,7 @@ import type {
   DiffViewport,
   EffectiveSettings,
   EventEnvelope,
+  ExecutorTriple,
   ExternalSessionPreview,
   ExternalSessionSummary,
   GeneratedDeviceIdentity,
@@ -47,6 +48,8 @@ import type {
   HostConnectionSnapshot,
   HostDoctorReport,
   HostSummary,
+  LearningItemDto,
+  LearningRevisionDto,
   NativeTrayBadgeState,
   OfflineQueueItem,
   PairingChallenge,
@@ -59,6 +62,7 @@ import type {
   RtcSignalFrame,
   SearchHit,
   SecurityPostureReport,
+  SelfEvolutionSnapshotDto,
   SlashCommandItem,
   TaskAssetSummary,
   TaskDetail,
@@ -1012,6 +1016,23 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
   const liveDoctorReports = new Map<string, HostDoctorReport>();
   const liveSecurityPosture = new Map<string, SecurityPostureReport>();
   const liveBurnInReports = new Map<string, BurnInCutoverReport>();
+  const liveSelfEvolution = new Map<string, SelfEvolutionSnapshotDto>();
+  const liveLearningRevisions = new Map<string, LearningRevisionDto[]>();
+  const liveRoutingPriors = new Map<
+    string,
+    Map<
+      string,
+      {
+        domainKey: string;
+        harness: HarnessKind;
+        modelId: string;
+        rescueWins: number;
+        goldenOneshots: number;
+        failures: number;
+        updatedAtMs: number;
+      }
+    >
+  >();
   const liveEffectiveSettings = new Map<string, EffectiveSettings>();
   const liveProjects = new Map<string, ProjectSummary[]>();
   const liveTasks = new Map<string, TaskDetail[]>();
@@ -1399,6 +1420,115 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             signedOffNote: ev.event.note ?? null,
           });
         }
+      } else if (ev.event.kind === 'self_evolution_config_updated') {
+        const cur = getOrCreateLiveSelfEvolution(hostId, liveSelfEvolution);
+        liveSelfEvolution.set(hostId, { ...cur, config: ev.event.config });
+      } else if (ev.event.kind === 'learning_episode_captured') {
+        const cur = getOrCreateLiveSelfEvolution(hostId, liveSelfEvolution);
+        const ep = {
+          ...ev.event.episode,
+          sanitizedText: truncateMobileSummary(ev.event.episode.sanitizedText, 320),
+        };
+        const nextEpisodes = [
+          ep,
+          ...cur.recentEpisodes.filter((existing) => existing.episodeId !== ep.episodeId),
+        ].slice(0, 40);
+        const pendingEps = nextEpisodes.filter((e) => e.status === 'pending');
+        const nextSnap: SelfEvolutionSnapshotDto = {
+          ...cur,
+          recentEpisodes: nextEpisodes,
+          pendingEpisodeCount: pendingEps.length,
+          pendingWeightSum: pendingEps.reduce((sum, e) => sum + e.weight, 0),
+        };
+        compactSelfEvolutionForMobileBudget(hostId, nextSnap, liveLearningRevisions);
+        liveSelfEvolution.set(hostId, nextSnap);
+      } else if (
+        ev.event.kind === 'learning_item_upserted' ||
+        ev.event.kind === 'learning_revision_rolled_back'
+      ) {
+        const cur = getOrCreateLiveSelfEvolution(hostId, liveSelfEvolution);
+        const rawItem = ev.event.item;
+        const item: LearningItemDto = {
+          ...rawItem,
+          content: truncateMobileSummary(rawItem.content, 1024),
+        };
+        const prevItem = cur.items.find((it) => it.itemId === item.itemId);
+        const nextItems = [item, ...cur.items.filter((it) => it.itemId !== item.itemId)].slice(
+          0,
+          80,
+        );
+        const revKey = `${hostId}:${item.itemId}`;
+        const prevRevs = liveLearningRevisions.get(revKey) ?? [];
+        const revOp = ev.event.kind === 'learning_item_upserted' ? ev.event.op : 'rollback';
+        const revReason =
+          ev.event.kind === 'learning_revision_rolled_back'
+            ? `rollback_to_rev_${ev.event.rolled_back_to_revision}`
+            : revOp;
+        liveLearningRevisions.set(
+          revKey,
+          [
+            {
+              revisionId: `rev-${item.itemId}-${item.currentRevision}`,
+              itemId: item.itemId,
+              revisionNo: item.currentRevision,
+              op: revOp,
+              prevContent: prevItem ? truncateMobileSummary(prevItem.content, 512) : null,
+              nextContent: truncateMobileSummary(item.content, 512),
+              reason: revReason,
+              createdAtMs: ev.tsMs,
+            },
+            ...prevRevs.filter((r) => r.revisionNo !== item.currentRevision),
+          ].slice(0, 12),
+        );
+        const nextSnap: SelfEvolutionSnapshotDto = {
+          ...cur,
+          items: nextItems,
+          turn1Bundle: computeProjectedTurn1Bundle(nextItems),
+        };
+        compactSelfEvolutionForMobileBudget(hostId, nextSnap, liveLearningRevisions);
+        liveSelfEvolution.set(hostId, nextSnap);
+      } else if (ev.event.kind === 'learning_item_deleted') {
+        const deletedItemId = ev.event.item_id;
+        const cur = getOrCreateLiveSelfEvolution(hostId, liveSelfEvolution);
+        const nextItems = cur.items.filter((it) => it.itemId !== deletedItemId);
+        const nextSnap: SelfEvolutionSnapshotDto = {
+          ...cur,
+          items: nextItems,
+          turn1Bundle: computeProjectedTurn1Bundle(nextItems),
+        };
+        liveLearningRevisions.delete(`${hostId}:${deletedItemId}`);
+        compactSelfEvolutionForMobileBudget(hostId, nextSnap, liveLearningRevisions);
+        liveSelfEvolution.set(hostId, nextSnap);
+      } else if (ev.event.kind === 'memory_distillation_started') {
+        const cur = getOrCreateLiveSelfEvolution(hostId, liveSelfEvolution);
+        liveSelfEvolution.set(hostId, { ...cur, distillationInFlight: true });
+      } else if (ev.event.kind === 'memory_distillation_completed') {
+        const cur = getOrCreateLiveSelfEvolution(hostId, liveSelfEvolution);
+        const summary = ev.event.summary;
+        const nextEpisodes =
+          summary.status === 'completed' && summary.pendingEpisodesRemaining === 0
+            ? cur.recentEpisodes.map((e) =>
+                e.status === 'pending' ? { ...e, status: 'distilled' as const } : e,
+              )
+            : cur.recentEpisodes;
+        const recomputedWeight = nextEpisodes
+          .filter((e) => e.status === 'pending')
+          .reduce((sum, e) => sum + e.weight, 0);
+        const nextSnap: SelfEvolutionSnapshotDto = {
+          ...cur,
+          distillationInFlight: false,
+          lastDistillation: summary,
+          recentEpisodes: nextEpisodes,
+          pendingEpisodeCount: summary.pendingEpisodesRemaining,
+          pendingWeightSum:
+            summary.pendingEpisodesRemaining === 0
+              ? 0
+              : recomputedWeight > 0
+                ? recomputedWeight
+                : cur.pendingWeightSum,
+        };
+        compactSelfEvolutionForMobileBudget(hostId, nextSnap, liveLearningRevisions);
+        liveSelfEvolution.set(hostId, nextSnap);
       } else if (ev.event.kind === 'authorized_client_updated') {
         const prevSec = liveSecurityPosture.get(hostId);
         if (prevSec) {
@@ -1470,6 +1600,7 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
               : t,
           ),
         );
+        recordLiveRoutingPrior(liveRoutingPriors, hostId, 'general', nextTriple, 'rescue', ev.tsMs);
       } else if (ev.event.kind === 'task_status_changed' && ev.taskId) {
         const nextStatus = ev.event.status;
         const prevList = liveTasks.get(hostId) ?? [];
@@ -1500,6 +1631,17 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       } else if (ev.event.kind === 'turn_completed' && ev.taskId) {
         const turnSeq = ev.event.turn_seq;
         const prevList = liveTasks.get(hostId) ?? [];
+        const matchedTask = prevList.find((t) => t.taskId === ev.taskId);
+        if (matchedTask) {
+          recordLiveRoutingPrior(
+            liveRoutingPriors,
+            hostId,
+            'general',
+            matchedTask.defaultTriple,
+            'golden',
+            ev.tsMs,
+          );
+        }
         liveTasks.set(
           hostId,
           prevList.map((t) => {
@@ -1522,6 +1664,17 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
             ? ('paused_standby' as const)
             : ('failed' as const);
         const prevList = liveTasks.get(hostId) ?? [];
+        const matchedTask = prevList.find((t) => t.taskId === ev.taskId);
+        if (matchedTask) {
+          recordLiveRoutingPrior(
+            liveRoutingPriors,
+            hostId,
+            'general',
+            matchedTask.defaultTriple,
+            'failure',
+            ev.tsMs,
+          );
+        }
         liveTasks.set(
           hostId,
           prevList.map((t) => {
@@ -2490,6 +2643,49 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         signedOffNote: null,
       };
     },
+    async getSelfEvolutionSnapshot(
+      hostId: string,
+      projectId?: string,
+      taskId?: string,
+    ): Promise<SelfEvolutionSnapshotDto> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<SelfEvolutionSnapshotDto>('cc_get_self_evolution_snapshot', {
+          hostId,
+          projectId: projectId ?? null,
+          taskId: taskId ?? null,
+        });
+      }
+      const cur = getOrCreateLiveSelfEvolution(hostId, liveSelfEvolution);
+      const filteredItems = projectId
+        ? cur.items.filter((it) => it.scope === 'global' || it.projectId === projectId)
+        : cur.items;
+      const activeTask = taskId
+        ? (liveTasks.get(hostId) ?? []).find((t) => t.taskId === taskId)
+        : undefined;
+      const projectedMgm =
+        cur.mgmSuggestion ??
+        computeProjectedLiveMgmSuggestion(
+          liveRoutingPriors.get(hostId),
+          activeTask?.defaultTriple,
+          liveQuotas.get(hostId) ?? [],
+          liveDoctorReports.get(hostId),
+        );
+      return {
+        ...cur,
+        items: filteredItems.map((it) => ({ ...it, triggerGlobs: [...it.triggerGlobs] })),
+        recentEpisodes: cur.recentEpisodes.map((ep) => ({ ...ep })),
+        turn1Bundle: computeProjectedTurn1Bundle(filteredItems),
+        mgmSuggestion: projectedMgm,
+      };
+    },
+    async listLearningRevisions(hostId: string, itemId: string): Promise<LearningRevisionDto[]> {
+      const invoke = getTauriInvoke();
+      if (invoke) {
+        return invoke<LearningRevisionDto[]>('cc_list_learning_revisions', { hostId, itemId });
+      }
+      return (liveLearningRevisions.get(`${hostId}:${itemId}`) ?? []).map((r) => ({ ...r }));
+    },
     async getEffectiveSettings(
       hostId: string,
       projectId?: string,
@@ -3191,6 +3387,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
       liveDoctorReports.clear();
       liveSecurityPosture.clear();
       liveBurnInReports.clear();
+      liveSelfEvolution.clear();
+      liveLearningRevisions.clear();
+      liveRoutingPriors.clear();
       liveEffectiveSettings.clear();
       liveProjects.clear();
       liveTasks.clear();
@@ -3568,7 +3767,13 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         command.type === 'add_diff_comment' ||
         command.type === 'update_diff_comment' ||
         command.type === 'delete_diff_comment' ||
-        command.type === 'submit_diff_comments_batch'
+        command.type === 'submit_diff_comments_batch' ||
+        command.type === 'trigger_memory_distillation' ||
+        command.type === 'update_self_evolution_config' ||
+        command.type === 'upsert_learning_item' ||
+        command.type === 'rollback_learning_revision' ||
+        command.type === 'delete_learning_item' ||
+        command.type === 'sync_global_memory_bundle'
       ) {
         const rec = findStoredHost(hostId);
         if (rec) {
@@ -3784,7 +3989,19 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
                                       ? '修改 Diff 草稿批注'
                                       : command.type === 'delete_diff_comment'
                                         ? '删除 Diff 草稿批注'
-                                        : `打包发送 ${command.comment_ids.length} 条审阅意见返工`;
+                                        : command.type === 'trigger_memory_distillation'
+                                          ? '立即洗炼待处理记忆'
+                                          : command.type === 'update_self_evolution_config'
+                                            ? '更新自进化洗炼配置'
+                                            : command.type === 'upsert_learning_item'
+                                              ? `保存个人记忆：${command.input.title}`
+                                              : command.type === 'rollback_learning_revision'
+                                                ? `回滚记忆至 v${command.target_revision_no}`
+                                                : command.type === 'delete_learning_item'
+                                                  ? '删除个人记忆条目'
+                                                  : command.type === 'sync_global_memory_bundle'
+                                                    ? `跨主机 E2EE 同步 ${command.items.length} 条全局记忆`
+                                                    : `打包发送 ${command.comment_ids.length} 条审阅意见返工`;
             const item: OfflineQueueItem = {
               clientCmdId,
               hostId,
@@ -5172,5 +5389,282 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         hostAlias,
       );
     },
+  };
+}
+
+function getOrCreateLiveSelfEvolution(
+  hostId: string,
+  map: Map<string, SelfEvolutionSnapshotDto>,
+): SelfEvolutionSnapshotDto {
+  const existing = map.get(hostId);
+  if (existing) return existing;
+  const fresh: SelfEvolutionSnapshotDto = {
+    hostId,
+    config: {
+      enabled: true,
+      primaryDistiller: null,
+      fallbackDistillers: [],
+      allowHostSparePool: true,
+      cronExpr: '30 * * * *',
+      idleTriggerSecs: 90,
+      minPendingWeight: 5,
+      autoSyncGlobalWhitelist: true,
+      autoSyncProjectInstructions: true,
+      updatedAtMs: 0,
+    },
+    turn1Bundle: {
+      mountedItems: [],
+      personaSlotsUsed: 0,
+      expressionSlotsUsed: 0,
+      guardrailSlotsUsed: 0,
+      domainTriggeredCount: 0,
+      totalChars: 0,
+      proactiveTrigger: null,
+      proactiveHint: null,
+      preambleText: '',
+    },
+    items: [],
+    recentEpisodes: [],
+    pendingEpisodeCount: 0,
+    pendingWeightSum: 0,
+    distillationInFlight: false,
+    lastDistillation: null,
+    mgmSuggestion: null,
+  };
+  map.set(hostId, fresh);
+  return fresh;
+}
+
+function computeProjectedTurn1Bundle(items: LearningItemDto[]) {
+  const sorted = [...items]
+    .filter((it) => it.mountTier === 'core_turn1')
+    .sort((a, b) => b.bayesianUtility - a.bayesianUtility || b.updatedAtMs - a.updatedAtMs);
+  const mounted: LearningItemDto[] = [];
+  let persona = 0;
+  let expr = 0;
+  let guardrail = 0;
+  let chars = 52;
+  for (const it of sorted) {
+    if (persona + expr + guardrail >= 14) break;
+    const add = it.title.length + it.content.length + 16;
+    if (chars + add > 3200) continue;
+    if (it.category === 'persona_style' && persona < 4) {
+      persona += 1;
+      chars += add;
+      mounted.push(it);
+    } else if (it.category === 'expression_defect' && expr < 5) {
+      expr += 1;
+      chars += add;
+      mounted.push(it);
+    } else if (it.category === 'defect_guardrail' && guardrail < 5) {
+      guardrail += 1;
+      chars += add;
+      mounted.push(it);
+    }
+  }
+  return {
+    mountedItems: mounted,
+    personaSlotsUsed: persona,
+    expressionSlotsUsed: expr,
+    guardrailSlotsUsed: guardrail,
+    domainTriggeredCount: 0,
+    totalChars: mounted.length === 0 ? 0 : chars,
+    proactiveTrigger: null,
+    proactiveHint: null,
+    preambleText: '',
+  };
+}
+
+const MOBILE_SELF_EVOLUTION_BUDGET_BYTES = 256 * 1024;
+const MOBILE_SELF_EVOLUTION_TARGET_BYTES = 240 * 1024;
+
+function truncateMobileSummary(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars - 1)}…`;
+}
+
+/**
+ * Enforces `FD-8 §8.1` & `S-39 §4.1`: keeps PWA `liveSelfEvolution` + `liveLearningRevisions`
+ * strictly bounded under `256 KiB` summary metadata (respecting the `48 MiB` iOS quota).
+ */
+function compactSelfEvolutionForMobileBudget(
+  hostId: string,
+  snap: SelfEvolutionSnapshotDto,
+  revisions: Map<string, LearningRevisionDto[]>,
+): void {
+  const validItemIds = new Set(snap.items.map((it) => it.itemId));
+  const prefix = `${hostId}:`;
+  for (const key of [...revisions.keys()]) {
+    if (key.startsWith(prefix)) {
+      const itemId = key.slice(prefix.length);
+      if (!validItemIds.has(itemId)) {
+        revisions.delete(key);
+      }
+    }
+  }
+
+  const encoder = new TextEncoder();
+  const measureBytes = (): number => {
+    let total = encoder.encode(JSON.stringify(snap)).length;
+    for (const [key, list] of revisions.entries()) {
+      if (key.startsWith(prefix)) {
+        total += encoder.encode(JSON.stringify(list)).length;
+      }
+    }
+    return total;
+  };
+
+  if (measureBytes() <= MOBILE_SELF_EVOLUTION_BUDGET_BYTES) return;
+
+  // Step 1: trim older episodes first
+  while (snap.recentEpisodes.length > 10 && measureBytes() > MOBILE_SELF_EVOLUTION_TARGET_BYTES) {
+    snap.recentEpisodes.pop();
+  }
+  // Step 2: trim revision cache depth per item
+  if (measureBytes() > MOBILE_SELF_EVOLUTION_TARGET_BYTES) {
+    for (const [key, list] of revisions.entries()) {
+      if (key.startsWith(prefix) && list.length > 3) {
+        revisions.set(key, list.slice(0, 3));
+      }
+    }
+  }
+  // Step 3: trim non-Turn-1 items if still above mobile summary budget
+  while (snap.items.length > 14 && measureBytes() > MOBILE_SELF_EVOLUTION_TARGET_BYTES) {
+    let dropIdx = -1;
+    for (let i = snap.items.length - 1; i >= 0; i--) {
+      if (snap.items[i]?.mountTier !== 'core_turn1') {
+        dropIdx = i;
+        break;
+      }
+    }
+    const removed =
+      dropIdx >= 0 ? snap.items.splice(dropIdx, 1)[0] : snap.items.pop();
+    if (removed) {
+      revisions.delete(`${hostId}:${removed.itemId}`);
+    }
+  }
+  snap.turn1Bundle = computeProjectedTurn1Bundle(snap.items);
+}
+
+function recordLiveRoutingPrior(
+  priorsByHost: Map<
+    string,
+    Map<
+      string,
+      {
+        domainKey: string;
+        harness: HarnessKind;
+        modelId: string;
+        rescueWins: number;
+        goldenOneshots: number;
+        failures: number;
+        updatedAtMs: number;
+      }
+    >
+  >,
+  hostId: string,
+  domainKey: string,
+  triple: ExecutorTriple,
+  outcome: 'rescue' | 'golden' | 'failure',
+  tsMs: number,
+): void {
+  let hostMap = priorsByHost.get(hostId);
+  if (!hostMap) {
+    hostMap = new Map();
+    priorsByHost.set(hostId, hostMap);
+  }
+  const key = `${domainKey}:${triple.harness}:${triple.modelId}`;
+  const prev = hostMap.get(key) ?? {
+    domainKey,
+    harness: triple.harness,
+    modelId: triple.modelId,
+    rescueWins: 0,
+    goldenOneshots: 0,
+    failures: 0,
+    updatedAtMs: tsMs,
+  };
+  if (outcome === 'rescue') prev.rescueWins += 1;
+  else if (outcome === 'golden') prev.goldenOneshots += 1;
+  else prev.failures += 1;
+  prev.updatedAtMs = tsMs;
+  hostMap.set(key, prev);
+}
+
+function computeProjectedLiveMgmSuggestion(
+  priors:
+    | Map<
+        string,
+        {
+          domainKey: string;
+          harness: HarnessKind;
+          modelId: string;
+          rescueWins: number;
+          goldenOneshots: number;
+          failures: number;
+          updatedAtMs: number;
+        }
+      >
+    | undefined,
+  currentTriple: ExecutorTriple | undefined,
+  quotas: QuotaSnapshotDto[],
+  doctor?: HostDoctorReport,
+): SelfEvolutionSnapshotDto['mgmSuggestion'] {
+  if (!priors || priors.size === 0) return null;
+  const doctorAllows = (harness: HarnessKind): boolean => {
+    if (!doctor?.toolsJson) return true;
+    try {
+      const parsed = JSON.parse(doctor.toolsJson) as Array<{
+        tool?: string;
+        installed?: boolean;
+        authState?: string;
+      }>;
+      if (!Array.isArray(parsed)) return true;
+      const probe = parsed.find((it) => it.tool === harness);
+      if (!probe) return true;
+      return Boolean(probe.installed) && probe.authState !== 'auth_required';
+    } catch {
+      return true;
+    }
+  };
+  const quotaAllows = (harness: HarnessKind): boolean => {
+    const matching = quotas.filter((q) => q.harness === harness);
+    if (matching.length === 0) return true;
+    return matching.some((q) => q.usagePct < 95 && q.health !== 'exhausted');
+  };
+  const ranked = [...priors.values()]
+    .map((p) => {
+      const sampleCount = p.rescueWins + p.goldenOneshots + p.failures;
+      const winRate = (p.rescueWins + p.goldenOneshots + 1) / (sampleCount + 2);
+      return { ...p, sampleCount, winRate };
+    })
+    .filter((p) => p.sampleCount >= 3 && doctorAllows(p.harness) && quotaAllows(p.harness))
+    .sort(
+      (a, b) =>
+        b.winRate - a.winRate ||
+        b.sampleCount - a.sampleCount ||
+        b.updatedAtMs - a.updatedAtMs,
+    );
+  const best = ranked[0];
+  if (!best) return null;
+  if (currentTriple) {
+    if (currentTriple.harness === best.harness && currentTriple.modelId === best.modelId) {
+      return null;
+    }
+    const curPrior = ranked.find(
+      (p) => p.harness === currentTriple.harness && p.modelId === currentTriple.modelId,
+    );
+    if (curPrior && curPrior.winRate >= best.winRate) return null;
+  }
+  const winRatePct = Math.round(Math.max(0, Math.min(100, best.winRate * 100)));
+  return {
+    domainKey: best.domainKey,
+    recommendedTriple: {
+      harness: best.harness,
+      modelId: best.modelId,
+      effort: 'high',
+    },
+    winRatePct,
+    sampleCount: best.sampleCount,
+    rationale: `在 ${best.domainKey} 域历史 ${best.sampleCount} 次样本中胜率 ${winRatePct}%，建议一键切换为 ${best.modelId}`,
   };
 }

@@ -911,6 +911,26 @@ impl ScriptedMockHarness {
                     *glob = self.redact(glob);
                 }
             }
+            DomainEvent::SelfEvolutionConfigUpdated { config } => {
+                if let Some(p) = &mut config.primary_distiller {
+                    p.model_id = self.redact(&p.model_id);
+                }
+                for fb in &mut config.fallback_distillers {
+                    fb.model_id = self.redact(&fb.model_id);
+                }
+                config.cron_expr = self.redact(&config.cron_expr);
+            }
+            DomainEvent::MemoryDistillationStarted {
+                selected_triple, ..
+            } => {
+                selected_triple.model_id = self.redact(&selected_triple.model_id);
+            }
+            DomainEvent::MemoryDistillationCompleted { summary } => {
+                if let Some(t) = &mut summary.selected_triple {
+                    t.model_id = self.redact(&t.model_id);
+                }
+                summary.stage_label = self.redact(&summary.stage_label);
+            }
             DomainEvent::CutoverSignOffUpdated {
                 checklist_digest_blake3,
                 note,

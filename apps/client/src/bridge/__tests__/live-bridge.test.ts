@@ -476,4 +476,42 @@ describe('live-bridge PWA /ws/e2ee RelayPacket framing & signed MailboxRevoke (S
 
     unsub();
   });
+
+  it('queues System 1 memory commands into PWA offline mailbox & bounds projection under 256 KiB (S-39)', async () => {
+    vi.stubGlobal('WebSocket', MockWebSocket);
+    seedHostAndQueue();
+
+    const wasm: PwaWasmCryptoRuntime = {
+      createSessionCipher: () => ({
+        decode_relay_packet_and_open_event: () => JSON.stringify({ kind: 'ignored' }),
+      }),
+      encode_relay_subscribe_client: () => new Uint8Array([0x01]),
+      encode_relay_mailbox_revoke: () => new Uint8Array([0x02]),
+      decode_relay_revoke_ack_json: () => JSON.stringify({ removed: true }),
+    };
+
+    const bridge = createLiveClientBridge(wasm);
+
+    const res1 = await bridge.sendCommand(
+      'host-pwa-01',
+      { type: 'trigger_memory_distillation', project_id: null },
+      { preferOfflineMailbox: true },
+    );
+    expect(res1.queuedOffline).toBe(true);
+
+    const res2 = await bridge.sendCommand(
+      'host-pwa-01',
+      { type: 'delete_learning_item', item_id: 'mem-1' },
+      { preferOfflineMailbox: true },
+    );
+    expect(res2.queuedOffline).toBe(true);
+
+    const queued = await bridge.listOfflineQueue('host-pwa-01');
+    expect(queued.some((q) => q.summaryLabel === '立即洗炼待处理记忆')).toBe(true);
+    expect(queued.some((q) => q.summaryLabel === '删除个人记忆条目')).toBe(true);
+
+    const snap = await bridge.getSelfEvolutionSnapshot('host-pwa-01');
+    const byteLen = new TextEncoder().encode(JSON.stringify(snap)).length;
+    expect(byteLen).toBeLessThan(256 * 1024);
+  });
 });

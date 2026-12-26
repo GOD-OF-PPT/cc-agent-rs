@@ -324,6 +324,13 @@ pub enum StreamCommandOutcome {
     LearningMutated {
         event_seq: u64,
     },
+    SelfEvolutionConfigUpdated {
+        event_seq: u64,
+    },
+    MemoryDistillationFinished {
+        summary: Box<cc_protocol::DistillationRunSummaryDto>,
+        event_seq: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +470,8 @@ pub struct MinimalTaskStreamPump<S: HostStore, A: HarnessAdapter> {
     v1_migration_config: V1MigrationConfig,
     burnin_telemetry: Arc<dyn BurnInTelemetrySource>,
     learning_home_dir: PathBuf,
+    distiller_runner: Arc<dyn crate::memory_distiller::DistillationSlotRunner>,
+    distiller_runtime: Arc<Mutex<crate::memory_distiller::MemoryDistillerRuntimeState>>,
     queued_cron_prompts: Arc<Mutex<VecDeque<(String, String, String)>>>,
     tasks: Arc<Mutex<HashMap<String, TaskPumpState>>>,
     broadcast_tx: broadcast::Sender<EventEnvelope>,
@@ -502,6 +511,8 @@ impl<S: HostStore, A: HarnessAdapter> Clone for MinimalTaskStreamPump<S, A> {
             v1_migration_config: self.v1_migration_config.clone(),
             burnin_telemetry: Arc::clone(&self.burnin_telemetry),
             learning_home_dir: self.learning_home_dir.clone(),
+            distiller_runner: Arc::clone(&self.distiller_runner),
+            distiller_runtime: Arc::clone(&self.distiller_runtime),
             queued_cron_prompts: Arc::clone(&self.queued_cron_prompts),
             tasks: Arc::clone(&self.tasks),
             broadcast_tx: self.broadcast_tx.clone(),
@@ -560,6 +571,10 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
             burnin_telemetry: default_telemetry_source(None),
             learning_home_dir: std::env::temp_dir()
                 .join(format!("cc-agent-rs-learning-{}", Uuid::now_v7().simple())),
+            distiller_runner: Arc::new(crate::memory_distiller::DefaultStructuredDistiller),
+            distiller_runtime: Arc::new(Mutex::new(
+                crate::memory_distiller::MemoryDistillerRuntimeState::default(),
+            )),
             queued_cron_prompts: Arc::new(Mutex::new(VecDeque::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
             broadcast_tx,
@@ -588,6 +603,221 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
     pub fn with_learning_home_dir(mut self, dir: PathBuf) -> Self {
         self.learning_home_dir = dir;
         self
+    }
+
+    /// Configures a custom System 1 distillation slot runner (`S-39` vertical TDD / live LLM hook).
+    pub fn with_distiller_runner(
+        mut self,
+        runner: Arc<dyn crate::memory_distiller::DistillationSlotRunner>,
+    ) -> Self {
+        self.distiller_runner = runner;
+        self
+    }
+
+    /// Reads the live redacted `SelfEvolutionSnapshotDto` for Desktop / iOS PWA (`S-39 §五`).
+    pub async fn get_self_evolution_snapshot(
+        &self,
+        project_id: Option<&str>,
+        active_task_id: Option<&str>,
+    ) -> Result<cc_protocol::SelfEvolutionSnapshotDto, AppError> {
+        crate::memory_distiller::build_self_evolution_snapshot(
+            self.store.as_ref(),
+            &self.distiller_runtime,
+            self.redactor.as_ref(),
+            &self.host_id,
+            project_id,
+            active_task_id,
+        )
+        .await
+    }
+
+    /// Lists redacted RSI revision history for a System 1 learning item (`S-39 §五`).
+    pub async fn list_learning_revisions(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<cc_protocol::LearningRevisionDto>, AppError> {
+        let mut revs = self
+            .store
+            .list_learning_revisions(item_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        for rev in &mut revs {
+            if let Some(prev) = &mut rev.prev_content {
+                redact_in_place(prev, &self.redactor);
+            }
+            redact_in_place(&mut rev.next_content, &self.redactor);
+            redact_in_place(&mut rev.reason, &self.redactor);
+        }
+        Ok(revs)
+    }
+
+    /// Evaluates Trigger #2 (`FD-8 §8.2`): task pending weight `>= min_pending_weight` AND idle `>= idle_trigger_secs`.
+    pub async fn evaluate_idle_weight_distillation_tick(
+        &self,
+        task_id: &str,
+        idle_secs: u64,
+        now_ms: i64,
+    ) -> Result<Option<cc_protocol::DistillationRunSummaryDto>, AppError> {
+        let cfg = self
+            .store
+            .get_self_evolution_config()
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let pending_weight = self
+            .store
+            .pending_episode_weight_for_task(task_id)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        if !crate::memory_distiller::should_trigger_idle_weight_distillation(
+            pending_weight,
+            idle_secs,
+            &cfg,
+        ) {
+            return Ok(None);
+        }
+        let (summary, _) = crate::memory_distiller::run_single_flight_distillation(
+            self.store.as_ref(),
+            self.distiller_runner.as_ref(),
+            &self.distiller_runtime,
+            &self.broadcast_tx,
+            self.redactor.as_ref(),
+            &self.learning_home_dir,
+            &self.host_id,
+            &self.default_triple,
+            cc_protocol::DistillationTriggerKind::IdleWeightThreshold,
+            None,
+            now_ms,
+        )
+        .await?;
+        Ok(Some(summary))
+    }
+
+    /// Evaluates Trigger #3 (`FD-8 §8.2`): local `croner` schedule (default `30 * * * *`).
+    pub async fn evaluate_cron_distillation_tick(
+        &self,
+        now_ms: i64,
+    ) -> Result<Option<cc_protocol::DistillationRunSummaryDto>, AppError> {
+        let cfg = self
+            .store
+            .get_self_evolution_config()
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        let last_fire = {
+            let guard = self.distiller_runtime.lock().await;
+            guard.last_cron_fire_ms
+        };
+        if !crate::memory_distiller::should_trigger_cron_distillation(
+            &cfg,
+            last_fire,
+            now_ms,
+            self.cron_clock.timezone_mode(),
+        ) {
+            return Ok(None);
+        }
+        let (summary, _) = crate::memory_distiller::run_single_flight_distillation(
+            self.store.as_ref(),
+            self.distiller_runner.as_ref(),
+            &self.distiller_runtime,
+            &self.broadcast_tx,
+            self.redactor.as_ref(),
+            &self.learning_home_dir,
+            &self.host_id,
+            &self.default_triple,
+            cc_protocol::DistillationTriggerKind::CronScheduled,
+            None,
+            now_ms,
+        )
+        .await?;
+        Ok(Some(summary))
+    }
+
+    /// Periodic background tick called from `cc-daemon run` (`HostRuntimeDispatch::tick_background_schedulers`):
+    /// checks Trigger #2 (pending weight `>= min_pending_weight` AND idle `>= idle_trigger_secs`) across active
+    /// tasks and Trigger #3 (local `croner` schedule `30 * * * *`), coalesced via Single-Flight (`FD-8 §8.2`).
+    pub async fn tick_memory_distillation_schedulers(&self, now_ms: i64) -> Result<(), AppError> {
+        let cfg = self
+            .store
+            .get_self_evolution_config()
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+        if !cfg.enabled {
+            return Ok(());
+        }
+        let pending = self
+            .store
+            .list_learning_episodes(Some(cc_protocol::LearningEpisodeStatus::Pending), 200)
+            .await
+            .map_err(|e| e.to_app_error(Some(self.host_id.clone())))?;
+
+        let mut latest_by_task: HashMap<String, i64> = HashMap::new();
+        for ep in &pending {
+            if let Some(ref tid) = ep.task_id {
+                latest_by_task
+                    .entry(tid.clone())
+                    .and_modify(|prev| *prev = (*prev).max(ep.created_at_ms))
+                    .or_insert(ep.created_at_ms);
+            }
+        }
+        for (tid, latest_ep_ms) in latest_by_task {
+            let task_upd_ms = self
+                .store
+                .get_task(&tid)
+                .await
+                .ok()
+                .flatten()
+                .map(|t| t.updated_at_ms)
+                .unwrap_or(0);
+            let last_activity_ms = latest_ep_ms.max(task_upd_ms);
+            let idle_secs = u64::try_from(now_ms.saturating_sub(last_activity_ms).max(0) / 1000)
+                .unwrap_or(0);
+            if self
+                .evaluate_idle_weight_distillation_tick(&tid, idle_secs, now_ms)
+                .await?
+                .is_some()
+            {
+                return Ok(());
+            }
+        }
+
+        let _ = self.evaluate_cron_distillation_tick(now_ms).await?;
+        Ok(())
+    }
+
+    fn spawn_terminal_memory_distillation(&self, now_ms: i64) {
+        let bg = self.clone();
+        tokio::spawn(async move {
+            let enabled = bg
+                .store
+                .get_self_evolution_config()
+                .await
+                .ok()
+                .is_some_and(|c| c.enabled);
+            if !enabled {
+                return;
+            }
+            let has_pending = bg
+                .store
+                .list_learning_episodes(Some(cc_protocol::LearningEpisodeStatus::Pending), 1)
+                .await
+                .ok()
+                .is_some_and(|v| !v.is_empty());
+            if has_pending {
+                let _ = crate::memory_distiller::run_single_flight_distillation(
+                    bg.store.as_ref(),
+                    bg.distiller_runner.as_ref(),
+                    &bg.distiller_runtime,
+                    &bg.broadcast_tx,
+                    bg.redactor.as_ref(),
+                    &bg.learning_home_dir,
+                    &bg.host_id,
+                    &bg.default_triple,
+                    cc_protocol::DistillationTriggerKind::TaskTerminal,
+                    None,
+                    now_ms,
+                )
+                .await;
+            }
+        });
     }
 
     async fn capture_passive_learning_episode(
@@ -1551,14 +1781,19 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 res
             }
             ClientCommand::DisposeTask { task_id, policy } => {
-                self.handle_dispose_task(
-                    env.client_cmd_id,
-                    &env.client_pubkey_hex,
-                    task_id,
-                    policy,
-                    now_ms,
-                )
-                .await
+                let res = self
+                    .handle_dispose_task(
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        task_id,
+                        policy,
+                        now_ms,
+                    )
+                    .await;
+                if matches!(res, Ok(StreamCommandOutcome::TaskDisposed { .. })) {
+                    self.spawn_terminal_memory_distillation(now_ms);
+                }
+                res
             }
             ClientCommand::SwitchExecutor {
                 task_id,
@@ -1906,14 +2141,19 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 .await
             }
             ClientCommand::ArchiveTask { task_id, archive } => {
-                self.handle_archive_task(
-                    env.client_cmd_id,
-                    &env.client_pubkey_hex,
-                    task_id,
-                    archive,
-                    now_ms,
-                )
-                .await
+                let res = self
+                    .handle_archive_task(
+                        env.client_cmd_id,
+                        &env.client_pubkey_hex,
+                        task_id,
+                        archive,
+                        now_ms,
+                    )
+                    .await;
+                if archive && matches!(res, Ok(StreamCommandOutcome::TaskArchived { .. })) {
+                    self.spawn_terminal_memory_distillation(now_ms);
+                }
+                res
             }
             ClientCommand::ExecuteWorktreeGc {
                 task_ids,
@@ -2129,6 +2369,50 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
                     }
                 }
+            }
+            ClientCommand::UpdateSelfEvolutionConfig { config } => {
+                match crate::memory_distiller::execute_update_self_evolution_config(
+                    self.store.as_ref(),
+                    self.redactor.as_ref(),
+                    &self.host_id,
+                    env.client_cmd_id,
+                    &env.client_pubkey_hex,
+                    *config,
+                    now_ms,
+                )
+                .await?
+                {
+                    cc_db::UpdateSelfEvolutionConfigOutcome::Applied { mut envelope, .. } => {
+                        redact_stream_event(&mut envelope.event, &self.redactor);
+                        let event_seq = envelope.event_seq;
+                        let _ = self.broadcast_tx.send(*envelope);
+                        Ok(StreamCommandOutcome::SelfEvolutionConfigUpdated { event_seq })
+                    }
+                    cc_db::UpdateSelfEvolutionConfigOutcome::Duplicate { result_seq } => {
+                        Ok(StreamCommandOutcome::DuplicateIgnored { result_seq })
+                    }
+                }
+            }
+            ClientCommand::TriggerMemoryDistillation { project_id } => {
+                let (summary, event_seq) =
+                    crate::memory_distiller::run_single_flight_distillation(
+                        self.store.as_ref(),
+                        self.distiller_runner.as_ref(),
+                        &self.distiller_runtime,
+                        &self.broadcast_tx,
+                        self.redactor.as_ref(),
+                        &self.learning_home_dir,
+                        &self.host_id,
+                        &self.default_triple,
+                        cc_protocol::DistillationTriggerKind::ManualImmediate,
+                        project_id.as_deref(),
+                        now_ms,
+                    )
+                    .await?;
+                Ok(StreamCommandOutcome::MemoryDistillationFinished {
+                    summary: Box::new(summary),
+                    event_seq,
+                })
             }
             _ => Err(AppError::from_code(
                 ErrorCode::InternalError,
@@ -11426,6 +11710,11 @@ pub fn redact_stream_event(event: &mut DomainEvent, redactor: &SecretRedactor) {
             for glob in &mut item.trigger_globs {
                 redact_in_place(glob, redactor);
             }
+        }
+        DomainEvent::SelfEvolutionConfigUpdated { .. }
+        | DomainEvent::MemoryDistillationStarted { .. }
+        | DomainEvent::MemoryDistillationCompleted { .. } => {
+            crate::memory_distiller::redact_distillation_event(event, redactor);
         }
         DomainEvent::CutoverSignOffUpdated {
             checklist_digest_blake3,

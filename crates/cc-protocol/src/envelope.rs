@@ -329,6 +329,15 @@ pub enum ClientCommand {
         #[serde(default)]
         items: Vec<crate::domain::LearningItemDto>,
     },
+    /// Updates Host-local System 1 3-tier distillation rotation & schedule config (`S-39` / `FD-8 §8.2`).
+    UpdateSelfEvolutionConfig {
+        config: Box<crate::domain::SelfEvolutionConfigDto>,
+    },
+    /// Manually triggers a Single-Flight asynchronous System 1 memory distillation run (`S-39` / `FD-8 §8.2`).
+    TriggerMemoryDistillation {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
 }
 
 /// Complete v2.0 normalized domain event primitives (`roadmap-rs.md` §2.1 & `domain-spec.md` §1.4).
@@ -673,6 +682,19 @@ pub enum DomainEvent {
         scope: crate::domain::LearningScope,
         slug: String,
     },
+    SelfEvolutionConfigUpdated {
+        config: Box<crate::domain::SelfEvolutionConfigDto>,
+    },
+    MemoryDistillationStarted {
+        run_id: String,
+        trigger: crate::domain::DistillationTriggerKind,
+        pending_episodes: u32,
+        selected_triple: ExecutorTriple,
+        tier_used: u8,
+    },
+    MemoryDistillationCompleted {
+        summary: Box<crate::domain::DistillationRunSummaryDto>,
+    },
 }
 
 impl DomainEvent {
@@ -734,6 +756,9 @@ impl DomainEvent {
             Self::LearningItemUpserted { .. } => "learning_item_upserted",
             Self::LearningRevisionRolledBack { .. } => "learning_revision_rolled_back",
             Self::LearningItemDeleted { .. } => "learning_item_deleted",
+            Self::SelfEvolutionConfigUpdated { .. } => "self_evolution_config_updated",
+            Self::MemoryDistillationStarted { .. } => "memory_distillation_started",
+            Self::MemoryDistillationCompleted { .. } => "memory_distillation_completed",
         }
     }
 
@@ -982,6 +1007,9 @@ impl DomainEvent {
             }
             Self::LearningEpisodeCaptured { .. }
             | Self::LearningItemDeleted { .. }
+            | Self::SelfEvolutionConfigUpdated { .. }
+            | Self::MemoryDistillationStarted { .. }
+            | Self::MemoryDistillationCompleted { .. }
             | Self::SecurityPostureUpdated { .. }
             | Self::V1ProjectsImported { .. }
             | Self::CutoverSignOffUpdated { .. } => None,

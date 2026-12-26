@@ -74,6 +74,7 @@ pub enum ErrorCode {
     WasmRuntimeUnavailable,
     DaemonIpcUnreachable,
     LearningPathOutsideWhitelist,
+    DistillationAllModelsExhausted,
     InternalError,
 }
 
@@ -142,6 +143,7 @@ const ERROR_CODE_PAIRS: &[(ErrorCode, &str)] = &[
     (ErrorCode::WasmRuntimeUnavailable, "WASM_RUNTIME_UNAVAILABLE"),
     (ErrorCode::DaemonIpcUnreachable, "DAEMON_IPC_UNREACHABLE"),
     (ErrorCode::LearningPathOutsideWhitelist, "LEARNING_PATH_OUTSIDE_WHITELIST"),
+    (ErrorCode::DistillationAllModelsExhausted, "DISTILLATION_ALL_MODELS_EXHAUSTED"),
     (ErrorCode::InternalError, "INTERNAL_ERROR"),
 ];
 
@@ -213,6 +215,7 @@ impl ErrorCode {
             Self::WasmRuntimeUnavailable => "WASM_RUNTIME_UNAVAILABLE",
             Self::DaemonIpcUnreachable => "DAEMON_IPC_UNREACHABLE",
             Self::LearningPathOutsideWhitelist => "LEARNING_PATH_OUTSIDE_WHITELIST",
+            Self::DistillationAllModelsExhausted => "DISTILLATION_ALL_MODELS_EXHAUSTED",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }
@@ -614,6 +617,11 @@ impl AppError {
                 "目标路径越出受控学习目录白名单，已安全拦截写入",
                 "inspect_allowed_learning_paths",
                 "查看允许路径",
+            ),
+            ErrorCode::DistillationAllModelsExhausted => (
+                "自进化洗炼主备模型额度均已耗尽，待处理物料已无损保留",
+                "configure_distiller_chain",
+                "配置轮转备选链",
             ),
             ErrorCode::InternalError => (
                 "发生内部异常，请稍后重试",

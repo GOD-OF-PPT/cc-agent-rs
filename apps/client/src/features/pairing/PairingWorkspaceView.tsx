@@ -7,6 +7,7 @@ import type {
   CronJobSummary,
   DiffCommentItem,
   EffectiveSettings,
+  ExecutorTriple,
   ExternalSessionSummary,
   GoalControlAction,
   HostConnectionSnapshot,
@@ -21,6 +22,7 @@ import type {
   QuotaSnapshotDto,
   SearchHit,
   SecurityPostureReport,
+  SelfEvolutionSnapshotDto,
   TaskAssetSummary,
   TaskDetail,
   TaskTeamTopologySnapshot,
@@ -110,6 +112,7 @@ import {
   CronAutomationOverlay,
   sortCronJobsForDisplay,
 } from '../cron';
+import { MgmRoutingPill, SelfEvolutionMemoryOverlay } from '../memory';
 import {
   MobileRootTabBar,
   MobileSessionsRootView,
@@ -313,6 +316,13 @@ export function PairingWorkspaceView() {
   const [handoffOverlayOpen, setHandoffOverlayOpen] = useState(false);
   const [goalOverlayOpen, setGoalOverlayOpen] = useState(false);
   const [cronOverlayOpen, setCronOverlayOpen] = useState(false);
+  const [memoryOverlayOpen, setMemoryOverlayOpen] = useState(false);
+  const [selfEvolutionByHost, setSelfEvolutionByHost] = useState<
+    Record<string, SelfEvolutionSnapshotDto>
+  >({});
+  const [dismissedMgmKeys, setDismissedMgmKeys] = useState<Record<string, boolean>>({});
+  const [mgmSwitching, setMgmSwitching] = useState(false);
+  const [mgmSwitchError, setMgmSwitchError] = useState<AppError | null>(null);
   const [cronJobsByHost, setCronJobsByHost] = useState<Record<string, CronJobSummary[]>>({});
   const [cronJobsLoading, setCronJobsLoading] = useState(false);
   const [pendingApprovalsByHost, setPendingApprovalsByHost] = useState<
@@ -452,6 +462,7 @@ export function PairingWorkspaceView() {
       disposalOpen ||
       handoffOverlayOpen ||
       cronOverlayOpen ||
+      memoryOverlayOpen ||
       inboxOverlayOpen ||
       globalQuotaOpen ||
       worktreeGcOpen ||
@@ -1427,6 +1438,35 @@ export function PairingWorkspaceView() {
     return bridge.subscribeEvents('*', (batch) => {
       if (isAppLockedRef.current && batch.length > 0) {
         setLockedBackgroundUpdates((prev) => prev + batch.length);
+      }
+      const selfEvolutionRefreshHosts = new Set<string>();
+      for (const env of batch) {
+        if (
+          env.event.kind === 'memory_distillation_completed' ||
+          env.event.kind === 'self_evolution_config_updated' ||
+          env.event.kind === 'learning_item_upserted' ||
+          env.event.kind === 'learning_revision_rolled_back' ||
+          env.event.kind === 'learning_item_deleted' ||
+          env.event.kind === 'executor_switched' ||
+          env.event.kind === 'turn_completed' ||
+          env.event.kind === 'turn_failed' ||
+          env.event.kind === 'quota_updated'
+        ) {
+          selfEvolutionRefreshHosts.add(env.hostId);
+        }
+      }
+      for (const targetHostId of selfEvolutionRefreshHosts) {
+        const isCurrent = selectedHostIdRef.current === targetHostId;
+        const projScope = isCurrent ? (activeProjectIdRef.current ?? undefined) : undefined;
+        const taskScope = isCurrent ? (activeTaskIdRef.current ?? undefined) : undefined;
+        void bridge
+          .getSelfEvolutionSnapshot(targetHostId, projScope, taskScope)
+          .then((snap) => {
+            setSelfEvolutionByHost((prev) => ({ ...prev, [targetHostId]: snap }));
+          })
+          .catch(() => {
+            // ignore background refresh error while reconnecting
+          });
       }
       for (const env of batch) {
         if (env.event.kind === 'host_doctor_updated') {
@@ -2980,6 +3020,7 @@ export function PairingWorkspaceView() {
     setHandoffOverlayOpen(false);
     setGoalOverlayOpen(false);
     setCronOverlayOpen(false);
+    setMemoryOverlayOpen(false);
     setInboxOverlayOpen(false);
     setGlobalQuotaOpen(false);
     setWorktreeGcOpen(false);
@@ -4876,6 +4917,91 @@ export function PairingWorkspaceView() {
 
   const activeTaskScopeKey =
     activeHost && activeTask ? `${activeHost.hostId}:${activeTask.taskId}` : null;
+
+  useEffect(() => {
+    setMgmSwitchError(null);
+    if (!activeHost) return;
+    let cancelled = false;
+    void bridge
+      .getSelfEvolutionSnapshot(
+        activeHost.hostId,
+        activeProject?.projectId,
+        activeTask?.taskId,
+      )
+      .then((snap) => {
+        if (!cancelled && snap) {
+          setSelfEvolutionByHost((prev) => ({ ...prev, [activeHost.hostId]: snap }));
+        }
+      })
+      .catch(() => {
+        // Offline / partial mock bridge hydration is best-effort.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, activeHost?.hostId, activeProject?.projectId, activeTask?.taskId]);
+
+  const handleSelfEvolutionSnapshotChange = useCallback(
+    (hostId: string, snap: SelfEvolutionSnapshotDto) => {
+      setSelfEvolutionByHost((prev) => ({ ...prev, [hostId]: snap }));
+    },
+    [],
+  );
+
+  const activeSelfEvolution = activeHost
+    ? (selfEvolutionByHost[activeHost.hostId] ?? null)
+    : null;
+  const activeMgmSuggestion = activeSelfEvolution?.mgmSuggestion ?? null;
+  const activeMgmDismissKey =
+    activeHost && activeTask && activeMgmSuggestion
+      ? `${activeHost.hostId}:${activeTask.taskId}:${activeMgmSuggestion.recommendedTriple.harness}:${activeMgmSuggestion.recommendedTriple.modelId}`
+      : null;
+
+  const handleApplyMgmSuggestion = useCallback(
+    async (target: ExecutorTriple) => {
+      if (!activeHost || !activeTask) return;
+      setMgmSwitching(true);
+      setMgmSwitchError(null);
+      try {
+        await bridge.sendCommand(activeHost.hostId, {
+          type: 'switch_executor',
+          task_id: activeTask.taskId,
+          target,
+          channel_id: null,
+          enable_safe_switchback: false,
+        });
+        if (activeMgmDismissKey) {
+          setDismissedMgmKeys((prev) => ({ ...prev, [activeMgmDismissKey]: true }));
+        }
+      } catch (err) {
+        // Switching failure preserves the active Composer draft cleanly AND surfaces a recoverable ErrorBanner (`S-39 §三`).
+        const normalized: AppError =
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          'summary' in err &&
+          'recovery' in err
+            ? (err as AppError)
+            : {
+                code: 'INTERNAL_ERROR',
+                hostId: activeHost.hostId,
+                harness: target.harness,
+                summary:
+                  typeof err === 'object' &&
+                  err !== null &&
+                  'message' in err &&
+                  typeof err.message === 'string'
+                    ? err.message
+                    : '切换推荐执行器失败，当前草稿已无损保留',
+                recovery: { kind: 'retry_operation', label: '重试切换' },
+              };
+        setMgmSwitchError(normalized);
+      } finally {
+        setMgmSwitching(false);
+      }
+    },
+    [bridge, activeHost, activeTask, activeMgmDismissKey],
+  );
   const activeDiffFileCount = activeTaskScopeKey
     ? (diffFilesCountByScope[activeTaskScopeKey] ?? 0)
     : 0;
@@ -5802,6 +5928,24 @@ export function PairingWorkspaceView() {
               onConsumeFocusEventAnchor={handleConsumeFocusEventAnchor}
               onOpenTerminalRelogin={handleOpenTerminalRelogin}
               onOpenMobileTerminalPane={handleOpenMobileTerminalPane}
+              composerHeaderSlot={
+                <MgmRoutingPill
+                  suggestion={activeMgmSuggestion}
+                  dismissed={Boolean(activeMgmDismissKey && dismissedMgmKeys[activeMgmDismissKey])}
+                  switching={mgmSwitching}
+                  error={mgmSwitchError}
+                  hostLabel={activeHost.alias}
+                  onApply={(triple) => {
+                    void handleApplyMgmSuggestion(triple);
+                  }}
+                  onDismiss={() => {
+                    setMgmSwitchError(null);
+                    if (activeMgmDismissKey) {
+                      setDismissedMgmKeys((prev) => ({ ...prev, [activeMgmDismissKey]: true }));
+                    }
+                  }}
+                />
+              }
             />
           ) : null}
           {isMobile && activePtyActivated ? (
@@ -6064,6 +6208,14 @@ export function PairingWorkspaceView() {
                 </Button>
               </div>
             ) : null}
+            <Button
+              variant={memoryOverlayOpen ? 'primary' : 'secondary'}
+              size="md"
+              onClick={() => setMemoryOverlayOpen(true)}
+              data-testid="topbar-self-evolution-memory-btn"
+            >
+              自进化记忆
+            </Button>
             <Button
               variant={
                 (isMobile ? mobileRootTab === 'inbox' : inboxOverlayOpen) ? 'primary' : 'secondary'
@@ -6854,6 +7006,19 @@ export function PairingWorkspaceView() {
         onRefreshCronJobs={handleRefreshCronJobs}
         onRevokeOfflineCommand={handleRevokeOfflineItem}
         onJumpToTask={handleJumpToCronTask}
+      />
+
+      <SelfEvolutionMemoryOverlay
+        open={memoryOverlayOpen && Boolean(activeHost)}
+        onClose={() => setMemoryOverlayOpen(false)}
+        bridge={bridge}
+        host={activeHost}
+        pairedHosts={hosts}
+        connectionSnapshot={activeSnapshot}
+        activeProjectId={activeProject?.projectId ?? null}
+        activeTaskId={activeTask?.taskId ?? null}
+        initialSnapshot={activeSelfEvolution}
+        onSnapshotChange={handleSelfEvolutionSnapshotChange}
       />
 
       <UnifiedInboxOverlay

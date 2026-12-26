@@ -308,7 +308,9 @@ fn outcome_result_seq(outcome: &StreamCommandOutcome) -> Option<u64> {
         | StreamCommandOutcome::SecurityPostureUpdated { event_seq, .. }
         | StreamCommandOutcome::V1ProjectsImported { event_seq, .. }
         | StreamCommandOutcome::CutoverSignOffUpdated { event_seq, .. }
-        | StreamCommandOutcome::LearningMutated { event_seq } => Some(*event_seq),
+        | StreamCommandOutcome::LearningMutated { event_seq }
+        | StreamCommandOutcome::SelfEvolutionConfigUpdated { event_seq } => Some(*event_seq),
+        StreamCommandOutcome::MemoryDistillationFinished { event_seq, .. } => *event_seq,
         StreamCommandOutcome::DuplicateIgnored { result_seq } => Some(*result_seq),
         StreamCommandOutcome::Steered { .. } | StreamCommandOutcome::Interrupted { .. } => None,
     }
@@ -560,6 +562,23 @@ impl<S: HostStore + Clone, A: HarnessAdapter + 'static> HostRuntimeDispatch<S, A
 
     pub fn pty(&self) -> &Arc<PtySessionManager> {
         &self.pty
+    }
+
+    pub async fn get_self_evolution_snapshot(
+        &self,
+        project_id: Option<&str>,
+        active_task_id: Option<&str>,
+    ) -> Result<cc_protocol::SelfEvolutionSnapshotDto, AppError> {
+        self.pump
+            .get_self_evolution_snapshot(project_id, active_task_id)
+            .await
+    }
+
+    pub async fn list_learning_revisions(
+        &self,
+        item_id: &str,
+    ) -> Result<Vec<cc_protocol::LearningRevisionDto>, AppError> {
+        self.pump.list_learning_revisions(item_id).await
     }
 
     pub fn subscribe_all_events(&self) -> broadcast::Receiver<EventEnvelope> {
@@ -919,6 +938,9 @@ impl<S: HostStore + Clone, A: HarnessAdapter + 'static> HostRuntimeDispatch<S, A
         }
         if let Err(err) = self.pump.tick_supervisor_schedulers().await {
             eprintln!("[cc-engine] WARN: supervisor scheduler tick failed: {err}");
+        }
+        if let Err(err) = self.pump.tick_memory_distillation_schedulers(now_ms).await {
+            eprintln!("[cc-engine] WARN: memory distillation scheduler tick failed: {err}");
         }
         let _ = self.pty.reap_expired_idle_sessions_at(Instant::now());
     }

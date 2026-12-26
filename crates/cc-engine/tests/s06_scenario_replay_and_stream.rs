@@ -112,11 +112,21 @@ async fn scenario_06_happy_stream_steer_interrupt_over_36b_aead_with_vps_stopped
                 | Ok(StreamCommandOutcome::SecurityPostureUpdated { event_seq, .. })
                 | Ok(StreamCommandOutcome::V1ProjectsImported { event_seq, .. })
                 | Ok(StreamCommandOutcome::CutoverSignOffUpdated { event_seq, .. })
-                | Ok(StreamCommandOutcome::LearningMutated { event_seq }) => Ok((
+                | Ok(StreamCommandOutcome::LearningMutated { event_seq })
+                | Ok(StreamCommandOutcome::SelfEvolutionConfigUpdated { event_seq }) => Ok((
                     CommandAck {
                         client_cmd_id: cmd_id,
                         queued_offline: false,
                         result_seq: Some(event_seq),
+                        already_consumed: false,
+                    },
+                    vec![],
+                )),
+                Ok(StreamCommandOutcome::MemoryDistillationFinished { event_seq, .. }) => Ok((
+                    CommandAck {
+                        client_cmd_id: cmd_id,
+                        queued_offline: false,
+                        result_seq: event_seq,
                         already_consumed: false,
                     },
                     vec![],

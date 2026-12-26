@@ -96,6 +96,8 @@ import type {
   HostSummary,
   HostToolAuthState,
   HostToolProbeItem,
+  LearningItemDto,
+  LearningRevisionDto,
   NativeTrayBadgeState,
   OfflineQueueItem,
   PairingChallenge,
@@ -112,6 +114,7 @@ import type {
   SearchHit,
   SecurityCheckItem,
   SecurityPostureReport,
+  SelfEvolutionSnapshotDto,
   SlashCommandItem,
   SubtaskDispatchSummary,
   SupervisorEscalationDto,
@@ -816,6 +819,79 @@ export function createFixtureBridge(): ClientBridge {
     string,
     { signedOffAtMs: number; note: string | null }
   >();
+  const selfEvolutionByHost = new Map<string, SelfEvolutionSnapshotDto>();
+  const learningRevisionsByHostItem = new Map<string, LearningRevisionDto[]>();
+
+  const computeFixtureTurn1Bundle = (items: LearningItemDto[]) => {
+    const sorted = [...items]
+      .filter((it) => it.mountTier === 'core_turn1')
+      .sort((a, b) => b.bayesianUtility - a.bayesianUtility || b.updatedAtMs - a.updatedAtMs);
+    const mounted: LearningItemDto[] = [];
+    let persona = 0;
+    let expr = 0;
+    let guardrail = 0;
+    let chars = 52;
+    for (const it of sorted) {
+      if (persona + expr + guardrail >= 14) break;
+      const add = it.title.length + it.content.length + 16;
+      if (chars + add > 3200) continue;
+      if (it.category === 'persona_style' && persona < 4) {
+        persona += 1;
+        chars += add;
+        mounted.push(it);
+      } else if (it.category === 'expression_defect' && expr < 5) {
+        expr += 1;
+        chars += add;
+        mounted.push(it);
+      } else if (it.category === 'defect_guardrail' && guardrail < 5) {
+        guardrail += 1;
+        chars += add;
+        mounted.push(it);
+      }
+    }
+    return {
+      mountedItems: mounted,
+      personaSlotsUsed: persona,
+      expressionSlotsUsed: expr,
+      guardrailSlotsUsed: guardrail,
+      domainTriggeredCount: 0,
+      totalChars: mounted.length === 0 ? 0 : chars,
+      proactiveTrigger: null,
+      proactiveHint: null,
+      preambleText: '',
+    };
+  };
+
+  const ensureFixtureSelfEvolution = (hostId: string): SelfEvolutionSnapshotDto => {
+    const existing = selfEvolutionByHost.get(hostId);
+    if (existing) return existing;
+    const now = Date.now();
+    const initial: SelfEvolutionSnapshotDto = {
+      hostId,
+      config: {
+        enabled: true,
+        primaryDistiller: { harness: 'claude', modelId: 'claude-sonnet-4-6', effort: 'medium' },
+        fallbackDistillers: [{ harness: 'codex', modelId: 'gpt-5.4', effort: 'medium' }],
+        allowHostSparePool: true,
+        cronExpr: '30 * * * *',
+        idleTriggerSecs: 90,
+        minPendingWeight: 5,
+        autoSyncGlobalWhitelist: true,
+        autoSyncProjectInstructions: true,
+        updatedAtMs: now,
+      },
+      turn1Bundle: computeFixtureTurn1Bundle([]),
+      items: [],
+      recentEpisodes: [],
+      pendingEpisodeCount: 0,
+      pendingWeightSum: 0,
+      distillationInFlight: false,
+      lastDistillation: null,
+      mgmSuggestion: null,
+    };
+    selfEvolutionByHost.set(hostId, initial);
+    return initial;
+  };
   const v1ManifestCandidatesByHost = new Map<string, V1ProjectImportCandidate[]>();
   const settingsByHost = new Map<string, EffectiveSettings>();
   let securityAuditLatencyMs = 40;
@@ -2505,6 +2581,38 @@ export function createFixtureBridge(): ClientBridge {
       };
     },
 
+    async getSelfEvolutionSnapshot(
+      hostId: string,
+      projectId?: string,
+    ): Promise<SelfEvolutionSnapshotDto> {
+      const snap = ensureFixtureSelfEvolution(hostId);
+      const items = projectId
+        ? snap.items.filter((it) => it.scope === 'global' || it.projectId === projectId)
+        : snap.items;
+      return {
+        ...snap,
+        config: {
+          ...snap.config,
+          primaryDistiller: snap.config.primaryDistiller ? { ...snap.config.primaryDistiller } : null,
+          fallbackDistillers: snap.config.fallbackDistillers.map((t) => ({ ...t })),
+        },
+        items: items.map((it) => ({ ...it, triggerGlobs: [...it.triggerGlobs] })),
+        recentEpisodes: snap.recentEpisodes.map((ep) => ({ ...ep })),
+        turn1Bundle: computeFixtureTurn1Bundle(items),
+        lastDistillation: snap.lastDistillation ? { ...snap.lastDistillation } : null,
+        mgmSuggestion: snap.mgmSuggestion
+          ? {
+              ...snap.mgmSuggestion,
+              recommendedTriple: { ...snap.mgmSuggestion.recommendedTriple },
+            }
+          : null,
+      };
+    },
+
+    async listLearningRevisions(hostId: string, itemId: string): Promise<LearningRevisionDto[]> {
+      return (learningRevisionsByHostItem.get(`${hostId}:${itemId}`) ?? []).map((r) => ({ ...r }));
+    },
+
     async getEffectiveSettings(hostId: string): Promise<EffectiveSettings> {
       const existing = settingsByHost.get(hostId);
       if (existing) return { ...existing, defaultTriple: { ...existing.defaultTriple } };
@@ -3190,6 +3298,374 @@ export function createFixtureBridge(): ClientBridge {
           clientCmdId: cmdId,
           queuedOffline: false,
         };
+      }
+
+      if (command.type === 'update_self_evolution_config') {
+        const now = Date.now();
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '更新自进化洗炼轮转配置',
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + 72 * 3_600_000,
+            taskId: null,
+          };
+          queueByHost.set(hostId, [...(queueByHost.get(hostId) ?? []), item]);
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        if (command.config.fallbackDistillers.length > 5) {
+          throw makeError(
+            'INVALID_HOST_SETTINGS',
+            '备选轮转链最多配置 5 个模型槽位',
+            'edit_settings',
+            '修正轮转配置',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+        const cur = ensureFixtureSelfEvolution(hostId);
+        const nextCfg = { ...command.config, updatedAtMs: now };
+        selfEvolutionByHost.set(hostId, { ...cur, config: nextCfg });
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: { kind: 'self_evolution_config_updated', config: nextCfg },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'trigger_memory_distillation') {
+        const now = Date.now();
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '触发个人自进化记忆洗炼',
+            byteLen: 256,
+            createdAtMs: now,
+            expiresAtMs: now + 72 * 3_600_000,
+            taskId: null,
+          };
+          queueByHost.set(hostId, [...(queueByHost.get(hostId) ?? []), item]);
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureSelfEvolution(hostId);
+        const pending = cur.recentEpisodes.filter((e) => e.status === 'pending');
+        const triple = cur.config.primaryDistiller ?? {
+          harness: 'claude' as const,
+          modelId: 'claude-sonnet-4-6',
+          effort: 'medium' as const,
+        };
+        const summary = {
+          runId: `dist-${now}`,
+          trigger: 'manual_immediate' as const,
+          status: pending.length > 0 ? ('completed' as const) : ('noop_empty' as const),
+          selectedTriple: triple,
+          tierUsed: 1,
+          carrierTaskId: 'sys-mem-distiller-fixture',
+          carrierTurnCount: 1,
+          rotatedHandoff: false,
+          processedEpisodes: pending.length,
+          upsertedItems: pending.length > 0 ? 1 : 0,
+          pendingEpisodesRemaining: 0,
+          stageLabel:
+            pending.length > 0
+              ? `已通过主槽位洗炼 ${pending.length} 条物料，沉淀 1 条记忆`
+              : '当前暂无待洗炼物料',
+          errorCode: null,
+          startedAtMs: now,
+          completedAtMs: now + 20,
+        };
+        const nextEpisodes = cur.recentEpisodes.map((e) =>
+          e.status === 'pending' ? { ...e, status: 'distilled' as const } : e,
+        );
+        selfEvolutionByHost.set(hostId, {
+          ...cur,
+          recentEpisodes: nextEpisodes,
+          pendingEpisodeCount: 0,
+          pendingWeightSum: 0,
+          distillationInFlight: false,
+          lastDistillation: summary,
+        });
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: null,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: { kind: 'memory_distillation_completed', summary },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'upsert_learning_item') {
+        const now = Date.now();
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(command.input.slug)) {
+          throw makeError(
+            'LEARNING_PATH_OUTSIDE_WHITELIST',
+            '目标路径越出受控学习目录白名单，已安全拦截写入',
+            'inspect_allowed_learning_paths',
+            '查看允许路径',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: `保存记忆：${command.input.title}`,
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + 72 * 3_600_000,
+            taskId: null,
+          };
+          queueByHost.set(hostId, [...(queueByHost.get(hostId) ?? []), item]);
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureSelfEvolution(hostId);
+        const existing = cur.items.find(
+          (it) =>
+            (command.input.itemId && it.itemId === command.input.itemId) ||
+            (it.scope === command.input.scope && it.slug === command.input.slug),
+        );
+        const nextItem: LearningItemDto = existing
+          ? {
+              ...existing,
+              title: command.input.title.trim(),
+              content: command.input.content.trim(),
+              triggerGlobs: command.input.triggerGlobs,
+              mountTier: command.input.mountTier ?? existing.mountTier,
+              currentRevision: existing.currentRevision + 1,
+              updatedAtMs: now,
+            }
+          : {
+              itemId: `mem-${now}-${cmdCounter}`,
+              scope: command.input.scope,
+              projectId: command.input.projectId,
+              category: command.input.category,
+              slug: command.input.slug,
+              title: command.input.title.trim(),
+              content: command.input.content.trim(),
+              triggerGlobs: command.input.triggerGlobs,
+              mountTier: command.input.mountTier ?? 'core_turn1',
+              positiveCount: 1,
+              negativeCount: 0,
+              bayesianUtility: 4 / 6,
+              currentRevision: 1,
+              sourceProjectIds: command.input.sourceProjectId ? [command.input.sourceProjectId] : [],
+              updatedAtMs: now,
+            };
+        const nextItems = [nextItem, ...cur.items.filter((it) => it.itemId !== nextItem.itemId)];
+        selfEvolutionByHost.set(hostId, {
+          ...cur,
+          items: nextItems,
+          turn1Bundle: computeFixtureTurn1Bundle(nextItems),
+        });
+        const revKey = `${hostId}:${nextItem.itemId}`;
+        const prevRevs = learningRevisionsByHostItem.get(revKey) ?? [];
+        const op = existing ? ('revise' as const) : ('create' as const);
+        learningRevisionsByHostItem.set(revKey, [
+          {
+            revisionId: `rev-${nextItem.itemId}-${nextItem.currentRevision}`,
+            itemId: nextItem.itemId,
+            revisionNo: nextItem.currentRevision,
+            op,
+            prevContent: existing?.content ?? null,
+            nextContent: nextItem.content,
+            reason: command.input.reason ?? op,
+            createdAtMs: now,
+          },
+          ...prevRevs,
+        ]);
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: nextItem.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: { kind: 'learning_item_upserted', item: nextItem, op },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'rollback_learning_revision') {
+        const now = Date.now();
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: `回滚记忆至 v${command.target_revision_no}`,
+            byteLen: 256,
+            createdAtMs: now,
+            expiresAtMs: now + 72 * 3_600_000,
+            taskId: null,
+          };
+          queueByHost.set(hostId, [...(queueByHost.get(hostId) ?? []), item]);
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureSelfEvolution(hostId);
+        const existing = cur.items.find((it) => it.itemId === command.item_id);
+        const revKey = `${hostId}:${command.item_id}`;
+        const revs = learningRevisionsByHostItem.get(revKey) ?? [];
+        const targetRev = revs.find((r) => r.revisionNo === command.target_revision_no);
+        if (!existing || !targetRev) {
+          throw makeError(
+            'INVALID_HOST_SETTINGS',
+            '未找到目标修订版本，无法回滚',
+            'retry_operation',
+            '重试操作',
+            snap?.hostAlias ?? hostId,
+          );
+        }
+        const nextItem: LearningItemDto = {
+          ...existing,
+          content: targetRev.nextContent,
+          currentRevision: existing.currentRevision + 1,
+          updatedAtMs: now,
+        };
+        const nextItems = [nextItem, ...cur.items.filter((it) => it.itemId !== nextItem.itemId)];
+        selfEvolutionByHost.set(hostId, {
+          ...cur,
+          items: nextItems,
+          turn1Bundle: computeFixtureTurn1Bundle(nextItems),
+        });
+        learningRevisionsByHostItem.set(revKey, [
+          {
+            revisionId: `rev-${nextItem.itemId}-${nextItem.currentRevision}`,
+            itemId: nextItem.itemId,
+            revisionNo: nextItem.currentRevision,
+            op: 'rollback',
+            prevContent: existing.content,
+            nextContent: nextItem.content,
+            reason: command.reason ?? `rollback_to_v${command.target_revision_no}`,
+            createdAtMs: now,
+          },
+          ...revs,
+        ]);
+        emitEventBatch(hostId, [
+          {
+            hostId,
+            eventSeq: ++doctorEventSeq,
+            projectId: nextItem.projectId,
+            taskId: null,
+            sessionId: null,
+            tsMs: now,
+            causalityCmdId: cmdId,
+            event: {
+              kind: 'learning_revision_rolled_back',
+              item: nextItem,
+              rolled_back_to_revision: command.target_revision_no,
+            },
+          },
+        ]);
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'delete_learning_item') {
+        const now = Date.now();
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: '删除个人记忆条目',
+            byteLen: 192,
+            createdAtMs: now,
+            expiresAtMs: now + 72 * 3_600_000,
+            taskId: null,
+          };
+          queueByHost.set(hostId, [...(queueByHost.get(hostId) ?? []), item]);
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureSelfEvolution(hostId);
+        const existing = cur.items.find((it) => it.itemId === command.item_id);
+        const nextItems = cur.items.filter((it) => it.itemId !== command.item_id);
+        selfEvolutionByHost.set(hostId, {
+          ...cur,
+          items: nextItems,
+          turn1Bundle: computeFixtureTurn1Bundle(nextItems),
+        });
+        learningRevisionsByHostItem.delete(`${hostId}:${command.item_id}`);
+        if (existing) {
+          emitEventBatch(hostId, [
+            {
+              hostId,
+              eventSeq: ++doctorEventSeq,
+              projectId: existing.projectId,
+              taskId: null,
+              sessionId: null,
+              tsMs: now,
+              causalityCmdId: cmdId,
+              event: {
+                kind: 'learning_item_deleted',
+                item_id: existing.itemId,
+                scope: existing.scope,
+                slug: existing.slug,
+              },
+            },
+          ]);
+        }
+        return { clientCmdId: cmdId, queuedOffline: false };
+      }
+
+      if (command.type === 'sync_global_memory_bundle') {
+        const now = Date.now();
+        const cmdId = `01950000-0000-7000-8000-${String(cmdCounter++).padStart(12, '0')}`;
+        if (snap?.routeTier === 'offline' || snap?.phase === 'offline' || options?.preferOfflineMailbox) {
+          const item: OfflineQueueItem = {
+            clientCmdId: cmdId,
+            hostId,
+            summaryLabel: `跨主机 E2EE 同步 ${command.items.length} 条全局记忆`,
+            byteLen: 512,
+            createdAtMs: now,
+            expiresAtMs: now + 72 * 3_600_000,
+            taskId: null,
+          };
+          queueByHost.set(hostId, [...(queueByHost.get(hostId) ?? []), item]);
+          return { clientCmdId: cmdId, queuedOffline: true };
+        }
+        const cur = ensureFixtureSelfEvolution(hostId);
+        const nextItems = [...cur.items];
+        for (const incoming of command.items) {
+          if (incoming.scope !== 'global') continue;
+          const idx = nextItems.findIndex(
+            (it) => it.scope === 'global' && it.slug === incoming.slug,
+          );
+          const existingAt = idx >= 0 ? nextItems[idx] : undefined;
+          if (existingAt) {
+            if (incoming.updatedAtMs > existingAt.updatedAtMs) {
+              nextItems[idx] = { ...incoming };
+            }
+          } else {
+            nextItems.push({ ...incoming });
+          }
+        }
+        selfEvolutionByHost.set(hostId, {
+          ...cur,
+          items: nextItems,
+          turn1Bundle: computeFixtureTurn1Bundle(nextItems),
+        });
+        return { clientCmdId: cmdId, queuedOffline: false };
       }
 
       if (command.type === 'run_host_doctor') {

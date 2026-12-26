@@ -6,20 +6,25 @@ use cc_client_core::{
     DesktopPtyChannelBridge, DesktopPtyChannelEvent, MultiHostConnectionPool,
     SR10_IDLE_RSS_LIMIT_BYTES, WarmedSyntaxHighlighter, current_process_rss_bytes,
 };
-use cc_crypto::{DeviceIdentity, decode_hex_array, derive_sas_6digit, encode_hex};
+use cc_crypto::{DeviceIdentity, SecretRedactor, decode_hex_array, derive_sas_6digit, encode_hex};
 use cc_db::{ClientReplicaStore, SqliteClientReplicaStore};
 use cc_protocol::{
     AppError, AuthorizedClientSummary, BurnInCutoverReport, ChangedFileSummary, ClientCommand,
     ClientCommandEnvelope, ClientForm, ConnectionHostEvent, ConnectionPhase, CronJobSummary,
     CronSchedulePreview, DiffCommentItem, DiffViewport, DomainEvent, EffectiveSettings, ErrorCode,
     EventEnvelope, ExternalSessionPreview, ExternalSessionSummary, HarnessKind,
-    HostConnectionSnapshot, HostDoctorReport, HostSummary, NativeTrayBadgeState, OfflineQueueItem,
+    HostConnectionSnapshot, HostDoctorReport, HostSummary, LEARNING_TURN1_MAX_EXPRESSION_SLOTS,
+    LEARNING_TURN1_MAX_GUARDRAIL_SLOTS, LEARNING_TURN1_MAX_PERSONA_SLOTS,
+    LEARNING_TURN1_MAX_PREAMBLE_CHARS, LEARNING_TURN1_MAX_TOTAL_SLOTS, LearningCategory,
+    LearningEpisodeStatus, LearningItemDto, LearningMountTier, LearningRevisionDto,
+    LearningRevisionOp, LearningScope, NativeTrayBadgeState, OfflineQueueItem,
     OfflineSkippedNotice, PairingChallenge, PairingHandshakeRequest, PairingHostEvent,
     PairingOfferV2,
     PendingApprovalSummary, ProjectPathPreflight, ProjectSummary, PtyControlFrame,
-    QuotaSnapshotDto, RouteTier, SearchHit, SecurityPostureReport, SlashCommandItem,
-    TaskAssetSummary, TaskDetail, TeamTemplateDto, UnifiedInboxItem, V1ProjectImportPreview,
-    WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR, WorkspaceFileMatch, WorktreeGcCandidate,
+    QuotaSnapshotDto, RouteTier, SearchHit, SecurityPostureReport, SelfEvolutionConfigDto,
+    SelfEvolutionSnapshotDto, SlashCommandItem, TaskAssetSummary, TaskDetail, TeamTemplateDto,
+    Turn1MemoryBundleDto, UnifiedInboxItem, V1ProjectImportPreview, WIRE_PROTOCOL_MAJOR,
+    WIRE_PROTOCOL_MINOR, WorkspaceFileMatch, WorktreeGcCandidate,
 };
 use cc_transport::{
     FourTierConfig, FourTierTransportRouter, HostTransport, TransportError,
@@ -214,12 +219,21 @@ struct PendingAssetUpload {
     received_chunks: HashMap<usize, Vec<u8>>,
 }
 
+type RoutingPriorKey = (String, HarnessKind, String);
+type RoutingPriorStats = (u32, u32, u32, i64);
+type RoutingPriorsMap = HashMap<RoutingPriorKey, RoutingPriorStats>;
+
 #[derive(Default)]
 struct CachedHostProjections {
     doctor: HashMap<String, HostDoctorReport>,
     security: HashMap<String, SecurityPostureReport>,
     settings: HashMap<String, EffectiveSettings>,
     burnin: HashMap<String, BurnInCutoverReport>,
+    self_evolution: HashMap<String, SelfEvolutionSnapshotDto>,
+    learning_revisions: HashMap<(String, String), Vec<LearningRevisionDto>>,
+    routing_priors: HashMap<String, RoutingPriorsMap>,
+    quotas: HashMap<String, Vec<QuotaSnapshotDto>>,
+    task_triples: HashMap<(String, String), cc_protocol::ExecutorTriple>,
     changed_files: HashMap<String, Vec<ChangedFileSummary>>,
     offline_queues: HashMap<String, Vec<OfflineQueueItem>>,
 }
@@ -1565,6 +1579,75 @@ impl DesktopAppState {
         })
     }
 
+    pub async fn get_self_evolution_snapshot(
+        &self,
+        host_id: &str,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Result<SelfEvolutionSnapshotDto, AppError> {
+        let redactor = SecretRedactor::new();
+        let (mut snap, projected_mgm) = {
+            let proj = self.projections.read().await;
+            let s = proj
+                .self_evolution
+                .get(host_id)
+                .cloned()
+                .unwrap_or_else(|| empty_self_evolution_snapshot(host_id));
+            let current_triple = task_id
+                .and_then(|tid| proj.task_triples.get(&(host_id.to_owned(), tid.to_owned())))
+                .cloned();
+            let quotas = proj.quotas.get(host_id).cloned().unwrap_or_default();
+            let doctor = proj.doctor.get(host_id).cloned();
+            let priors = proj.routing_priors.get(host_id).cloned().unwrap_or_default();
+            let mgm = compute_projected_mgm_suggestion(
+                &priors,
+                current_triple.as_ref(),
+                &quotas,
+                doctor.as_ref(),
+                &redactor,
+            );
+            (s, mgm)
+        };
+        if let Some(pid) = project_id {
+            snap.items.retain(|it| {
+                it.scope == LearningScope::Global || it.project_id.as_deref() == Some(pid)
+            });
+        }
+        if snap.mgm_suggestion.is_none() {
+            snap.mgm_suggestion = projected_mgm;
+        }
+        // CRITICAL (`CS-10`): redact & slash-neutralize BEFORE assembling `turn1_bundle`
+        // so `turn1_bundle.mounted_items` and `mgm_suggestion` are 100% clean outbound.
+        redact_self_evolution_snapshot(&mut snap, &redactor);
+        snap.turn1_bundle = recompute_projected_turn1_bundle(&snap.items, project_id, &redactor);
+        redact_self_evolution_snapshot(&mut snap, &redactor);
+        Ok(snap)
+    }
+
+    pub async fn list_learning_revisions(
+        &self,
+        host_id: &str,
+        item_id: &str,
+    ) -> Result<Vec<LearningRevisionDto>, AppError> {
+        let redactor = SecretRedactor::new();
+        let mut revs = self
+            .projections
+            .read()
+            .await
+            .learning_revisions
+            .get(&(host_id.to_owned(), item_id.to_owned()))
+            .cloned()
+            .unwrap_or_default();
+        for rev in &mut revs {
+            if let Some(prev) = &mut rev.prev_content {
+                *prev = sanitize_projected_text(prev, &redactor);
+            }
+            rev.next_content = sanitize_projected_text(&rev.next_content, &redactor);
+            rev.reason = sanitize_projected_text(&rev.reason, &redactor);
+        }
+        Ok(revs)
+    }
+
     pub async fn get_effective_settings(
         &self,
         host_id: &str,
@@ -2757,7 +2840,488 @@ fn apply_event_to_projections(proj: &mut CachedHostProjections, ev: &EventEnvelo
             entry.signed_off_at_ms = Some(*signed_off_at_ms);
             entry.signed_off_note = note.clone();
         }
+        DomainEvent::SelfEvolutionConfigUpdated { config } => {
+            let entry = proj
+                .self_evolution
+                .entry(ev.host_id.clone())
+                .or_insert_with(|| empty_self_evolution_snapshot(&ev.host_id));
+            entry.config = (**config).clone();
+        }
+        DomainEvent::LearningEpisodeCaptured { episode } => {
+            let entry = proj
+                .self_evolution
+                .entry(ev.host_id.clone())
+                .or_insert_with(|| empty_self_evolution_snapshot(&ev.host_id));
+            entry
+                .recent_episodes
+                .retain(|e| e.episode_id != episode.episode_id);
+            entry.recent_episodes.insert(0, (**episode).clone());
+            entry.recent_episodes.truncate(50);
+            recompute_projected_pending_counts(entry);
+        }
+        DomainEvent::LearningItemUpserted { item, op } => {
+            let entry = proj
+                .self_evolution
+                .entry(ev.host_id.clone())
+                .or_insert_with(|| empty_self_evolution_snapshot(&ev.host_id));
+            let prev_content = entry
+                .items
+                .iter()
+                .find(|it| it.item_id == item.item_id)
+                .map(|it| it.content.clone());
+            entry.items.retain(|it| it.item_id != item.item_id);
+            entry.items.push((**item).clone());
+            entry.items.sort_by(|a, b| {
+                b.bayesian_utility
+                    .total_cmp(&a.bayesian_utility)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            });
+            entry.items.truncate(200);
+            entry.turn1_bundle =
+                recompute_projected_turn1_bundle(&entry.items, None, &SecretRedactor::new());
+            let rev_list = proj
+                .learning_revisions
+                .entry((ev.host_id.clone(), item.item_id.clone()))
+                .or_default();
+            rev_list.retain(|r| r.revision_no != item.current_revision);
+            rev_list.insert(
+                0,
+                LearningRevisionDto {
+                    revision_id: format!("rev-{}-{}", item.item_id, item.current_revision),
+                    item_id: item.item_id.clone(),
+                    revision_no: item.current_revision,
+                    op: *op,
+                    prev_content,
+                    next_content: item.content.clone(),
+                    reason: format!("{op:?}"),
+                    created_at_ms: ev.ts_ms,
+                },
+            );
+            rev_list.truncate(20);
+        }
+        DomainEvent::LearningRevisionRolledBack {
+            item,
+            rolled_back_to_revision,
+        } => {
+            let entry = proj
+                .self_evolution
+                .entry(ev.host_id.clone())
+                .or_insert_with(|| empty_self_evolution_snapshot(&ev.host_id));
+            let prev_content = entry
+                .items
+                .iter()
+                .find(|it| it.item_id == item.item_id)
+                .map(|it| it.content.clone());
+            entry.items.retain(|it| it.item_id != item.item_id);
+            entry.items.push((**item).clone());
+            entry.items.sort_by(|a, b| {
+                b.bayesian_utility
+                    .total_cmp(&a.bayesian_utility)
+                    .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+            });
+            entry.items.truncate(200);
+            entry.turn1_bundle =
+                recompute_projected_turn1_bundle(&entry.items, None, &SecretRedactor::new());
+            let rev_list = proj
+                .learning_revisions
+                .entry((ev.host_id.clone(), item.item_id.clone()))
+                .or_default();
+            rev_list.retain(|r| r.revision_no != item.current_revision);
+            rev_list.insert(
+                0,
+                LearningRevisionDto {
+                    revision_id: format!("rev-{}-{}", item.item_id, item.current_revision),
+                    item_id: item.item_id.clone(),
+                    revision_no: item.current_revision,
+                    op: LearningRevisionOp::Rollback,
+                    prev_content,
+                    next_content: item.content.clone(),
+                    reason: format!("rollback_to_rev_{rolled_back_to_revision}"),
+                    created_at_ms: ev.ts_ms,
+                },
+            );
+            rev_list.truncate(20);
+        }
+        DomainEvent::LearningItemDeleted { item_id, .. } => {
+            if let Some(entry) = proj.self_evolution.get_mut(&ev.host_id) {
+                entry.items.retain(|it| it.item_id != *item_id);
+                entry.turn1_bundle =
+                    recompute_projected_turn1_bundle(&entry.items, None, &SecretRedactor::new());
+            }
+            proj.learning_revisions
+                .remove(&(ev.host_id.clone(), item_id.clone()));
+        }
+        DomainEvent::MemoryDistillationStarted { .. } => {
+            let entry = proj
+                .self_evolution
+                .entry(ev.host_id.clone())
+                .or_insert_with(|| empty_self_evolution_snapshot(&ev.host_id));
+            entry.distillation_in_flight = true;
+        }
+        DomainEvent::MemoryDistillationCompleted { summary } => {
+            let entry = proj
+                .self_evolution
+                .entry(ev.host_id.clone())
+                .or_insert_with(|| empty_self_evolution_snapshot(&ev.host_id));
+            entry.distillation_in_flight = false;
+            entry.last_distillation = Some((**summary).clone());
+            if summary.status == cc_protocol::DistillationRunStatus::Completed
+                && summary.pending_episodes_remaining == 0
+            {
+                for ep in &mut entry.recent_episodes {
+                    if ep.status == LearningEpisodeStatus::Pending {
+                        ep.status = LearningEpisodeStatus::Distilled;
+                    }
+                }
+            }
+            entry.pending_episode_count = summary.pending_episodes_remaining;
+            if summary.pending_episodes_remaining == 0 {
+                entry.pending_weight_sum = 0;
+            } else {
+                let pending_sum: u32 = entry
+                    .recent_episodes
+                    .iter()
+                    .filter(|e| e.status == LearningEpisodeStatus::Pending)
+                    .fold(0u32, |acc, e| acc.saturating_add(u32::from(e.weight)));
+                if pending_sum > 0 {
+                    entry.pending_weight_sum = pending_sum;
+                }
+            }
+        }
+        DomainEvent::QuotaUpdated {
+            harness,
+            channel_id,
+            usage_pct,
+            health,
+            resets_at_ms,
+        } => {
+            let list = proj.quotas.entry(ev.host_id.clone()).or_default();
+            list.retain(|q| !(q.harness == *harness && q.channel_id == *channel_id));
+            list.push(QuotaSnapshotDto {
+                harness: *harness,
+                channel_id: channel_id.clone(),
+                usage_pct: *usage_pct,
+                health: *health,
+                resets_at_ms: *resets_at_ms,
+                updated_at_ms: ev.ts_ms,
+            });
+        }
+        DomainEvent::TaskCreated { task } => {
+            proj.task_triples.insert(
+                (ev.host_id.clone(), task.task_id.clone()),
+                task.default_triple.clone(),
+            );
+        }
+        DomainEvent::ExecutorSwitched { to, .. } => {
+            if let Some(tid) = ev.task_id.as_ref() {
+                proj.task_triples
+                    .insert((ev.host_id.clone(), tid.clone()), to.clone());
+            }
+            let priors = proj.routing_priors.entry(ev.host_id.clone()).or_default();
+            let entry = priors
+                .entry(("general".to_owned(), to.harness, to.model_id.clone()))
+                .or_insert((0, 0, 0, ev.ts_ms));
+            entry.0 = entry.0.saturating_add(1);
+            entry.3 = ev.ts_ms;
+        }
+        DomainEvent::TurnCompleted { .. } => {
+            if let Some(tid) = ev.task_id.as_ref()
+                && let Some(triple) = proj
+                    .task_triples
+                    .get(&(ev.host_id.clone(), tid.clone()))
+                    .cloned()
+            {
+                let priors = proj.routing_priors.entry(ev.host_id.clone()).or_default();
+                let entry = priors
+                    .entry(("general".to_owned(), triple.harness, triple.model_id))
+                    .or_insert((0, 0, 0, ev.ts_ms));
+                entry.1 = entry.1.saturating_add(1);
+                entry.3 = ev.ts_ms;
+            }
+        }
+        DomainEvent::TurnFailed { .. } => {
+            if let Some(tid) = ev.task_id.as_ref()
+                && let Some(triple) = proj
+                    .task_triples
+                    .get(&(ev.host_id.clone(), tid.clone()))
+                    .cloned()
+            {
+                let priors = proj.routing_priors.entry(ev.host_id.clone()).or_default();
+                let entry = priors
+                    .entry(("general".to_owned(), triple.harness, triple.model_id))
+                    .or_insert((0, 0, 0, ev.ts_ms));
+                entry.2 = entry.2.saturating_add(1);
+                entry.3 = ev.ts_ms;
+            }
+        }
         _ => {}
+    }
+}
+
+fn empty_self_evolution_snapshot(host_id: &str) -> SelfEvolutionSnapshotDto {
+    SelfEvolutionSnapshotDto {
+        host_id: host_id.to_owned(),
+        config: SelfEvolutionConfigDto::default(),
+        turn1_bundle: Turn1MemoryBundleDto {
+            mounted_items: Vec::new(),
+            persona_slots_used: 0,
+            expression_slots_used: 0,
+            guardrail_slots_used: 0,
+            domain_triggered_count: 0,
+            total_chars: 0,
+            proactive_trigger: None,
+            proactive_hint: None,
+            preamble_text: String::new(),
+        },
+        items: Vec::new(),
+        recent_episodes: Vec::new(),
+        pending_episode_count: 0,
+        pending_weight_sum: 0,
+        distillation_in_flight: false,
+        last_distillation: None,
+        mgm_suggestion: None,
+    }
+}
+
+fn recompute_projected_pending_counts(entry: &mut SelfEvolutionSnapshotDto) {
+    let mut count = 0u32;
+    let mut weight = 0u32;
+    for ep in &entry.recent_episodes {
+        if ep.status == LearningEpisodeStatus::Pending {
+            count = count.saturating_add(1);
+            weight = weight.saturating_add(u32::from(ep.weight));
+        }
+    }
+    entry.pending_episode_count = count;
+    entry.pending_weight_sum = weight;
+}
+
+fn recompute_projected_turn1_bundle(
+    items: &[LearningItemDto],
+    project_id: Option<&str>,
+    redactor: &SecretRedactor,
+) -> Turn1MemoryBundleDto {
+    let mut eligible: Vec<&LearningItemDto> = items
+        .iter()
+        .filter(|it| {
+            it.mount_tier == LearningMountTier::CoreTurn1
+                && (it.scope == LearningScope::Global
+                    || (it.scope == LearningScope::Project && it.project_id.as_deref() == project_id))
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        b.bayesian_utility
+            .total_cmp(&a.bayesian_utility)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+    });
+    let mut mounted = Vec::new();
+    let mut p = 0usize;
+    let mut e = 0usize;
+    let mut g = 0usize;
+    let mut chars = 52usize;
+    for it in eligible {
+        if p + e + g >= LEARNING_TURN1_MAX_TOTAL_SLOTS {
+            break;
+        }
+        let line_len = redactor.redact(&it.title).chars().count()
+            + redactor.redact(&it.content).chars().count()
+            + 16;
+        if chars + line_len > LEARNING_TURN1_MAX_PREAMBLE_CHARS {
+            continue;
+        }
+        let accepted = match it.category {
+            LearningCategory::PersonaStyle if p < LEARNING_TURN1_MAX_PERSONA_SLOTS => {
+                p += 1;
+                true
+            }
+            LearningCategory::ExpressionDefect if e < LEARNING_TURN1_MAX_EXPRESSION_SLOTS => {
+                e += 1;
+                true
+            }
+            LearningCategory::DefectGuardrail if g < LEARNING_TURN1_MAX_GUARDRAIL_SLOTS => {
+                g += 1;
+                true
+            }
+            _ => false,
+        };
+        if accepted {
+            chars += line_len;
+            mounted.push(it.clone());
+        }
+    }
+    Turn1MemoryBundleDto {
+        mounted_items: mounted,
+        persona_slots_used: u8::try_from(p).unwrap_or(u8::MAX),
+        expression_slots_used: u8::try_from(e).unwrap_or(u8::MAX),
+        guardrail_slots_used: u8::try_from(g).unwrap_or(u8::MAX),
+        domain_triggered_count: 0,
+        total_chars: if p + e + g == 0 {
+            0
+        } else {
+            u32::try_from(chars).unwrap_or(u32::MAX)
+        },
+        proactive_trigger: None,
+        proactive_hint: None,
+        preamble_text: String::new(),
+    }
+}
+
+fn neutralize_projected_slash_commands(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    while i < len {
+        let ch = chars[i];
+        let prev_is_ws_or_start = i == 0 || chars[i - 1].is_whitespace() || chars[i - 1] == '(';
+        if ch == '/' && prev_is_ws_or_start && i + 1 < len && chars[i + 1].is_ascii_alphabetic() {
+            let mut end = i + 1;
+            while end < len && (chars[end].is_ascii_alphanumeric() || chars[end] == '-' || chars[end] == '_') {
+                end += 1;
+            }
+            let next_is_path_sep = end < len && (chars[end] == '/' || chars[end] == '.');
+            if !next_is_path_sep {
+                out.push('／');
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn sanitize_projected_text(text: &str, redactor: &SecretRedactor) -> String {
+    neutralize_projected_slash_commands(&redactor.redact(text))
+}
+
+fn compute_projected_mgm_suggestion(
+    priors: &RoutingPriorsMap,
+    current_triple: Option<&cc_protocol::ExecutorTriple>,
+    quotas: &[QuotaSnapshotDto],
+    doctor: Option<&HostDoctorReport>,
+    redactor: &SecretRedactor,
+) -> Option<cc_protocol::MgmRoutingSuggestionDto> {
+    let doctor_allows = |harness: HarnessKind| -> bool {
+        let Some(doc) = doctor else { return true };
+        let Ok(items) = serde_json::from_str::<Vec<cc_protocol::HostToolProbeItem>>(&doc.tools_json) else {
+            return true;
+        };
+        let tool_kind = match harness {
+            HarnessKind::Claude => cc_protocol::HostToolKind::Claude,
+            HarnessKind::Codex => cc_protocol::HostToolKind::Codex,
+            HarnessKind::Agy => cc_protocol::HostToolKind::Agy,
+            HarnessKind::Droid => cc_protocol::HostToolKind::Droid,
+        };
+        match items.into_iter().find(|it| it.tool == tool_kind) {
+            Some(probe) => probe.installed && probe.auth_state != cc_protocol::HostToolAuthState::AuthRequired,
+            None => true,
+        }
+    };
+    let quota_allows = |harness: HarnessKind| -> bool {
+        let matching: Vec<&QuotaSnapshotDto> = quotas.iter().filter(|q| q.harness == harness).collect();
+        if matching.is_empty() {
+            return true;
+        }
+        matching
+            .into_iter()
+            .any(|q| q.usage_pct < 95.0 && q.health != cc_protocol::QuotaHealth::Exhausted)
+    };
+
+    let mut ranked: Vec<(&str, HarnessKind, &str, f64, u32, i64)> = priors
+        .iter()
+        .filter_map(|((domain, harness, model_id), &(rescue, golden, fail, upd))| {
+            let samples = rescue.saturating_add(golden).saturating_add(fail);
+            if samples < 3 || !doctor_allows(*harness) || !quota_allows(*harness) {
+                return None;
+            }
+            let wins = f64::from(rescue.saturating_add(golden));
+            let rate = (wins + 1.0) / (f64::from(samples) + 2.0);
+            Some((domain.as_str(), *harness, model_id.as_str(), rate, samples, upd))
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.3.total_cmp(&a.3)
+            .then_with(|| b.4.cmp(&a.4))
+            .then_with(|| b.5.cmp(&a.5))
+    });
+
+    let (domain, harness, model_id, win_rate, samples, _) = *ranked.first()?;
+    if let Some(cur) = current_triple {
+        if cur.harness == harness && cur.model_id == model_id {
+            return None;
+        }
+        if let Some((_, _, _, cur_rate, _, _)) = ranked
+            .iter()
+            .find(|(_, h, m, _, _, _)| *h == cur.harness && *m == cur.model_id)
+            && *cur_rate >= win_rate
+        {
+            return None;
+        }
+    }
+
+    let safe_domain = sanitize_projected_text(domain, redactor);
+    let safe_model = sanitize_projected_text(model_id, redactor);
+    let win_rate_pct = (win_rate * 100.0).clamp(0.0, 100.0) as f32;
+    Some(cc_protocol::MgmRoutingSuggestionDto {
+        domain_key: safe_domain.clone(),
+        recommended_triple: cc_protocol::ExecutorTriple {
+            harness,
+            model_id: safe_model.clone(),
+            effort: cc_protocol::EffortLevel::High,
+        },
+        win_rate_pct,
+        sample_count: samples,
+        rationale: format!(
+            "在 {} 域历史 {} 次样本中胜率 {:.0}%，建议一键切换为 {}",
+            safe_domain, samples, win_rate_pct, safe_model
+        ),
+    })
+}
+
+fn redact_self_evolution_snapshot(snap: &mut SelfEvolutionSnapshotDto, redactor: &SecretRedactor) {
+    if let Some(p) = &mut snap.config.primary_distiller {
+        p.model_id = sanitize_projected_text(&p.model_id, redactor);
+    }
+    for fb in &mut snap.config.fallback_distillers {
+        fb.model_id = sanitize_projected_text(&fb.model_id, redactor);
+    }
+    snap.config.cron_expr = sanitize_projected_text(&snap.config.cron_expr, redactor);
+    for it in &mut snap.items {
+        it.title = sanitize_projected_text(&it.title, redactor);
+        it.content = sanitize_projected_text(&it.content, redactor);
+        for g in &mut it.trigger_globs {
+            *g = sanitize_projected_text(g, redactor);
+        }
+    }
+    for it in &mut snap.turn1_bundle.mounted_items {
+        it.title = sanitize_projected_text(&it.title, redactor);
+        it.content = sanitize_projected_text(&it.content, redactor);
+        for g in &mut it.trigger_globs {
+            *g = sanitize_projected_text(g, redactor);
+        }
+    }
+    if let Some(hint) = &mut snap.turn1_bundle.proactive_hint {
+        *hint = sanitize_projected_text(hint, redactor);
+    }
+    snap.turn1_bundle.preamble_text =
+        sanitize_projected_text(&snap.turn1_bundle.preamble_text, redactor);
+    for ep in &mut snap.recent_episodes {
+        ep.sanitized_text = sanitize_projected_text(&ep.sanitized_text, redactor);
+    }
+    if let Some(last) = &mut snap.last_distillation {
+        last.stage_label = sanitize_projected_text(&last.stage_label, redactor);
+        if let Some(t) = &mut last.selected_triple {
+            t.model_id = sanitize_projected_text(&t.model_id, redactor);
+        }
+    }
+    if let Some(mgm) = &mut snap.mgm_suggestion {
+        mgm.domain_key = sanitize_projected_text(&mgm.domain_key, redactor);
+        mgm.recommended_triple.model_id =
+            sanitize_projected_text(&mgm.recommended_triple.model_id, redactor);
+        mgm.rationale = sanitize_projected_text(&mgm.rationale, redactor);
     }
 }
 
