@@ -30,8 +30,12 @@ pub struct DualTrackIsolationConfig {
 
 impl Default for DualTrackIsolationConfig {
     fn default() -> Self {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
+        #[cfg(windows)]
+        let home_os = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        #[cfg(not(windows))]
+        let home_os = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+        let home = home_os
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         #[cfg(windows)]

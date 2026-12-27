@@ -203,10 +203,10 @@ pub async fn cc_preflight_project_path(
 
 #[tauri::command]
 pub async fn cc_pick_local_directory(
-    _state: DesktopState<'_>,
-    _host_id: String,
+    state: DesktopState<'_>,
+    host_id: String,
 ) -> Result<Option<String>, AppError> {
-    Ok(None)
+    state.pick_local_directory(&host_id).await
 }
 
 #[tauri::command]
@@ -412,7 +412,14 @@ pub async fn cc_resolve_asset_url(
             None,
         ));
     }
-    Ok(format!("cc-asset://{hex}"))
+    #[cfg(windows)]
+    {
+        Ok(format!("http://cc-asset.localhost/{hex}"))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!("cc-asset://{hex}"))
+    }
 }
 
 #[tauri::command]

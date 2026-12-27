@@ -61,6 +61,11 @@ impl std::fmt::Debug for DoctorProbeConfig {
 impl DoctorProbeConfig {
     /// Builds production probe settings from OS `PATH`, standard user CLI bins, and `$HOME`.
     pub fn system_default() -> Self {
+        #[cfg(windows)]
+        let home_dir = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
         let home_dir = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from);
@@ -80,6 +85,44 @@ impl DoctorProbeConfig {
         {
             for sys in ["/opt/homebrew/bin", "/usr/local/bin"] {
                 let candidate = PathBuf::from(sys);
+                if !search_paths.contains(&candidate) {
+                    search_paths.push(candidate);
+                }
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut win_candidates: Vec<PathBuf> = Vec::new();
+            if let Some(appdata) = std::env::var_os("APPDATA") {
+                win_candidates.push(PathBuf::from(appdata).join("npm"));
+            }
+            if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+                let base = PathBuf::from(local_appdata);
+                win_candidates.push(base.join("pnpm"));
+                win_candidates.push(
+                    base.join("Programs")
+                        .join("Microsoft VS Code")
+                        .join("bin"),
+                );
+                win_candidates.push(
+                    base.join("Programs")
+                        .join("cursor")
+                        .join("resources")
+                        .join("app")
+                        .join("bin"),
+                );
+            }
+            if let Some(ref home) = home_dir {
+                win_candidates.push(home.join(".bun").join("bin"));
+            }
+            for sys in [
+                r"C:\Program Files\Git\cmd",
+                r"C:\Program Files\GitHub CLI",
+                r"C:\Program Files\nodejs",
+            ] {
+                win_candidates.push(PathBuf::from(sys));
+            }
+            for candidate in win_candidates {
                 if !search_paths.contains(&candidate) {
                     search_paths.push(candidate);
                 }
@@ -458,11 +501,13 @@ impl HostDoctorProber {
         }
         #[cfg(target_os = "windows")]
         {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let mut sc = Command::new("sc.exe");
             sc.args(["query", "CCAgentRsDaemon"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
                 .kill_on_drop(true);
             let scm_active = tokio::time::timeout(Duration::from_secs(1), sc.output())
                 .await
@@ -485,6 +530,7 @@ impl HostDoctorProber {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .kill_on_drop(true);
             let pwsh_running = tokio::time::timeout(Duration::from_secs(1), pwsh.output())
                 .await
@@ -505,6 +551,7 @@ impl HostDoctorProber {
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
                 .kill_on_drop(true);
             tokio::time::timeout(Duration::from_secs(1), schtasks.output())
                 .await
@@ -626,6 +673,10 @@ impl HostDoctorProber {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("NO_COLOR", "1")
             .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
         if let Some(ref home) = self.config.home_dir {
             cmd.env("HOME", home);
             cmd.env("USERPROFILE", home);
@@ -741,12 +792,28 @@ async fn has_local_auth_marker(tool: HostToolKind, home: &Path) -> bool {
     false
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn windows_executable_candidates(bin_name: &str) -> Vec<String> {
+    let lower = bin_name.to_ascii_lowercase();
+    if lower.ends_with(".exe")
+        || lower.ends_with(".cmd")
+        || lower.ends_with(".bat")
+        || lower.ends_with(".com")
+    {
+        return vec![bin_name.to_owned()];
+    }
+    [".exe", ".cmd", ".bat", ".com"]
+        .into_iter()
+        .map(|ext| format!("{bin_name}{ext}"))
+        .collect()
+}
+
 pub(crate) fn resolve_binary_in_paths(bin_name: &str, search_paths: &[PathBuf]) -> Option<PathBuf> {
     for dir in search_paths {
         #[cfg(target_os = "windows")]
         {
-            for ext in ["", ".exe", ".cmd", ".bat"] {
-                let candidate = dir.join(format!("{bin_name}{ext}"));
+            for cand_name in windows_executable_candidates(bin_name) {
+                let candidate = dir.join(cand_name);
                 if candidate.is_file() {
                     return Some(candidate);
                 }
@@ -1002,5 +1069,18 @@ mod tests {
         assert_eq!(droid.auth_state, HostToolAuthState::Unknown);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn windows_executable_candidates_never_picks_extensionless_posix_npm_shim() {
+        assert_eq!(
+            windows_executable_candidates("claude"),
+            vec!["claude.exe", "claude.cmd", "claude.bat", "claude.com"]
+        );
+        assert_eq!(windows_executable_candidates("git.EXE"), vec!["git.EXE"]);
+        assert_eq!(
+            windows_executable_candidates("codex.cmd"),
+            vec!["codex.cmd"]
+        );
     }
 }

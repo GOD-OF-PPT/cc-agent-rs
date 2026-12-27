@@ -52,6 +52,7 @@ const CLIENT_IDENTITY_FILE: &str = "client_identity.json";
 const PAIRED_HOSTS_FILE: &str = "paired_hosts.json";
 const REPLICA_DB_FILE: &str = "client-replica.db";
 const MAX_UPLOAD_ASSET_BYTES: usize = 10 * 1024 * 1024;
+#[cfg(unix)]
 const LOCAL_IPC_DETECT_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Local same-machine `cc-daemon` discovery payload returned to `PairingWorkspaceView` (`S-37` §五).
@@ -728,7 +729,36 @@ async fn is_local_ipc_socket_live(socket_path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        socket_path.as_os_str().to_string_lossy().starts_with(r"\\.\pipe\")
+        use tokio::net::windows::named_pipe::ClientOptions;
+        let raw = socket_path.as_os_str().to_string_lossy();
+        let pipe_name = if raw.starts_with(r"\\.\pipe\") {
+            raw.into_owned()
+        } else {
+            let hash = blake3::hash(raw.as_bytes());
+            let hex = encode_hex(&hash.as_bytes()[..8]);
+            format!(r"\\.\pipe\cc-agent-rs-{hex}")
+        };
+        const ERROR_PIPE_BUSY: i32 = 231;
+        match ClientOptions::new().open(&pipe_name) {
+            Ok(_client) => true,
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => true,
+            Err(_) => false,
+        }
+    }
+}
+
+fn default_desktop_device_alias() -> String {
+    #[cfg(windows)]
+    {
+        let host = std::env::var("COMPUTERNAME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Windows".to_owned());
+        format!("{host} · Windows 桌面原生端")
+    }
+    #[cfg(not(windows))]
+    {
+        "Mac Studio · 桌面原生端".to_owned()
     }
 }
 
@@ -1254,6 +1284,11 @@ impl DesktopAppState {
                     &alias_arg,
                     "--print-offer-json",
                 ]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
                 cmd.output()
             })
             .await
@@ -1439,7 +1474,7 @@ impl DesktopAppState {
                     client_ed25519_pub_hex: self.identity.ed25519_pubkey_hex(),
                     client_x25519_pub_hex: self.identity.x25519_pubkey_hex(),
                     device_alias: if device_alias.trim().is_empty() {
-                        "Mac Studio · 桌面原生端".to_owned()
+                        default_desktop_device_alias()
                     } else {
                         device_alias.trim().to_owned()
                     },
@@ -2773,9 +2808,13 @@ impl DesktopAppState {
             .arg(&safe_url)
             .status();
         #[cfg(target_os = "windows")]
-        let status = std::process::Command::new("rundll32.exe")
-            .args(["url.dll,FileProtocolHandler", &safe_url])
-            .status();
+        let status = {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("rundll32.exe")
+                .args(["url.dll,FileProtocolHandler", &safe_url])
+                .creation_flags(0x0800_0000)
+                .status()
+        };
         #[cfg(all(unix, not(target_os = "macos")))]
         let status = std::process::Command::new("xdg-open")
             .arg(&safe_url)
@@ -2818,23 +2857,49 @@ impl DesktopAppState {
             Some(line) => format!("{target_str}:{line}"),
             None => target_str.into_owned(),
         };
-        for cli in ["zed", "cursor", "code"] {
-            if let Ok(st) = std::process::Command::new(cli)
-                .args(["--", &target_arg])
-                .status()
-                && st.success()
-            {
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            for cli in ["zed.exe", "cursor.cmd", "code.cmd", "zed", "cursor", "code"] {
+                if let Ok(st) = std::process::Command::new(cli)
+                    .args(["--", &target_arg])
+                    .creation_flags(0x0800_0000)
+                    .status()
+                    && st.success()
+                {
+                    return Ok(());
+                }
+            }
+            let mut explorer = std::process::Command::new("explorer.exe");
+            if target_path.is_file() {
+                explorer.arg(format!("/select,{}", target_path.display()));
+            } else {
+                explorer.arg(&target_path);
+            }
+            if explorer.spawn().is_ok() {
                 return Ok(());
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "windows"))]
         {
-            if let Ok(st) = std::process::Command::new("/usr/bin/open")
-                .arg(&target_path)
-                .status()
-                && st.success()
+            for cli in ["zed", "cursor", "code"] {
+                if let Ok(st) = std::process::Command::new(cli)
+                    .args(["--", &target_arg])
+                    .status()
+                    && st.success()
+                {
+                    return Ok(());
+                }
+            }
+            #[cfg(target_os = "macos")]
             {
-                return Ok(());
+                if let Ok(st) = std::process::Command::new("/usr/bin/open")
+                    .arg(&target_path)
+                    .status()
+                    && st.success()
+                {
+                    return Ok(());
+                }
             }
         }
         Err(AppError::from_code(
@@ -2842,6 +2907,62 @@ impl DesktopAppState {
             Some(host_id.to_owned()),
             None,
         ))
+    }
+
+    pub async fn pick_local_directory(&self, host_id: &str) -> Result<Option<String>, AppError> {
+        let is_local = self
+            .paired_hosts
+            .read()
+            .await
+            .get(host_id)
+            .and_then(|r| r.ipc_socket_path.as_ref())
+            .is_some();
+        if !is_local {
+            return Ok(None);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            if std::env::var_os("CC_DISABLE_NATIVE_DIALOG").is_some() {
+                return Ok(None);
+            }
+            let selected = tokio::task::spawn_blocking(|| {
+                use std::os::windows::process::CommandExt;
+                let ps_script = concat!(
+                    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ",
+                    "Add-Type -AssemblyName System.Windows.Forms; ",
+                    "$d = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+                    "$d.Description = '选择本地 Git 项目目录'; ",
+                    "$d.ShowNewFolderButton = $true; ",
+                    "if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+                    "Write-Output $d.SelectedPath }"
+                );
+                let out = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Sta", "-Command", ps_script])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(0x0800_0000)
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if raw.is_empty() || !Path::new(&raw).is_dir() {
+                    return None;
+                }
+                Some(raw)
+            })
+            .await
+            .ok()
+            .flatten();
+            Ok(selected)
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(None)
+        }
     }
 
     pub async fn list_slash_commands(&self, host_id: &str) -> Vec<SlashCommandItem> {
@@ -4074,6 +4195,10 @@ async fn run_safe_readonly_git(cwd: &Path, args: &[&str]) -> Option<String> {
         .stderr(std::process::Stdio::null())
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
     let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
         .await
         .ok()?

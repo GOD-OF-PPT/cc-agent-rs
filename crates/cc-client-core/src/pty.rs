@@ -291,6 +291,27 @@ fn push_bounded_tail(
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn parse_tasklist_csv_rss_bytes(csv: &str) -> Option<u64> {
+    for line in csv.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.contains("\",\"") {
+            continue;
+        }
+        let (_, last_col) = trimmed.rsplit_once("\",\"")?;
+        let cleaned = last_col.trim().trim_matches('"').trim();
+        let digits: String = cleaned.chars().filter(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let kb: u64 = digits.parse().ok()?;
+        if kb > 0 {
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
 /// Queries the current process Resident Set Size (RSS) in bytes (`SR-10` `< 80 MiB` gate).
 pub fn current_process_rss_bytes() -> Option<u64> {
     #[cfg(unix)]
@@ -307,7 +328,23 @@ pub fn current_process_rss_bytes() -> Option<u64> {
         let kb: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
         Some(kb.saturating_mul(1024))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let filter = format!("PID eq {}", std::process::id());
+        let out = std::process::Command::new("tasklist.exe")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_tasklist_csv_rss_bytes(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         None
     }
@@ -410,5 +447,27 @@ mod tests {
                 rss_bytes as f64 / (1024.0 * 1024.0)
             );
         }
+    }
+
+    #[test]
+    fn parse_tasklist_csv_rss_bytes_handles_en_and_localized_windows_output() {
+        assert_eq!(
+            parse_tasklist_csv_rss_bytes(
+                "\"cc-desktop.exe\",\"4321\",\"Console\",\"1\",\"29,412 K\"\r\n"
+            ),
+            Some(29_412 * 1024)
+        );
+        assert_eq!(
+            parse_tasklist_csv_rss_bytes(
+                "\"cc-desktop.exe\",\"4321\",\"Services\",\"0\",\"31 200 Ko\"\n"
+            ),
+            Some(31_200 * 1024)
+        );
+        assert_eq!(
+            parse_tasklist_csv_rss_bytes(
+                "INFO: No tasks are running which match the specified criteria.\r\n"
+            ),
+            None
+        );
     }
 }

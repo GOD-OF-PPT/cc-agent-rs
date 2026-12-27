@@ -153,7 +153,11 @@ impl DataDirPermissionInspector for SystemDataDirPermissionInspector {
                     remediation_cmd,
                 };
             }
-            let output = std::process::Command::new("icacls").arg(data_dir).output();
+            use std::os::windows::process::CommandExt;
+            let output = std::process::Command::new("icacls")
+                .arg(data_dir)
+                .creation_flags(0x0800_0000)
+                .output();
             match output {
                 Ok(out) if out.status.success() => {
                     let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
@@ -243,11 +247,13 @@ impl DataDirPermissionInspector for SystemDataDirPermissionInspector {
             }
             let username = std::env::var("USERNAME").unwrap_or_else(|_| "CURRENT_USER".to_owned());
             let grant_arg = format!("{username}:(OI)(CI)F");
+            use std::os::windows::process::CommandExt;
             let status = std::process::Command::new("icacls")
                 .arg(data_dir)
                 .arg("/inheritance:r")
                 .arg("/grant:r")
                 .arg(&grant_arg)
+                .creation_flags(0x0800_0000)
                 .status()
                 .map_err(|_| fail())?;
             if !status.success() {
@@ -335,9 +341,12 @@ impl DataDirPermissionInspector for MockDataDirPermissionInspector {
 
 /// Returns the default Host data directory (`~/.cc-agent-rs` on Unix, `%USERPROFILE%\.cc-agent-rs` on Windows).
 pub fn default_host_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    home.map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".cc-agent-rs")
 }

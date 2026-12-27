@@ -4802,7 +4802,9 @@ export function createLiveClientBridge(injectedWasm?: PwaWasmCryptoRuntime): Cli
         try {
           return await tauriInvoke<string>('cc_resolve_asset_url', { hostId, blake3Hex });
         } catch {
-          return `cc-asset://${blake3Hex}`;
+          return typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
+            ? `http://cc-asset.localhost/${blake3Hex}`
+            : `cc-asset://${blake3Hex}`;
         }
       }
       return '';

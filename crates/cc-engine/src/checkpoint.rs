@@ -755,6 +755,8 @@ async fn execute_turn_rollback_inner(
         let target_abs = worktree.join(&rel_path);
         let safe_rel = redactor.redact_cow(&rel_path);
         if let Some((mode, blob_oid)) = pre_entries.get(&rel_path) {
+            #[cfg(not(unix))]
+            let _ = mode;
             let blob = read_git_blob(git_bin, worktree, blob_oid)
                 .await
                 .map_err(|_| {

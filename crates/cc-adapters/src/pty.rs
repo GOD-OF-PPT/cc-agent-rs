@@ -861,6 +861,7 @@ fn broadcast_exit_frame(
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Default)]
 struct UnixPtySessionTargets {
     pgids: Vec<u32>,

@@ -337,17 +337,32 @@ pub fn external_ide_not_found_error(ide: ExternalIdeKind, host_id: Option<String
 fn find_binary_on_path(bin_name: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
         #[cfg(target_os = "windows")]
         {
-            for ext in ["exe", "cmd", "bat"] {
-                let win_cand = dir.join(format!("{bin_name}.{ext}"));
-                if win_cand.is_file() {
-                    return Some(win_cand.to_string_lossy().into_owned());
+            let lower = bin_name.to_ascii_lowercase();
+            let has_win_ext = lower.ends_with(".exe")
+                || lower.ends_with(".cmd")
+                || lower.ends_with(".bat")
+                || lower.ends_with(".com");
+            if has_win_ext {
+                let candidate = dir.join(bin_name);
+                if candidate.is_file() {
+                    return Some(candidate.to_string_lossy().into_owned());
                 }
+            } else {
+                for ext in ["exe", "cmd", "bat", "com"] {
+                    let win_cand = dir.join(format!("{bin_name}.{ext}"));
+                    if win_cand.is_file() {
+                        return Some(win_cand.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
             }
         }
     }

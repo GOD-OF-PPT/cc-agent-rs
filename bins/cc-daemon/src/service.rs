@@ -120,15 +120,19 @@ impl ServiceEnvironment {
             .filter(|s| !s.trim().is_empty());
 
         #[cfg(windows)]
-        let user_sid = Command::new("whoami.exe")
-            .args(["/user", "/fo", "csv", "/nh"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| parse_whoami_user_sid(&String::from_utf8_lossy(&o.stdout)));
+        let user_sid = {
+            use std::os::windows::process::CommandExt;
+            Command::new("whoami.exe")
+                .args(["/user", "/fo", "csv", "/nh"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_whoami_user_sid(&String::from_utf8_lossy(&o.stdout)))
+        };
         #[cfg(not(windows))]
         let user_sid = None;
 

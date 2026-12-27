@@ -506,7 +506,10 @@ pub fn validate_learning_slug(slug: &str, host_id: Option<&str>) -> Result<(), A
 }
 
 fn create_dir_0700(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
     let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

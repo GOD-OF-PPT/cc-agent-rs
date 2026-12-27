@@ -10,6 +10,7 @@
 //!   released before returning).
 
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -133,9 +134,12 @@ pub struct OrphanReapReport {
 
 /// Default Host PID tracking directory (`~/.cc-agent-rs/pids`).
 pub fn default_daemon_pids_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+    home.map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(".cc-agent-rs")
         .join("pids")
@@ -731,7 +735,8 @@ mod win32_job {
             }
             let owned = OwnedJobHandle(handle);
 
-            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = Default::default();
+            // SAFETY: Zero-initialized POD Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` struct is valid.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
             // SAFETY: `owned.0` is a live Job Object handle and `info` is a properly sized stack struct.
@@ -854,7 +859,9 @@ mod win32_job {
             // are guaranteed closed before `terminate_tree` returns (`S-10` §一 #2, `SR-07`).
             let deadline = Instant::now() + DEFAULT_SIGTERM_GRACE;
             while Instant::now() < deadline {
-                let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = Default::default();
+                // SAFETY: Zero-initialized POD Win32 `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION` struct is valid.
+                let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION =
+                    unsafe { std::mem::zeroed() };
                 // SAFETY: `job.0` is live and `acct` matches `JobObjectBasicAccountingInformation`.
                 let ok = unsafe {
                     QueryInformationJobObject(

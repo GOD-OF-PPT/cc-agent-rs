@@ -66,10 +66,12 @@ impl ExternalScannerConfig {
 
     /// System default deriving roots from `HOME` / `USERPROFILE` when available.
     pub fn system_default() -> Self {
-        if let Some(home) = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-        {
+        #[cfg(windows)]
+        let home_os = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        #[cfg(not(windows))]
+        let home_os = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+
+        if let Some(home) = home_os.map(PathBuf::from) {
             Self::from_home_dir(&home)
         } else {
             Self::empty()
@@ -841,6 +843,7 @@ fn parse_line_zero_copy(trimmed: &str, redactor: &SecretRedactor) -> Option<Pars
 struct ExternalLockFilePayload<'a> {
     #[serde(default)]
     pid: Option<u32>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[serde(default, alias = "startSignature", alias = "start_sig", borrow)]
     start_signature: Option<Cow<'a, str>>,
     #[serde(default)]
