@@ -787,6 +787,7 @@ dependencies = [
  "imara-diff",
  "notify",
  "rmcp",
+ "rusqlite",
  "serde",
  "serde_json",
  "syntect",

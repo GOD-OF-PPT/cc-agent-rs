@@ -88,7 +88,7 @@ for /f "tokens=1 delims=," %%A in ('tasklist /FI "IMAGENAME eq cc-daemon.exe" /F
 if "%DAEMON_RUNNING%"=="0" (
   echo Starting cc-daemon.exe in background...
   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ^
-    "$exe = Join-Path $env:APP_DIR 'cc-daemon.exe'; $out = Join-Path $env:LOG_DIR 'daemon.log'; $err = Join-Path $env:LOG_DIR 'daemon.err.log'; Start-Process -FilePath $exe -ArgumentList @('run') -WorkingDirectory $env:APP_DIR -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err"
+    "$exe = Join-Path $env:APP_DIR 'cc-daemon.exe'; $out = Join-Path $env:LOG_DIR 'daemon.log'; $err = Join-Path $env:LOG_DIR 'daemon.err.log'; Start-Process -FilePath $exe -ArgumentList @('run', '--auto-sync-local') -WorkingDirectory $env:APP_DIR -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err"
   timeout /t 1 /nobreak >nul
 )
 

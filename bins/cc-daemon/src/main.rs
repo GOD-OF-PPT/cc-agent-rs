@@ -6,9 +6,11 @@ mod service;
 
 use cc_engine::{
     HostDoctorProber, HostRuntimeConfig, default_daemon_pids_dir, default_host_data_dir,
-    engine_descriptor, generate_cli_pairing_offer, parse_role_slot_str, run_mcp_stdio_bridge,
+    engine_descriptor, generate_cli_pairing_offer, local_query_external_preview,
+    local_query_external_sessions, local_query_v1_preview, parse_role_slot_str,
+    run_mcp_stdio_bridge,
 };
-use cc_protocol::{HostToolAuthState, HostToolProbeItem, RoleSlot, WIRE_PROTOCOL_MAJOR};
+use cc_protocol::{HarnessKind, HostToolAuthState, HostToolProbeItem, RoleSlot, WIRE_PROTOCOL_MAJOR};
 use cc_transport::transport_signature;
 use runtime::{DaemonRunConfig, run_live_daemon};
 use service::{ServiceManager, ServiceStatusReport};
@@ -34,6 +36,26 @@ struct RunCliArgs {
     bind_iroh: bool,
     pids_dir: Option<PathBuf>,
     print_ready_json: bool,
+    auto_sync_local: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalQueryKind {
+    ExternalSessions,
+    ExternalPreview {
+        harness: HarnessKind,
+        external_id: String,
+    },
+    V1Preview {
+        manifest_path: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalQueryCliArgs {
+    kind: LocalQueryKind,
+    data_dir: Option<PathBuf>,
+    host_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +66,7 @@ enum DaemonCommand {
     Doctor { json: bool },
     Service(ServiceAction),
     McpStdio(McpStdioCliArgs),
+    LocalQuery(LocalQueryCliArgs),
     Help,
 }
 
@@ -241,6 +264,7 @@ where
                 bind_iroh: false,
                 pids_dir: None,
                 print_ready_json: false,
+                auto_sync_local: None,
             };
             let mut i = 2usize;
             while i < args.len() {
@@ -285,6 +309,12 @@ where
                     "--print-ready-json" => {
                         run_args.print_ready_json = true;
                     }
+                    "--auto-sync-local" => {
+                        run_args.auto_sync_local = Some(true);
+                    }
+                    "--no-auto-sync-local" => {
+                        run_args.auto_sync_local = Some(false);
+                    }
                     "-h" | "--help" => return Ok(DaemonCommand::Help),
                     unknown => {
                         return Err(format!("unknown flag for `cc-daemon run`: {unknown}"));
@@ -293,6 +323,97 @@ where
                 i += 1;
             }
             Ok(DaemonCommand::Run(run_args))
+        }
+        "local-query" => {
+            let Some(sub) = args.get(2).map(String::as_str) else {
+                return Err(
+                    "missing action for `cc-daemon local-query` (expected `external-sessions`, `external-preview`, or `v1-preview`)"
+                        .to_owned(),
+                );
+            };
+            let mut data_dir: Option<PathBuf> = None;
+            let mut host_id: Option<String> = None;
+            let mut harness_raw: Option<String> = None;
+            let mut external_id: Option<String> = None;
+            let mut manifest_path: Option<String> = None;
+
+            let mut i = 3usize;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--data-dir" => {
+                        i += 1;
+                        data_dir =
+                            Some(PathBuf::from(require_non_empty_flag("--data-dir", args.get(i))?));
+                    }
+                    "--host-id" => {
+                        i += 1;
+                        host_id = Some(require_non_empty_flag("--host-id", args.get(i))?);
+                    }
+                    "--harness" => {
+                        i += 1;
+                        harness_raw = Some(require_non_empty_flag("--harness", args.get(i))?);
+                    }
+                    "--external-id" => {
+                        i += 1;
+                        external_id = Some(require_non_empty_flag("--external-id", args.get(i))?);
+                    }
+                    "--manifest" => {
+                        i += 1;
+                        manifest_path = Some(require_non_empty_flag("--manifest", args.get(i))?);
+                    }
+                    "-h" | "--help" => return Ok(DaemonCommand::Help),
+                    unknown => {
+                        return Err(format!(
+                            "unknown flag for `cc-daemon local-query`: {unknown}"
+                        ));
+                    }
+                }
+                i += 1;
+            }
+
+            let resolved_host_id = host_id.unwrap_or_else(|| derive_host_id_from_alias(&default_host_alias()));
+            let kind = match sub {
+                "external-sessions" => LocalQueryKind::ExternalSessions,
+                "external-preview" => {
+                    let h_str = harness_raw.ok_or_else(|| {
+                        "missing `--harness` for `cc-daemon local-query external-preview`"
+                            .to_owned()
+                    })?;
+                    let harness = match h_str.to_ascii_lowercase().as_str() {
+                        "claude" => HarnessKind::Claude,
+                        "codex" => HarnessKind::Codex,
+                        "droid" => HarnessKind::Droid,
+                        "agy" => HarnessKind::Agy,
+                        other => return Err(format!("unknown harness `{other}`")),
+                    };
+                    let ext_id = external_id.ok_or_else(|| {
+                        "missing `--external-id` for `cc-daemon local-query external-preview`"
+                            .to_owned()
+                    })?;
+                    LocalQueryKind::ExternalPreview {
+                        harness,
+                        external_id: ext_id,
+                    }
+                }
+                "v1-preview" => {
+                    let manifest = manifest_path.ok_or_else(|| {
+                        "missing `--manifest` for `cc-daemon local-query v1-preview`".to_owned()
+                    })?;
+                    LocalQueryKind::V1Preview {
+                        manifest_path: manifest,
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown action `{other}` for `cc-daemon local-query`"
+                    ));
+                }
+            };
+            Ok(DaemonCommand::LocalQuery(LocalQueryCliArgs {
+                kind,
+                data_dir,
+                host_id: resolved_host_id,
+            }))
         }
         "mcp-stdio" => {
             let mut task_id: Option<String> = None;
@@ -411,6 +532,7 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
         )
         .to_owned()),
         DaemonCommand::Run(args) => {
+            let explicit_data_dir = args.data_dir.is_some();
             let data_dir = args.data_dir.unwrap_or_else(default_host_data_dir);
             let ipc_socket = args
                 .ipc_socket
@@ -423,6 +545,9 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
                 } else {
                     data_dir.join("pids")
                 }
+            });
+            let auto_sync_local = args.auto_sync_local.unwrap_or_else(|| {
+                !explicit_data_dir && std::env::var_os("CC_DISABLE_AUTO_V1_SYNC").is_none()
             });
 
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -440,6 +565,7 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
                 relay_url: args.relay_url,
                 relay_auth_token: args.relay_token,
                 print_ready_json: args.print_ready_json,
+                auto_sync_local,
             };
 
             rt.block_on(async move {
@@ -450,6 +576,54 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
                 });
                 run_live_daemon(run_cfg, shutdown_rx).await
             })
+        }
+        DaemonCommand::LocalQuery(args) => {
+            let data_dir = args.data_dir.unwrap_or_else(default_host_data_dir);
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("init runtime for local-query: {e}"))?;
+            let serialize_err = |e: cc_protocol::AppError| {
+                serde_json::to_string(&e).unwrap_or_else(|_| e.to_string())
+            };
+            match args.kind {
+                LocalQueryKind::ExternalSessions => {
+                    let list = rt
+                        .block_on(local_query_external_sessions(&data_dir, &args.host_id))
+                        .map_err(serialize_err)?;
+                    let json = serde_json::to_string(&list)
+                        .map_err(|e| format!("serialize external sessions: {e}"))?;
+                    Ok(format!("{json}\n"))
+                }
+                LocalQueryKind::ExternalPreview {
+                    harness,
+                    external_id,
+                } => {
+                    let preview = rt
+                        .block_on(local_query_external_preview(
+                            &data_dir,
+                            &args.host_id,
+                            &external_id,
+                            harness,
+                        ))
+                        .map_err(serialize_err)?;
+                    let json = serde_json::to_string(&preview)
+                        .map_err(|e| format!("serialize external preview: {e}"))?;
+                    Ok(format!("{json}\n"))
+                }
+                LocalQueryKind::V1Preview { manifest_path } => {
+                    let preview = rt
+                        .block_on(local_query_v1_preview(
+                            &data_dir,
+                            &args.host_id,
+                            &manifest_path,
+                        ))
+                        .map_err(serialize_err)?;
+                    let json = serde_json::to_string(&preview)
+                        .map_err(|e| format!("serialize v1 preview: {e}"))?;
+                    Ok(format!("{json}\n"))
+                }
+            }
         }
         DaemonCommand::Service(action) => {
             let mgr = ServiceManager::from_system().map_err(|e| e.to_string())?;
@@ -756,6 +930,7 @@ mod tests {
                 bind_iroh: false,
                 pids_dir: None,
                 print_ready_json: false,
+                auto_sync_local: None,
             })
         );
         assert_eq!(
@@ -768,6 +943,7 @@ mod tests {
                 "ws://127.0.0.1:8443/ws/e2ee",
                 "--iroh",
                 "--print-ready-json",
+                "--auto-sync-local",
             ])
             .expect("parse run with flags"),
             DaemonCommand::Run(RunCliArgs {
@@ -780,6 +956,7 @@ mod tests {
                 bind_iroh: true,
                 pids_dir: None,
                 print_ready_json: true,
+                auto_sync_local: Some(true),
             })
         );
         assert!(parse_args(["cc-daemon", "service"]).is_err());

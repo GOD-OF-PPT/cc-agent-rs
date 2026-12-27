@@ -159,7 +159,7 @@ for /f "tokens=1 delims=," %%A in ('tasklist /FI "IMAGENAME eq cc-daemon.exe" /F
 if "%DAEMON_RUNNING%"=="0" (
   echo Starting cc-daemon.exe in background...
   powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ^
-    "$exe = Join-Path $env:APP_DIR 'cc-daemon.exe'; $out = Join-Path $env:LOG_DIR 'daemon.log'; $err = Join-Path $env:LOG_DIR 'daemon.err.log'; Start-Process -FilePath $exe -ArgumentList @('run') -WorkingDirectory $env:APP_DIR -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err"
+    "$exe = Join-Path $env:APP_DIR 'cc-daemon.exe'; $out = Join-Path $env:LOG_DIR 'daemon.log'; $err = Join-Path $env:LOG_DIR 'daemon.err.log'; Start-Process -FilePath $exe -ArgumentList @('run', '--auto-sync-local') -WorkingDirectory $env:APP_DIR -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err"
   timeout /t 1 /nobreak >nul
 )
 
@@ -300,17 +300,16 @@ CC-AGENT-RS 0.1.0 — Windows 10/11 x64 测试包使用指南
 - stop-cc-agent.bat       : 一键安全停止所有 CC-AGENT-RS 进程
 - install-windows.ps1     : 可选免管理员安装脚本（安装到 %LOCALAPPDATA%\Programs\CC-AGENT-RS 并创建桌面与开始菜单图标）
 
-二、快速开始（绿色免安装）
-------------------------
-1. 将整个压缩包解压到不含特殊权限限制的目录（例如 D:\CC-AGENT-RS\ 或 %USERPROFILE%\Desktop\CC-AGENT-RS\）。
+二、快速开始（绿色免安装 & 自动联通旧版数据）
+------------------------------------------
+1. 如之前已运行过旧版本压缩包，请先双击 `stop-cc-agent.bat` 退出后台旧进程，再解压覆盖到目录（例如 D:\CC-AGENT-RS\）。
 2. 如 Windows 弹出 SmartScreen 提示，可右键「install-windows.ps1」使用 PowerShell 运行（自动解除拦截并建快捷方式），
    或在 PowerShell 中对解压目录执行：
      Get-ChildItem -Recurse | Unblock-File
-3. 双击 `start-cc-agent.bat`：
-   - 会自动检测系统 WebView2 Runtime（Windows 11 默认自带）；
-   - 自动在后台启动 `cc-daemon.exe run`（日志保存在 `%USERPROFILE%\.cc-agent-rs\logs\daemon.log`）；
-   - 打开 `cc-desktop.exe` 主工作台。
-4. 在首次打开的配对引导页中，点击「一键直连本机守护进程」即可通过 Named Pipe（Tier-0）完成零拷贝自动绑定。
+3. **直接双击 `cc-desktop.exe`**（或 `start-cc-agent.bat`）：
+   - 桌面端会自动在后台静默拉起同目录的 `cc-daemon.exe`（日志位于 `%USERPROFILE%\.cc-agent-rs\logs\daemon.log`）；
+   - 自动通过 Named Pipe（`\\.\pipe\cc-agent-rs`）免配对直连本机宿主机，直接进入工作台（不再弹出手动配对弹窗）；
+   - 启动时自动以 **100% 严格只读模式** 扫描 `%USERPROFILE%\.cc-agent`（JSON 配置、SQLite 数据快照、Git Worktree）以及本机 Claude Code / Codex / Factory Droid / AGY 历史会话日志，将已有项目与近期未锁定的 CLI 历史对话自动同步到工作台，绝不修改旧版 `.cc-agent` 目录。
 
 三、推荐测试项
 --------------

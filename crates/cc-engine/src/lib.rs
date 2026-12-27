@@ -78,6 +78,7 @@ pub use daemon_runtime::{
     HostRuntimeConfig, HostRuntimeDispatch, LOCAL_HOST_DESCRIPTOR_FILENAME, LocalHostDescriptor,
     ProductionHostRuntimeDispatch, daemon_now_ms, default_live_host_capabilities,
     derive_relay_stream_session_key, generate_ephemeral_relay_stream_key,
+    local_query_external_preview, local_query_external_sessions, local_query_v1_preview,
     read_local_host_descriptor, remove_local_host_descriptor, validate_path_not_legacy_v1,
     write_local_host_descriptor,
 };
@@ -245,7 +246,8 @@ pub use team_orchestrator::{
 };
 pub use v1_migration::{
     DEFAULT_V1_MANIFEST_PATH, MAX_V1_MANIFEST_BYTES, V1ImportExecutionOutcome, V1MigrationConfig,
-    execute_v1_project_import, filter_v1_safe_commands, preview_v1_project_import,
+    auto_bootstrap_local_v1_and_cli_data, execute_v1_project_import, filter_v1_safe_commands,
+    preview_v1_project_import, resolve_enclosing_main_git_repo,
 };
 pub use workspace_inspector::{
     ActiveWorktreeWatch, DEFAULT_DIFF_VIEWPORT_LINES, ExternalIdeKind, ExternalIdeLauncher,

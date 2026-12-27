@@ -7,7 +7,10 @@
 //!   `CUTOVER_GATES_INCOMPLETE` blocking, `RecordCutoverSignOff` persistence, Markdown checklist,
 //!   and `SqliteClientReplicaStore` projection sync.
 
-use cc_adapters::{HostDoctorProber, MockScenarioId, ScriptedMockHarness};
+use cc_adapters::{
+    ExternalScannerConfig, ExternalSessionScanner, HostDoctorProber, MockScenarioId,
+    ScriptedMockHarness,
+};
 use cc_db::{
     ClientReplicaStore, CommitOutcome, HostMutation, HostStore, SqliteClientReplicaStore,
     SqliteHostStore,
@@ -16,7 +19,8 @@ use cc_engine::{
     BurnInTelemetrySnapshot, DualTrackIsolationConfig, FakeBurnInTelemetrySource,
     HostBurnInTelemetryCollector, HostSettingsController, MinimalTaskStreamPump,
     SettingsCommandOutcome, StreamCommandOutcome, V1MigrationConfig,
-    build_cutover_retirement_markdown, compute_cutover_checklist_digest,
+    auto_bootstrap_local_v1_and_cli_data, build_cutover_retirement_markdown,
+    compute_cutover_checklist_digest,
 };
 use cc_protocol::{
     ClientCommand, ClientCommandEnvelope, DomainEvent, ErrorCode, HarnessKind, ProjectSummary,
@@ -582,4 +586,167 @@ async fn s34_burnin_telemetry_gates_isolation_markdown_and_cutover_signoff_repli
     assert_eq!(synced.signed_off_at_ms, 1_760_000_201_000);
     assert_eq!(synced.checklist_digest_blake3, digest);
     assert_eq!(store.sqlite_busy_count(), 0);
+}
+
+#[tokio::test]
+async fn s34_auto_bootstrap_discovers_v1_json_sqlite_worktree_and_cli_sessions_idempotently() {
+    let tmp = TempDirGuard::new("auto-bootstrap");
+    let home = tmp.path().join("home");
+    let v1_dir = home.join(".cc-agent");
+    let work_dir = tmp.path().join("repos");
+    std::fs::create_dir_all(&v1_dir).expect("mkdir .cc-agent");
+    std::fs::create_dir_all(&work_dir).expect("mkdir repos");
+
+    let mk_git_repo = |name: &str| {
+        let dir = work_dir.join(name);
+        std::fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        std::fs::write(dir.join(".git").join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        dir
+    };
+
+    let repo_json = mk_git_repo("repo-from-json");
+    let repo_sqlite = mk_git_repo("repo-from-sqlite");
+    let repo_worktree_main = mk_git_repo("repo-from-worktree");
+    let repo_cli = mk_git_repo("repo-from-cli");
+
+    // 1. Legacy `.cc-agent/config.json` with map-keyed `projects` + unknown field silently ignored.
+    let config_json = serde_json::json!({
+        "legacyUnusedToken": "ignored-on-deserialize",
+        "projects": {
+            "p-json": {
+                "path": repo_json.to_string_lossy(),
+                "branch": "main",
+                "safeCommands": ["cargo test", "rm -rf /"]
+            }
+        }
+    });
+    let config_path = v1_dir.join("config.json");
+    let config_bytes = serde_json::to_vec_pretty(&config_json).expect("ser config");
+    std::fs::write(&config_path, &config_bytes).expect("write config.json");
+    let config_hash_before = blake3::hash(&config_bytes);
+
+    // 2. Legacy `.cc-agent/state.db` SQLite database containing a `workspaces` table.
+    let legacy_db_path = v1_dir.join("state.db");
+    {
+        let conn = rusqlite::Connection::open(&legacy_db_path).expect("create legacy sqlite");
+        conn.execute(
+            "CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT, repoPath TEXT, defaultBranch TEXT)",
+            [],
+        )
+        .expect("create table");
+        conn.execute(
+            "INSERT INTO workspaces (id, name, repoPath, defaultBranch) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                "ws-1",
+                "Sqlite Workspace",
+                repo_sqlite.to_string_lossy().as_ref(),
+                "develop"
+            ],
+        )
+        .expect("insert row");
+    }
+    let db_hash_before = blake3::hash(&std::fs::read(&legacy_db_path).expect("read legacy db"));
+
+    // 3. Legacy `.cc-agent/worktrees/task-99/.git` pointing back to `repo_worktree_main`.
+    let wt_dir = v1_dir.join("worktrees").join("task-99");
+    std::fs::create_dir_all(&wt_dir).expect("mkdir worktree");
+    let gitdir_target = repo_worktree_main
+        .join(".git")
+        .join("worktrees")
+        .join("task-99");
+    std::fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", gitdir_target.to_string_lossy()),
+    )
+    .expect("write .git worktree file");
+
+    // 4. Local Claude Code CLI session JSONL under `<home>/.claude/projects/slug/sess-win.jsonl`.
+    let claude_proj_dir = home.join(".claude").join("projects").join("repo-from-cli");
+    std::fs::create_dir_all(&claude_proj_dir).expect("mkdir claude projects");
+    let claude_log = claude_proj_dir.join("sess-win-01.jsonl");
+    let line1 = serde_json::json!({
+        "type": "user",
+        "sessionId": "sess-win-01",
+        "cwd": repo_cli.to_string_lossy(),
+        "gitBranch": "feat/win-sync",
+        "message": { "role": "user", "content": "请帮我修复 Windows 同步逻辑" }
+    });
+    let line2 = serde_json::json!({
+        "type": "assistant",
+        "sessionId": "sess-win-01",
+        "message": { "role": "assistant", "content": "已完成排查并准备修复方案。" }
+    });
+    std::fs::write(&claude_log, format!("{line1}\n{line2}\n"))
+        .expect("write claude session jsonl");
+
+    // Disable recent-mtime lock window in deterministic unit test so freshly written log is unlocked.
+    let mut scanner_cfg = ExternalScannerConfig::from_home_dir(&home);
+    scanner_cfg.recent_write_lock_window = std::time::Duration::from_secs(0);
+    let scanner = ExternalSessionScanner::new(scanner_cfg);
+
+    let store = SqliteHostStore::open_in_memory("host-win-auto").expect("open host store");
+    let (imported_projects, imported_sessions) = auto_bootstrap_local_v1_and_cli_data(
+        "host-win-auto",
+        &store,
+        &scanner,
+        &home,
+        1_760_100_000_000,
+    )
+    .await
+    .expect("first auto bootstrap");
+
+    assert_eq!(
+        imported_projects, 4,
+        "all 4 Git repos from JSON/SQLite/worktree/CLI imported"
+    );
+    assert_eq!(
+        imported_sessions, 1,
+        "unlocked CLI session auto-adopted into PausedStandby task"
+    );
+
+    let projects = store.list_projects().await.expect("list projects");
+    assert_eq!(projects.len(), 4);
+    let json_proj = projects
+        .iter()
+        .find(|p| p.repo_path.ends_with("repo-from-json"))
+        .expect("json project present");
+    assert_eq!(json_proj.safe_commands, vec!["cargo test".to_owned()]);
+
+    let tasks = store.list_tasks(None).await.expect("list tasks");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(
+        tasks[0]
+            .external_takeover
+            .as_ref()
+            .map(|e| e.external_id.as_str()),
+        Some("sess-win-01")
+    );
+    assert!(tasks[0].title.contains("Windows 同步逻辑"));
+
+    // Verify 0 bytes written or mutated inside `.cc-agent/` (no `-shm` / `-wal` sidecar created either).
+    assert_eq!(
+        blake3::hash(&std::fs::read(&config_path).expect("re-read config")),
+        config_hash_before
+    );
+    assert_eq!(
+        blake3::hash(&std::fs::read(&legacy_db_path).expect("re-read legacy db")),
+        db_hash_before
+    );
+    assert!(!v1_dir.join("state.db-shm").exists());
+    assert!(!v1_dir.join("state.db-wal").exists());
+
+    // Second boot must be 100% idempotent (0 duplicates).
+    let (imported_projects_2, imported_sessions_2) = auto_bootstrap_local_v1_and_cli_data(
+        "host-win-auto",
+        &store,
+        &scanner,
+        &home,
+        1_760_100_005_000,
+    )
+    .await
+    .expect("second auto bootstrap");
+    assert_eq!(imported_projects_2, 0);
+    assert_eq!(imported_sessions_2, 0);
+    assert_eq!(store.list_projects().await.expect("projects").len(), 4);
+    assert_eq!(store.list_tasks(None).await.expect("tasks").len(), 1);
 }

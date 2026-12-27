@@ -6,6 +6,10 @@
 //! coupling (`docs/roadmap-rs.md` §1.2 acyclic DAG).
 
 use crate::burnin_telemetry::DualTrackIsolationConfig;
+use crate::external_takeover::{
+    list_external_sessions as engine_list_external_sessions,
+    preview_external_session as engine_preview_external_session,
+};
 use crate::offline_guard::{CausalityVerdict, CausalityWorldSnapshot, evaluate_stale_causality};
 use crate::pairing::{HostPairingCoordinator, load_or_create_host_identity};
 use crate::project_manager::{ProjectCommandOutcome, ProjectManager, ProjectManagerConfig};
@@ -13,16 +17,20 @@ use crate::security_audit::{SecurityPostureAuditor, SystemDataDirPermissionInspe
 use crate::settings_service::{HostSettingsController, SettingsCommandOutcome};
 use crate::stream_pump::{MinimalTaskStreamPump, StreamCommandOutcome};
 use crate::task_manager::{TaskCommandOutcome, TaskManager, TaskManagerConfig};
+use crate::v1_migration::{
+    V1MigrationConfig, auto_bootstrap_local_v1_and_cli_data, preview_v1_project_import,
+};
 use crate::lease::WorktreeLeaseManager;
 use cc_adapters::{
-    HarnessAdapter, HostDoctorProber, MultiHarnessAdapter, PtySessionManager, PtySpawner,
-    PortablePtySpawner,
+    ExternalScannerConfig, ExternalSessionScanner, HarnessAdapter, HostDoctorProber,
+    MultiHarnessAdapter, PortablePtySpawner, PtySessionManager, PtySpawner,
 };
 use cc_crypto::{DeviceIdentity, SecretRedactor};
 use cc_db::{CommitOutcome, HostMutation, HostStore, SqliteHostStore};
 use cc_protocol::{
     AppError, ClientCommand, ClientCommandEnvelope, DomainEvent, ErrorCode, EventEnvelope,
-    HostCapabilities, PtyControlFrame, WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR,
+    ExternalSessionPreview, ExternalSessionSummary, HarnessKind, HostCapabilities,
+    PtyControlFrame, V1ProjectImportPreview, WIRE_PROTOCOL_MAJOR, WIRE_PROTOCOL_MINOR,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -431,8 +439,11 @@ impl<S: HostStore + Clone, A: HarnessAdapter + 'static> HostRuntimeDispatch<S, A
         );
 
         let learning_home_dir = if cfg.data_dir == crate::security_audit::default_host_data_dir() {
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
+            #[cfg(windows)]
+            let env_home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+            #[cfg(not(windows))]
+            let env_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+            env_home
                 .map(PathBuf::from)
                 .unwrap_or_else(|| cfg.data_dir.join("agent_home"))
         } else {
@@ -535,6 +546,24 @@ impl<S: HostStore + Clone, A: HarnessAdapter + 'static> HostRuntimeDispatch<S, A
 
     pub fn identity(&self) -> &DeviceIdentity {
         &self.identity
+    }
+
+    /// Runs strictly read-only startup auto-bootstrap of legacy v1 `.cc-agent` projects/configs
+    /// and local CLI session workspaces/conversations into `host.db`.
+    pub async fn auto_bootstrap_local_data(
+        &self,
+        home_dir: &Path,
+        now_ms: i64,
+    ) -> Result<(u32, u32), AppError> {
+        let scanner = ExternalSessionScanner::new(ExternalScannerConfig::from_home_dir(home_dir));
+        auto_bootstrap_local_v1_and_cli_data(
+            &self.host_id,
+            self.store.as_ref(),
+            &scanner,
+            home_dir,
+            now_ms,
+        )
+        .await
     }
 
     pub fn store(&self) -> &Arc<S> {
@@ -1168,4 +1197,46 @@ fn spawn_controller_event_forwarder<S: HostStore + 'static>(
 /// Returns current wall-clock milliseconds since UNIX epoch.
 pub fn daemon_now_ms() -> i64 {
     now_epoch_ms()
+}
+
+/// Read-only local desktop query: scans external CLI sessions against `<data_dir>/host.db`.
+pub async fn local_query_external_sessions(
+    data_dir: &Path,
+    host_id: &str,
+) -> Result<Vec<ExternalSessionSummary>, AppError> {
+    validate_path_not_legacy_v1(data_dir, "data_dir", Some(host_id))?;
+    let db_path = data_dir.join("host.db");
+    let store = SqliteHostStore::open_file(&db_path, host_id)
+        .map_err(|e| e.to_app_error(Some(host_id.to_owned())))?;
+    let scanner = ExternalSessionScanner::system_default();
+    engine_list_external_sessions(&store, &scanner).await
+}
+
+/// Read-only local desktop query: builds a redacted preview of one external CLI session.
+pub async fn local_query_external_preview(
+    data_dir: &Path,
+    host_id: &str,
+    external_id: &str,
+    harness: HarnessKind,
+) -> Result<ExternalSessionPreview, AppError> {
+    validate_path_not_legacy_v1(data_dir, "data_dir", Some(host_id))?;
+    let db_path = data_dir.join("host.db");
+    let store = SqliteHostStore::open_file(&db_path, host_id)
+        .map_err(|e| e.to_app_error(Some(host_id.to_owned())))?;
+    let scanner = ExternalSessionScanner::system_default();
+    engine_preview_external_session(host_id, &store, &scanner, external_id, harness).await
+}
+
+/// Read-only local desktop query: previews a legacy v1 project manifest or `.cc-agent` directory.
+pub async fn local_query_v1_preview(
+    data_dir: &Path,
+    host_id: &str,
+    manifest_path: &str,
+) -> Result<V1ProjectImportPreview, AppError> {
+    validate_path_not_legacy_v1(data_dir, "data_dir", Some(host_id))?;
+    let db_path = data_dir.join("host.db");
+    let store = SqliteHostStore::open_file(&db_path, host_id)
+        .map_err(|e| e.to_app_error(Some(host_id.to_owned())))?;
+    let cfg = V1MigrationConfig::default();
+    preview_v1_project_import(host_id, &store, &cfg, manifest_path).await
 }

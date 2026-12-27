@@ -87,7 +87,7 @@ pub async fn cc_preview_v1_project_import(
     host_id: String,
     manifest_path: String,
 ) -> Result<V1ProjectImportPreview, AppError> {
-    state.preview_v1_project_import(&host_id, &manifest_path)
+    state.preview_v1_project_import(&host_id, &manifest_path).await
 }
 
 #[tauri::command]
@@ -481,7 +481,7 @@ pub async fn cc_list_external_sessions(
     state: DesktopState<'_>,
     host_id: String,
 ) -> Result<Vec<ExternalSessionSummary>, AppError> {
-    Ok(state.list_external_sessions(&host_id))
+    Ok(state.list_external_sessions(&host_id).await)
 }
 
 #[tauri::command]
@@ -491,7 +491,9 @@ pub async fn cc_preview_external_session(
     external_id: String,
     harness: HarnessKind,
 ) -> Result<ExternalSessionPreview, AppError> {
-    state.preview_external_session(&host_id, &external_id, harness)
+    state
+        .preview_external_session(&host_id, &external_id, harness)
+        .await
 }
 
 #[tauri::command]

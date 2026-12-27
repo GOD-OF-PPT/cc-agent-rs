@@ -48,7 +48,11 @@ function supportsLiveQrCameraScan(): boolean {
 }
 
 function defaultAliasFor(mobile: boolean): string {
-  return mobile ? 'iPhone · 主屏幕 PWA' : 'Mac Studio · 桌面原生端';
+  if (mobile) return 'iPhone · 主屏幕 PWA';
+  if (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)) {
+    return 'Windows · 桌面原生端';
+  }
+  return 'Mac Studio · 桌面原生端';
 }
 
 function isStructuredAppError(err: unknown): err is AppError {

@@ -39,6 +39,7 @@ pub struct DaemonRunConfig {
     pub relay_url: Option<String>,
     pub relay_auth_token: Option<String>,
     pub print_ready_json: bool,
+    pub auto_sync_local: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +83,29 @@ pub async fn run_live_daemon(
     let dispatch = Arc::new(
         HostRuntimeDispatch::open_production(&runtime_cfg).map_err(|e| e.to_string())?,
     );
+
+    if cfg.auto_sync_local {
+        #[cfg(windows)]
+        let env_home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        #[cfg(not(windows))]
+        let env_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        if let Some(home_dir) = env_home.map(PathBuf::from) {
+            match dispatch
+                .auto_bootstrap_local_data(&home_dir, daemon_now_ms())
+                .await
+            {
+                Ok((proj_count, sess_count)) if proj_count > 0 || sess_count > 0 => {
+                    eprintln!(
+                        "[cc-daemon] auto-synced {proj_count} local/v1 project(s) and {sess_count} external CLI session(s)"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!("[cc-daemon] WARN: startup auto-sync skipped: {}", err.summary);
+                }
+            }
+        }
+    }
 
     let on_command: HostCommandHandler = {
         let d = Arc::clone(&dispatch);

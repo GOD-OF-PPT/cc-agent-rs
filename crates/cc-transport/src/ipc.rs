@@ -1117,7 +1117,26 @@ async fn connect_tier0_stream(
     path: &Path,
 ) -> Result<tokio::net::windows::named_pipe::NamedPipeClient, TransportError> {
     use tokio::net::windows::named_pipe::ClientOptions;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
     let pipe_name = to_windows_pipe_name(path);
+    for attempt in 0..25usize {
+        match ClientOptions::new().open(&pipe_name) {
+            Ok(client) => return Ok(client),
+            Err(err)
+                if err.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    || (attempt < 5 && err.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(err) => {
+                return Err(TransportError::Io(format!(
+                    "connect NamedPipe {pipe_name}: {err}"
+                )));
+            }
+        }
+    }
     ClientOptions::new()
         .open(&pipe_name)
         .map_err(|e| TransportError::Io(format!("connect NamedPipe {pipe_name}: {e}")))

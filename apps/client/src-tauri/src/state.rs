@@ -268,6 +268,8 @@ pub struct DesktopAppState {
     desktop_event_sub_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     route_watch_handles: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pending_pairing_confirm_handles: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    auto_bootstrap_enabled: bool,
+    auto_bootstrap_done: Mutex<bool>,
 }
 
 impl Drop for DesktopAppState {
@@ -740,7 +742,12 @@ async fn is_local_ipc_socket_live(socket_path: &Path) -> bool {
         };
         const ERROR_PIPE_BUSY: i32 = 231;
         match ClientOptions::new().open(&pipe_name) {
-            Ok(_client) => true,
+            Ok(client) => {
+                drop(client);
+                // Let `Tier0IpcServer` immediately rotate to the next listening pipe instance.
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                true
+            }
             Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => true,
             Err(_) => false,
         }
@@ -920,7 +927,18 @@ fn map_transport_err(err: TransportError, host_id: Option<String>) -> AppError {
 impl DesktopAppState {
     /// Opens persistent desktop state (`~/.cc-agent-rs/desktop_client`, `D2-01` isolated),
     /// spawns background `WarmedSyntaxHighlighter`, and re-attaches saved paired Hosts.
-    pub fn open_with_dirs(desktop_data_dir: PathBuf, daemon_data_dir: PathBuf) -> Result<Arc<Self>, AppError> {
+    pub fn open_with_dirs(
+        desktop_data_dir: PathBuf,
+        daemon_data_dir: PathBuf,
+    ) -> Result<Arc<Self>, AppError> {
+        Self::open_with_dirs_inner(desktop_data_dir, daemon_data_dir, false)
+    }
+
+    fn open_with_dirs_inner(
+        desktop_data_dir: PathBuf,
+        daemon_data_dir: PathBuf,
+        auto_bootstrap_enabled: bool,
+    ) -> Result<Arc<Self>, AppError> {
         validate_not_legacy_v1_path(&desktop_data_dir, "desktop_data_dir")?;
         validate_not_legacy_v1_path(&daemon_data_dir, "daemon_data_dir")?;
         ensure_private_dir(&desktop_data_dir)?;
@@ -954,13 +972,95 @@ impl DesktopAppState {
             desktop_event_sub_handles: Mutex::new(HashMap::new()),
             route_watch_handles: Mutex::new(HashMap::new()),
             pending_pairing_confirm_handles: Arc::new(Mutex::new(HashMap::new())),
+            auto_bootstrap_enabled,
+            auto_bootstrap_done: Mutex::new(false),
         });
 
         Ok(state)
     }
 
     pub fn open_default() -> Result<Arc<Self>, AppError> {
-        Self::open_with_dirs(default_desktop_data_dir(), default_daemon_data_dir())
+        let auto_bootstrap = std::env::var_os("CC_DISABLE_AUTO_DAEMON").is_none();
+        Self::open_with_dirs_inner(
+            default_desktop_data_dir(),
+            default_daemon_data_dir(),
+            auto_bootstrap,
+        )
+    }
+
+    /// Ensures a same-machine sibling `cc-daemon` is running (auto-spawning it hidden in background
+    /// if absent) and auto-attaches it via Tier-0 IPC on first launch so direct `cc-desktop.exe`
+    /// launches open straight into the live workspace without manual pairing.
+    pub async fn ensure_local_daemon_bootstrapped(&self) {
+        if !self.auto_bootstrap_enabled {
+            return;
+        }
+        let mut done = self.auto_bootstrap_done.lock().await;
+        if *done {
+            return;
+        }
+        *done = true;
+
+        let mut local = self.detect_local_daemon().await.ok().flatten();
+        if local.is_none()
+            && let Some(daemon_bin) = locate_cc_daemon_binary()
+            && daemon_bin.is_file()
+        {
+            let daemon_dir = self.daemon_data_dir.clone();
+            let spawned = tokio::task::spawn_blocking(move || {
+                let logs_dir = daemon_dir.join("logs");
+                let _ = std::fs::create_dir_all(&logs_dir);
+                let stdout_cfg = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(logs_dir.join("daemon.log"))
+                    .map(std::process::Stdio::from)
+                    .unwrap_or_else(|_| std::process::Stdio::null());
+                let stderr_cfg = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(logs_dir.join("daemon.err.log"))
+                    .map(std::process::Stdio::from)
+                    .unwrap_or_else(|_| std::process::Stdio::null());
+                let mut cmd = std::process::Command::new(&daemon_bin);
+                cmd.args([
+                    "run",
+                    "--data-dir",
+                    &daemon_dir.to_string_lossy(),
+                    "--auto-sync-local",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(stdout_cfg)
+                .stderr(stderr_cfg);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                    cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+                }
+                cmd.spawn().is_ok()
+            })
+            .await
+            .unwrap_or(false);
+
+            if spawned {
+                for _ in 0..50usize {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if let Ok(Some(found)) = self.detect_local_daemon().await {
+                        local = Some(found);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(desc) = local {
+            let already_paired = self.paired_hosts.read().await.contains_key(&desc.host_id);
+            if !already_paired {
+                let _ = self.attach_local_daemon().await;
+            }
+        }
     }
 
     /// Processes an incoming event batch from `MultiHostConnectionPool`: updates projections,
@@ -1102,12 +1202,17 @@ impl DesktopAppState {
         }
         drop(guard);
 
+        self.ensure_local_daemon_bootstrapped().await;
+
         let saved: Vec<PairedHostRecord> = {
             let guard = self.paired_hosts.read().await;
             guard.values().cloned().collect()
         };
         let now = now_unix_ms();
         for rec in saved {
+            if self.routers.read().await.contains_key(&rec.host_id) {
+                continue;
+            }
             if let Ok(router) = build_four_tier_router(&self.identity, &rec) {
                 let _ = self
                     .pool
@@ -1583,6 +1688,7 @@ impl DesktopAppState {
     }
 
     pub async fn list_hosts(&self) -> Result<Vec<HostSummary>, AppError> {
+        self.ensure_local_daemon_bootstrapped().await;
         self.pool.list_hosts().await
     }
 
@@ -1918,15 +2024,25 @@ impl DesktopAppState {
         host_id: &str,
         task_id: &str,
     ) -> Result<TaskDetail, AppError> {
-        self.pool
+        if let Some(task) = self
+            .pool
             .replica()
             .get_task(host_id, task_id)
             .await
             .map_err(|e| e.to_app_error(Some(host_id.to_owned())))?
-            .ok_or_else(|| {
-                AppError::from_code(ErrorCode::InvalidProjectConfig, Some(host_id.to_owned()), None)
-                    .with_summary("未在本地副本中找到指定任务")
-            })
+        {
+            return Ok(task);
+        }
+        if let Some(host_db) = self.local_daemon_host_db_path(host_id).await
+            && let Ok(store) = SqliteHostStore::open_file(&host_db, host_id)
+            && let Ok(Some(task)) = store.get_task(task_id).await
+        {
+            return Ok(task);
+        }
+        Err(
+            AppError::from_code(ErrorCode::InvalidProjectConfig, Some(host_id.to_owned()), None)
+                .with_summary("未在本地副本中找到指定任务"),
+        )
     }
 
     pub async fn list_tasks(
@@ -1934,11 +2050,31 @@ impl DesktopAppState {
         host_id: &str,
         project_id: Option<&str>,
     ) -> Result<Vec<TaskDetail>, AppError> {
-        self.pool.list_tasks(host_id, project_id).await
+        let tasks = self.pool.list_tasks(host_id, project_id).await?;
+        if !tasks.is_empty() {
+            return Ok(tasks);
+        }
+        if let Some(host_db) = self.local_daemon_host_db_path(host_id).await
+            && let Ok(store) = SqliteHostStore::open_file(&host_db, host_id)
+            && let Ok(local_tasks) = store.list_tasks(project_id).await
+        {
+            return Ok(local_tasks);
+        }
+        Ok(tasks)
     }
 
     pub async fn list_projects(&self, host_id: &str) -> Result<Vec<ProjectSummary>, AppError> {
-        self.pool.list_projects(host_id).await
+        let projects = self.pool.list_projects(host_id).await?;
+        if !projects.is_empty() {
+            return Ok(projects);
+        }
+        if let Some(host_db) = self.local_daemon_host_db_path(host_id).await
+            && let Ok(store) = SqliteHostStore::open_file(&host_db, host_id)
+            && let Ok(local_projects) = store.list_projects().await
+        {
+            return Ok(local_projects);
+        }
+        Ok(projects)
     }
 
     pub async fn list_quotas(&self, host_id: &str) -> Result<Vec<QuotaSnapshotDto>, AppError> {
@@ -2023,11 +2159,23 @@ impl DesktopAppState {
         before_seq: u64,
         limit: u32,
     ) -> Result<Vec<EventEnvelope>, AppError> {
-        self.pool
+        let clamped = limit.clamp(1, 500);
+        let events = self
+            .pool
             .replica()
-            .fetch_events_before(host_id, task_id, before_seq, limit.clamp(1, 500))
+            .fetch_events_before(host_id, task_id, before_seq, clamped)
             .await
-            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))
+            .map_err(|e| e.to_app_error(Some(host_id.to_owned())))?;
+        if !events.is_empty() {
+            return Ok(events);
+        }
+        if let Some(host_db) = self.local_daemon_host_db_path(host_id).await
+            && let Ok(store) = SqliteHostStore::open_file(&host_db, host_id)
+            && let Ok(local_events) = store.fetch_events_before(task_id, before_seq, clamped).await
+        {
+            return Ok(local_events);
+        }
+        Ok(events)
     }
 
     async fn prune_offline_queue_cmd(&self, host_id: &str, target_cmd_id: Uuid) {
@@ -3055,33 +3203,152 @@ impl DesktopAppState {
         ))
     }
 
-    pub fn list_external_sessions(&self, _host_id: &str) -> Vec<ExternalSessionSummary> {
-        Vec::new()
-    }
-
-    pub fn preview_external_session(
+    async fn run_local_daemon_query(
         &self,
         host_id: &str,
-        _external_id: &str,
-        _harness: HarnessKind,
+        args: Vec<String>,
+    ) -> Result<Vec<u8>, AppError> {
+        let daemon_bin = locate_cc_daemon_binary().ok_or_else(|| {
+            AppError::from_code(
+                ErrorCode::DaemonIpcUnreachable,
+                Some(host_id.to_owned()),
+                None,
+            )
+        })?;
+        let out = tokio::task::spawn_blocking(move || {
+            let mut cmd = std::process::Command::new(&daemon_bin);
+            cmd.args(&args).stdin(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            cmd.output()
+        })
+        .await
+        .map_err(|_| {
+            AppError::from_code(
+                ErrorCode::DaemonIpcUnreachable,
+                Some(host_id.to_owned()),
+                None,
+            )
+        })?
+        .map_err(|_| {
+            AppError::from_code(
+                ErrorCode::DaemonIpcUnreachable,
+                Some(host_id.to_owned()),
+                None,
+            )
+        })?;
+
+        if !out.status.success() {
+            let stderr_text = String::from_utf8_lossy(&out.stderr);
+            let stripped = stderr_text
+                .trim()
+                .strip_prefix("cc-daemon error:")
+                .unwrap_or(stderr_text.trim())
+                .trim();
+            if let Ok(app_err) = serde_json::from_str::<AppError>(stripped) {
+                return Err(app_err);
+            }
+            return Err(AppError::from_code(
+                ErrorCode::DaemonIpcUnreachable,
+                Some(host_id.to_owned()),
+                None,
+            ));
+        }
+        Ok(out.stdout)
+    }
+
+    pub async fn list_external_sessions(&self, host_id: &str) -> Vec<ExternalSessionSummary> {
+        if self.local_daemon_host_db_path(host_id).await.is_none() {
+            return Vec::new();
+        }
+        let args = vec![
+            "local-query".to_owned(),
+            "external-sessions".to_owned(),
+            "--data-dir".to_owned(),
+            self.daemon_data_dir.to_string_lossy().into_owned(),
+            "--host-id".to_owned(),
+            host_id.to_owned(),
+        ];
+        match self.run_local_daemon_query(host_id, args).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub async fn preview_external_session(
+        &self,
+        host_id: &str,
+        external_id: &str,
+        harness: HarnessKind,
     ) -> Result<ExternalSessionPreview, AppError> {
-        Err(AppError::from_code(
-            ErrorCode::PairingHostUnreachable,
-            Some(host_id.to_owned()),
-            None,
-        ))
+        if self.local_daemon_host_db_path(host_id).await.is_none() {
+            return Err(AppError::from_code(
+                ErrorCode::PairingHostUnreachable,
+                Some(host_id.to_owned()),
+                Some(harness),
+            ));
+        }
+        let harness_arg = match harness {
+            HarnessKind::Claude => "claude",
+            HarnessKind::Codex => "codex",
+            HarnessKind::Droid => "droid",
+            HarnessKind::Agy => "agy",
+        };
+        let args = vec![
+            "local-query".to_owned(),
+            "external-preview".to_owned(),
+            "--data-dir".to_owned(),
+            self.daemon_data_dir.to_string_lossy().into_owned(),
+            "--host-id".to_owned(),
+            host_id.to_owned(),
+            "--harness".to_owned(),
+            harness_arg.to_owned(),
+            "--external-id".to_owned(),
+            external_id.to_owned(),
+        ];
+        let bytes = self.run_local_daemon_query(host_id, args).await?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            AppError::from_code(
+                ErrorCode::FrameIntegrityFailed,
+                Some(host_id.to_owned()),
+                Some(harness),
+            )
+        })
     }
 
-    pub fn preview_v1_project_import(
+    pub async fn preview_v1_project_import(
         &self,
         host_id: &str,
-        _manifest_path: &str,
+        manifest_path: &str,
     ) -> Result<V1ProjectImportPreview, AppError> {
-        Err(AppError::from_code(
-            ErrorCode::V1ManifestNotFound,
-            Some(host_id.to_owned()),
-            None,
-        ))
+        if self.local_daemon_host_db_path(host_id).await.is_none() {
+            return Err(AppError::from_code(
+                ErrorCode::V1ManifestNotFound,
+                Some(host_id.to_owned()),
+                None,
+            ));
+        }
+        let args = vec![
+            "local-query".to_owned(),
+            "v1-preview".to_owned(),
+            "--data-dir".to_owned(),
+            self.daemon_data_dir.to_string_lossy().into_owned(),
+            "--host-id".to_owned(),
+            host_id.to_owned(),
+            "--manifest".to_owned(),
+            manifest_path.to_owned(),
+        ];
+        let bytes = self.run_local_daemon_query(host_id, args).await?;
+        serde_json::from_slice(&bytes).map_err(|_| {
+            AppError::from_code(
+                ErrorCode::V1ManifestInvalid,
+                Some(host_id.to_owned()),
+                None,
+            )
+        })
     }
 
     pub async fn preview_worktree_gc(
