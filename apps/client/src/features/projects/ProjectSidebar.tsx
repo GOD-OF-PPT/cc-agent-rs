@@ -24,6 +24,7 @@ import {
   ErrorBanner,
   IconButton,
   MiddleTruncate,
+  QuietContactFooter,
   Skeleton,
 } from '../../design-system';
 import { ExternalSessionsRailSection } from '../external-sessions';
@@ -96,6 +97,14 @@ export interface ProjectSidebarProps {
   onOpenCronAutomation?: () => void;
   /** Desktop OS Vibrancy/Mica optical translucency flag (`S-31` §四 4.1). */
   desktopVibrancy?: boolean;
+  /** Optional desktop primary navigation rail entries matching Boards 02 & 03. */
+  unmutedInboxCount?: number;
+  totalKanbanTasksCount?: number;
+  desktopMainView?: 'stream' | 'kanban';
+  onOpenUnifiedInbox?: () => void;
+  onSelectMainView?: (view: 'stream' | 'kanban') => void;
+  /** Renders the compact `QuietContactFooter` anchored at the bottom of the desktop sidebar. */
+  showContactFooter?: boolean;
 }
 
 export const ProjectSidebar = memo(function ProjectSidebar({
@@ -140,6 +149,12 @@ export const ProjectSidebar = memo(function ProjectSidebar({
   cronJobs = [],
   onOpenCronAutomation,
   desktopVibrancy = false,
+  unmutedInboxCount = 0,
+  totalKanbanTasksCount = 0,
+  desktopMainView = 'stream',
+  onOpenUnifiedInbox,
+  onSelectMainView,
+  showContactFooter = false,
 }: ProjectSidebarProps) {
   const [showArchived, setShowArchived] = useState(false);
   const [pendingArchive, setPendingArchive] = useState<{
@@ -316,6 +331,70 @@ export const ProjectSidebar = memo(function ProjectSidebar({
       data-vibrancy={desktopVibrancy ? 'active' : 'solid-fallback'}
       data-testid="project-sidebar"
     >
+      {onOpenUnifiedInbox || onSelectMainView ? (
+        <nav className="cc-sidebar-primary-nav" aria-label="工作区快捷导航">
+          {onOpenUnifiedInbox ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="cc-sidebar-nav-item"
+              onClick={onOpenUnifiedInbox}
+              data-testid="sidebar-nav-inbox-btn"
+            >
+              <span className="cc-sidebar-nav-item-inner">
+                <span className="cc-sidebar-nav-item-left">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M2.25 9.25L3.75 3.75H12.25L13.75 9.25V12.25C13.75 12.8 13.3 13.25 12.75 13.25H3.25C2.7 13.25 2.25 12.8 2.25 12.25V9.25Z"
+                      stroke="currentColor"
+                      strokeWidth="1.3"
+                      strokeLinejoin="round"
+                    />
+                    <path
+                      d="M2.25 9.25H5.5L6.5 10.75H9.5L10.5 9.25H13.75"
+                      stroke="currentColor"
+                      strokeWidth="1.3"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                  <span>待办收件箱</span>
+                </span>
+                {unmutedInboxCount > 0 ? (
+                  <Badge tone="danger" numeric>
+                    {unmutedInboxCount}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
+          ) : null}
+          {onSelectMainView ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className={`cc-sidebar-nav-item${desktopMainView === 'kanban' ? ' cc-sidebar-nav-item--active' : ''}`}
+              onClick={() => onSelectMainView(desktopMainView === 'kanban' ? 'stream' : 'kanban')}
+              data-testid="sidebar-nav-kanban-btn"
+            >
+              <span className="cc-sidebar-nav-item-inner">
+                <span className="cc-sidebar-nav-item-left">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="2.25" y="2.75" width="3" height="10.5" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
+                    <rect x="6.5" y="2.75" width="3" height="7.5" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
+                    <rect x="10.75" y="2.75" width="3" height="9" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
+                  </svg>
+                  <span>全局多机看板</span>
+                </span>
+                {totalKanbanTasksCount > 0 ? (
+                  <Badge tone="neutral" numeric>
+                    {totalKanbanTasksCount}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
+          ) : null}
+        </nav>
+      ) : null}
+
       <div className="cc-project-sidebar-head">
         <div className="cc-project-sidebar-title-wrap">
           <span className="cc-project-sidebar-title">项目</span>
@@ -326,8 +405,9 @@ export const ProjectSidebar = memo(function ProjectSidebar({
           ) : null}
         </div>
         <Button
-          variant="secondary"
+          variant="ghost"
           size="sm"
+          className="cc-project-add-btn"
           onClick={onOpenAddProject}
           data-testid="sidebar-add-project-btn"
         >
@@ -804,14 +884,20 @@ export const ProjectSidebar = memo(function ProjectSidebar({
         {onOpenCronAutomation ? (
           <div className="cc-project-cron-entry" data-testid="sidebar-cron-entry">
             <Button
-              variant="secondary"
+              variant="ghost"
               size="sm"
               className="cc-project-cron-btn"
               onClick={onOpenCronAutomation}
               data-testid="sidebar-cron-automation-btn"
             >
               <span className="cc-project-cron-btn-inner">
-                <span>定时自动化</span>
+                <span className="cc-sidebar-nav-item-left">
+                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+                    <path d="M8 5V8L10 9.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+                  </svg>
+                  <span>定时自动化</span>
+                </span>
                 {cronJobs.filter((j) => j.enabled).length > 0 ? (
                   <Badge tone="accent" numeric data-testid="sidebar-cron-enabled-count">
                     {cronJobs.filter((j) => j.enabled).length}
@@ -846,6 +932,12 @@ export const ProjectSidebar = memo(function ProjectSidebar({
         onOpenQuotaSettings={onOpenQuotaSettings}
         onOpenGlobalQuotaDashboard={onOpenGlobalQuotaDashboard}
       />
+
+      {showContactFooter ? (
+        <div className="cc-project-sidebar-footer">
+          <QuietContactFooter compact />
+        </div>
+      ) : null}
     </aside>
   );
 });

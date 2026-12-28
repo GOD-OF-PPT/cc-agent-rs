@@ -128,12 +128,13 @@ export function MultiHostSwitcher({
 
       <Button
         variant="ghost"
-        size={isMobile ? 'md' : 'sm'}
+        size="sm"
         className="cc-multi-host-pair-btn"
+        aria-label="配对新宿主机"
         onClick={onPairNewHost}
         data-testid="multi-host-pair-new-btn"
       >
-        + 配对新宿主机
+        {isMobile ? '+ 配对' : '+'}
       </Button>
     </div>
   );

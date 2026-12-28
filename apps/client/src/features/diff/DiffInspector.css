@@ -14,11 +14,20 @@
 .cc-diff-header {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-3);
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
   border-bottom: 1px solid var(--border-hairline);
   background-color: var(--bg-surface);
   flex-shrink: 0;
+}
+
+.cc-diff-header--embedded {
+  padding: var(--space-2) var(--space-3);
+}
+
+.cc-diff-header-subtle-status {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
 }
 
 .cc-diff-header-title-row {
@@ -41,7 +50,23 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
+}
+
+@media (min-width: 768px) and (pointer: fine) {
+  .cc-diff-ide-btn {
+    min-height: 24px;
+    height: 24px;
+    padding: 0 var(--space-2);
+    font-size: var(--text-caption);
+  }
+}
+
+.cc-diff-remote-ide-hint {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  line-height: 1.35;
 }
 
 .cc-diff-banner-slot {
@@ -70,6 +95,12 @@
   justify-content: center;
   padding: var(--space-4);
   min-height: 0;
+}
+
+.cc-diff-empty-wrap .cc-empty {
+  border: none;
+  background-color: transparent;
+  padding: var(--space-4) var(--space-2);
 }
 
 /* Changed File List (Desktop compact list) */
@@ -589,17 +620,17 @@
   gap: var(--space-2);
 }
 
-/* Mobile Segmented Switcher (`会话流 | Diff 审阅 | 终端 | 团队`) */
+/* Mobile Segmented Switcher (`会话流 | Diff 审阅 | 终端 | 团队 | 设计稿`, Boards 5B & 6B) */
 .cc-mobile-pane-switcher {
   display: flex;
   align-items: center;
   overflow-x: auto;
   scrollbar-width: none;
-  gap: var(--space-1);
-  padding: var(--space-1);
+  gap: var(--space-0-5);
+  padding: var(--space-0-5);
   border-radius: var(--radius-md);
   border: 1px solid var(--border-hairline);
-  background-color: var(--bg-subtle);
+  background-color: var(--bg-surface);
   width: 100%;
   min-width: 0;
 }
@@ -614,8 +645,16 @@
   min-height: var(--control-h-sm);
   padding-left: var(--space-2);
   padding-right: var(--space-2);
+  border-radius: var(--radius-sm);
   white-space: nowrap;
   font-size: var(--text-caption);
+}
+
+.cc-mobile-pane-tab[aria-selected='true'] {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-hairline);
+  color: var(--fg-primary);
+  font-weight: 600;
 }
 
 .cc-mobile-pane-tab-inner {

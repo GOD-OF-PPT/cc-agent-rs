@@ -5011,6 +5011,21 @@ export function PairingWorkspaceView() {
     setPendingEventAnchor(null);
   }, []);
 
+  const totalActiveKanbanTasksCount = useMemo(() => {
+    let count = 0;
+    for (const hostTasks of Object.values(tasksByHost)) {
+      if (!hostTasks) continue;
+      for (const t of hostTasks) {
+        if (!t.archivedAtMs) count += 1;
+      }
+    }
+    return count;
+  }, [tasksByHost]);
+
+  const showSidebarAnchoredFooter = Boolean(
+    !isMobile && activeHost && desktopMainView === 'stream' && !sidebarCollapsed,
+  );
+
   const projectSidebarNode = activeHost ? (
     <ProjectSidebar
       hostId={activeHost.hostId}
@@ -5058,6 +5073,12 @@ export function PairingWorkspaceView() {
       cronJobs={activeCronJobs}
       onOpenCronAutomation={handleOpenCronAutomation}
       desktopVibrancy={!isMobile}
+      unmutedInboxCount={!isMobile ? totalUnmutedInboxCount : undefined}
+      totalKanbanTasksCount={!isMobile ? totalActiveKanbanTasksCount : undefined}
+      desktopMainView={!isMobile ? desktopMainView : undefined}
+      onOpenUnifiedInbox={!isMobile ? handleOpenUnifiedInbox : undefined}
+      onSelectMainView={!isMobile ? setDesktopMainView : undefined}
+      showContactFooter={showSidebarAnchoredFooter}
     />
   ) : null;
 
@@ -5564,6 +5585,7 @@ export function PairingWorkspaceView() {
         snapshot={activeSnapshot}
         task={activeTask}
         isMobile={isMobile}
+        embeddedInTabs={!isMobile}
         focusedTarget={scopedFocusedDiffTarget}
         workspaceDiffRev={activeDiffRev}
         liveComments={activeLiveDiffComments}
@@ -6339,7 +6361,10 @@ export function PairingWorkspaceView() {
       data-testid="pairing-workspace-shell"
     >
       {activeHost ? (
-        <header className="cc-pairing-topbar" data-testid="pairing-topbar">
+        <header
+          className={`cc-pairing-topbar${isMobile ? ' cc-pairing-topbar--mobile' : ' cc-pairing-topbar--desktop'}`}
+          data-testid="pairing-topbar"
+        >
           <div className="cc-pairing-topbar-left" ref={hostSwitcherRef}>
             <IconButton
               ariaLabel={
@@ -6349,7 +6374,10 @@ export function PairingWorkspaceView() {
               onClick={handleToggleSidebar}
               data-testid="topbar-projects-toggle"
             >
-              <span aria-hidden="true">☰</span>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" stroke="currentColor" strokeWidth="1.3" />
+                <path d="M5.75 2.5V13.5" stroke="currentColor" strokeWidth="1.3" />
+              </svg>
             </IconButton>
             {!isMobile && hosts.length >= 2 ? (
               <MultiHostSwitcher
@@ -6375,16 +6403,21 @@ export function PairingWorkspaceView() {
                     variant="ghost"
                     size="sm"
                     className="cc-multi-host-pair-btn"
+                    aria-label="配对新宿主机"
                     onClick={() => setWizardOpen(true)}
                     data-testid="multi-host-pair-new-btn"
                   >
-                    + 配对新宿主机
+                    +
                   </Button>
                 ) : null}
               </>
             )}
-            {activeProject ? (
-              <Badge tone="neutral" data-testid="topbar-active-project-badge">
+            {!isMobile && activeProject ? (
+              <Badge
+                tone="neutral"
+                className="cc-topbar-project-badge"
+                data-testid="topbar-active-project-badge"
+              >
                 <span className="cc-topbar-project-badge-inner">
                   <span>{activeProject.name}</span>
                   <span aria-hidden="true">·</span>
@@ -6396,210 +6429,443 @@ export function PairingWorkspaceView() {
             ) : null}
           </div>
 
-          <div className="cc-pairing-topbar-actions">
-            {isMobile ? (
-              <IconButton
-                ariaLabel="打开全局检索与命令面板"
-                onClick={() => {
-                  setQuickApprovalOpen(false);
-                  setCommandPaletteOpen(true);
-                }}
-                data-testid="topbar-cmdk-trigger-btn"
-              >
-                <svg
-                  width="16"
-                  height="16"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.5" />
-                  <path
-                    d="M10.75 10.75L14 14"
-                    stroke="currentColor"
-                    strokeWidth="1.5"
-                    strokeLinecap="round"
-                  />
-                </svg>
-              </IconButton>
-            ) : (
+          {!isMobile ? (
+            <div className="cc-pairing-topbar-center">
               <Button
                 variant="secondary"
-                size="md"
+                size="sm"
+                className="cc-topbar-omni-search"
                 onClick={() => {
                   setQuickApprovalOpen(false);
                   setCommandPaletteOpen(true);
                 }}
                 data-testid="topbar-cmdk-trigger-btn"
               >
-                <span className="cc-topbar-cmdk-inner">
-                  <span>检索与命令</span>
+                <span className="cc-topbar-omni-inner">
+                  <span className="cc-topbar-omni-left">
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.4" />
+                      <path d="M10.75 10.75L14 14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+                    </svg>
+                    <span className="cc-topbar-omni-placeholder">
+                      跳转到任务、文件、外部会话或命令…
+                    </span>
+                  </span>
                   <Kbd keys={['Mod', 'K']} />
                 </span>
               </Button>
+            </div>
+          ) : null}
+
+          <div className="cc-pairing-topbar-actions">
+            {isMobile ? (
+              <>
+                <IconButton
+                  ariaLabel="打开全局检索与命令面板"
+                  onClick={() => {
+                    setQuickApprovalOpen(false);
+                    setCommandPaletteOpen(true);
+                  }}
+                  data-testid="topbar-cmdk-trigger-btn"
+                >
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.5" />
+                    <path d="M10.75 10.75L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                  </svg>
+                </IconButton>
+                <IconButton
+                  ariaLabel={
+                    activeHostOptimizerAlertCount > 0
+                      ? `项目自优化（${activeHostOptimizerAlertCount}）`
+                      : '项目自优化'
+                  }
+                  active={optimizerOverlayOpen}
+                  onClick={() => {
+                    setOptimizerFocusTarget({
+                      projectId: activeProject?.projectId ?? activeProjects[0]?.projectId ?? null,
+                      runId: null,
+                    });
+                    setOptimizerOverlayOpen(true);
+                  }}
+                  data-testid="topbar-project-optimizer-btn"
+                >
+                  <span className="cc-topbar-icon-badge-wrap">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="M8 2L9.4 6.2L13.5 7.5L9.4 8.8L8 13L6.6 8.8L2.5 7.5L6.6 6.2L8 2Z"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                    {activeHostOptimizerAlertCount > 0 ? (
+                      <span
+                        className="cc-topbar-corner-count cc-tabular"
+                        data-testid="topbar-project-optimizer-badge"
+                      >
+                        {activeHostOptimizerAlertCount}
+                      </span>
+                    ) : null}
+                  </span>
+                </IconButton>
+                <IconButton
+                  ariaLabel="自进化记忆"
+                  active={memoryOverlayOpen}
+                  onClick={() => setMemoryOverlayOpen(true)}
+                  data-testid="topbar-self-evolution-memory-btn"
+                >
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M8 2.25L13.5 5.25L8 8.25L2.5 5.25L8 2.25Z"
+                      stroke="currentColor"
+                      strokeWidth="1.35"
+                      strokeLinejoin="round"
+                    />
+                    <path d="M2.5 8.25L8 11.25L13.5 8.25" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+                    <path d="M2.5 11L8 14L13.5 11" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+                  </svg>
+                </IconButton>
+                <IconButton
+                  ariaLabel={
+                    totalUnmutedInboxCount > 0
+                      ? `收件箱（${totalUnmutedInboxCount}）`
+                      : '收件箱'
+                  }
+                  active={mobileRootTab === 'inbox'}
+                  onClick={handleOpenUnifiedInbox}
+                  data-testid="topbar-unified-inbox-btn"
+                >
+                  <span className="cc-topbar-icon-badge-wrap">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="M2.25 9.25L3.75 3.75H12.25L13.75 9.25V12.25C13.75 12.8 13.3 13.25 12.75 13.25H3.25C2.7 13.25 2.25 12.8 2.25 12.25V9.25Z"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinejoin="round"
+                      />
+                      <path d="M2.25 9.25H5.5L6.5 10.75H9.5L10.5 9.25H13.75" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+                    </svg>
+                    {totalUnmutedInboxCount > 0 ? (
+                      <span
+                        className="cc-topbar-corner-count cc-topbar-corner-count--danger cc-tabular"
+                        data-testid="topbar-unified-inbox-badge"
+                      >
+                        {totalUnmutedInboxCount}
+                      </span>
+                    ) : null}
+                  </span>
+                </IconButton>
+                {biometricConfig.enabled && biometricConfig.credentialId ? (
+                  <IconButton
+                    ariaLabel="锁定"
+                    onClick={handleLockAppNow}
+                    data-testid="topbar-lock-now-btn"
+                  >
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="3.25" y="7" width="9.5" height="6.5" rx="1.5" stroke="currentColor" strokeWidth="1.35" />
+                      <path d="M5.5 7V5.25C5.5 3.87 6.62 2.75 8 2.75C9.38 2.75 10.5 3.87 10.5 5.25V7" stroke="currentColor" strokeWidth="1.35" />
+                    </svg>
+                  </IconButton>
+                ) : null}
+                <IconButton
+                  ariaLabel="环境体检与设置"
+                  onClick={() => handleOpenDoctorSettings('doctor')}
+                  data-testid="topbar-doctor-settings-btn"
+                >
+                  <span className="cc-topbar-icon-badge-wrap">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="8" cy="8" r="2.25" stroke="currentColor" strokeWidth="1.35" />
+                      <path
+                        d="M8 2.25V3.75M8 12.25V13.75M2.25 8H3.75M12.25 8H13.75M3.93 3.93L5 5M11 11L12.07 12.07M12.07 3.93L11 5M5 11L3.93 12.07"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                    {showDoctorWarningDot ? (
+                      <span
+                        className="cc-settings-topbar-dot cc-topbar-corner-dot"
+                        aria-label="宿主机环境存在待处理项"
+                        data-testid="topbar-doctor-warning-dot"
+                      />
+                    ) : null}
+                  </span>
+                </IconButton>
+                <IconButton
+                  ariaLabel={`已授权设备（${clients.length}）`}
+                  onClick={() => setDevicesOpen(true)}
+                  data-testid="open-devices-btn"
+                >
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="2" y="3" width="8.5" height="6.25" rx="1.25" stroke="currentColor" strokeWidth="1.35" />
+                    <path d="M4.5 11.75H8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                    <rect x="10.25" y="6.25" width="3.75" height="6.75" rx="1" stroke="currentColor" strokeWidth="1.35" />
+                  </svg>
+                  <span className="cc-sr-only">{`已授权设备（${clients.length}）`}</span>
+                </IconButton>
+                {activeProjects.length === 0 ? (
+                  <IconButton
+                    ariaLabel="配对新设备"
+                    onClick={() => setWizardOpen(true)}
+                    data-testid="topbar-pair-new-btn"
+                  >
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                    </svg>
+                  </IconButton>
+                ) : null}
+                <IconButton
+                  ariaLabel={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+                  onClick={toggleTheme}
+                  data-testid="topbar-theme-toggle"
+                >
+                  {theme === 'dark' ? (
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="8" cy="8" r="3" stroke="currentColor" strokeWidth="1.35" />
+                      <path
+                        d="M8 2V3.25M8 12.75V14M2 8H3.25M12.75 8H14M3.76 3.76L4.64 4.64M11.36 11.36L12.24 12.24M12.24 3.76L11.36 4.64M4.64 11.36L3.76 12.24"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  ) : (
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="M12.75 9.85A5.25 5.25 0 0 1 6.15 3.25A5.5 5.5 0 1 0 12.75 9.85Z"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  )}
+                </IconButton>
+              </>
+            ) : (
+              <>
+                <div
+                  className="cc-topbar-view-switch"
+                  role="tablist"
+                  aria-label="主工作区视图切换"
+                  data-testid="topbar-main-view-switch"
+                >
+                  <Button
+                    variant={desktopMainView === 'stream' ? 'secondary' : 'ghost'}
+                    size="sm"
+                    role="tab"
+                    aria-selected={desktopMainView === 'stream'}
+                    className="cc-topbar-seg-btn"
+                    onClick={() => setDesktopMainView('stream')}
+                    data-testid="topbar-view-stream-btn"
+                  >
+                    会话
+                  </Button>
+                  <Button
+                    variant={desktopMainView === 'kanban' ? 'secondary' : 'ghost'}
+                    size="sm"
+                    role="tab"
+                    aria-selected={desktopMainView === 'kanban'}
+                    className="cc-topbar-seg-btn"
+                    onClick={() => setDesktopMainView('kanban')}
+                    data-testid="topbar-view-kanban-btn"
+                  >
+                    看板
+                  </Button>
+                </div>
+                <Button
+                  variant={quickApprovalOpen ? 'primary' : 'ghost'}
+                  size="sm"
+                  className="cc-topbar-ctrl"
+                  aria-label={
+                    trayBadgeState.pendingCount > 0
+                      ? `快捷审批（${trayBadgeState.pendingCount}）`
+                      : '快捷审批'
+                  }
+                  onClick={() => {
+                    setCommandPaletteOpen(false);
+                    setQuickApprovalOpen(true);
+                    void handleRefreshUnifiedInbox();
+                  }}
+                  data-testid="topbar-quick-approval-btn"
+                >
+                  <span
+                    className="cc-topbar-tray-inner"
+                    title={trayBadgeState.tooltip}
+                    data-tray-pending={trayBadgeState.pendingCount}
+                    data-tray-tooltip={trayBadgeState.tooltip}
+                  >
+                    <span>审批</span>
+                    {trayBadgeState.pendingCount > 0 ? (
+                      <Badge
+                        tone={trayBadgeState.urgentEscalationCount > 0 ? 'danger' : 'warning'}
+                        numeric
+                        data-testid="desktop-tray-pending-badge"
+                      >
+                        {trayBadgeState.pendingCount}
+                      </Badge>
+                    ) : null}
+                  </span>
+                </Button>
+                <Button
+                  variant={memoryOverlayOpen ? 'primary' : 'ghost'}
+                  size="sm"
+                  className="cc-topbar-ctrl"
+                  aria-label="自进化记忆"
+                  onClick={() => setMemoryOverlayOpen(true)}
+                  data-testid="topbar-self-evolution-memory-btn"
+                >
+                  记忆
+                </Button>
+                <Button
+                  variant={optimizerOverlayOpen ? 'primary' : 'ghost'}
+                  size="sm"
+                  className="cc-topbar-ctrl"
+                  aria-label={
+                    activeHostOptimizerAlertCount > 0
+                      ? `项目自优化（${activeHostOptimizerAlertCount}）`
+                      : '项目自优化'
+                  }
+                  onClick={() => {
+                    setOptimizerFocusTarget({
+                      projectId: activeProject?.projectId ?? activeProjects[0]?.projectId ?? null,
+                      runId: null,
+                    });
+                    setOptimizerOverlayOpen(true);
+                  }}
+                  data-testid="topbar-project-optimizer-btn"
+                >
+                  <span className="cc-topbar-inbox-btn-inner">
+                    <span>自优化</span>
+                    {activeHostOptimizerAlertCount > 0 ? (
+                      <Badge
+                        tone="warning"
+                        numeric
+                        data-testid="topbar-project-optimizer-badge"
+                      >
+                        {activeHostOptimizerAlertCount}
+                      </Badge>
+                    ) : null}
+                  </span>
+                </Button>
+                <Button
+                  variant={inboxOverlayOpen ? 'primary' : 'secondary'}
+                  size="sm"
+                  className="cc-topbar-ctrl cc-topbar-inbox-pill"
+                  onClick={handleOpenUnifiedInbox}
+                  data-testid="topbar-unified-inbox-btn"
+                >
+                  <span className="cc-topbar-inbox-btn-inner">
+                    <span>收件箱</span>
+                    {totalUnmutedInboxCount > 0 ? (
+                      <Badge
+                        tone="danger"
+                        numeric
+                        data-testid="topbar-unified-inbox-badge"
+                      >
+                        {totalUnmutedInboxCount}
+                      </Badge>
+                    ) : null}
+                  </span>
+                </Button>
+                {biometricConfig.enabled && biometricConfig.credentialId ? (
+                  <IconButton
+                    ariaLabel="锁定"
+                    onClick={handleLockAppNow}
+                    data-testid="topbar-lock-now-btn"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="3.25" y="7" width="9.5" height="6.5" rx="1.5" stroke="currentColor" strokeWidth="1.35" />
+                      <path d="M5.5 7V5.25C5.5 3.87 6.62 2.75 8 2.75C9.38 2.75 10.5 3.87 10.5 5.25V7" stroke="currentColor" strokeWidth="1.35" />
+                    </svg>
+                  </IconButton>
+                ) : null}
+                <IconButton
+                  ariaLabel="环境体检与设置"
+                  onClick={() => handleOpenDoctorSettings('doctor')}
+                  data-testid="topbar-doctor-settings-btn"
+                >
+                  <span className="cc-topbar-icon-badge-wrap">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="8" cy="8" r="2.25" stroke="currentColor" strokeWidth="1.35" />
+                      <path
+                        d="M8 2.25V3.75M8 12.25V13.75M2.25 8H3.75M12.25 8H13.75M3.93 3.93L5 5M11 11L12.07 12.07M12.07 3.93L11 5M5 11L3.93 12.07"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                    {showDoctorWarningDot ? (
+                      <span
+                        className="cc-settings-topbar-dot cc-topbar-corner-dot"
+                        aria-label="宿主机环境存在待处理项"
+                        data-testid="topbar-doctor-warning-dot"
+                      />
+                    ) : null}
+                  </span>
+                </IconButton>
+                <IconButton
+                  ariaLabel={`已授权设备（${clients.length}）`}
+                  onClick={() => setDevicesOpen(true)}
+                  data-testid="open-devices-btn"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <rect x="2" y="3" width="8.5" height="6.25" rx="1.25" stroke="currentColor" strokeWidth="1.35" />
+                    <path d="M4.5 11.75H8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+                    <rect x="10.25" y="6.25" width="3.75" height="6.75" rx="1" stroke="currentColor" strokeWidth="1.35" />
+                  </svg>
+                  <span className="cc-sr-only">{`已授权设备（${clients.length}）`}</span>
+                </IconButton>
+                <IconButton
+                  ariaLabel="配对新设备"
+                  onClick={() => setWizardOpen(true)}
+                  data-testid="topbar-pair-new-btn"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+                  </svg>
+                </IconButton>
+                <IconButton
+                  ariaLabel={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+                  onClick={toggleTheme}
+                  data-testid="topbar-theme-toggle"
+                >
+                  {theme === 'dark' ? (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <circle cx="8" cy="8" r="3" stroke="currentColor" strokeWidth="1.35" />
+                      <path
+                        d="M8 2V3.25M8 12.75V14M2 8H3.25M12.75 8H14M3.76 3.76L4.64 4.64M11.36 11.36L12.24 12.24M12.24 3.76L11.36 4.64M4.64 11.36L3.76 12.24"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinecap="round"
+                      />
+                    </svg>
+                  ) : (
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path
+                        d="M12.75 9.85A5.25 5.25 0 0 1 6.15 3.25A5.5 5.5 0 1 0 12.75 9.85Z"
+                        stroke="currentColor"
+                        strokeWidth="1.35"
+                        strokeLinejoin="round"
+                      />
+                    </svg>
+                  )}
+                </IconButton>
+                {activeTask && desktopMainView === 'stream' ? (
+                  <IconButton
+                    ariaLabel={diffInspectorOpenForHeader ? '收起右侧检查器' : '展开右侧检查器'}
+                    active={diffInspectorOpenForHeader}
+                    shortcut={['Mod', '\\']}
+                    onClick={handleToggleDiffInspector}
+                    data-testid="topbar-inspector-toggle"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" stroke="currentColor" strokeWidth="1.3" />
+                      <path d="M10.25 2.5V13.5" stroke="currentColor" strokeWidth="1.3" />
+                    </svg>
+                  </IconButton>
+                ) : null}
+              </>
             )}
-            {!isMobile ? (
-              <Button
-                variant={quickApprovalOpen ? 'primary' : 'secondary'}
-                size="md"
-                onClick={() => {
-                  setCommandPaletteOpen(false);
-                  setQuickApprovalOpen(true);
-                  void handleRefreshUnifiedInbox();
-                }}
-                data-testid="topbar-quick-approval-btn"
-              >
-                <span
-                  className="cc-topbar-tray-inner"
-                  title={trayBadgeState.tooltip}
-                  data-tray-pending={trayBadgeState.pendingCount}
-                  data-tray-tooltip={trayBadgeState.tooltip}
-                >
-                  <span>快捷审批</span>
-                  {trayBadgeState.pendingCount > 0 ? (
-                    <Badge
-                      tone={trayBadgeState.urgentEscalationCount > 0 ? 'danger' : 'warning'}
-                      numeric
-                      data-testid="desktop-tray-pending-badge"
-                    >
-                      {trayBadgeState.pendingCount}
-                    </Badge>
-                  ) : null}
-                  <Kbd keys={['Mod', 'Shift', 'A']} />
-                </span>
-              </Button>
-            ) : null}
-            {!isMobile ? (
-              <div
-                className="cc-topbar-view-switch"
-                role="tablist"
-                aria-label="主工作区视图切换"
-                data-testid="topbar-main-view-switch"
-              >
-                <Button
-                  variant={desktopMainView === 'stream' ? 'primary' : 'ghost'}
-                  size="sm"
-                  role="tab"
-                  aria-selected={desktopMainView === 'stream'}
-                  onClick={() => setDesktopMainView('stream')}
-                  data-testid="topbar-view-stream-btn"
-                >
-                  会话流
-                </Button>
-                <Button
-                  variant={desktopMainView === 'kanban' ? 'primary' : 'ghost'}
-                  size="sm"
-                  role="tab"
-                  aria-selected={desktopMainView === 'kanban'}
-                  onClick={() => setDesktopMainView('kanban')}
-                  data-testid="topbar-view-kanban-btn"
-                >
-                  全局看板
-                </Button>
-              </div>
-            ) : null}
-            <Button
-              variant={memoryOverlayOpen ? 'primary' : 'secondary'}
-              size="md"
-              onClick={() => setMemoryOverlayOpen(true)}
-              data-testid="topbar-self-evolution-memory-btn"
-            >
-              自进化记忆
-            </Button>
-            <Button
-              variant={optimizerOverlayOpen ? 'primary' : 'secondary'}
-              size="md"
-              onClick={() => {
-                setOptimizerFocusTarget({
-                  projectId: activeProject?.projectId ?? activeProjects[0]?.projectId ?? null,
-                  runId: null,
-                });
-                setOptimizerOverlayOpen(true);
-              }}
-              data-testid="topbar-project-optimizer-btn"
-            >
-              <span className="cc-topbar-inbox-btn-inner">
-                <span>自优化</span>
-                {activeHostOptimizerAlertCount > 0 ? (
-                  <Badge
-                    tone="warning"
-                    numeric
-                    data-testid="topbar-project-optimizer-badge"
-                  >
-                    {activeHostOptimizerAlertCount}
-                  </Badge>
-                ) : null}
-              </span>
-            </Button>
-            <Button
-              variant={
-                (isMobile ? mobileRootTab === 'inbox' : inboxOverlayOpen) ? 'primary' : 'secondary'
-              }
-              size="md"
-              onClick={handleOpenUnifiedInbox}
-              data-testid="topbar-unified-inbox-btn"
-            >
-              <span className="cc-topbar-inbox-btn-inner">
-                <span>收件箱</span>
-                {totalUnmutedInboxCount > 0 ? (
-                  <Badge
-                    tone="warning"
-                    numeric
-                    data-testid="topbar-unified-inbox-badge"
-                  >
-                    {totalUnmutedInboxCount}
-                  </Badge>
-                ) : null}
-              </span>
-            </Button>
-            {biometricConfig.enabled && biometricConfig.credentialId ? (
-              <Button
-                variant="secondary"
-                size="md"
-                onClick={handleLockAppNow}
-                data-testid="topbar-lock-now-btn"
-              >
-                锁定
-              </Button>
-            ) : null}
-            <Button
-              variant="secondary"
-              size="md"
-              onClick={() => handleOpenDoctorSettings('doctor')}
-              data-testid="topbar-doctor-settings-btn"
-            >
-              {showDoctorWarningDot ? (
-                <span
-                  className="cc-settings-topbar-dot"
-                  aria-label="宿主机环境存在待处理项"
-                  data-testid="topbar-doctor-warning-dot"
-                />
-              ) : null}
-              环境体检与设置
-            </Button>
-            <Button
-              variant="secondary"
-              size="md"
-              onClick={() => setDevicesOpen(true)}
-              data-testid="open-devices-btn"
-            >
-              已授权设备（<span className="cc-tabular-num">{clients.length}</span>）
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              onClick={() => setWizardOpen(true)}
-              data-testid="topbar-pair-new-btn"
-            >
-              配对新设备
-            </Button>
-            <IconButton
-              ariaLabel={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
-              onClick={toggleTheme}
-              data-testid="topbar-theme-toggle"
-            >
-              <span aria-hidden="true">{theme === 'dark' ? '☀' : '☾'}</span>
-            </IconButton>
           </div>
         </header>
       ) : null}
@@ -6611,23 +6877,7 @@ export function PairingWorkspaceView() {
         {activeHost ? (
           isMobile ? (
             mobileRootTab === 'inbox' ? (
-              <div className="cc-workspace-stream-col" data-testid="mobile-inbox-root-view">
-                {hosts.length >= 1 ? (
-                  <div className="cc-mobile-drawer-host-bar">
-                    <MultiHostSwitcher
-                      hosts={hosts}
-                      activeHostId={activeHost.hostId}
-                      snapshotsByHost={snapshotsByHost}
-                      unmutedCountByHost={unmutedInboxByHost}
-                      onSelectHost={(hostId) => {
-                        void handleSelectHost(hostId);
-                      }}
-                      onOpenDiagnostics={() => setHostPopoverOpen(true)}
-                      onPairNewHost={() => setWizardOpen(true)}
-                      isMobile
-                    />
-                  </div>
-                ) : null}
+              <div className="cc-mobile-full-tab-col" data-testid="mobile-inbox-root-view">
                 <UnifiedInboxOverlay
                   open
                   mode="embedded"
@@ -6693,7 +6943,7 @@ export function PairingWorkspaceView() {
                 />
               </div>
             ) : mobileRootTab === 'quota' ? (
-              <div className="cc-mobile-full-tab-col" data-testid="mobile-quota-root-view">
+              <div className="cc-mobile-full-tab-col cc-mobile-quota-scroll" data-testid="mobile-quota-root-view">
                 <GlobalQuotaDashboard
                   open
                   mode="embedded"
@@ -6705,6 +6955,69 @@ export function PairingWorkspaceView() {
                   onOpenHostSettings={handleOpenHostSettingsForHost}
                   onOpenWorktreeGc={handleOpenWorktreeGc}
                 />
+                <section
+                  className="cc-mobile-settings-hub"
+                  aria-label="系统工具与设备管理"
+                  data-testid="mobile-settings-hub"
+                >
+                  <h3 className="cc-mobile-settings-hub-title">系统工具与设备管理</h3>
+                  <div className="cc-mobile-settings-hub-grid">
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="cc-mobile-settings-hub-btn"
+                      onClick={() => setMemoryOverlayOpen(true)}
+                    >
+                      自进化记忆
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="cc-mobile-settings-hub-btn"
+                      onClick={() => {
+                        setOptimizerFocusTarget({
+                          projectId: activeProject?.projectId ?? activeProjects[0]?.projectId ?? null,
+                          runId: null,
+                        });
+                        setOptimizerOverlayOpen(true);
+                      }}
+                    >
+                      项目自优化
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="cc-mobile-settings-hub-btn cc-tabular"
+                      onClick={() => setDevicesOpen(true)}
+                    >
+                      {`已授权设备（${clients.length}）`}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="cc-mobile-settings-hub-btn"
+                      onClick={() => setWizardOpen(true)}
+                    >
+                      配对新设备
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="md"
+                      className="cc-mobile-settings-hub-btn"
+                      onClick={toggleTheme}
+                    >
+                      {theme === 'dark' ? '切换浅色外观' : '切换深色外观'}
+                    </Button>
+                  </div>
+                </section>
+                <section
+                  className="cc-mobile-about-section"
+                  aria-label="关于与反馈"
+                  data-testid="mobile-about-section"
+                >
+                  <h3 className="cc-mobile-settings-hub-title">关于与反馈</h3>
+                  <QuietContactFooter noSafeAreaBottom />
+                </section>
               </div>
             ) : activeTask && !mobileTaskDetailOpen ? (
               <MobileSessionsRootView
@@ -6735,6 +7048,8 @@ export function PairingWorkspaceView() {
               projectsByHost={projectsByHost}
               tasksByHost={tasksByHost}
               offlineQueueByHost={queueByHost}
+              quotasByHost={quotasByHost}
+              settingsByHost={settingsByHost}
               isMobile={false}
               onJumpToTask={handleJumpFromKanban}
               onArchiveTask={handleArchiveTask}
@@ -6892,25 +7207,43 @@ export function PairingWorkspaceView() {
         )}
       </main>
 
-      <QuietContactFooter />
-
-      {isMobile &&
-      activeHost &&
-      (mobileRootTab !== 'sessions' || !activeTask || !mobileTaskDetailOpen) ? (
-        <MobileRootTabBar
-          activeTab={mobileRootTab}
-          unmutedInboxCount={totalUnmutedInboxCount}
-          onSelectTab={(tab) => {
-            setMobileTaskDetailOpen(false);
-            setMobileRootTab(tab);
-            if (tab === 'inbox') {
-              void handleRefreshUnifiedInbox();
-            } else if (tab === 'quota') {
-              refreshAllHostQuotasInBackground();
-            }
-          }}
-        />
-      ) : null}
+      {(() => {
+        const hasMobileRootTabBar = Boolean(
+          isMobile &&
+            activeHost &&
+            (mobileRootTab !== 'sessions' || !activeTask || !mobileTaskDetailOpen),
+        );
+        const hideShellFooter =
+          showSidebarAnchoredFooter ||
+          Boolean(
+            isMobile &&
+              activeHost &&
+              ((mobileRootTab === 'sessions' && activeProject && activeTask && mobileTaskDetailOpen) ||
+                mobileRootTab === 'quota'),
+          );
+        return (
+          <>
+            {!hideShellFooter ? (
+              <QuietContactFooter noSafeAreaBottom={hasMobileRootTabBar} />
+            ) : null}
+            {hasMobileRootTabBar ? (
+              <MobileRootTabBar
+                activeTab={mobileRootTab}
+                unmutedInboxCount={totalUnmutedInboxCount}
+                onSelectTab={(tab) => {
+                  setMobileTaskDetailOpen(false);
+                  setMobileRootTab(tab);
+                  if (tab === 'inbox') {
+                    void handleRefreshUnifiedInbox();
+                  } else if (tab === 'quota') {
+                    refreshAllHostQuotasInBackground();
+                  }
+                }}
+              />
+            ) : null}
+          </>
+        );
+      })()}
 
       {isMobile ? (
         <ResponsiveOverlay

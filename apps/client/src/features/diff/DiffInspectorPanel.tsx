@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
   ChangedFileSummary,
@@ -69,6 +69,8 @@ export interface DiffInspectorPanelProps {
   snapshot: HostConnectionSnapshot | null;
   task: TaskDetail;
   isMobile: boolean;
+  /** Suppresses redundant `Diff 审阅` title when hosted inside right-pane inspector tab bar. */
+  embeddedInTabs?: boolean;
   /** External jump target (e.g. clicking a `FileEditRow` in `EngineeringStreamView`). */
   focusedTarget?: { relPath: string; seq: number } | null;
   /** Live update counter incremented whenever `WorkspaceDiffUpdated` arrives for this task. */
@@ -190,6 +192,7 @@ function DiffInspectorPanelInner({
   snapshot,
   task,
   isMobile,
+  embeddedInTabs = false,
   focusedTarget = null,
   workspaceDiffRev = 0,
   liveComments = null,
@@ -201,6 +204,7 @@ function DiffInspectorPanelInner({
 }: DiffInspectorPanelProps) {
   const bridge = useClientBridge();
   const { externalIde, codeLigatures } = useTheme();
+  const remoteIdeHintId = useId();
 
   const isOffline =
     snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline' || !host.online;
@@ -1067,45 +1071,63 @@ function DiffInspectorPanelInner({
       data-testid="diff-inspector-panel"
       data-stage1-paint-ms={stage1PaintMs !== null ? String(stage1PaintMs) : ''}
     >
-      {/* Inspector Header (Strictly ONLY `Diff 审阅` — zero unimplemented PTY/Team/Asset tabs per CS-02) */}
-      <div className="cc-diff-header" data-testid="diff-inspector-header">
+      {/* Inspector Header (compact single-line toolbar when embedded in right tabs, Boards 02 & 03) */}
+      <div
+        className={`cc-diff-header${embeddedInTabs ? ' cc-diff-header--embedded' : ''}`}
+        data-testid="diff-inspector-header"
+      >
         <div className="cc-diff-header-title-row">
-          <h2 className="cc-diff-header-title">Diff 审阅</h2>
+          {!embeddedInTabs ? (
+            <h2 className="cc-diff-header-title">Diff 审阅</h2>
+          ) : null}
           {stats.fileCount > 0 ? (
             <Badge tone="neutral" numeric data-testid="diff-summary-badge">
-              {`已变更 ${stats.fileCount} 个文件 (+${stats.additions} -${stats.deletions})`}
+              {`${stats.fileCount} 个文件 (+${stats.additions} -${stats.deletions})`}
             </Badge>
+          ) : embeddedInTabs ? (
+            <span className="cc-diff-header-subtle-status">工作区变更</span>
+          ) : null}
+
+          {/* Desktop-only External IDE & Finder handoff (STRICTLY 0 DOM nodes on Mobile PWA per B-01) */}
+          {showDesktopIdeControls ? (
+            <div className="cc-diff-ide-actions" data-testid="diff-desktop-ide-actions">
+              <Button
+                variant="secondary"
+                size="sm"
+                className="cc-diff-ide-btn"
+                disabled={!localIdeAllowed || openingIde}
+                aria-describedby={remoteIdeDisabledReason ? remoteIdeHintId : undefined}
+                onClick={() => {
+                  void handleOpenExternalIde(false);
+                }}
+                data-testid="diff-open-external-ide-btn"
+              >
+                {formatExternalIdeButtonLabel(externalIde)}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="cc-diff-ide-btn"
+                disabled={!localIdeAllowed || openingIde}
+                aria-describedby={remoteIdeDisabledReason ? remoteIdeHintId : undefined}
+                onClick={() => {
+                  void handleOpenExternalIde(true);
+                }}
+                data-testid="diff-reveal-in-finder-btn"
+              >
+                {formatRevealButtonLabel(host.osKind)}
+              </Button>
+            </div>
           ) : null}
         </div>
-
-        {/* Desktop-only External IDE & Finder handoff (STRICTLY 0 DOM nodes on Mobile PWA per B-01) */}
-        {showDesktopIdeControls ? (
-          <div className="cc-diff-ide-actions" data-testid="diff-desktop-ide-actions">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={!localIdeAllowed || openingIde}
-              disabledReason={remoteIdeDisabledReason}
-              onClick={() => {
-                void handleOpenExternalIde(false);
-              }}
-              data-testid="diff-open-external-ide-btn"
-            >
-              {formatExternalIdeButtonLabel(externalIde)}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!localIdeAllowed || openingIde}
-              disabledReason={remoteIdeDisabledReason}
-              onClick={() => {
-                void handleOpenExternalIde(true);
-              }}
-              data-testid="diff-reveal-in-finder-btn"
-            >
-              {formatRevealButtonLabel(host.osKind)}
-            </Button>
-          </div>
+        {showDesktopIdeControls && remoteIdeDisabledReason ? (
+          <p
+            id={remoteIdeHintId}
+            className="cc-diff-remote-ide-hint"
+            data-testid="diff-remote-ide-hint"
+          >
+            {remoteIdeDisabledReason}
+          </p>
         ) : null}
       </div>
 

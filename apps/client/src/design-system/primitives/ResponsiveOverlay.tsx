@@ -34,6 +34,8 @@ export interface ResponsiveOverlayProps {
   onKeepEditing?: () => void;
   /** Optional handle allowing footer cancel buttons inside children to trigger the same `isDirty` guard as Esc/backdrop/X. */
   requestDismissRef?: MutableRefObject<(() => void) | null>;
+  /** Omits the standard modal title bar & body padding for Spotlight/Linear palettes (Board 04). */
+  hideHeader?: boolean;
   children: ReactNode;
   'data-testid'?: string;
 }
@@ -62,6 +64,7 @@ export function ResponsiveOverlay({
   dirtyConfirm,
   onKeepEditing,
   requestDismissRef,
+  hideHeader = false,
   children,
   'data-testid': testId,
 }: ResponsiveOverlayProps) {
@@ -330,6 +333,7 @@ export function ResponsiveOverlay({
               ? 'cc-overlay-panel--medium'
               : '',
     isAnchoredPopover ? 'cc-overlay-panel--anchored' : '',
+    hideHeader ? 'cc-overlay-panel--frameless' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -351,7 +355,8 @@ export function ResponsiveOverlay({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby={titleId}
+        aria-labelledby={hideHeader ? undefined : titleId}
+        aria-label={hideHeader ? title : undefined}
         tabIndex={-1}
         className={panelClass}
         style={
@@ -379,14 +384,16 @@ export function ResponsiveOverlay({
           </div>
         ) : null}
 
-        <div className="cc-overlay-header">
-          <h3 id={titleId} className="cc-overlay-title">
-            {title}
-          </h3>
-          <IconButton ariaLabel={`关闭 ${title}`} shortcut={['Esc']} onClick={requestDismiss}>
-            <span aria-hidden="true">×</span>
-          </IconButton>
-        </div>
+        {!hideHeader ? (
+          <div className="cc-overlay-header">
+            <h3 id={titleId} className="cc-overlay-title">
+              {title}
+            </h3>
+            <IconButton ariaLabel={`关闭 ${title}`} shortcut={['Esc']} onClick={requestDismiss}>
+              <span aria-hidden="true">×</span>
+            </IconButton>
+          </div>
+        ) : null}
 
         <div
           ref={bodyRef}

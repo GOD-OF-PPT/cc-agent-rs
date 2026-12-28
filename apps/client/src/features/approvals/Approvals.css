@@ -149,34 +149,19 @@
   gap: var(--space-2);
 }
 
-/* Desktop horizontal action bar (`允许本次`, `本会话信任`, `修改参数`, `拒绝`) */
+/* Desktop right-aligned action bar in natural DOM/Tab order per ui-design-spec §5.2 & Board 02:
+   [`修改参数` (far left)] ... [`拒绝`, `本会话信任 ⌥↵`, `允许本次 ⌘↵` (far right)] */
 .cc-approval-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-2);
   min-width: 0;
 }
 
-.cc-approval-btn-allow,
-.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-allow) {
-  order: 1;
-}
-
-.cc-approval-btn-trust,
-.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-trust) {
-  order: 2;
-}
-
-.cc-approval-btn-rewrite,
-.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-rewrite) {
-  order: 3;
-}
-
-.cc-approval-btn-reject,
-.cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-reject) {
-  order: 4;
-  margin-left: auto;
+.cc-approval-btn-rewrite {
+  margin-right: auto;
 }
 
 .cc-approval-btn-allow > span,

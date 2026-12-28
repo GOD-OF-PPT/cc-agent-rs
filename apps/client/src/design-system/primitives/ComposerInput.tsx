@@ -40,6 +40,8 @@ export interface ComposerInputProps {
   overlaySlot?: ReactNode;
   /** Compact `@` mention & image attachment chips rendered above `<textarea>`. */
   topSlot?: ReactNode;
+  /** Compact context metadata pills rendered inside the bottom-left composer footer. */
+  metaSlot?: ReactNode;
   /** Called strictly AFTER the Dual Chinese IME Guard passes; return `true` when menu consumed key. */
   onMenuKeyDown?: (event: ReactKeyboardEvent<HTMLTextAreaElement>) => boolean;
   onCaretOrTextChange?: (text: string, caret: number, composing: boolean) => void;
@@ -80,6 +82,7 @@ export function ComposerInput({
   canSubmitEmptyText = false,
   overlaySlot,
   topSlot,
+  metaSlot,
   onMenuKeyDown,
   onCaretOrTextChange,
   onCompositionChange,
@@ -367,11 +370,7 @@ export function ComposerInput({
               <span>图片</span>
             </Button>
           ) : null}
-          {draftScopeKey ? (
-            <span className="cc-mono" translate="no">
-              {draftScopeKey}
-            </span>
-          ) : null}
+          {metaSlot}
           {(submissionPhase === 'phase_progress' || submissionPhase === 'idle') && phaseText ? (
             <span role="status" data-testid="composer-phase-status">
               {phaseText}

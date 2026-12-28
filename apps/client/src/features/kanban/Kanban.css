@@ -14,6 +14,107 @@
   overflow: hidden;
 }
 
+.cc-kanban-telemetry-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4) 0;
+  background-color: var(--bg-app);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.cc-kanban-telemetry-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: var(--space-1);
+  padding: var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  min-width: 0;
+  text-align: left;
+}
+
+.cc-kanban-telemetry-card--interactive {
+  height: auto;
+  width: 100%;
+  white-space: normal;
+  align-items: stretch;
+}
+
+.cc-kanban-telemetry-card--interactive > span {
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-kanban-telemetry-card-inner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-kanban-telemetry-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-kanban-telemetry-label {
+  font-size: var(--text-caption);
+  color: var(--fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cc-kanban-telemetry-value {
+  font-size: var(--text-title-lg);
+  font-weight: 600;
+  color: var(--fg-primary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.cc-kanban-telemetry-sub {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-kanban-quota-track {
+  width: 100%;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background-color: var(--bg-active);
+  overflow: hidden;
+}
+
+.cc-kanban-quota-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background-color: var(--status-success);
+  transform-origin: left center;
+}
+
+.cc-kanban-quota-fill--warning {
+  background-color: var(--status-warning);
+}
+
+.cc-kanban-quota-fill--danger {
+  background-color: var(--status-danger);
+}
+
 .cc-kanban-toolbar {
   display: flex;
   flex-direction: column;
@@ -412,8 +513,7 @@
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
-  padding: var(--space-3);
-  padding-bottom: calc(var(--space-6) + 56px + env(safe-area-inset-bottom, 0px));
+  padding: var(--space-3) var(--space-3) var(--space-4);
   overflow-y: auto;
   overscroll-behavior: contain;
 }

@@ -1,11 +1,13 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AppError,
+  EffectiveSettings,
   HarnessKind,
   HostConnectionSnapshot,
   HostSummary,
   OfflineQueueItem,
   ProjectSummary,
+  QuotaSnapshotDto,
   TaskDetail,
 } from '../../bridge/generated';
 import {
@@ -17,6 +19,7 @@ import {
   VirtualList,
 } from '../../design-system';
 import { formatCompactRouteTierLabel, formatRttUs } from '../connection/routeFormatting';
+import { DEFAULT_QUOTA_WARNING_PCT, effectiveQuotaUsagePct } from '../quota';
 import { getHarnessDisplayName, getTaskStatusMeta } from '../tasks/taskValidation';
 import {
   GLOBAL_KANBAN_COLUMNS,
@@ -76,6 +79,8 @@ export interface GlobalKanbanViewProps {
   projectsByHost: Readonly<Record<string, readonly ProjectSummary[] | undefined>>;
   tasksByHost: Readonly<Record<string, readonly TaskDetail[] | undefined>>;
   offlineQueueByHost?: Readonly<Record<string, readonly OfflineQueueItem[] | undefined>>;
+  quotasByHost?: Readonly<Record<string, readonly QuotaSnapshotDto[] | undefined>>;
+  settingsByHost?: Readonly<Record<string, EffectiveSettings | null | undefined>>;
   isMobile?: boolean;
   onJumpToTask: (hostId: string, projectId: string, taskId: string) => boolean | void;
   onArchiveTask: (
@@ -96,6 +101,8 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({
   projectsByHost,
   tasksByHost,
   offlineQueueByHost = {},
+  quotasByHost = {},
+  settingsByHost = {},
   isMobile = false,
   onJumpToTask,
   onArchiveTask,
@@ -432,12 +439,152 @@ export const GlobalKanbanView = memo(function GlobalKanbanView({
 
   const selectedGcHostId = effectiveHostFilter !== 'all' ? effectiveHostFilter : undefined;
 
+  const telemetrySummary = useMemo(() => {
+    let onlineHosts = 0;
+    let directHosts = 0;
+    let offlineQueuedTotal = 0;
+    for (const host of hosts) {
+      const snap = snapshotsByHost[host.hostId];
+      const online = snap
+        ? snap.routeTier !== 'offline' && snap.phase !== 'offline'
+        : host.online;
+      if (online) {
+        onlineHosts += 1;
+        if (
+          !snap ||
+          snap.routeTier === 'tier0_ipc' ||
+          snap.routeTier === 'tier1_lan_quic' ||
+          snap.routeTier === 'tier2_p2p_quic'
+        ) {
+          directHosts += 1;
+        }
+      }
+      offlineQueuedTotal += offlineQueueByHost[host.hostId]?.length ?? 0;
+    }
+    const directPct = onlineHosts > 0 ? Math.round((directHosts / onlineHosts) * 100) : 0;
+
+    const nowMs = Date.now();
+    const quotaCards: Array<{
+      key: string;
+      title: string;
+      utilizationPct: number;
+      warnPct: number;
+      harness: HarnessKind;
+    }> = [];
+    for (const host of hosts) {
+      const hostQuotas = quotasByHost[host.hostId] ?? [];
+      const warnPct = settingsByHost[host.hostId]?.quotaWarningPct ?? DEFAULT_QUOTA_WARNING_PCT;
+      for (const q of hostQuotas) {
+        const pct = effectiveQuotaUsagePct(q, nowMs);
+        quotaCards.push({
+          key: `${host.hostId}:${q.harness}:${q.channelId}`,
+          title: `${host.alias} · ${getHarnessDisplayName(q.harness)}`,
+          utilizationPct: Math.max(0, Math.min(100, Math.round(pct * 10) / 10)),
+          warnPct,
+          harness: q.harness,
+        });
+      }
+    }
+    quotaCards.sort((a, b) => b.utilizationPct - a.utilizationPct);
+
+    return {
+      onlineHosts,
+      totalHosts: hosts.length,
+      directPct,
+      offlineQueuedTotal,
+      quotaCards: quotaCards.slice(0, 3),
+    };
+  }, [hosts, offlineQueueByHost, quotasByHost, settingsByHost, snapshotsByHost]);
+
   return (
     <section
       className="cc-kanban-root"
       aria-label="跨宿主机 7 列全局看板"
       data-testid="global-kanban-view"
     >
+      {!isMobile ? (
+        <div
+          className="cc-kanban-telemetry-strip"
+          aria-label="多机连线与额度遥测概览"
+          data-testid="kanban-telemetry-strip"
+        >
+          <div className="cc-kanban-telemetry-card">
+            <div className="cc-kanban-telemetry-head">
+              <span className="cc-kanban-telemetry-label">多机连接与密文信箱</span>
+              <Badge tone={telemetrySummary.onlineHosts > 0 ? 'success' : 'warning'} dot numeric>
+                {`${telemetrySummary.onlineHosts}/${telemetrySummary.totalHosts} 在线`}
+              </Badge>
+            </div>
+            <div className="cc-kanban-telemetry-value cc-tabular">
+              {`直连率 ${telemetrySummary.directPct}%`}
+            </div>
+            <div className="cc-kanban-telemetry-sub cc-tabular">
+              {`密文离线信箱待同步 ${telemetrySummary.offlineQueuedTotal} 条 · 零 VPS 数据库`}
+            </div>
+          </div>
+
+          {telemetrySummary.quotaCards.length > 0 ? (
+            telemetrySummary.quotaCards.map((card) => {
+              const isDanger = card.utilizationPct >= 95;
+              const isWarn = !isDanger && card.utilizationPct >= card.warnPct;
+              const fillMod = isDanger
+                ? ' cc-kanban-quota-fill--danger'
+                : isWarn
+                  ? ' cc-kanban-quota-fill--warning'
+                  : '';
+              return (
+                <Button
+                  key={card.key}
+                  variant="ghost"
+                  size="sm"
+                  className="cc-kanban-telemetry-card cc-kanban-telemetry-card--interactive"
+                  onClick={onOpenGlobalQuotaDashboard}
+                >
+                  <span className="cc-kanban-telemetry-card-inner">
+                    <span className="cc-kanban-telemetry-head">
+                      <span className="cc-kanban-telemetry-label" translate="no">
+                        {card.title}
+                      </span>
+                      <Badge
+                        tone={isDanger ? 'danger' : isWarn ? 'warning' : 'success'}
+                        numeric
+                      >
+                        {isDanger ? '接近耗尽' : isWarn ? '预警' : '健康'}
+                      </Badge>
+                    </span>
+                    <span className="cc-kanban-telemetry-value cc-tabular">
+                      {`${card.utilizationPct.toFixed(1)}%`}
+                    </span>
+                    <span className="cc-kanban-quota-track" aria-hidden="true">
+                      <span
+                        className={`cc-kanban-quota-fill${fillMod}`}
+                        style={{ transform: `scaleX(${Math.max(0.03, card.utilizationPct / 100)})` }}
+                      />
+                    </span>
+                  </span>
+                </Button>
+              );
+            })
+          ) : (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="cc-kanban-telemetry-card cc-kanban-telemetry-card--interactive"
+              onClick={onOpenGlobalQuotaDashboard}
+            >
+              <span className="cc-kanban-telemetry-card-inner">
+                <span className="cc-kanban-telemetry-head">
+                  <span className="cc-kanban-telemetry-label">等价模型互通额度大盘</span>
+                  <Badge tone="neutral">待探针上报</Badge>
+                </span>
+                <span className="cc-kanban-telemetry-sub">
+                  点击查看 Claude / Codex / Antigravity / Droid 实时订阅额度与安全点回切配置
+                </span>
+              </span>
+            </Button>
+          )}
+        </div>
+      ) : null}
       <div className="cc-kanban-toolbar">
         <div className="cc-kanban-toolbar-top">
           <div className="cc-kanban-heading-group">

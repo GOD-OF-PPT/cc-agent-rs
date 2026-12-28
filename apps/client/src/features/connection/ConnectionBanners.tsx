@@ -87,8 +87,8 @@ export function HostConnectionPill({ host, snapshot, onClick }: HostConnectionPi
 
   return (
     <Button
-      variant="secondary"
-      size="md"
+      variant="ghost"
+      size="sm"
       className="cc-conn-pill-btn"
       onClick={onClick}
       data-testid="host-switcher-btn"

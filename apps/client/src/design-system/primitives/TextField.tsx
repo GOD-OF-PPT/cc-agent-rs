@@ -21,6 +21,9 @@ export interface TextFieldProps {
   spellCheck?: boolean;
   inputRef?: RefObject<HTMLInputElement | null>;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  /** Renders borderless Spotlight/inline input without visible `<label>` (uses `aria-label`). */
+  frameless?: boolean;
+  hideLabel?: boolean;
   'data-testid'?: string;
 }
 
@@ -47,6 +50,8 @@ export function TextField({
   spellCheck = false,
   inputRef,
   textareaRef,
+  frameless = false,
+  hideLabel = false,
   'data-testid': testId,
 }: TextFieldProps) {
   const inputId = useId();
@@ -99,6 +104,7 @@ export function TextField({
 
   const inputClasses = [
     'cc-textfield-input',
+    frameless ? 'cc-textfield-input--frameless' : '',
     monospace ? 'cc-textfield-input--mono' : '',
     multiline ? 'cc-textfield-input--multiline' : '',
     error ? 'cc-textfield-input--invalid' : '',
@@ -108,9 +114,11 @@ export function TextField({
 
   return (
     <div className="cc-textfield">
-      <label className="cc-textfield-label" htmlFor={inputId}>
-        {label}
-      </label>
+      {!hideLabel ? (
+        <label className="cc-textfield-label" htmlFor={inputId}>
+          {label}
+        </label>
+      ) : null}
       {multiline ? (
         <textarea
           ref={resolvedTextareaRef}
@@ -125,6 +133,7 @@ export function TextField({
           autoComplete={autoComplete}
           spellCheck={spellCheck}
           translate={monospace ? 'no' : undefined}
+          aria-label={hideLabel ? label : undefined}
           aria-invalid={error ? true : undefined}
           aria-describedby={describedBy}
           data-testid={testId}
@@ -152,6 +161,7 @@ export function TextField({
           inputMode={inputMode}
           spellCheck={spellCheck}
           translate={monospace ? 'no' : undefined}
+          aria-label={hideLabel ? label : undefined}
           aria-invalid={error ? true : undefined}
           aria-describedby={describedBy}
           data-testid={testId}

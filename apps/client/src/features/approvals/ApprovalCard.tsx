@@ -577,50 +577,9 @@ export function ApprovalCard({
         </div>
       ) : null}
 
-      {/* Primary action bar: Desktop (`允许本次`, `本会话信任`, `修改参数`, `拒绝`) / Mobile (`拒绝` LEFT, `允许本次` RIGHT) */}
+      {/* Primary action bar: natural Desktop DOM/Tab order (`修改参数`, `拒绝`, `本会话信任`, `允许本次`) / Mobile 2-col (`拒绝` LEFT, `允许本次` RIGHT) */}
       {!isResolved && !isOfflineQueued ? (
         <div className="cc-approval-actions" data-testid={`approval-actions-${block.approvalId}`}>
-          <Button
-            variant="primary"
-            size="md"
-            className="cc-approval-btn-allow"
-            disabled={!canApprove}
-            disabledReason={approveDisabledReason}
-            onClick={() => {
-              void executeDecision('allow_once');
-            }}
-            data-testid={`approval-allow-once-btn-${block.approvalId}`}
-          >
-            <span className="cc-approval-btn-label">
-              <span>允许本次</span>
-              <span className="cc-approval-kbd-desktop">
-                <Kbd keys={['Mod', 'Enter']} />
-              </span>
-            </span>
-          </Button>
-
-          {/* Hard guard: STRICTLY omit `本会话信任` when `sessionTrustPrefix === null` (27 high-risk families & sensitive paths) */}
-          {block.sessionTrustPrefix !== null ? (
-            <Button
-              variant="secondary"
-              size="md"
-              className="cc-approval-btn-trust"
-              disabled={!canApprove}
-              disabledReason={approveDisabledReason}
-              onClick={() => {
-                void executeDecision('allow_session');
-              }}
-              data-testid={`approval-allow-session-btn-${block.approvalId}`}
-            >
-              <span className="cc-approval-btn-label">
-                <span>{`本会话信任 "${block.sessionTrustPrefix}"`}</span>
-                <span className="cc-approval-kbd-desktop">
-                  <Kbd keys={['Alt', 'Enter']} />
-                </span>
-              </span>
-            </Button>
-          ) : null}
-
           {block.supportsUpdatedInput ? (
             <Button
               variant="secondary"
@@ -645,6 +604,47 @@ export function ApprovalCard({
             data-testid={`approval-reject-btn-${block.approvalId}`}
           >
             拒绝
+          </Button>
+
+          {/* Hard guard: STRICTLY omit `本会话信任` when `sessionTrustPrefix === null` (27 high-risk families & sensitive paths) */}
+          {block.sessionTrustPrefix !== null ? (
+            <Button
+              variant="secondary"
+              size="md"
+              className="cc-approval-btn-trust"
+              disabled={!canApprove}
+              disabledReason={approveDisabledReason}
+              onClick={() => {
+                void executeDecision('allow_session');
+              }}
+              data-testid={`approval-allow-session-btn-${block.approvalId}`}
+            >
+              <span className="cc-approval-btn-label">
+                <span>{`本会话信任 "${block.sessionTrustPrefix}"`}</span>
+                <span className="cc-approval-kbd-desktop">
+                  <Kbd keys={['Alt', 'Enter']} />
+                </span>
+              </span>
+            </Button>
+          ) : null}
+
+          <Button
+            variant="primary"
+            size="md"
+            className="cc-approval-btn-allow"
+            disabled={!canApprove}
+            disabledReason={approveDisabledReason}
+            onClick={() => {
+              void executeDecision('allow_once');
+            }}
+            data-testid={`approval-allow-once-btn-${block.approvalId}`}
+          >
+            <span className="cc-approval-btn-label">
+              <span>允许本次</span>
+              <span className="cc-approval-kbd-desktop">
+                <Kbd keys={['Mod', 'Enter']} />
+              </span>
+            </span>
           </Button>
         </div>
       ) : null}

@@ -26,6 +26,7 @@ export interface ButtonProps {
   'aria-checked'?: boolean;
   'aria-expanded'?: boolean;
   'aria-pressed'?: boolean;
+  'aria-describedby'?: string;
   'aria-current'?: 'page' | 'step' | 'location' | 'date' | 'time' | 'true' | 'false' | boolean;
   'data-selected'?: 'true' | 'false';
   'data-resolution-tier'?: string;
@@ -56,6 +57,7 @@ export function Button({
   'aria-checked': ariaChecked,
   'aria-expanded': ariaExpanded,
   'aria-pressed': ariaPressed,
+  'aria-describedby': ariaDescribedBy,
   'aria-current': ariaCurrent,
   'data-selected': dataSelected,
   'data-resolution-tier': dataResolutionTier,
@@ -174,6 +176,9 @@ export function Button({
       ? normalizeEllipsis(loadingLabel)
       : children;
 
+  const mergedDescribedBy =
+    [disabledReason ? reasonId : null, ariaDescribedBy].filter(Boolean).join(' ') || undefined;
+
   const buttonNode = (
     <button
       type={type}
@@ -189,7 +194,7 @@ export function Button({
       aria-current={ariaCurrent}
       aria-busy={loading || undefined}
       aria-disabled={isDisabled || loading || undefined}
-      aria-describedby={disabledReason ? reasonId : undefined}
+      aria-describedby={mergedDescribedBy}
       data-armed={armed ? 'true' : undefined}
       data-loading-phase={loading ? (showSpinner ? 'visible' : 'silent') : undefined}
       data-selected={dataSelected}

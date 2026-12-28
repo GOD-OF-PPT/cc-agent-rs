@@ -4,14 +4,30 @@
 .cc-conn-pill-btn {
   max-width: 100%;
   min-width: 0;
+  padding: 0;
+  min-height: 26px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+}
+
+.cc-conn-pill-btn > span {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .cc-conn-pill-content {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   min-width: 0;
   max-width: 100%;
+}
+
+.cc-conn-pill-content > .cc-badge {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--space-0-5) var(--space-2);
 }
 
 .cc-conn-pill-text {
@@ -22,6 +38,14 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (max-width: 767px), (pointer: coarse) {
+  .cc-conn-pill-btn {
+    min-height: var(--control-h-sm);
+    height: var(--control-h-sm);
+    max-width: 120px;
+  }
 }
 
 .cc-conn-pill-sep {

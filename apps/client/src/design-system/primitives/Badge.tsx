@@ -16,6 +16,7 @@ export interface BadgeProps {
   dot?: boolean;
   pulse?: boolean;
   numeric?: boolean;
+  className?: string;
   children: ReactNode;
   'data-testid'?: string;
 }
@@ -25,6 +26,7 @@ export function Badge({
   dot = false,
   pulse = false,
   numeric = false,
+  className,
   children,
   'data-testid': testId,
 }: BadgeProps) {
@@ -32,6 +34,7 @@ export function Badge({
     'cc-badge',
     tone !== 'neutral' ? `cc-badge--${tone}` : '',
     numeric ? 'cc-badge--numeric' : '',
+    className ?? '',
   ]
     .filter(Boolean)
     .join(' ');

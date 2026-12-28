@@ -6020,6 +6020,20 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           onCaretOrTextChange={handleCaretOrTextChange}
           onCompositionChange={handleCompositionChange}
           draftScopeKey={scopeKey}
+          metaSlot={
+            task ? (
+              <span className="cc-stream-composer-ctx">
+                <Badge tone={task.defaultTriple.harness} dot>
+                  <span translate="no">
+                    {`${HARNESS_LABEL[task.defaultTriple.harness]} · ${task.defaultTriple.modelId}`}
+                  </span>
+                </Badge>
+                {!isMobileViewport ? (
+                  <span className="cc-stream-composer-ime-hint">IME 组字保护就绪</span>
+                ) : null}
+              </span>
+            ) : null
+          }
           placeholder={composerPlaceholder}
           textareaRef={composerTextareaRef}
           fileInputRef={composerFileInputRef}

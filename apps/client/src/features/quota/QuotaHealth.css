@@ -278,11 +278,7 @@
 }
 
 .cc-global-quota-stack--embedded {
-  flex: 1 1 auto;
   padding: var(--space-3);
-  padding-bottom: calc(var(--space-6) + 56px + env(safe-area-inset-bottom, 0px));
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .cc-global-quota-embedded-head {

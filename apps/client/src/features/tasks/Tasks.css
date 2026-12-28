@@ -3,18 +3,19 @@
    100% Layer-2/3 semantic tokens only (CS-04 compliant)
    ========================================================================== */
 
-/* Task Workspace Header (Center Column Top Strip) */
+/* Task Workspace Header (Center Column Edge-to-Edge Flush Top Strip) */
 .cc-task-header {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4);
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-hairline);
-  background-color: var(--bg-surface);
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-4);
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid var(--border-hairline);
+  background-color: var(--bg-app);
   width: 100%;
-  max-width: 860px;
-  margin: 0 auto;
+  max-width: none;
+  margin: 0;
   flex-shrink: 0;
   min-width: 0;
 }
@@ -33,13 +34,13 @@
   flex-direction: column;
   gap: var(--space-1);
   min-width: 0;
-  flex: 1 1 260px;
+  flex: 1 1 240px;
 }
 
 .cc-task-header-title-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: var(--space-2);
   min-width: 0;
 }
@@ -52,14 +53,15 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .cc-task-header-meta {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  gap: var(--space-1);
   font-size: var(--text-caption);
   color: var(--fg-secondary);
   min-width: 0;
@@ -68,20 +70,29 @@
 .cc-task-header-branch {
   display: inline-flex;
   align-items: center;
-  max-width: 220px;
+  max-width: 200px;
   min-width: 0;
   font-family: var(--font-mono);
   font-size: var(--text-caption);
-  color: var(--fg-primary);
+  color: var(--fg-muted);
 }
 
 .cc-task-header-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: var(--space-2);
+  gap: var(--space-1);
   flex-shrink: 0;
   max-width: 100%;
+}
+
+@media (min-width: 768px) and (pointer: fine) {
+  .cc-task-header-actions .cc-btn--sm {
+    min-height: 26px;
+    height: 26px;
+    padding: 0 var(--space-2);
+    font-size: var(--text-caption);
+  }
 }
 
 /* Create Task Overlay */
@@ -576,17 +587,42 @@
 
 @media (max-width: 767px), (pointer: coarse) {
   .cc-task-header {
-    padding: var(--space-2) var(--space-3);
+    padding: var(--space-1) var(--space-3) var(--space-2);
+    gap: var(--space-1);
+  }
+
+  .cc-task-header-main {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--space-1);
+  }
+
+  .cc-task-header-info {
+    flex: 0 0 auto;
     gap: var(--space-1);
   }
 
   .cc-task-header-meta {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
     gap: var(--space-1);
+  }
+
+  .cc-task-header-meta::-webkit-scrollbar {
+    display: none;
   }
 
   .cc-task-header-actions {
     width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
     justify-content: flex-start;
+  }
+
+  .cc-task-header-actions::-webkit-scrollbar {
+    display: none;
   }
 
   .cc-task-mode-grid,

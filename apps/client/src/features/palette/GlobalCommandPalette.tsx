@@ -17,6 +17,7 @@ import {
   Button,
   EmptyState,
   ErrorBanner,
+  IconButton,
   Kbd,
   MiddleTruncate,
   ResponsiveOverlay,
@@ -572,6 +573,7 @@ export function GlobalCommandPalette({
       altitude="palette"
       desktopVariant="modal"
       desktopSize="medium"
+      hideHeader
       data-testid="global-command-palette"
     >
       <div
@@ -584,18 +586,64 @@ export function GlobalCommandPalette({
         }}
       >
         <div className="cc-cmdk-search-bar">
-          <TextField
-            label="全局检索与快捷命令"
-            value={query}
-            onChange={setQuery}
-            onKeyDown={handleSearchKeyDown}
-            placeholder="输入关键词检索跨宿主机历史事件、任务或快捷命令…"
-            autoFocusDesktop={!isMobile}
-            autoComplete="off"
-            spellCheck={false}
-            inputRef={searchInputRef}
-            data-testid="cmdk-search-input"
-          />
+          <div className="cc-cmdk-spotlight-row">
+            <svg
+              className="cc-cmdk-search-icon"
+              width="16"
+              height="16"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.5" />
+              <path
+                d="M10.75 10.75L14 14"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+            <div className="cc-cmdk-input-wrap">
+              <TextField
+                label="全局检索与快捷命令"
+                frameless
+                hideLabel
+                value={query}
+                onChange={setQuery}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="输入关键词检索跨宿主机历史事件、任务或快捷命令…"
+                autoFocusDesktop={!isMobile}
+                autoComplete="off"
+                spellCheck={false}
+                inputRef={searchInputRef}
+                data-testid="cmdk-search-input"
+              />
+            </div>
+            {isHitsSettled && elapsedMs !== null && !searchError ? (
+              <span className="cc-cmdk-latency-pill cc-tabular" translate="no">
+                {`FTS5 ${elapsedMs.toFixed(1)}ms`}
+              </span>
+            ) : null}
+            {!isMobile ? (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="cc-cmdk-esc-btn"
+                aria-label="关闭全局检索与命令面板"
+                onClick={onClose}
+              >
+                <Kbd keys={['Esc']} />
+              </Button>
+            ) : (
+              <IconButton
+                ariaLabel="关闭全局检索与命令面板"
+                onClick={onClose}
+                data-testid="cmdk-mobile-close-btn"
+              >
+                <span aria-hidden="true">×</span>
+              </IconButton>
+            )}
+          </div>
 
           <div
             className="cc-cmdk-scope-bar"

@@ -6,10 +6,68 @@
 .cc-project-sidebar {
   display: flex;
   flex-direction: column;
-  gap: var(--space-3);
+  gap: var(--space-2);
   height: 100%;
   min-height: 0;
   min-width: 0;
+}
+
+.cc-sidebar-primary-nav {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.cc-sidebar-nav-item {
+  width: 100%;
+  min-height: var(--control-h-sm);
+  padding: 0 var(--space-2);
+  justify-content: flex-start;
+  color: var(--fg-secondary);
+  font-size: var(--text-body-sm);
+}
+
+.cc-sidebar-nav-item > span {
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-sidebar-nav-item--active {
+  background-color: var(--bg-active);
+  color: var(--fg-primary);
+}
+
+.cc-sidebar-nav-item-inner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-sidebar-nav-item-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-project-sidebar-footer {
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.cc-project-add-btn {
+  color: var(--fg-secondary);
+  font-size: var(--text-caption);
+  padding: 0 var(--space-1);
 }
 
 .cc-overlay-body .cc-project-sidebar {
@@ -23,22 +81,22 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding-bottom: var(--space-2);
-  border-bottom: 1px solid var(--border-hairline);
+  padding: 0 var(--space-1);
   flex-shrink: 0;
 }
 
 .cc-project-sidebar-title-wrap {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   min-width: 0;
 }
 
 .cc-project-sidebar-title {
-  font-size: var(--text-title-panel);
+  font-size: var(--text-caption);
   font-weight: 600;
-  color: var(--fg-primary);
+  color: var(--fg-muted);
+  letter-spacing: 0.02em;
 }
 
 .cc-project-sidebar-body {
@@ -210,17 +268,18 @@
 .cc-project-task-tree {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
-  padding-left: var(--space-3);
-  margin-left: var(--space-2);
-  border-left: 1px solid var(--border-hairline);
+  gap: var(--space-0-5);
+  padding-left: var(--space-2);
+  margin-left: var(--space-1);
+  border-left: 1px solid var(--border-subtle);
   min-width: 0;
 }
 
 .cc-tree-new-task-btn {
   width: 100%;
   justify-content: flex-start;
-  color: var(--fg-secondary);
+  color: var(--fg-muted);
+  font-size: var(--text-caption);
 }
 
 .cc-task-tree-list {
@@ -276,7 +335,7 @@
   width: 100%;
   height: auto;
   justify-content: flex-start;
-  padding: var(--space-2);
+  padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-sm);
   border: 1px solid transparent;
   text-align: left;
@@ -292,14 +351,14 @@
 .cc-task-tree-inner {
   display: flex;
   flex-direction: column;
-  gap: var(--space-1);
+  gap: var(--space-0-5);
   width: 100%;
   min-width: 0;
 }
 
 .cc-task-tree-btn--active {
-  background-color: var(--accent-primary-tint);
-  border-color: var(--accent-primary-border);
+  background-color: var(--bg-active);
+  border-color: var(--border-hairline);
 }
 
 .cc-task-tree-top {
@@ -418,22 +477,20 @@
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  padding: var(--space-1);
-  border-radius: var(--radius-md);
+  padding: 0;
+  border-radius: var(--radius-sm);
   border: 1px solid transparent;
   background-color: transparent;
   min-width: 0;
-  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+  transition: background-color 120ms ease-out;
 }
 
 .cc-project-row:hover {
   background-color: var(--bg-hover);
-  border-color: var(--border-subtle);
 }
 
 .cc-project-row--active {
-  background-color: var(--accent-primary-tint);
-  border-color: var(--accent-primary-border);
+  background-color: var(--bg-subtle);
 }
 
 .cc-project-select-btn {
@@ -441,7 +498,7 @@
   min-width: 0;
   justify-content: flex-start;
   height: auto;
-  padding: var(--space-2);
+  padding: var(--space-1) var(--space-2);
   text-align: left;
   white-space: normal;
 }
