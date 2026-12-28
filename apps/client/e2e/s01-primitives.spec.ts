@@ -73,7 +73,8 @@ test.describe('S-01 Production Zero-Stub & Zero-Leak Gate (Q1)', () => {
     await page.goto('http://127.0.0.1:4176/', { waitUntil: 'networkidle' });
     await expect(page.getByTestId('home-empty-state')).toBeVisible();
     await expect(page.getByRole('button', { name: '配对第一台宿主机' })).toHaveCount(1);
-    await expect(page.locator('button')).toHaveCount(1);
+    await expect(page.getByTestId('contact-footer-copy-btn')).toHaveCount(1);
+    await expect(page.locator('button')).toHaveCount(2);
     await expect(page.getByText('打开原语实验室')).toHaveCount(0);
     await expect(page.locator('a[href="mailto:gordonhu2025@gmail.com"]')).toBeVisible();
 
@@ -87,7 +88,8 @@ test.describe('S-01 Production Zero-Stub & Zero-Leak Gate (Q1)', () => {
     await expect(page.getByTestId('primitives-lab')).toHaveCount(0);
     await expect(page.getByTestId('home-empty-state')).toBeVisible();
     await expect(page.getByRole('button', { name: '配对第一台宿主机' })).toHaveCount(1);
-    await expect(page.locator('button')).toHaveCount(1);
+    await expect(page.getByTestId('contact-footer-copy-btn')).toHaveCount(1);
+    await expect(page.locator('button')).toHaveCount(2);
 
     expect(errors).toEqual([]);
     await context.close();

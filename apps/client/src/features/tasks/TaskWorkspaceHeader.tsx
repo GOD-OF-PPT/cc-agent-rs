@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type MemoExoticComponent,
+} from 'react';
 import type {
   AppError,
   EffectiveSettings,
@@ -31,6 +40,15 @@ import './Tasks.css';
 
 const CHANNEL_INLINE_DELAY_MS = 150;
 const CHANNEL_STALLED_DELAY_MS = 5_000;
+
+function memoWhenClosed<P extends { open: boolean }>(
+  Component: ComponentType<P>,
+): MemoExoticComponent<ComponentType<P>> {
+  return memo(Component, (prev, next) => !prev.open && !next.open);
+}
+
+const ClosedMemoExecutorHandoffOverlay = memoWhenClosed(ExecutorHandoffOverlay);
+const ClosedMemoSessionTrustOverlay = memoWhenClosed(SessionTrustOverlay);
 
 function isStructuredAppError(err: unknown): err is AppError {
   return (
@@ -104,9 +122,10 @@ export interface TaskWorkspaceHeaderProps {
   ) => Promise<{ clientCmdId: string; queuedOffline: boolean }>;
   onRevokeOfflineCommand?: (hostId: string, cmdId: string) => Promise<void>;
   onBackToMobileRoot?: () => void;
+  onOpenQuickStart?: () => void;
 }
 
-export function TaskWorkspaceHeader({
+export const TaskWorkspaceHeader = memo(function TaskWorkspaceHeader({
   task,
   hostAlias,
   doctorReport = null,
@@ -149,6 +168,7 @@ export function TaskWorkspaceHeader({
   onSetTaskMute,
   onRevokeOfflineCommand,
   onBackToMobileRoot,
+  onOpenQuickStart,
 }: TaskWorkspaceHeaderProps) {
   const [trustOpen, setTrustOpen] = useState(false);
   const [uncontrolledHandoffOpen, setUncontrolledHandoffOpen] = useState(false);
@@ -656,6 +676,7 @@ export function TaskWorkspaceHeader({
                 </Button>
               </div>
             ) : null}
+            <span className="cc-task-meta-divider" aria-hidden="true" />
             <Badge
               tone={task.workMode === 'worktree' ? 'success' : 'neutral'}
               data-testid="task-header-work-mode"
@@ -693,6 +714,16 @@ export function TaskWorkspaceHeader({
         </div>
 
         <div className="cc-task-header-actions">
+          {!isMobile && onOpenQuickStart ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onOpenQuickStart}
+              data-testid="task-header-quickstart-btn"
+            >
+              + 新任务
+            </Button>
+          ) : null}
           {onOpenGoalContract ? (
             <Button
               variant={task.goalState && task.goalState.status !== 'stopped' ? 'secondary' : 'ghost'}
@@ -1386,7 +1417,7 @@ export function TaskWorkspaceHeader({
       ) : null}
 
       {showHandoffSwitcher && onSwitchExecutor ? (
-        <ExecutorHandoffOverlay
+        <ClosedMemoExecutorHandoffOverlay
           open={handoffOpen}
           onClose={() => setHandoffOpen(false)}
           anchorRef={handoffAnchorRef}
@@ -1405,7 +1436,7 @@ export function TaskWorkspaceHeader({
       ) : null}
 
       {onRevokeSessionTrust ? (
-        <SessionTrustOverlay
+        <ClosedMemoSessionTrustOverlay
           open={trustOpen}
           onClose={() => setTrustOpen(false)}
           anchorRef={trustAnchorRef}
@@ -1416,4 +1447,4 @@ export function TaskWorkspaceHeader({
       ) : null}
     </header>
   );
-}
+});

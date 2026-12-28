@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type MemoExoticComponent,
+} from 'react';
 import type {
   AppError,
   AuthorizedClientSummary,
@@ -83,6 +92,7 @@ import {
   CreateTaskOverlay,
   ProjectQuickStartComposer,
   TaskWorkspaceHeader,
+  getTaskStatusMeta,
   type CreateTaskSubmitPayload,
 } from '../tasks';
 import {
@@ -199,6 +209,204 @@ function isStructuredAppError(err: unknown): err is AppError {
   );
 }
 
+const MAX_PROJECT_QUICKSTART_RECENT_TASKS = 5;
+const PROJECT_QUICKSTART_SENTINEL = '__project_quickstart__';
+
+const EMPTY_OFFLINE_QUEUE: OfflineQueueItem[] = [];
+const EMPTY_QUOTAS: QuotaSnapshotDto[] = [];
+const EMPTY_TEAM_TEMPLATES: TeamTemplateDto[] = [];
+const EMPTY_PROJECTS: ProjectSummary[] = [];
+const EMPTY_TASKS: TaskDetail[] = [];
+const EMPTY_EXTERNAL_SESSIONS: ExternalSessionSummary[] = [];
+const EMPTY_PENDING_OFFLINE_TASKS: PendingOfflineTaskView[] = [];
+const EMPTY_CLONE_JOBS: ActiveCloneJobView[] = [];
+const EMPTY_CRON_JOBS: CronJobSummary[] = [];
+const EMPTY_TASK_ASSETS: TaskAssetSummary[] = [];
+
+const TOPBAR_ICON_SIDEBAR = (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" stroke="currentColor" strokeWidth="1.3" />
+    <path d="M5.75 2.5V13.5" stroke="currentColor" strokeWidth="1.3" />
+  </svg>
+);
+const TOPBAR_ICON_SEARCH_13 = (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.4" />
+    <path d="M10.75 10.75L14 14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+  </svg>
+);
+const TOPBAR_ICON_SEARCH_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.5" />
+    <path d="M10.75 10.75L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+  </svg>
+);
+const TOPBAR_ICON_OPTIMIZER_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M8 2L9.4 6.2L13.5 7.5L9.4 8.8L8 13L6.6 8.8L2.5 7.5L6.6 6.2L8 2Z"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+const TOPBAR_ICON_MEMORY_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M8 2.25L13.5 5.25L8 8.25L2.5 5.25L8 2.25Z"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinejoin="round"
+    />
+    <path d="M2.5 8.25L8 11.25L13.5 8.25" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+    <path d="M2.5 11L8 14L13.5 11" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+  </svg>
+);
+const TOPBAR_ICON_INBOX_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M2.25 9.25L3.75 3.75H12.25L13.75 9.25V12.25C13.75 12.8 13.3 13.25 12.75 13.25H3.25C2.7 13.25 2.25 12.8 2.25 12.25V9.25Z"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinejoin="round"
+    />
+    <path d="M2.25 9.25H5.5L6.5 10.75H9.5L10.5 9.25H13.75" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
+  </svg>
+);
+const TOPBAR_ICON_LOCK_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="3.25" y="7" width="9.5" height="6.5" rx="1.5" stroke="currentColor" strokeWidth="1.35" />
+    <path d="M5.5 7V5.25C5.5 3.87 6.62 2.75 8 2.75C9.38 2.75 10.5 3.87 10.5 5.25V7" stroke="currentColor" strokeWidth="1.35" />
+  </svg>
+);
+const TOPBAR_ICON_LOCK_14 = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="3.25" y="7" width="9.5" height="6.5" rx="1.5" stroke="currentColor" strokeWidth="1.35" />
+    <path d="M5.5 7V5.25C5.5 3.87 6.62 2.75 8 2.75C9.38 2.75 10.5 3.87 10.5 5.25V7" stroke="currentColor" strokeWidth="1.35" />
+  </svg>
+);
+const TOPBAR_ICON_SLIDERS_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M2.5 4.25H6.25M9.75 4.25H13.5M2.5 8H10M13 8H13.5M2.5 11.75H4.75M8.25 11.75H13.5"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+    <circle cx="8" cy="4.25" r="1.5" stroke="currentColor" strokeWidth="1.35" />
+    <circle cx="11.5" cy="8" r="1.5" stroke="currentColor" strokeWidth="1.35" />
+    <circle cx="6.5" cy="11.75" r="1.5" stroke="currentColor" strokeWidth="1.35" />
+  </svg>
+);
+const TOPBAR_ICON_SLIDERS_14 = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M2.5 4.25H6.25M9.75 4.25H13.5M2.5 8H10M13 8H13.5M2.5 11.75H4.75M8.25 11.75H13.5"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+    <circle cx="8" cy="4.25" r="1.5" stroke="currentColor" strokeWidth="1.35" />
+    <circle cx="11.5" cy="8" r="1.5" stroke="currentColor" strokeWidth="1.35" />
+    <circle cx="6.5" cy="11.75" r="1.5" stroke="currentColor" strokeWidth="1.35" />
+  </svg>
+);
+const TOPBAR_ICON_DEVICES_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="2" y="3" width="8.5" height="6.25" rx="1.25" stroke="currentColor" strokeWidth="1.35" />
+    <path d="M4.5 11.75H8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    <rect x="10.25" y="6.25" width="3.75" height="6.75" rx="1" stroke="currentColor" strokeWidth="1.35" />
+  </svg>
+);
+const TOPBAR_ICON_DEVICES_14 = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="2" y="3" width="8.5" height="6.25" rx="1.25" stroke="currentColor" strokeWidth="1.35" />
+    <path d="M4.5 11.75H8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    <rect x="10.25" y="6.25" width="3.75" height="6.75" rx="1" stroke="currentColor" strokeWidth="1.35" />
+  </svg>
+);
+const TOPBAR_ICON_PLUS_16 = (
+  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+  </svg>
+);
+const TOPBAR_ICON_SUN_15 = (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="3" stroke="currentColor" strokeWidth="1.35" />
+    <path
+      d="M8 2V3.25M8 12.75V14M2 8H3.25M12.75 8H14M3.76 3.76L4.64 4.64M11.36 11.36L12.24 12.24M12.24 3.76L11.36 4.64M4.64 11.36L3.76 12.24"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+const TOPBAR_ICON_MOON_15 = (
+  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M12.75 9.85A5.25 5.25 0 0 1 6.15 3.25A5.5 5.5 0 1 0 12.75 9.85Z"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+const TOPBAR_ICON_SUN_14 = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="3" stroke="currentColor" strokeWidth="1.35" />
+    <path
+      d="M8 2V3.25M8 12.75V14M2 8H3.25M12.75 8H14M3.76 3.76L4.64 4.64M11.36 11.36L12.24 12.24M12.24 3.76L11.36 4.64M4.64 11.36L3.76 12.24"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinecap="round"
+    />
+  </svg>
+);
+const TOPBAR_ICON_MOON_14 = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M12.75 9.85A5.25 5.25 0 0 1 6.15 3.25A5.5 5.5 0 1 0 12.75 9.85Z"
+      stroke="currentColor"
+      strokeWidth="1.35"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+const TOPBAR_ICON_INSPECTOR_14 = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" stroke="currentColor" strokeWidth="1.3" />
+    <path d="M10.25 2.5V13.5" stroke="currentColor" strokeWidth="1.3" />
+  </svg>
+);
+
+function memoWhenClosed<P extends { open: boolean }>(
+  Component: ComponentType<P>,
+): MemoExoticComponent<ComponentType<P>> {
+  return memo(Component, (prev, next) => !prev.open && !next.open);
+}
+
+const ClosedMemoAddProjectOverlay = memoWhenClosed(AddProjectOverlay);
+const ClosedMemoV1ProjectImportOverlay = memoWhenClosed(V1ProjectImportOverlay);
+const ClosedMemoProjectSettingsOverlay = memoWhenClosed(ProjectSettingsOverlay);
+const ClosedMemoCreateTaskOverlay = memoWhenClosed(CreateTaskOverlay);
+const ClosedMemoGoalContractOverlay = memoWhenClosed(GoalContractOverlay);
+const ClosedMemoTaskDisposalOverlay = memoWhenClosed(TaskDisposalOverlay);
+const ClosedMemoExternalSessionPreviewOverlay = memoWhenClosed(ExternalSessionPreviewOverlay);
+const ClosedMemoPairingWizardOverlay = memoWhenClosed(PairingWizardOverlay);
+const ClosedMemoAuthorizedDevicesOverlay = memoWhenClosed(AuthorizedDevicesOverlay);
+const ClosedMemoConnectionDiagnosticsOverlay = memoWhenClosed(ConnectionDiagnosticsOverlay);
+const ClosedMemoOfflineMailboxOverlay = memoWhenClosed(OfflineMailboxOverlay);
+const ClosedMemoUpgradeGuideOverlay = memoWhenClosed(UpgradeGuideOverlay);
+const ClosedMemoHostDoctorSettingsOverlay = memoWhenClosed(HostDoctorSettingsOverlay);
+const ClosedMemoGlobalQuotaDashboard = memoWhenClosed(GlobalQuotaDashboard);
+const ClosedMemoWorktreeGcOverlay = memoWhenClosed(WorktreeGcOverlay);
+const ClosedMemoCronAutomationOverlay = memoWhenClosed(CronAutomationOverlay);
+const ClosedMemoSelfEvolutionMemoryOverlay = memoWhenClosed(SelfEvolutionMemoryOverlay);
+const ClosedMemoProjectOptimizationOverlay = memoWhenClosed(ProjectOptimizationOverlay);
+const ClosedMemoGlobalCommandPalette = memoWhenClosed(GlobalCommandPalette);
+const ClosedMemoQuickApprovalFloatingOverlay = memoWhenClosed(QuickApprovalFloatingOverlay);
+
 export function PairingWorkspaceView() {
   const bridge = useClientBridge();
   const { theme, toggleTheme } = useTheme();
@@ -286,6 +494,7 @@ export function PairingWorkspaceView() {
     seq: number;
   } | null>(null);
   const [activeDiffEditorDirty, setActiveDiffEditorDirty] = useState(false);
+  const [inspectorSplitPty, setInspectorSplitPty] = useState(false);
   const [workspaceDiffRevByScope, setWorkspaceDiffRevByScope] = useState<Record<string, number>>(
     {},
   );
@@ -572,7 +781,9 @@ export function PairingWorkspaceView() {
   const activeSnapshot: HostConnectionSnapshot | null = activeHost
     ? (snapshotsByHost[activeHost.hostId] ?? null)
     : null;
-  const activeQueue: OfflineQueueItem[] = activeHost ? (queueByHost[activeHost.hostId] ?? []) : [];
+  const activeQueue: OfflineQueueItem[] = activeHost
+    ? (queueByHost[activeHost.hostId] ?? EMPTY_OFFLINE_QUEUE)
+    : EMPTY_OFFLINE_QUEUE;
   const activeDoctor: HostDoctorReport | null = activeHost
     ? (doctorByHost[activeHost.hostId] ?? null)
     : null;
@@ -586,38 +797,52 @@ export function PairingWorkspaceView() {
     ? (settingsByHost[activeHost.hostId] ?? null)
     : null;
   const activeQuotas: QuotaSnapshotDto[] = activeHost
-    ? (quotasByHost[activeHost.hostId] ?? [])
-    : [];
+    ? (quotasByHost[activeHost.hostId] ?? EMPTY_QUOTAS)
+    : EMPTY_QUOTAS;
   const activeTeamTemplates: TeamTemplateDto[] = activeHost
-    ? (teamTemplatesByHost[activeHost.hostId] ?? [])
-    : [];
+    ? (teamTemplatesByHost[activeHost.hostId] ?? EMPTY_TEAM_TEMPLATES)
+    : EMPTY_TEAM_TEMPLATES;
   const activeProjects: ProjectSummary[] = activeHost
-    ? (projectsByHost[activeHost.hostId] ?? [])
-    : [];
-  const activeTasks: TaskDetail[] = activeHost ? (tasksByHost[activeHost.hostId] ?? []) : [];
+    ? (projectsByHost[activeHost.hostId] ?? EMPTY_PROJECTS)
+    : EMPTY_PROJECTS;
+  const activeTasks: TaskDetail[] = activeHost
+    ? (tasksByHost[activeHost.hostId] ?? EMPTY_TASKS)
+    : EMPTY_TASKS;
   const activeExternalSessions: ExternalSessionSummary[] = activeHost
-    ? (externalSessionsByHost[activeHost.hostId] ?? [])
-    : [];
+    ? (externalSessionsByHost[activeHost.hostId] ?? EMPTY_EXTERNAL_SESSIONS)
+    : EMPTY_EXTERNAL_SESSIONS;
   const activePendingOfflineTasks: PendingOfflineTaskView[] = activeHost
-    ? (pendingOfflineTasksByHost[activeHost.hostId] ?? [])
-    : [];
+    ? (pendingOfflineTasksByHost[activeHost.hostId] ?? EMPTY_PENDING_OFFLINE_TASKS)
+    : EMPTY_PENDING_OFFLINE_TASKS;
   const activeProjectId: string | null = activeHost
     ? (activeProjectIdByHost[activeHost.hostId] ?? activeProjects[0]?.projectId ?? null)
     : null;
   activeProjectIdRef.current = activeProjectId;
   const activeProject: ProjectSummary | null =
     activeProjects.find((p) => p.projectId === activeProjectId) ?? null;
-  const activeProjectTasks: TaskDetail[] = activeProject
-    ? activeTasks.filter((t) => t.projectId === activeProject.projectId)
-    : [];
-  const activeProjectPendingOfflineTasks: PendingOfflineTaskView[] = activeProject
-    ? activePendingOfflineTasks.filter((t) => t.projectId === activeProject.projectId)
-    : [];
+  const activeProjectTasks: TaskDetail[] = useMemo(
+    () =>
+      activeProject
+        ? activeTasks.filter((t) => t.projectId === activeProject.projectId)
+        : EMPTY_TASKS,
+    [activeProject, activeTasks],
+  );
+  const activeProjectPendingOfflineTasks: PendingOfflineTaskView[] = useMemo(
+    () =>
+      activeProject
+        ? activePendingOfflineTasks.filter((t) => t.projectId === activeProject.projectId)
+        : EMPTY_PENDING_OFFLINE_TASKS,
+    [activeProject, activePendingOfflineTasks],
+  );
   const rawActiveTaskId: string | null = activeHost
     ? (activeTaskIdByHost[activeHost.hostId] ?? null)
     : null;
   const activeTask: TaskDetail | null = activeProject
-    ? (activeProjectTasks.find((t) => t.taskId === rawActiveTaskId) ?? activeProjectTasks[0] ?? null)
+    ? rawActiveTaskId === PROJECT_QUICKSTART_SENTINEL
+      ? null
+      : (activeProjectTasks.find((t) => t.taskId === rawActiveTaskId) ??
+          activeProjectTasks[0] ??
+          null)
     : null;
   const settingsProject: ProjectSummary | null = settingsProjectId
     ? (activeProjects.find((p) => p.projectId === settingsProjectId) ?? null)
@@ -626,8 +851,8 @@ export function PairingWorkspaceView() {
     ? (activeProjects.find((p) => p.projectId === createTaskProjectId) ?? null)
     : null;
   const activeCloneJobs: ActiveCloneJobView[] = activeHost
-    ? (cloneJobsByHost[activeHost.hostId] ?? [])
-    : [];
+    ? (cloneJobsByHost[activeHost.hostId] ?? EMPTY_CLONE_JOBS)
+    : EMPTY_CLONE_JOBS;
   const showDoctorWarningDot = hasDoctorEnvironmentWarning(activeDoctor);
 
   const unifiedInboxItems = useMemo(() => {
@@ -1002,6 +1227,7 @@ export function PairingWorkspaceView() {
           setTasksByHost((prev) => ({ ...prev, [hostId]: nextTasks }));
           setActiveTaskIdByHost((prev) => {
             const cur = prev[hostId];
+            if (cur === PROJECT_QUICKSTART_SENTINEL) return prev;
             if (cur && nextTasks.some((t) => t.taskId === cur)) return prev;
             return { ...prev, [hostId]: nextTasks[0]?.taskId ?? null };
           });
@@ -1165,6 +1391,7 @@ export function PairingWorkspaceView() {
           setTasksByHost((prev) => ({ ...prev, [hostId]: nextTasks }));
           setActiveTaskIdByHost((prev) => {
             const cur = prev[hostId];
+            if (cur === PROJECT_QUICKSTART_SENTINEL) return prev;
             if (cur && nextTasks.some((t) => t.taskId === cur)) return prev;
             return { ...prev, [hostId]: nextTasks[0]?.taskId ?? null };
           });
@@ -2374,11 +2601,11 @@ export function PairingWorkspaceView() {
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
           setTasksByHost((prev) => {
             const list = prev[env.hostId] ?? [];
-            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            if (!list.some((t) => t.taskId === targetTaskId)) return prev;
             return {
               ...prev,
               [env.hostId]: list.map((t) => {
-                if (t.taskId !== env.taskId) return t;
+                if (t.taskId !== targetTaskId) return t;
                 if (t.status === 'completed' || t.status === 'cancelled') return t;
                 return {
                   ...t,
@@ -2404,6 +2631,7 @@ export function PairingWorkspaceView() {
           });
         } else if (env.event.kind === 'approval_resolved' && env.taskId) {
           const resolvedId = env.event.approval_id;
+          const targetTaskId = env.taskId;
           liveApprovalsVerRef.current[env.hostId] =
             (liveApprovalsVerRef.current[env.hostId] ?? 0) + 1;
           setPendingApprovalsByHost((prev) => {
@@ -2416,11 +2644,11 @@ export function PairingWorkspaceView() {
           liveTasksVerRef.current[env.hostId] = (liveTasksVerRef.current[env.hostId] ?? 0) + 1;
           setTasksByHost((prev) => {
             const list = prev[env.hostId] ?? [];
-            if (!list.some((t) => t.taskId === env.taskId)) return prev;
+            if (!list.some((t) => t.taskId === targetTaskId)) return prev;
             return {
               ...prev,
               [env.hostId]: list.map((t) => {
-                if (t.taskId !== env.taskId) return t;
+                if (t.taskId !== targetTaskId) return t;
                 const nextPending = Math.max(0, (t.pendingApprovalCount ?? 1) - 1);
                 const nextStatus =
                   nextPending === 0 && t.status === 'awaiting_approval' ? 'running' : t.status;
@@ -3989,18 +4217,41 @@ export function PairingWorkspaceView() {
   const handleSelectProject = useCallback((projectId: string) => {
     const hostId = selectedHostIdRef.current;
     if (!hostId) return;
+    const prevProjectId = activeProjectIdRef.current;
     setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: projectId }));
     const projectTasks = (tasksByHostRef.current[hostId] ?? []).filter(
       (t) => t.projectId === projectId,
     );
     setActiveTaskIdByHost((prev) => {
       const cur = prev[hostId];
-      if (cur && projectTasks.some((t) => t.taskId === cur)) return prev;
+      if (
+        projectId === prevProjectId &&
+        projectTasks.length > 0 &&
+        cur !== PROJECT_QUICKSTART_SENTINEL
+      ) {
+        return { ...prev, [hostId]: PROJECT_QUICKSTART_SENTINEL };
+      }
+      if (cur && cur !== PROJECT_QUICKSTART_SENTINEL && projectTasks.some((t) => t.taskId === cur)) {
+        return prev;
+      }
       return { ...prev, [hostId]: projectTasks[0]?.taskId ?? null };
     });
     setCancelTaskError(null);
     if (isMobileRef.current) {
+      setMobileRootTab('sessions');
+      setMobileTaskDetailOpen(true);
       setMobileProjectsOpen(false);
+    }
+  }, []);
+
+  const handleOpenProjectQuickStart = useCallback(() => {
+    const hostId = selectedHostIdRef.current;
+    if (!hostId) return;
+    setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: PROJECT_QUICKSTART_SENTINEL }));
+    setCancelTaskError(null);
+    if (isMobileRef.current) {
+      setMobileRootTab('sessions');
+      setMobileTaskDetailOpen(true);
     }
   }, []);
 
@@ -4520,7 +4771,7 @@ export function PairingWorkspaceView() {
   }, [handleOpenDoctorSettings]);
 
   const activeCronJobs = useMemo(
-    () => (activeHost ? (cronJobsByHost[activeHost.hostId] ?? []) : []),
+    () => (activeHost ? (cronJobsByHost[activeHost.hostId] ?? EMPTY_CRON_JOBS) : EMPTY_CRON_JOBS),
     [activeHost, cronJobsByHost],
   );
 
@@ -5100,61 +5351,109 @@ export function PairingWorkspaceView() {
     !isMobile && activeHost && desktopMainView === 'stream' && !sidebarCollapsed,
   );
 
-  const projectSidebarNode = activeHost ? (
-    <ProjectSidebar
-      hostId={activeHost.hostId}
-      hostAlias={activeHost.alias}
-      projects={activeProjects}
-      projectsLoading={projectsLoading}
-      projectsError={projectsError}
-      activeProjectId={activeProjectId}
-      tasks={activeTasks}
-      pendingOfflineTasks={activePendingOfflineTasks}
-      activeTaskId={activeTask?.taskId ?? null}
-      revokingOfflineIds={revokingOfflineIds}
-      cloneJobs={activeCloneJobs}
-      onSelectProject={handleSelectProject}
-      onSelectTask={handleSelectTask}
-      onOpenCreateTask={handleSidebarOpenCreateTask}
-      onRevokeOfflineTask={handleSidebarRevokeOfflineTask}
-      onOpenAddProject={handleSidebarOpenAddProject}
-      onOpenProjectSettings={handleOpenProjectSettings}
-      onCancelClone={handleSidebarCancelClone}
-      onRetryClone={handleRetryClone}
-      onDismissFailedClone={handleDismissFailedClone}
-      onOpenHostDoctor={handleSidebarOpenHostDoctor}
-      onRetryLoadProjects={handleSidebarRetryLoadProjects}
-      quotas={activeQuotas}
-      effectiveSettings={activeSettings}
-      isOffline={
-        activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
-      }
-      onOpenQuotaSettings={handleOpenQuotaSettings}
-      onOpenGlobalQuotaDashboard={handleOpenGlobalQuotaDashboard}
-      onArchiveTask={handleSidebarArchiveTask}
-      onRevokeOfflineArchive={handleSidebarRevokeOfflineArchive}
-      onOpenOfflineQueue={handleOpenOfflineQueueModal}
-      externalSessions={activeExternalSessions}
-      externalScanPhase={externalScanPhase}
-      externalScanError={externalScanError}
-      selectedExternalId={previewExternalSession?.externalId ?? null}
-      onRefreshExternalSessions={handleRefreshExternalSessions}
-      onCancelExternalScan={handleCancelExternalScan}
-      onSelectExternalSession={handleSelectExternalSession}
-      onReconnectHost={() => {
-        void handleReconnectNow();
-      }}
-      cronJobs={activeCronJobs}
-      onOpenCronAutomation={handleOpenCronAutomation}
-      desktopVibrancy={!isMobile}
-      unmutedInboxCount={!isMobile ? totalUnmutedInboxCount : undefined}
-      totalKanbanTasksCount={!isMobile ? totalActiveKanbanTasksCount : undefined}
-      desktopMainView={!isMobile ? desktopMainView : undefined}
-      onOpenUnifiedInbox={!isMobile ? handleOpenUnifiedInbox : undefined}
-      onSelectMainView={!isMobile ? setDesktopMainView : undefined}
-      showContactFooter={showSidebarAnchoredFooter}
-    />
-  ) : null;
+  const activeTaskIdForSidebar = activeTask?.taskId ?? null;
+  const selectedExternalIdForSidebar = previewExternalSession?.externalId ?? null;
+  const projectSidebarNode = useMemo(
+    () =>
+      activeHost ? (
+        <ProjectSidebar
+          hostId={activeHost.hostId}
+          hostAlias={activeHost.alias}
+          projects={activeProjects}
+          projectsLoading={projectsLoading}
+          projectsError={projectsError}
+          activeProjectId={activeProjectId}
+          tasks={activeTasks}
+          pendingOfflineTasks={activePendingOfflineTasks}
+          activeTaskId={activeTaskIdForSidebar}
+          revokingOfflineIds={revokingOfflineIds}
+          cloneJobs={activeCloneJobs}
+          onSelectProject={handleSelectProject}
+          onSelectTask={handleSelectTask}
+          onOpenCreateTask={handleSidebarOpenCreateTask}
+          onRevokeOfflineTask={handleSidebarRevokeOfflineTask}
+          onOpenAddProject={handleSidebarOpenAddProject}
+          onOpenProjectSettings={handleOpenProjectSettings}
+          onCancelClone={handleSidebarCancelClone}
+          onRetryClone={handleRetryClone}
+          onDismissFailedClone={handleDismissFailedClone}
+          onOpenHostDoctor={handleSidebarOpenHostDoctor}
+          onRetryLoadProjects={handleSidebarRetryLoadProjects}
+          quotas={activeQuotas}
+          effectiveSettings={activeSettings}
+          isOffline={isActiveHostOffline}
+          onOpenQuotaSettings={handleOpenQuotaSettings}
+          onOpenGlobalQuotaDashboard={handleOpenGlobalQuotaDashboard}
+          onArchiveTask={handleSidebarArchiveTask}
+          onRevokeOfflineArchive={handleSidebarRevokeOfflineArchive}
+          onOpenOfflineQueue={handleOpenOfflineQueueModal}
+          externalSessions={activeExternalSessions}
+          externalScanPhase={externalScanPhase}
+          externalScanError={externalScanError}
+          selectedExternalId={selectedExternalIdForSidebar}
+          onRefreshExternalSessions={handleRefreshExternalSessions}
+          onCancelExternalScan={handleCancelExternalScan}
+          onSelectExternalSession={handleSelectExternalSession}
+          onReconnectHost={handleReconnectNow}
+          cronJobs={activeCronJobs}
+          onOpenCronAutomation={handleOpenCronAutomation}
+          desktopVibrancy={!isMobile}
+          unmutedInboxCount={!isMobile ? totalUnmutedInboxCount : undefined}
+          totalKanbanTasksCount={!isMobile ? totalActiveKanbanTasksCount : undefined}
+          desktopMainView={!isMobile ? desktopMainView : undefined}
+          onOpenUnifiedInbox={!isMobile ? handleOpenUnifiedInbox : undefined}
+          onSelectMainView={!isMobile ? setDesktopMainView : undefined}
+          showContactFooter={showSidebarAnchoredFooter}
+        />
+      ) : null,
+    [
+      activeHost,
+      activeProjects,
+      projectsLoading,
+      projectsError,
+      activeProjectId,
+      activeTasks,
+      activePendingOfflineTasks,
+      activeTaskIdForSidebar,
+      revokingOfflineIds,
+      activeCloneJobs,
+      handleSelectProject,
+      handleSelectTask,
+      handleSidebarOpenCreateTask,
+      handleSidebarRevokeOfflineTask,
+      handleSidebarOpenAddProject,
+      handleOpenProjectSettings,
+      handleSidebarCancelClone,
+      handleRetryClone,
+      handleDismissFailedClone,
+      handleSidebarOpenHostDoctor,
+      handleSidebarRetryLoadProjects,
+      activeQuotas,
+      activeSettings,
+      isActiveHostOffline,
+      handleOpenQuotaSettings,
+      handleOpenGlobalQuotaDashboard,
+      handleSidebarArchiveTask,
+      handleSidebarRevokeOfflineArchive,
+      handleOpenOfflineQueueModal,
+      activeExternalSessions,
+      externalScanPhase,
+      externalScanError,
+      selectedExternalIdForSidebar,
+      handleRefreshExternalSessions,
+      handleCancelExternalScan,
+      handleSelectExternalSession,
+      handleReconnectNow,
+      activeCronJobs,
+      handleOpenCronAutomation,
+      isMobile,
+      totalUnmutedInboxCount,
+      totalActiveKanbanTasksCount,
+      desktopMainView,
+      handleOpenUnifiedInbox,
+      showSidebarAnchoredFooter,
+    ],
+  );
 
   const activeTaskScopeKey =
     activeHost && activeTask ? `${activeHost.hostId}:${activeTask.taskId}` : null;
@@ -5612,6 +5911,142 @@ export function PairingWorkspaceView() {
   const activeHostIdForMemo = activeHost?.hostId ?? null;
   const activeTaskIdForMemo = activeTask?.taskId ?? null;
   activeTaskIdRef.current = activeTaskIdForMemo;
+  const activeTaskDefaultTripleRef = useRef<ExecutorTriple | null>(
+    activeTask?.defaultTriple ?? null,
+  );
+  activeTaskDefaultTripleRef.current = activeTask?.defaultTriple ?? null;
+
+  const handleHeaderCancelTask = useCallback(() => {
+    const taskId = activeTaskIdRef.current;
+    if (!taskId) return;
+    void handleCancelTask(taskId);
+  }, [handleCancelTask]);
+
+  const handleHeaderRevokeSessionTrust = useCallback(
+    async (ruleId: string | null) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = activeTaskIdRef.current;
+      if (!hostId || !taskId) return;
+      await bridge.sendCommand(hostId, {
+        type: 'revoke_session_trust',
+        task_id: taskId,
+        rule_id: ruleId,
+      });
+    },
+    [bridge],
+  );
+
+  const handleHeaderSwitchChannel = useCallback(
+    async (nextChannelId: string, opts?: { preferOfflineMailbox?: boolean }) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = activeTaskIdRef.current;
+      const target = activeTaskDefaultTripleRef.current;
+      if (!hostId || !taskId || !target) {
+        throw new Error('No active task for channel switch');
+      }
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'switch_executor',
+          task_id: taskId,
+          target,
+          channel_id: nextChannelId,
+          enable_safe_switchback: false,
+        },
+        opts,
+      );
+    },
+    [bridge],
+  );
+
+  const handleHeaderSwitchExecutor = useCallback(
+    async (
+      target: ExecutorTriple,
+      nextChannelId: string,
+      enableSafeSwitchback: boolean,
+      opts?: { preferOfflineMailbox?: boolean },
+    ) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = activeTaskIdRef.current;
+      if (!hostId || !taskId) {
+        throw new Error('No active task for executor switch');
+      }
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'switch_executor',
+          task_id: taskId,
+          target,
+          channel_id: nextChannelId,
+          enable_safe_switchback: enableSafeSwitchback,
+        },
+        opts,
+      );
+    },
+    [bridge],
+  );
+
+  const handleHeaderCancelSafeSwitchback = useCallback(
+    async (opts?: { preferOfflineMailbox?: boolean }) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = activeTaskIdRef.current;
+      if (!hostId || !taskId) {
+        throw new Error('No active task for cancel switchback');
+      }
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'cancel_safe_switchback',
+          task_id: taskId,
+        },
+        opts,
+      );
+    },
+    [bridge],
+  );
+
+  const handleHeaderReleaseExternalSession = useCallback(
+    async (opts?: { preferOfflineMailbox?: boolean }) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = activeTaskIdRef.current;
+      if (!hostId || !taskId) {
+        throw new Error('No active task for external release');
+      }
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'release_external_session',
+          task_id: taskId,
+        },
+        opts,
+      );
+    },
+    [bridge],
+  );
+
+  const handleHeaderSyncExternalSessionDelta = useCallback(
+    async (opts?: { preferOfflineMailbox?: boolean }) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = activeTaskIdRef.current;
+      if (!hostId || !taskId) {
+        throw new Error('No active task for external sync');
+      }
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'sync_external_session_delta',
+          task_id: taskId,
+        },
+        opts,
+      );
+    },
+    [bridge],
+  );
+
+  const handleBackToMobileRoot = useCallback(() => {
+    setMobileTaskDetailOpen(false);
+    setMobileRootTab('sessions');
+  }, []);
 
   useEffect(() => {
     setDisposalOpen(false);
@@ -5652,27 +6087,59 @@ export function PairingWorkspaceView() {
     [focusedDiffTarget, activeHostIdForMemo, activeTaskIdForMemo],
   );
 
-  const diffInspectorNode =
-    activeHost && activeProject && activeTask ? (
-      <DiffInspectorPanel
-        host={activeHost}
-        snapshot={activeSnapshot}
-        task={activeTask}
-        isMobile={isMobile}
-        embeddedInTabs={!isMobile}
-        focusedTarget={scopedFocusedDiffTarget}
-        workspaceDiffRev={activeDiffRev}
-        liveComments={activeLiveDiffComments}
-        onOpenIdeSettings={handleOpenIdeSettingsForDiff}
-        onReworkSubmitted={handleDiffReworkSubmitted}
-        onChangedFilesLoaded={handleActiveDiffFilesLoaded}
-        onCommentsCountChange={handleActiveDiffDraftCountChange}
-        onEditorDirtyChange={setActiveDiffEditorDirty}
-      />
-    ) : null;
+  const activeTaskDisposeDisabledReason =
+    activeTask &&
+    (activeStreamRunning || activeTask.status === 'running' || activeTask.status === 'planning')
+      ? '任务正在执行中，请先中断后再回滚或交付'
+      : undefined;
+  const activeDiffDisposeDisabledReason =
+    activeTaskDisposeDisabledReason ??
+    (isActiveHostOffline ? '宿主机当前离线，请重连后再交付或创建 PR' : undefined);
+
+  const diffInspectorNode = useMemo(
+    () =>
+      activeHost && activeProject && activeTask ? (
+        <DiffInspectorPanel
+          host={activeHost}
+          snapshot={activeSnapshot}
+          task={activeTask}
+          isMobile={isMobile}
+          embeddedInTabs={!isMobile}
+          focusedTarget={scopedFocusedDiffTarget}
+          workspaceDiffRev={activeDiffRev}
+          liveComments={activeLiveDiffComments}
+          onOpenIdeSettings={handleOpenIdeSettingsForDiff}
+          onOpenDisposeTask={handleOpenDisposeTask}
+          disposeDisabledReason={activeDiffDisposeDisabledReason}
+          onReworkSubmitted={handleDiffReworkSubmitted}
+          onChangedFilesLoaded={handleActiveDiffFilesLoaded}
+          onCommentsCountChange={handleActiveDiffDraftCountChange}
+          onEditorDirtyChange={setActiveDiffEditorDirty}
+        />
+      ) : null,
+    [
+      activeHost,
+      activeProject,
+      activeTask,
+      activeSnapshot,
+      isMobile,
+      scopedFocusedDiffTarget,
+      activeDiffRev,
+      activeLiveDiffComments,
+      handleOpenIdeSettingsForDiff,
+      handleOpenDisposeTask,
+      activeDiffDisposeDisabledReason,
+      handleDiffReworkSubmitted,
+      handleActiveDiffFilesLoaded,
+      handleActiveDiffDraftCountChange,
+    ],
+  );
 
   const showDesktopSideBySideInspector = Boolean(
     activeHost && activeProject && activeTask && !isMobile && !isNarrowDesktop,
+  );
+  const showSplitDiffPty = Boolean(
+    showDesktopSideBySideInspector && inspectorSplitPty && effectiveInspectorTab === 'diff',
   );
   const diffInspectorOpenForHeader = isNarrowDesktop
     ? narrowInspectorDrawerOpen
@@ -5681,8 +6148,30 @@ export function PairingWorkspaceView() {
   const terminalVisible = isMobile
     ? effectiveMobileActivePane === 'pty'
     : showDesktopSideBySideInspector
-      ? !inspectorCollapsed && effectiveInspectorTab === 'pty'
+      ? !inspectorCollapsed && (effectiveInspectorTab === 'pty' || showSplitDiffPty)
       : narrowInspectorDrawerOpen && effectiveInspectorTab === 'pty';
+
+  useEffect(() => {
+    if (!inspectorSplitPty || !activeTaskScopeKey) return;
+    setPtyActivatedByScope((p) =>
+      p[activeTaskScopeKey] ? p : { ...p, [activeTaskScopeKey]: true },
+    );
+  }, [inspectorSplitPty, activeTaskScopeKey]);
+
+  const handleToggleInspectorSplitPty = useCallback(() => {
+    const next = !inspectorSplitPty;
+    setInspectorSplitPty(next);
+    if (next) {
+      if (activeTaskScopeKey) {
+        setPtyActivatedByScope((p) =>
+          p[activeTaskScopeKey] ? p : { ...p, [activeTaskScopeKey]: true },
+        );
+      }
+      setInspectorTab('diff');
+      setInspectorCollapsed(false);
+      writeStoredInspectorCollapsed(false);
+    }
+  }, [inspectorSplitPty, activeTaskScopeKey]);
 
   const handleOpenTerminalRelogin = useCallback(
     (commandText: string) => {
@@ -5719,46 +6208,71 @@ export function PairingWorkspaceView() {
     setMobileActivePane('pty');
   }, [activeTaskScopeKey]);
 
-  const terminalPaneNode =
-    activeHost && activeProject && activeTask && activePtyActivated ? (
-      <TerminalPane
-        host={activeHost}
-        snapshot={activeSnapshot}
-        task={activeTask}
-        isMobile={isMobile}
-        visible={terminalVisible}
-        prefillCommand={ptyPrefillCommand}
-        onReconnectHost={handleReconnectNow}
-        onActiveStateChange={handleActivePtyStateChange}
-      />
-    ) : null;
+  const terminalPaneNode = useMemo(
+    () =>
+      activeHost && activeProject && activeTask && activePtyActivated ? (
+        <TerminalPane
+          host={activeHost}
+          snapshot={activeSnapshot}
+          task={activeTask}
+          isMobile={isMobile}
+          visible={terminalVisible}
+          prefillCommand={ptyPrefillCommand}
+          onReconnectHost={handleReconnectNow}
+          onActiveStateChange={handleActivePtyStateChange}
+        />
+      ) : null,
+    [
+      activeHost,
+      activeProject,
+      activeTask,
+      activePtyActivated,
+      activeSnapshot,
+      isMobile,
+      terminalVisible,
+      ptyPrefillCommand,
+      handleReconnectNow,
+      handleActivePtyStateChange,
+    ],
+  );
 
-  const teamTopologyNode =
-    activeHost && activeTask ? (
-      <TeamTopologyPanel
-        hostId={activeHost.hostId}
-        hostAlias={activeHost.alias}
-        task={activeTask}
-        isOffline={isActiveHostOffline}
-        quotas={activeQuotas}
-        effectiveSettings={activeSettings}
-        onManageTeamTemplates={() => handleOpenDoctorSettings('team_templates')}
-        onReadTaskArtifact={(relPath) =>
-          bridge.readTaskArtifact(activeHost.hostId, activeTask.taskId, relPath)
-        }
-        onTriggerSupervisorNow={() =>
-          bridge.sendCommand(activeHost.hostId, {
-            type: 'trigger_supervisor_now',
-            task_id: activeTask.taskId,
-          })
-        }
-      />
-    ) : null;
+  const teamTopologyNode = useMemo(
+    () =>
+      activeHost && activeTask ? (
+        <TeamTopologyPanel
+          hostId={activeHost.hostId}
+          hostAlias={activeHost.alias}
+          task={activeTask}
+          isOffline={isActiveHostOffline}
+          quotas={activeQuotas}
+          effectiveSettings={activeSettings}
+          onManageTeamTemplates={() => handleOpenDoctorSettings('team_templates')}
+          onReadTaskArtifact={(relPath) =>
+            bridge.readTaskArtifact(activeHost.hostId, activeTask.taskId, relPath)
+          }
+          onTriggerSupervisorNow={() =>
+            bridge.sendCommand(activeHost.hostId, {
+              type: 'trigger_supervisor_now',
+              task_id: activeTask.taskId,
+            })
+          }
+        />
+      ) : null,
+    [
+      activeHost,
+      activeTask,
+      isActiveHostOffline,
+      activeQuotas,
+      activeSettings,
+      handleOpenDoctorSettings,
+      bridge,
+    ],
+  );
 
   const activeTeamSubtaskCount = activeTask?.teamTopology?.subtasks.length ?? 0;
   const activeDesignAssets = activeTaskScopeKey
-    ? (taskAssetsByScope[activeTaskScopeKey] ?? [])
-    : [];
+    ? (taskAssetsByScope[activeTaskScopeKey] ?? EMPTY_TASK_ASSETS)
+    : EMPTY_TASK_ASSETS;
   const activeDesignMockups = useMemo(
     () => activeDesignAssets.filter((a) => a.kind === 'design_mockup'),
     [activeDesignAssets],
@@ -5775,54 +6289,141 @@ export function PairingWorkspaceView() {
     ? (taskAssetsErrorByScope[activeTaskScopeKey] ?? null)
     : null;
 
-  const designGalleryNode =
-    activeHost && activeTask ? (
-      <DesignGalleryPanel
-        hostId={activeHost.hostId}
-        hostAlias={activeHost.alias}
-        task={activeTask}
-        assets={activeDesignAssets}
-        loading={activeDesignLoading}
-        loadError={activeDesignError}
-        isOffline={isActiveHostOffline}
-        offlineQueue={activeQueue}
-        onRetryLoad={() => {
-          void refreshTaskAssets(activeHost.hostId, activeTask.taskId);
-        }}
-        onGenerateDesign={async (prompt, referenceBlake3) => {
-          await bridge.sendCommand(activeHost.hostId, {
-            type: 'generate_design_asset',
-            task_id: activeTask.taskId,
-            prompt,
-            reference_blake3: referenceBlake3,
-          });
-        }}
-        onRegisterMockup={async (blake3Hex, title) => {
-          await bridge.sendCommand(activeHost.hostId, {
-            type: 'register_design_mockup',
-            task_id: activeTask.taskId,
-            blake3_hex: blake3Hex,
-            title,
-          });
-        }}
-        onAdoptAsset={async (blake3Hex, adopt, opts) => {
-          return bridge.sendCommand(
-            activeHost.hostId,
-            {
-              type: 'adopt_asset',
+  const designGalleryNode = useMemo(
+    () =>
+      activeHost && activeTask ? (
+        <DesignGalleryPanel
+          hostId={activeHost.hostId}
+          hostAlias={activeHost.alias}
+          task={activeTask}
+          assets={activeDesignAssets}
+          loading={activeDesignLoading}
+          loadError={activeDesignError}
+          isOffline={isActiveHostOffline}
+          offlineQueue={activeQueue}
+          onRetryLoad={() => {
+            void refreshTaskAssets(activeHost.hostId, activeTask.taskId);
+          }}
+          onGenerateDesign={async (prompt, referenceBlake3) => {
+            await bridge.sendCommand(activeHost.hostId, {
+              type: 'generate_design_asset',
+              task_id: activeTask.taskId,
+              prompt,
+              reference_blake3: referenceBlake3,
+            });
+          }}
+          onRegisterMockup={async (blake3Hex, title) => {
+            await bridge.sendCommand(activeHost.hostId, {
+              type: 'register_design_mockup',
               task_id: activeTask.taskId,
               blake3_hex: blake3Hex,
-              adopt,
-            },
-            opts,
-          );
+              title,
+            });
+          }}
+          onAdoptAsset={async (blake3Hex, adopt, opts) => {
+            return bridge.sendCommand(
+              activeHost.hostId,
+              {
+                type: 'adopt_asset',
+                task_id: activeTask.taskId,
+                blake3_hex: blake3Hex,
+                adopt,
+              },
+              opts,
+            );
+          }}
+          onRevokeOfflineCmd={async (cmdId) => {
+            await handleRevokeOfflineItem(cmdId);
+          }}
+          onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
+        />
+      ) : null,
+    [
+      activeHost,
+      activeTask,
+      activeDesignAssets,
+      activeDesignLoading,
+      activeDesignError,
+      isActiveHostOffline,
+      activeQueue,
+      refreshTaskAssets,
+      bridge,
+      handleRevokeOfflineItem,
+      handleOpenDoctorSettings,
+    ],
+  );
+
+  const handleOpenHandoffSwitcher = useCallback(() => {
+    setHandoffOverlayOpen(true);
+  }, []);
+
+  const handleOpenGoalOverlay = useCallback(() => {
+    setGoalOverlayOpen(true);
+  }, []);
+
+  const handleControlActiveGoal = useCallback(
+    async (action: GoalControlAction, opts?: { preferOfflineMailbox?: boolean }) => {
+      const hostId = selectedHostIdRef.current;
+      const taskId = activeTaskIdRef.current;
+      if (!hostId || !taskId) {
+        throw new Error('No active task for goal control');
+      }
+      return bridge.sendCommand(
+        hostId,
+        {
+          type: 'control_goal',
+          task_id: taskId,
+          action,
+        },
+        opts,
+      );
+    },
+    [bridge],
+  );
+
+  const activeMgmDismissed = Boolean(activeMgmDismissKey && dismissedMgmKeys[activeMgmDismissKey]);
+  const activeHostAliasForMgm = activeHost?.alias ?? '';
+  const mgmComposerHeaderSlot = useMemo(
+    () => (
+      <MgmRoutingPill
+        suggestion={activeMgmSuggestion}
+        dismissed={activeMgmDismissed}
+        switching={mgmSwitching}
+        error={mgmSwitchError}
+        hostLabel={activeHostAliasForMgm}
+        onApply={(triple) => {
+          void handleApplyMgmSuggestion(triple);
         }}
-        onRevokeOfflineCmd={async (cmdId) => {
-          await handleRevokeOfflineItem(cmdId);
+        onDismiss={() => {
+          setMgmSwitchError(null);
+          if (activeMgmDismissKey) {
+            setDismissedMgmKeys((prev) => ({ ...prev, [activeMgmDismissKey]: true }));
+          }
         }}
-        onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
       />
-    ) : null;
+    ),
+    [
+      activeMgmSuggestion,
+      activeMgmDismissed,
+      mgmSwitching,
+      mgmSwitchError,
+      activeHostAliasForMgm,
+      handleApplyMgmSuggestion,
+      activeMgmDismissKey,
+    ],
+  );
+
+  const scopedFocusEventAnchor = useMemo(
+    () =>
+      pendingEventAnchor &&
+      activeHostIdForMemo &&
+      activeTaskIdForMemo &&
+      pendingEventAnchor.hostId === activeHostIdForMemo &&
+      pendingEventAnchor.taskId === activeTaskIdForMemo
+        ? { eventSeq: pendingEventAnchor.eventSeq, nonce: pendingEventAnchor.nonce }
+        : null,
+    [pendingEventAnchor, activeHostIdForMemo, activeTaskIdForMemo],
+  );
 
   const handleInspectorTabKeyDown = useCallback(
     (e: React.KeyboardEvent<HTMLDivElement>) => {
@@ -5850,145 +6451,202 @@ export function PairingWorkspaceView() {
     [effectiveInspectorTab, handleSelectInspectorTab],
   );
 
-  const contextInspectorNode =
-    activeHost && activeProject && activeTask && diffInspectorNode ? (
-      <div className="cc-inspector-shell" data-testid="context-inspector-shell">
-        <div
-          className="cc-inspector-tablist"
-          role="tablist"
-          aria-label="上下文检查器切换"
-          onKeyDown={handleInspectorTabKeyDown}
-          data-testid="context-inspector-tablist"
-        >
-          <Button
-            variant={effectiveInspectorTab === 'diff' ? 'secondary' : 'ghost'}
-            size="sm"
-            role="tab"
-            aria-selected={effectiveInspectorTab === 'diff'}
-            className="cc-inspector-tab"
-            onClick={() => handleSelectInspectorTab('diff')}
-            data-testid="inspector-tab-diff"
-          >
-            <span className="cc-inspector-tab-inner">
-              <span>Diff 审阅</span>
-              {activeDiffFileCount > 0 ? (
-                <Badge tone="neutral" numeric>
-                  {activeDiffFileCount}
-                </Badge>
-              ) : null}
-              {activeDiffDraftCount > 0 ? (
-                <Badge tone="warning" numeric>
-                  {activeDiffDraftCount}
-                </Badge>
-              ) : null}
-            </span>
-          </Button>
-          <Button
-            variant={effectiveInspectorTab === 'pty' ? 'secondary' : 'ghost'}
-            size="sm"
-            role="tab"
-            aria-selected={effectiveInspectorTab === 'pty'}
-            className="cc-inspector-tab"
-            onClick={() => handleSelectInspectorTab('pty')}
-            data-testid="inspector-tab-pty"
-          >
-            <span className="cc-inspector-tab-inner">
-              <span>终端 PTY</span>
-              {activePtyRunning ? (
-                <span
-                  className="cc-pty-tab-live-dot"
-                  aria-label="终端运行中"
-                  data-testid="pty-tab-live-dot"
-                />
-              ) : null}
-            </span>
-          </Button>
-          <Button
-            variant={effectiveInspectorTab === 'team' ? 'secondary' : 'ghost'}
-            size="sm"
-            role="tab"
-            aria-selected={effectiveInspectorTab === 'team'}
-            className="cc-inspector-tab"
-            onClick={() => handleSelectInspectorTab('team')}
-            data-testid="inspector-tab-team"
-          >
-            <span className="cc-inspector-tab-inner">
-              <span>团队与监督</span>
-              {activeTeamSubtaskCount > 0 ? (
-                <Badge tone="accent" numeric>
-                  {activeTeamSubtaskCount}
-                </Badge>
-              ) : null}
-            </span>
-          </Button>
-          <Button
-            variant={effectiveInspectorTab === 'design' ? 'secondary' : 'ghost'}
-            size="sm"
-            role="tab"
-            aria-selected={effectiveInspectorTab === 'design'}
-            className="cc-inspector-tab"
-            onClick={() => handleSelectInspectorTab('design')}
-            data-testid="inspector-tab-design"
-          >
-            <span className="cc-inspector-tab-inner">
-              <span>设计稿</span>
-              {activeDesignPendingCount > 0 ? (
-                <Badge tone="warning" numeric>
-                  {activeDesignPendingCount}
-                </Badge>
-              ) : activeDesignAssetCount > 0 ? (
-                <Badge tone="neutral" numeric>
-                  {activeDesignAssetCount}
-                </Badge>
-              ) : null}
-            </span>
-          </Button>
-        </div>
-
-        <div className="cc-inspector-body">
-          <div
-            className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'diff' ? ' cc-inspector-tabpanel--inactive' : ''}`}
-            role="tabpanel"
-            aria-label="Diff 审阅面板"
-            aria-hidden={effectiveInspectorTab !== 'diff' || undefined}
-            data-testid="inspector-panel-diff"
-          >
-            {diffInspectorNode}
-          </div>
-          {activePtyActivated ? (
+  const contextInspectorNode = useMemo(
+    () =>
+      activeHost && activeProject && activeTask && diffInspectorNode ? (
+        <div className="cc-inspector-shell" data-testid="context-inspector-shell">
+          <div className="cc-inspector-header-bar">
             <div
-              className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'pty' ? ' cc-inspector-tabpanel--inactive' : ''}`}
-              role="tabpanel"
-              aria-label="终端 PTY 面板"
-              aria-hidden={effectiveInspectorTab !== 'pty' || undefined}
-              data-testid="inspector-panel-pty"
+              className="cc-inspector-tablist"
+              role="tablist"
+              aria-label="上下文检查器切换"
+              onKeyDown={handleInspectorTabKeyDown}
+              data-testid="context-inspector-tablist"
             >
-              {terminalPaneNode}
+              <Button
+                variant={effectiveInspectorTab === 'diff' ? 'secondary' : 'ghost'}
+                size="sm"
+                role="tab"
+                aria-selected={effectiveInspectorTab === 'diff'}
+                className="cc-inspector-tab"
+                onClick={() => handleSelectInspectorTab('diff')}
+                data-testid="inspector-tab-diff"
+              >
+                <span className="cc-inspector-tab-inner">
+                  <span>Diff 审阅</span>
+                  {activeDiffFileCount > 0 ? (
+                    <Badge tone="neutral" numeric>
+                      {activeDiffFileCount}
+                    </Badge>
+                  ) : null}
+                  {activeDiffDraftCount > 0 ? (
+                    <Badge tone="warning" numeric>
+                      {activeDiffDraftCount}
+                    </Badge>
+                  ) : null}
+                </span>
+              </Button>
+              <Button
+                variant={effectiveInspectorTab === 'pty' ? 'secondary' : 'ghost'}
+                size="sm"
+                role="tab"
+                aria-selected={effectiveInspectorTab === 'pty'}
+                className="cc-inspector-tab"
+                onClick={() => handleSelectInspectorTab('pty')}
+                data-testid="inspector-tab-pty"
+              >
+                <span className="cc-inspector-tab-inner">
+                  <span>终端 PTY</span>
+                  {activePtyRunning ? (
+                    <span
+                      className="cc-pty-tab-live-dot"
+                      aria-label="终端运行中"
+                      data-testid="pty-tab-live-dot"
+                    />
+                  ) : null}
+                </span>
+              </Button>
+              <Button
+                variant={effectiveInspectorTab === 'team' ? 'secondary' : 'ghost'}
+                size="sm"
+                role="tab"
+                aria-selected={effectiveInspectorTab === 'team'}
+                className="cc-inspector-tab"
+                onClick={() => handleSelectInspectorTab('team')}
+                data-testid="inspector-tab-team"
+              >
+                <span className="cc-inspector-tab-inner">
+                  <span>团队与监督</span>
+                  {activeTeamSubtaskCount > 0 ? (
+                    <Badge tone="accent" numeric>
+                      {activeTeamSubtaskCount}
+                    </Badge>
+                  ) : null}
+                </span>
+              </Button>
+              <Button
+                variant={effectiveInspectorTab === 'design' ? 'secondary' : 'ghost'}
+                size="sm"
+                role="tab"
+                aria-selected={effectiveInspectorTab === 'design'}
+                className="cc-inspector-tab"
+                onClick={() => handleSelectInspectorTab('design')}
+                data-testid="inspector-tab-design"
+              >
+                <span className="cc-inspector-tab-inner">
+                  <span>设计稿</span>
+                  {activeDesignPendingCount > 0 ? (
+                    <Badge tone="warning" numeric>
+                      {activeDesignPendingCount}
+                    </Badge>
+                  ) : activeDesignAssetCount > 0 ? (
+                    <Badge tone="neutral" numeric>
+                      {activeDesignAssetCount}
+                    </Badge>
+                  ) : null}
+                </span>
+              </Button>
             </div>
-          ) : null}
-          <div
-            className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'team' ? ' cc-inspector-tabpanel--inactive' : ''}`}
-            role="tabpanel"
-            aria-label="团队与监督拓扑面板"
-            aria-hidden={effectiveInspectorTab !== 'team' || undefined}
-            data-testid="inspector-panel-team"
-          >
-            {teamTopologyNode}
+            {showDesktopSideBySideInspector ? (
+              <Button
+                variant={inspectorSplitPty ? 'secondary' : 'ghost'}
+                size="sm"
+                aria-pressed={inspectorSplitPty}
+                className="cc-inspector-split-btn"
+                title="在同一栏内同时查看 Diff 审阅与底部终端 PTY"
+                onClick={handleToggleInspectorSplitPty}
+                data-testid="inspector-split-pty-toggle"
+              >
+                分屏终端
+              </Button>
+            ) : null}
           </div>
+
           <div
-            className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'design' ? ' cc-inspector-tabpanel--inactive' : ''}`}
-            role="tabpanel"
-            aria-label="视觉设计稿面板"
-            aria-hidden={effectiveInspectorTab !== 'design' || undefined}
-            data-testid="inspector-panel-design"
+            className={`cc-inspector-body${showSplitDiffPty ? ' cc-inspector-body--split-pty' : ''}`}
+            data-split-pty={showSplitDiffPty ? 'true' : 'false'}
           >
-            {designGalleryNode}
+            <div
+              className={`cc-inspector-tabpanel${
+                showSplitDiffPty
+                  ? ' cc-inspector-tabpanel--split-top'
+                  : effectiveInspectorTab !== 'diff'
+                    ? ' cc-inspector-tabpanel--inactive'
+                    : ''
+              }`}
+              role="tabpanel"
+              aria-label="Diff 审阅面板"
+              aria-hidden={effectiveInspectorTab !== 'diff' || undefined}
+              data-testid="inspector-panel-diff"
+            >
+              {diffInspectorNode}
+            </div>
+            {activePtyActivated ? (
+              <div
+                className={`cc-inspector-tabpanel${
+                  showSplitDiffPty
+                    ? ' cc-inspector-tabpanel--split-bottom'
+                    : effectiveInspectorTab !== 'pty'
+                      ? ' cc-inspector-tabpanel--inactive'
+                      : ''
+                }`}
+                role="tabpanel"
+                aria-label="终端 PTY 面板"
+                aria-hidden={(!showSplitDiffPty && effectiveInspectorTab !== 'pty') || undefined}
+                data-testid="inspector-panel-pty"
+              >
+                {terminalPaneNode}
+              </div>
+            ) : null}
+            <div
+              className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'team' ? ' cc-inspector-tabpanel--inactive' : ''}`}
+              role="tabpanel"
+              aria-label="团队与监督拓扑面板"
+              aria-hidden={effectiveInspectorTab !== 'team' || undefined}
+              data-testid="inspector-panel-team"
+            >
+              {teamTopologyNode}
+            </div>
+            <div
+              className={`cc-inspector-tabpanel${effectiveInspectorTab !== 'design' ? ' cc-inspector-tabpanel--inactive' : ''}`}
+              role="tabpanel"
+              aria-label="视觉设计稿面板"
+              aria-hidden={effectiveInspectorTab !== 'design' || undefined}
+              data-testid="inspector-panel-design"
+            >
+              {designGalleryNode}
+            </div>
           </div>
         </div>
-      </div>
-    ) : null;
+      ) : null,
+    [
+      activeHost,
+      activeProject,
+      activeTask,
+      diffInspectorNode,
+      handleInspectorTabKeyDown,
+      effectiveInspectorTab,
+      handleSelectInspectorTab,
+      activeDiffFileCount,
+      activeDiffDraftCount,
+      activePtyRunning,
+      activeTeamSubtaskCount,
+      activeDesignPendingCount,
+      activeDesignAssetCount,
+      showDesktopSideBySideInspector,
+      inspectorSplitPty,
+      handleToggleInspectorSplitPty,
+      showSplitDiffPty,
+      activePtyActivated,
+      terminalPaneNode,
+      teamTopologyNode,
+      designGalleryNode,
+    ],
+  );
 
-  const centerTaskColumn = activeHost ? (
+  const centerTaskColumn = useMemo(
+    () =>
+      activeHost ? (
     <div className="cc-workspace-stream-col">
       {loadError ? (
         <div className="cc-pairing-revoked-wrap">
@@ -6125,6 +6783,7 @@ export function PairingWorkspaceView() {
           onOpenOfflineQueue={() => setMailboxOpen(true)}
           onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
           onOpenQuotaSettings={handleOpenQuotaSettings}
+          onOpenAddProjectMode={(mode) => handleOpenAddProject({ initialMode: mode })}
         />
       ) : activeProject && activeTask ? (
         <>
@@ -6143,20 +6802,10 @@ export function PairingWorkspaceView() {
                 ? cancelTaskError.error
                 : null
             }
-            onCancelTask={() => {
-              void handleCancelTask(activeTask.taskId);
-            }}
-            onRetryCancelTask={() => {
-              void handleCancelTask(activeTask.taskId);
-            }}
-            onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
-            onRevokeSessionTrust={async (ruleId) => {
-              await bridge.sendCommand(activeHost.hostId, {
-                type: 'revoke_session_trust',
-                task_id: activeTask.taskId,
-                rule_id: ruleId,
-              });
-            }}
+            onCancelTask={handleHeaderCancelTask}
+            onRetryCancelTask={handleHeaderCancelTask}
+            onOpenHostDoctor={handleOpenHostDoctorModal}
+            onRevokeSessionTrust={handleHeaderRevokeSessionTrust}
             isTurnRunning={
               activeStreamRunning ||
               activeTask.status === 'running' ||
@@ -6165,45 +6814,12 @@ export function PairingWorkspaceView() {
             isOffline={
               activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline'
             }
-            onSwitchChannel={async (nextChannelId, opts) => {
-              return bridge.sendCommand(
-                activeHost.hostId,
-                {
-                  type: 'switch_executor',
-                  task_id: activeTask.taskId,
-                  target: activeTask.defaultTriple,
-                  channel_id: nextChannelId,
-                  enable_safe_switchback: false,
-                },
-                opts,
-              );
-            }}
-            onSwitchExecutor={async (target, nextChannelId, enableSafeSwitchback, opts) => {
-              return bridge.sendCommand(
-                activeHost.hostId,
-                {
-                  type: 'switch_executor',
-                  task_id: activeTask.taskId,
-                  target,
-                  channel_id: nextChannelId,
-                  enable_safe_switchback: enableSafeSwitchback,
-                },
-                opts,
-              );
-            }}
-            onCancelSafeSwitchback={async (opts) => {
-              return bridge.sendCommand(
-                activeHost.hostId,
-                {
-                  type: 'cancel_safe_switchback',
-                  task_id: activeTask.taskId,
-                },
-                opts,
-              );
-            }}
+            onSwitchChannel={handleHeaderSwitchChannel}
+            onSwitchExecutor={handleHeaderSwitchExecutor}
+            onCancelSafeSwitchback={handleHeaderCancelSafeSwitchback}
             handoffOpen={handoffOverlayOpen}
             onHandoffOpenChange={setHandoffOverlayOpen}
-            onOpenOfflineQueue={() => setMailboxOpen(true)}
+            onOpenOfflineQueue={handleOpenOfflineQueueModal}
             isMobile={isMobile}
             mobileActivePane={effectiveMobileActivePane}
             onSelectMobilePane={handleSelectMobilePane}
@@ -6215,48 +6831,18 @@ export function PairingWorkspaceView() {
             diffChangedFileCount={activeDiffFileCount}
             diffDraftCommentCount={activeDiffDraftCount}
             ptyActive={activePtyRunning}
+            onOpenQuickStart={handleOpenProjectQuickStart}
             onOpenDisposeTask={handleOpenDisposeTask}
-            disposeDisabledReason={
-              activeStreamRunning ||
-              activeTask.status === 'running' ||
-              activeTask.status === 'planning'
-                ? '任务正在执行中，请先中断后再回滚或交付'
-                : undefined
-            }
-            onReleaseExternalSession={async (opts) => {
-              return bridge.sendCommand(
-                activeHost.hostId,
-                {
-                  type: 'release_external_session',
-                  task_id: activeTask.taskId,
-                },
-                opts,
-              );
-            }}
-            onSyncExternalSessionDelta={async (opts) => {
-              return bridge.sendCommand(
-                activeHost.hostId,
-                {
-                  type: 'sync_external_session_delta',
-                  task_id: activeTask.taskId,
-                },
-                opts,
-              );
-            }}
+            disposeDisabledReason={activeTaskDisposeDisabledReason}
+            onReleaseExternalSession={handleHeaderReleaseExternalSession}
+            onSyncExternalSessionDelta={handleHeaderSyncExternalSessionDelta}
             onOpenTerminalRelogin={handleOpenTerminalRelogin}
-            onOpenGoalContract={() => setGoalOverlayOpen(true)}
+            onOpenGoalContract={handleOpenGoalOverlay}
             isIncompatibleMajor={activeSnapshot?.phase === 'incompatible_major'}
             offlineQueueItems={activeQueue}
             onSetTaskMute={handleSetTaskMute}
             onRevokeOfflineCommand={handleRevokeOfflineItemForHost}
-            onBackToMobileRoot={
-              isMobile
-                ? () => {
-                    setMobileTaskDetailOpen(false);
-                    setMobileRootTab('sessions');
-                  }
-                : undefined
-            }
+            onBackToMobileRoot={isMobile ? handleBackToMobileRoot : undefined}
           />
           {isMobile && effectiveMobileActivePane === 'diff' ? (
             <div className="cc-mobile-diff-host">{diffInspectorNode}</div>
@@ -6290,48 +6876,15 @@ export function PairingWorkspaceView() {
               onOpenOfflineQueue={handleOpenOfflineQueueModal}
               onOpenHostDoctor={handleOpenHostDoctorModal}
               onOpenQuotaSettings={handleOpenQuotaSettings}
-              onOpenHandoffSwitcher={() => setHandoffOverlayOpen(true)}
-              onOpenGoalContract={() => setGoalOverlayOpen(true)}
-              onControlGoal={async (action: GoalControlAction, opts) => {
-                return bridge.sendCommand(
-                  activeHost.hostId,
-                  {
-                    type: 'control_goal',
-                    task_id: activeTask.taskId,
-                    action,
-                  },
-                  opts,
-                );
-              }}
+              onOpenHandoffSwitcher={handleOpenHandoffSwitcher}
+              onOpenGoalContract={handleOpenGoalOverlay}
+              onControlGoal={handleControlActiveGoal}
               onOpenDiffFile={handleOpenDiffFile}
-              focusEventAnchor={
-                pendingEventAnchor &&
-                pendingEventAnchor.hostId === activeHost.hostId &&
-                pendingEventAnchor.taskId === activeTask.taskId
-                  ? { eventSeq: pendingEventAnchor.eventSeq, nonce: pendingEventAnchor.nonce }
-                  : null
-              }
+              focusEventAnchor={scopedFocusEventAnchor}
               onConsumeFocusEventAnchor={handleConsumeFocusEventAnchor}
               onOpenTerminalRelogin={handleOpenTerminalRelogin}
               onOpenMobileTerminalPane={handleOpenMobileTerminalPane}
-              composerHeaderSlot={
-                <MgmRoutingPill
-                  suggestion={activeMgmSuggestion}
-                  dismissed={Boolean(activeMgmDismissKey && dismissedMgmKeys[activeMgmDismissKey])}
-                  switching={mgmSwitching}
-                  error={mgmSwitchError}
-                  hostLabel={activeHost.alias}
-                  onApply={(triple) => {
-                    void handleApplyMgmSuggestion(triple);
-                  }}
-                  onDismiss={() => {
-                    setMgmSwitchError(null);
-                    if (activeMgmDismissKey) {
-                      setDismissedMgmKeys((prev) => ({ ...prev, [activeMgmDismissKey]: true }));
-                    }
-                  }}
-                />
-              }
+              composerHeaderSlot={mgmComposerHeaderSlot}
             />
           ) : null}
           {isMobile && activePtyActivated ? (
@@ -6378,13 +6931,79 @@ export function PairingWorkspaceView() {
                 </Button>
               </div>
             ) : null}
-            <EmptyState
-              title={`${activeProject.name} 暂无任务`}
-              description="在下方直接输入指令按 Enter 即可自动新建隔离 Worktree 任务并立即开始，或点下方按钮配置自定义分支与团队模板。"
-              actionLabel="高级新建任务…"
-              onAction={() => handleOpenCreateTask(activeProject.projectId)}
-              data-testid="project-tasks-empty-state"
-            />
+            {activeProjectTasks.length === 0 ? (
+              <EmptyState
+                title={`${activeProject.name} 暂无任务`}
+                description="在下方直接输入指令按 Enter 即可自动新建隔离 Worktree 任务并立即开始，或点下方按钮配置自定义分支与团队模板。"
+                actionLabel="高级新建任务…"
+                onAction={() => handleOpenCreateTask(activeProject.projectId)}
+                data-testid="project-tasks-empty-state"
+              />
+            ) : (
+              <section
+                className="cc-quickstart-overview"
+                aria-label={`${activeProject.name} 快速发起新任务`}
+                data-testid="project-quickstart-overview"
+              >
+                <div className="cc-quickstart-overview-head">
+                  <div className="cc-quickstart-overview-titles">
+                    <h2 className="cc-quickstart-overview-title">
+                      {`${activeProject.name} · 快速发起新任务`}
+                    </h2>
+                    <p className="cc-quickstart-overview-desc">
+                      在下方直接输入需求按 Enter，自动基于默认分支建立独立 Worktree 并派发执行器。
+                    </p>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size={isMobile ? 'md' : 'sm'}
+                    onClick={() => handleOpenCreateTask(activeProject.projectId)}
+                    data-testid="quickstart-overview-advanced-btn"
+                  >
+                    高级新建任务…
+                  </Button>
+                </div>
+                <div className="cc-quickstart-recent-section">
+                  <span className="cc-quickstart-recent-label">最近任务 · 点击快速继续</span>
+                  <div className="cc-quickstart-recent-list" role="list">
+                    {activeProjectTasks.slice(0, MAX_PROJECT_QUICKSTART_RECENT_TASKS).map((t) => {
+                      const meta = getTaskStatusMeta(t.status);
+                      return (
+                        <div key={t.taskId} role="listitem">
+                          <Button
+                            variant="secondary"
+                            size={isMobile ? 'md' : 'sm'}
+                            className="cc-quickstart-recent-btn"
+                            onClick={() => handleSelectTask(activeProject.projectId, t.taskId)}
+                            data-testid={`quickstart-recent-task-${t.taskId}`}
+                          >
+                            <span className="cc-quickstart-recent-btn-inner">
+                              <span className="cc-quickstart-recent-title">{t.title}</span>
+                              <span className="cc-quickstart-recent-meta">
+                                {t.branchName ? (
+                                  <span className="cc-quickstart-recent-branch" translate="no">
+                                    <MiddleTruncate text={t.branchName} />
+                                  </span>
+                                ) : null}
+                                <Badge
+                                  tone={t.pendingApprovalCount > 0 ? 'warning' : meta.tone}
+                                  dot
+                                  numeric={t.pendingApprovalCount > 0}
+                                >
+                                  {t.pendingApprovalCount > 0
+                                    ? `待审批 ${t.pendingApprovalCount}`
+                                    : meta.label}
+                                </Badge>
+                              </span>
+                            </span>
+                          </Button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              </section>
+            )}
           </div>
           <ProjectQuickStartComposer
             host={activeHost}
@@ -6402,54 +7021,99 @@ export function PairingWorkspaceView() {
         </div>
       ) : null}
     </div>
-  ) : null;
-
-  const streamWorkspaceColumn = showDesktopSideBySideInspector && contextInspectorNode ? (
-    <SplitPane
-      storageKey="cc-agent-right-inspector-w"
-      defaultSize={380}
-      minSize={300}
-      maxSize={640}
-      side="right"
-      variant="workspace"
-      collapsed={inspectorCollapsed}
-      primary={contextInspectorNode}
-      secondary={centerTaskColumn}
-      data-testid="workspace-right-split"
-    />
-  ) : (
-    centerTaskColumn
+      ) : null,
+    [
+      activeHost,
+      loadError,
+      refreshHostState,
+      selectedHostId,
+      revokedNotice,
+      isMobile,
+      localAttachPhase,
+      handleCancelLocalAttach,
+      localAttachError,
+      localDaemon?.hostAlias,
+      handleCopyStartDaemonCmd,
+      localStartCmdCopied,
+      handleAttachLocalDaemon,
+      activeSnapshot,
+      connectionActionError,
+      handleReconnectNow,
+      latestOfflineItem,
+      revokingOfflineIds,
+      handleRevokeOfflineItem,
+      activeSkippedNotice,
+      handleRestoreSkippedDraft,
+      activeProjects.length,
+      activeQueue,
+      getHostStreamCache,
+      activeQuotas,
+      activeDoctor,
+      activeSettings,
+      activeProject,
+      restoredDraftInjection,
+      handleOpenDoctorSettings,
+      handleOpenQuotaSettings,
+      handleOpenAddProject,
+      activeTask,
+      cancellingTaskId,
+      cancelTaskError,
+      handleHeaderCancelTask,
+      handleOpenHostDoctorModal,
+      handleHeaderRevokeSessionTrust,
+      activeStreamRunning,
+      handleHeaderSwitchChannel,
+      handleHeaderSwitchExecutor,
+      handleHeaderCancelSafeSwitchback,
+      handoffOverlayOpen,
+      handleOpenOfflineQueueModal,
+      effectiveMobileActivePane,
+      handleSelectMobilePane,
+      activeTeamSubtaskCount,
+      activeDesignPendingCount,
+      activeDesignAssetCount,
+      diffInspectorOpenForHeader,
+      handleToggleDiffInspector,
+      activeDiffFileCount,
+      activeDiffDraftCount,
+      activePtyRunning,
+      handleOpenProjectQuickStart,
+      handleOpenDisposeTask,
+      activeTaskDisposeDisabledReason,
+      handleHeaderReleaseExternalSession,
+      handleHeaderSyncExternalSessionDelta,
+      handleOpenTerminalRelogin,
+      handleOpenGoalOverlay,
+      handleSetTaskMute,
+      handleRevokeOfflineItemForHost,
+      handleBackToMobileRoot,
+      diffInspectorNode,
+      teamTopologyNode,
+      designGalleryNode,
+      autoSubmitTurnInjection,
+      handleCopyDraftToNewTask,
+      handleOpenHandoffSwitcher,
+      handleControlActiveGoal,
+      handleOpenDiffFile,
+      scopedFocusEventAnchor,
+      handleConsumeFocusEventAnchor,
+      handleOpenMobileTerminalPane,
+      mgmComposerHeaderSlot,
+      activePtyActivated,
+      terminalPaneNode,
+      activeProjectPendingOfflineTasks,
+      activeProjectTasks,
+      handleOpenCreateTask,
+      handleSelectTask,
+      activeTasks,
+      handleCreateTask,
+    ],
   );
 
-  // S-32 Privacy Shield: unmount ALL sensitive workspace/overlay DOM while locked;
-  // background useEffect event/connection subscriptions stay active for continuous catch-up
-  if (isAppLocked && biometricConfig.enabled && biometricConfig.credentialId) {
-    const lockedOffline =
-      activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline';
-    return (
-      <AppBiometricLockScreen
-        credentialId={biometricConfig.credentialId}
-        authenticatorLabel={biometricConfig.authenticatorLabel}
-        isOffline={Boolean(lockedOffline)}
-        backgroundUpdateCount={lockedBackgroundUpdates}
-        onUnlocked={() => {
-          setIsAppLocked(false);
-          setLockedBackgroundUpdates(0);
-          broadcastBiometricLockedState(false);
-        }}
-        onResetLocalVault={() => {
-          void handleResetLocalVault();
-        }}
-      />
-    );
-  }
-
-  return (
-    <div
-      className={`cc-pairing-shell${activeHost ? ' cc-pairing-shell--ready' : ''}`}
-      data-testid="pairing-workspace-shell"
-    >
-      {activeHost ? (
+  const hasActiveTaskForTopbar = Boolean(activeTask);
+  const topbarNode = useMemo(
+    () =>
+      activeHost ? (
         <header
           className={`cc-pairing-topbar${isMobile ? ' cc-pairing-topbar--mobile' : ' cc-pairing-topbar--desktop'}`}
           data-testid="pairing-topbar"
@@ -6463,10 +7127,7 @@ export function PairingWorkspaceView() {
               onClick={handleToggleSidebar}
               data-testid="topbar-projects-toggle"
             >
-              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" stroke="currentColor" strokeWidth="1.3" />
-                <path d="M5.75 2.5V13.5" stroke="currentColor" strokeWidth="1.3" />
-              </svg>
+              {TOPBAR_ICON_SIDEBAR}
             </IconButton>
             {!isMobile && hosts.length >= 2 ? (
               <MultiHostSwitcher
@@ -6532,10 +7193,7 @@ export function PairingWorkspaceView() {
               >
                 <span className="cc-topbar-omni-inner">
                   <span className="cc-topbar-omni-left">
-                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.4" />
-                      <path d="M10.75 10.75L14 14" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-                    </svg>
+                    {TOPBAR_ICON_SEARCH_13}
                     <span className="cc-topbar-omni-placeholder">
                       跳转到任务、文件、外部会话或命令…
                     </span>
@@ -6557,10 +7215,7 @@ export function PairingWorkspaceView() {
                   }}
                   data-testid="topbar-cmdk-trigger-btn"
                 >
-                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <circle cx="7" cy="7" r="4.75" stroke="currentColor" strokeWidth="1.5" />
-                    <path d="M10.75 10.75L14 14" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                  </svg>
+                  {TOPBAR_ICON_SEARCH_16}
                 </IconButton>
                 <IconButton
                   ariaLabel={
@@ -6579,14 +7234,7 @@ export function PairingWorkspaceView() {
                   data-testid="topbar-project-optimizer-btn"
                 >
                   <span className="cc-topbar-icon-badge-wrap">
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M8 2L9.4 6.2L13.5 7.5L9.4 8.8L8 13L6.6 8.8L2.5 7.5L6.6 6.2L8 2Z"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
+                    {TOPBAR_ICON_OPTIMIZER_16}
                     {activeHostOptimizerAlertCount > 0 ? (
                       <span
                         className="cc-topbar-corner-count cc-tabular"
@@ -6603,16 +7251,7 @@ export function PairingWorkspaceView() {
                   onClick={() => setMemoryOverlayOpen(true)}
                   data-testid="topbar-self-evolution-memory-btn"
                 >
-                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <path
-                      d="M8 2.25L13.5 5.25L8 8.25L2.5 5.25L8 2.25Z"
-                      stroke="currentColor"
-                      strokeWidth="1.35"
-                      strokeLinejoin="round"
-                    />
-                    <path d="M2.5 8.25L8 11.25L13.5 8.25" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-                    <path d="M2.5 11L8 14L13.5 11" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-                  </svg>
+                  {TOPBAR_ICON_MEMORY_16}
                 </IconButton>
                 <IconButton
                   ariaLabel={
@@ -6625,15 +7264,7 @@ export function PairingWorkspaceView() {
                   data-testid="topbar-unified-inbox-btn"
                 >
                   <span className="cc-topbar-icon-badge-wrap">
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M2.25 9.25L3.75 3.75H12.25L13.75 9.25V12.25C13.75 12.8 13.3 13.25 12.75 13.25H3.25C2.7 13.25 2.25 12.8 2.25 12.25V9.25Z"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinejoin="round"
-                      />
-                      <path d="M2.25 9.25H5.5L6.5 10.75H9.5L10.5 9.25H13.75" stroke="currentColor" strokeWidth="1.35" strokeLinejoin="round" />
-                    </svg>
+                    {TOPBAR_ICON_INBOX_16}
                     {totalUnmutedInboxCount > 0 ? (
                       <span
                         className="cc-topbar-corner-count cc-topbar-corner-count--danger cc-tabular"
@@ -6650,10 +7281,7 @@ export function PairingWorkspaceView() {
                     onClick={handleLockAppNow}
                     data-testid="topbar-lock-now-btn"
                   >
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <rect x="3.25" y="7" width="9.5" height="6.5" rx="1.5" stroke="currentColor" strokeWidth="1.35" />
-                      <path d="M5.5 7V5.25C5.5 3.87 6.62 2.75 8 2.75C9.38 2.75 10.5 3.87 10.5 5.25V7" stroke="currentColor" strokeWidth="1.35" />
-                    </svg>
+                    {TOPBAR_ICON_LOCK_16}
                   </IconButton>
                 ) : null}
                 <IconButton
@@ -6662,15 +7290,7 @@ export function PairingWorkspaceView() {
                   data-testid="topbar-doctor-settings-btn"
                 >
                   <span className="cc-topbar-icon-badge-wrap">
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <circle cx="8" cy="8" r="2.25" stroke="currentColor" strokeWidth="1.35" />
-                      <path
-                        d="M8 2.25V3.75M8 12.25V13.75M2.25 8H3.75M12.25 8H13.75M3.93 3.93L5 5M11 11L12.07 12.07M12.07 3.93L11 5M5 11L3.93 12.07"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinecap="round"
-                      />
-                    </svg>
+                    {TOPBAR_ICON_SLIDERS_16}
                     {showDoctorWarningDot ? (
                       <span
                         className="cc-settings-topbar-dot cc-topbar-corner-dot"
@@ -6680,27 +7300,23 @@ export function PairingWorkspaceView() {
                     ) : null}
                   </span>
                 </IconButton>
-                <IconButton
-                  ariaLabel={`已授权设备（${clients.length}）`}
-                  onClick={() => setDevicesOpen(true)}
-                  data-testid="open-devices-btn"
-                >
-                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <rect x="2" y="3" width="8.5" height="6.25" rx="1.25" stroke="currentColor" strokeWidth="1.35" />
-                    <path d="M4.5 11.75H8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-                    <rect x="10.25" y="6.25" width="3.75" height="6.75" rx="1" stroke="currentColor" strokeWidth="1.35" />
-                  </svg>
-                  <span className="cc-sr-only">{`已授权设备（${clients.length}）`}</span>
-                </IconButton>
+                {activeProjects.length === 0 ? (
+                  <IconButton
+                    ariaLabel={`已授权设备（${clients.length}）`}
+                    onClick={() => setDevicesOpen(true)}
+                    data-testid="open-devices-btn"
+                  >
+                    {TOPBAR_ICON_DEVICES_16}
+                    <span className="cc-sr-only">{`已授权设备（${clients.length}）`}</span>
+                  </IconButton>
+                ) : null}
                 {activeProjects.length === 0 ? (
                   <IconButton
                     ariaLabel="配对新设备"
                     onClick={() => setWizardOpen(true)}
                     data-testid="topbar-pair-new-btn"
                   >
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                    </svg>
+                    {TOPBAR_ICON_PLUS_16}
                   </IconButton>
                 ) : null}
                 <IconButton
@@ -6708,26 +7324,7 @@ export function PairingWorkspaceView() {
                   onClick={toggleTheme}
                   data-testid="topbar-theme-toggle"
                 >
-                  {theme === 'dark' ? (
-                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <circle cx="8" cy="8" r="3" stroke="currentColor" strokeWidth="1.35" />
-                      <path
-                        d="M8 2V3.25M8 12.75V14M2 8H3.25M12.75 8H14M3.76 3.76L4.64 4.64M11.36 11.36L12.24 12.24M12.24 3.76L11.36 4.64M4.64 11.36L3.76 12.24"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinecap="round"
-                      />
-                    </svg>
-                  ) : (
-                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M12.75 9.85A5.25 5.25 0 0 1 6.15 3.25A5.5 5.5 0 1 0 12.75 9.85Z"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  )}
+                  {theme === 'dark' ? TOPBAR_ICON_SUN_15 : TOPBAR_ICON_MOON_15}
                 </IconButton>
               </>
             ) : (
@@ -6868,10 +7465,7 @@ export function PairingWorkspaceView() {
                     onClick={handleLockAppNow}
                     data-testid="topbar-lock-now-btn"
                   >
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <rect x="3.25" y="7" width="9.5" height="6.5" rx="1.5" stroke="currentColor" strokeWidth="1.35" />
-                      <path d="M5.5 7V5.25C5.5 3.87 6.62 2.75 8 2.75C9.38 2.75 10.5 3.87 10.5 5.25V7" stroke="currentColor" strokeWidth="1.35" />
-                    </svg>
+                    {TOPBAR_ICON_LOCK_14}
                   </IconButton>
                 ) : null}
                 <IconButton
@@ -6880,15 +7474,7 @@ export function PairingWorkspaceView() {
                   data-testid="topbar-doctor-settings-btn"
                 >
                   <span className="cc-topbar-icon-badge-wrap">
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <circle cx="8" cy="8" r="2.25" stroke="currentColor" strokeWidth="1.35" />
-                      <path
-                        d="M8 2.25V3.75M8 12.25V13.75M2.25 8H3.75M12.25 8H13.75M3.93 3.93L5 5M11 11L12.07 12.07M12.07 3.93L11 5M5 11L3.93 12.07"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinecap="round"
-                      />
-                    </svg>
+                    {TOPBAR_ICON_SLIDERS_14}
                     {showDoctorWarningDot ? (
                       <span
                         className="cc-settings-topbar-dot cc-topbar-corner-dot"
@@ -6903,49 +7489,17 @@ export function PairingWorkspaceView() {
                   onClick={() => setDevicesOpen(true)}
                   data-testid="open-devices-btn"
                 >
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <rect x="2" y="3" width="8.5" height="6.25" rx="1.25" stroke="currentColor" strokeWidth="1.35" />
-                    <path d="M4.5 11.75H8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
-                    <rect x="10.25" y="6.25" width="3.75" height="6.75" rx="1" stroke="currentColor" strokeWidth="1.35" />
-                  </svg>
+                  {TOPBAR_ICON_DEVICES_14}
                   <span className="cc-sr-only">{`已授权设备（${clients.length}）`}</span>
-                </IconButton>
-                <IconButton
-                  ariaLabel="配对新设备"
-                  onClick={() => setWizardOpen(true)}
-                  data-testid="topbar-pair-new-btn"
-                >
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
-                  </svg>
                 </IconButton>
                 <IconButton
                   ariaLabel={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
                   onClick={toggleTheme}
                   data-testid="topbar-theme-toggle"
                 >
-                  {theme === 'dark' ? (
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <circle cx="8" cy="8" r="3" stroke="currentColor" strokeWidth="1.35" />
-                      <path
-                        d="M8 2V3.25M8 12.75V14M2 8H3.25M12.75 8H14M3.76 3.76L4.64 4.64M11.36 11.36L12.24 12.24M12.24 3.76L11.36 4.64M4.64 11.36L3.76 12.24"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinecap="round"
-                      />
-                    </svg>
-                  ) : (
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path
-                        d="M12.75 9.85A5.25 5.25 0 0 1 6.15 3.25A5.5 5.5 0 1 0 12.75 9.85Z"
-                        stroke="currentColor"
-                        strokeWidth="1.35"
-                        strokeLinejoin="round"
-                      />
-                    </svg>
-                  )}
+                  {theme === 'dark' ? TOPBAR_ICON_SUN_14 : TOPBAR_ICON_MOON_14}
                 </IconButton>
-                {activeTask && desktopMainView === 'stream' ? (
+                {hasActiveTaskForTopbar && desktopMainView === 'stream' ? (
                   <IconButton
                     ariaLabel={diffInspectorOpenForHeader ? '收起右侧检查器' : '展开右侧检查器'}
                     active={diffInspectorOpenForHeader}
@@ -6953,17 +7507,97 @@ export function PairingWorkspaceView() {
                     onClick={handleToggleDiffInspector}
                     data-testid="topbar-inspector-toggle"
                   >
-                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <rect x="1.75" y="2.5" width="12.5" height="11" rx="1.75" stroke="currentColor" strokeWidth="1.3" />
-                      <path d="M10.25 2.5V13.5" stroke="currentColor" strokeWidth="1.3" />
-                    </svg>
+                    {TOPBAR_ICON_INSPECTOR_14}
                   </IconButton>
                 ) : null}
               </>
             )}
           </div>
         </header>
-      ) : null}
+      ) : null,
+    [
+      activeHost,
+      isMobile,
+      sidebarCollapsed,
+      handleToggleSidebar,
+      hosts,
+      snapshotsByHost,
+      unmutedInboxByHost,
+      handleSelectHost,
+      activeSnapshot,
+      activeProject,
+      activeHostOptimizerAlertCount,
+      optimizerOverlayOpen,
+      activeProjects,
+      memoryOverlayOpen,
+      totalUnmutedInboxCount,
+      mobileRootTab,
+      handleOpenUnifiedInbox,
+      biometricConfig.enabled,
+      biometricConfig.credentialId,
+      handleLockAppNow,
+      handleOpenDoctorSettings,
+      showDoctorWarningDot,
+      clients.length,
+      theme,
+      toggleTheme,
+      desktopMainView,
+      inboxOverlayOpen,
+      quickApprovalOpen,
+      trayBadgeState,
+      handleRefreshUnifiedInbox,
+      hasActiveTaskForTopbar,
+      diffInspectorOpenForHeader,
+      handleToggleDiffInspector,
+    ],
+  );
+
+  const streamWorkspaceColumn = showDesktopSideBySideInspector && contextInspectorNode ? (
+    <SplitPane
+      storageKey="cc-agent-right-inspector-w"
+      defaultSize={380}
+      minSize={300}
+      maxSize={640}
+      side="right"
+      variant="workspace"
+      collapsed={inspectorCollapsed}
+      primary={contextInspectorNode}
+      secondary={centerTaskColumn}
+      data-testid="workspace-right-split"
+    />
+  ) : (
+    centerTaskColumn
+  );
+
+  // S-32 Privacy Shield: unmount ALL sensitive workspace/overlay DOM while locked;
+  // background useEffect event/connection subscriptions stay active for continuous catch-up
+  if (isAppLocked && biometricConfig.enabled && biometricConfig.credentialId) {
+    const lockedOffline =
+      activeSnapshot?.routeTier === 'offline' || activeSnapshot?.phase === 'offline';
+    return (
+      <AppBiometricLockScreen
+        credentialId={biometricConfig.credentialId}
+        authenticatorLabel={biometricConfig.authenticatorLabel}
+        isOffline={Boolean(lockedOffline)}
+        backgroundUpdateCount={lockedBackgroundUpdates}
+        onUnlocked={() => {
+          setIsAppLocked(false);
+          setLockedBackgroundUpdates(0);
+          broadcastBiometricLockedState(false);
+        }}
+        onResetLocalVault={() => {
+          void handleResetLocalVault();
+        }}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`cc-pairing-shell${activeHost ? ' cc-pairing-shell--ready' : ''}`}
+      data-testid="pairing-workspace-shell"
+    >
+      {topbarNode}
 
       <main
         className={`cc-pairing-main cc-native-main-opaque${activeHost ? ' cc-pairing-main--ready cc-pairing-main--split' : ''}`}
@@ -7313,8 +7947,9 @@ export function PairingWorkspaceView() {
           Boolean(
             isMobile &&
               activeHost &&
-              ((mobileRootTab === 'sessions' && activeProject && activeTask && mobileTaskDetailOpen) ||
-                mobileRootTab === 'quota'),
+              (activeProjects.length > 0 ||
+                mobileRootTab !== 'sessions' ||
+                (activeProject && activeTask && mobileTaskDetailOpen)),
           );
         return (
           <>
@@ -7405,7 +8040,7 @@ export function PairingWorkspaceView() {
         </ResponsiveOverlay>
       ) : null}
 
-      <AddProjectOverlay
+      <ClosedMemoAddProjectOverlay
         open={addProjectOpen}
         onClose={() => setAddProjectOpen(false)}
         host={activeHost}
@@ -7442,7 +8077,7 @@ export function PairingWorkspaceView() {
         }}
       />
 
-      <V1ProjectImportOverlay
+      <ClosedMemoV1ProjectImportOverlay
         open={v1ImportOpen && Boolean(activeHost)}
         onClose={() => setV1ImportOpen(false)}
         host={activeHost}
@@ -7455,7 +8090,7 @@ export function PairingWorkspaceView() {
         }}
       />
 
-      <ProjectSettingsOverlay
+      <ClosedMemoProjectSettingsOverlay
         open={Boolean(settingsProjectId && settingsProject)}
         onClose={() => setSettingsProjectId(null)}
         host={activeHost}
@@ -7470,7 +8105,7 @@ export function PairingWorkspaceView() {
         }}
       />
 
-      <CreateTaskOverlay
+      <ClosedMemoCreateTaskOverlay
         open={Boolean(createTaskProjectId && createTaskProject)}
         onClose={() => {
           setCreateTaskProjectId(null);
@@ -7494,7 +8129,7 @@ export function PairingWorkspaceView() {
       />
 
       {activeHost && activeTask ? (
-        <GoalContractOverlay
+        <ClosedMemoGoalContractOverlay
           key={`${activeHost.hostId}:${activeTask.taskId}`}
           open={goalOverlayOpen}
           onClose={() => setGoalOverlayOpen(false)}
@@ -7534,7 +8169,7 @@ export function PairingWorkspaceView() {
       ) : null}
 
       {activeHost && activeProject && activeTask ? (
-        <TaskDisposalOverlay
+        <ClosedMemoTaskDisposalOverlay
           open={disposalOpen}
           onClose={handleCloseDisposeTask}
           hostId={activeHost.hostId}
@@ -7553,7 +8188,7 @@ export function PairingWorkspaceView() {
       ) : null}
 
       {activeHost ? (
-        <ExternalSessionPreviewOverlay
+        <ClosedMemoExternalSessionPreviewOverlay
           open={Boolean(previewExternalSession)}
           hostId={activeHost.hostId}
           hostAlias={activeHost.alias}
@@ -7571,9 +8206,9 @@ export function PairingWorkspaceView() {
         />
       ) : null}
 
-      <PairingWizardOverlay open={wizardOpen} onClose={() => setWizardOpen(false)} />
+      <ClosedMemoPairingWizardOverlay open={wizardOpen} onClose={() => setWizardOpen(false)} />
 
-      <AuthorizedDevicesOverlay
+      <ClosedMemoAuthorizedDevicesOverlay
         open={devicesOpen}
         onClose={() => setDevicesOpen(false)}
         host={activeHost}
@@ -7587,7 +8222,7 @@ export function PairingWorkspaceView() {
         onPairNewDevice={() => setWizardOpen(true)}
       />
 
-      <ConnectionDiagnosticsOverlay
+      <ClosedMemoConnectionDiagnosticsOverlay
         open={hostPopoverOpen}
         onClose={() => setHostPopoverOpen(false)}
         anchorRef={hostSwitcherRef}
@@ -7630,7 +8265,7 @@ export function PairingWorkspaceView() {
         }
       />
 
-      <OfflineMailboxOverlay
+      <ClosedMemoOfflineMailboxOverlay
         open={mailboxOpen}
         onClose={() => setMailboxOpen(false)}
         snapshot={activeSnapshot}
@@ -7648,13 +8283,13 @@ export function PairingWorkspaceView() {
         }}
       />
 
-      <UpgradeGuideOverlay
+      <ClosedMemoUpgradeGuideOverlay
         open={upgradeGuideOpen}
         onClose={() => setUpgradeGuideOpen(false)}
         snapshot={activeSnapshot}
       />
 
-      <HostDoctorSettingsOverlay
+      <ClosedMemoHostDoctorSettingsOverlay
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         host={activeHost}
@@ -7720,7 +8355,7 @@ export function PairingWorkspaceView() {
         onTriggerBiometricLockNow={handleLockAppNow}
       />
 
-      <GlobalQuotaDashboard
+      <ClosedMemoGlobalQuotaDashboard
         open={globalQuotaOpen && !isMobile && Boolean(activeHost)}
         mode="modal"
         onClose={() => setGlobalQuotaOpen(false)}
@@ -7732,7 +8367,7 @@ export function PairingWorkspaceView() {
         onOpenWorktreeGc={handleOpenWorktreeGc}
       />
 
-      <WorktreeGcOverlay
+      <ClosedMemoWorktreeGcOverlay
         open={worktreeGcOpen && Boolean(activeHost)}
         onClose={() => setWorktreeGcOpen(false)}
         hosts={hosts}
@@ -7744,7 +8379,7 @@ export function PairingWorkspaceView() {
         onExecuteWorktreeGc={handleExecuteWorktreeGc}
       />
 
-      <CronAutomationOverlay
+      <ClosedMemoCronAutomationOverlay
         open={cronOverlayOpen && Boolean(activeHost)}
         onClose={() => setCronOverlayOpen(false)}
         host={activeHost}
@@ -7762,7 +8397,7 @@ export function PairingWorkspaceView() {
         onJumpToTask={handleJumpToCronTask}
       />
 
-      <SelfEvolutionMemoryOverlay
+      <ClosedMemoSelfEvolutionMemoryOverlay
         open={memoryOverlayOpen && Boolean(activeHost)}
         onClose={() => setMemoryOverlayOpen(false)}
         bridge={bridge}
@@ -7775,7 +8410,7 @@ export function PairingWorkspaceView() {
         onSnapshotChange={handleSelfEvolutionSnapshotChange}
       />
 
-      <ProjectOptimizationOverlay
+      <ClosedMemoProjectOptimizationOverlay
         open={optimizerOverlayOpen && Boolean(activeHost)}
         onClose={() => setOptimizerOverlayOpen(false)}
         bridge={bridge}
@@ -7838,7 +8473,7 @@ export function PairingWorkspaceView() {
         isMobile={false}
       />
 
-      <GlobalCommandPalette
+      <ClosedMemoGlobalCommandPalette
         open={commandPaletteOpen && Boolean(activeHost)}
         onClose={() => setCommandPaletteOpen(false)}
         hosts={hosts}
@@ -7855,7 +8490,7 @@ export function PairingWorkspaceView() {
       />
 
       {!isMobile ? (
-        <QuickApprovalFloatingOverlay
+        <ClosedMemoQuickApprovalFloatingOverlay
           open={quickApprovalOpen && Boolean(activeHost)}
           onClose={() => setQuickApprovalOpen(false)}
           hosts={hosts}

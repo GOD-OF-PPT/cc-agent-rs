@@ -137,7 +137,15 @@ export const ExternalSessionsRailSection = memo(function ExternalSessionsRailSec
           }}
           data-testid="external-sessions-refresh-btn"
         >
-          <span aria-hidden="true">↻</span>
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path
+              d="M13.25 8A5.25 5.25 0 1 1 11.7 4.28M13.25 3.25V5.75H10.75"
+              stroke="currentColor"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          </svg>
         </IconButton>
       </div>
 

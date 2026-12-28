@@ -57,13 +57,31 @@ export function ThinkingBlock({ block, onToggle }: ThinkingBlockProps) {
         <Button
           variant="ghost"
           size="sm"
-          className="cc-thinking-toggle-btn"
+          className={`cc-thinking-toggle-btn${
+            !block.completed ? ' cc-thinking-toggle-btn--streaming' : ''
+          }`}
           onClick={() => onToggle(block.id)}
           data-testid="thinking-toggle-btn"
         >
           {!block.completed ? (
             <span className="cc-thinking-dot" aria-hidden="true" />
-          ) : null}
+          ) : (
+            <svg
+              className="cc-thinking-icon"
+              width="12"
+              height="12"
+              viewBox="0 0 16 16"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path
+                d="M8 2.25L9.35 6.15L13.25 7.5L9.35 8.85L8 12.75L6.65 8.85L2.75 7.5L6.65 6.15L8 2.25Z"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
           <span className="cc-thinking-summary">{headerLabel}</span>
           {!block.completed ? (
             <span className="cc-thinking-hint">{isExpanded ? '收起完整思考 ▾' : '展开全文 ▸'}</span>

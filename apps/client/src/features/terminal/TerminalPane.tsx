@@ -142,6 +142,8 @@ function TerminalPaneInner({
   const [xtermReady, setXtermReady] = useState(false);
 
   const scopeVersionRef = useRef(0);
+  const phaseRef = useRef<TerminalPhase>(phase);
+  phaseRef.current = phase;
   const hostAliasRef = useRef(host.alias);
   hostAliasRef.current = host.alias;
   const isMobileRef = useRef(isMobile);
@@ -154,6 +156,7 @@ function TerminalPaneInner({
   onActiveStateChangeRef.current = onActiveStateChange;
   const userClosedRef = useRef(false);
   const lastSizeRef = useRef<{ cols: number; rows: number }>({ cols: 80, rows: 24 });
+  const lastContainerPxRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
 
   const xtermHostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -295,6 +298,7 @@ function TerminalPaneInner({
   const queueDroppedBytesReport = useCallback((delta: number) => {
     if (delta <= 0) return;
     pendingDroppedBytesRef.current += delta;
+    if (!visibleRef.current) return;
     if (droppedFlushTimerRef.current !== null) return;
     droppedFlushTimerRef.current = window.setTimeout(() => {
       droppedFlushTimerRef.current = null;
@@ -504,6 +508,11 @@ function TerminalPaneInner({
         const syncDimensions = () => {
           if (disposed || !visibleRef.current || !fitAddon || !terminal) return;
           try {
+            const cw = container.clientWidth;
+            const ch = container.clientHeight;
+            if (cw > 0 && ch > 0) {
+              lastContainerPxRef.current = { w: cw, h: ch };
+            }
             const dims = fitAddon.proposeDimensions();
             if (!dims) return;
             const cols = Math.floor(dims.cols);
@@ -581,6 +590,11 @@ function TerminalPaneInner({
   // Re-fit terminal dimensions & resume buffered tail flush when switching back from `Diff 审阅`.
   useEffect(() => {
     if (!visible) return;
+    if (pendingDroppedBytesRef.current > 0) {
+      const toAdd = pendingDroppedBytesRef.current;
+      pendingDroppedBytesRef.current = 0;
+      setDroppedBytesTotal((prev) => prev + toAdd);
+    }
     let flushResumeTimer: number | null = null;
     if (pendingChunksRef.current.length > 0 && rafIdRef.current === null) {
       // Defer buffered chunk flush by one frame so unhiding `.cc-inspector-tabpanel` paints smoothly.
@@ -596,6 +610,19 @@ function TerminalPaneInner({
       const term = termRef.current;
       if (!fitAddon || !term) return;
       try {
+        const hostEl = xtermHostRef.current;
+        if (
+          hostEl &&
+          hostEl.clientWidth > 0 &&
+          hostEl.clientHeight > 0 &&
+          hostEl.clientWidth === lastContainerPxRef.current.w &&
+          hostEl.clientHeight === lastContainerPxRef.current.h
+        ) {
+          return;
+        }
+        if (hostEl && hostEl.clientWidth > 0 && hostEl.clientHeight > 0) {
+          lastContainerPxRef.current = { w: hostEl.clientWidth, h: hostEl.clientHeight };
+        }
         const dims = fitAddon.proposeDimensions();
         if (!dims) return;
         const cols = Math.floor(dims.cols);
@@ -661,6 +688,7 @@ function TerminalPaneInner({
 
       setPtyError(null);
       setExitCode(null);
+      phaseRef.current = 'starting';
       setPhase('starting');
       setShowLoadingHint(false);
 
@@ -682,12 +710,15 @@ function TerminalPaneInner({
           task.taskId,
           (bytes) => {
             if (scopeVersionRef.current !== version) return;
-            if (loadingTimerRef.current !== null) {
-              window.clearTimeout(loadingTimerRef.current);
-              loadingTimerRef.current = null;
+            if (phaseRef.current === 'starting') {
+              if (loadingTimerRef.current !== null) {
+                window.clearTimeout(loadingTimerRef.current);
+                loadingTimerRef.current = null;
+              }
+              phaseRef.current = 'ready';
+              setShowLoadingHint(false);
+              setPhase('ready');
             }
-            setShowLoadingHint(false);
-            setPhase((prev) => (prev === 'starting' ? 'ready' : prev));
             enqueueIncomingBytes(bytes);
           },
           {

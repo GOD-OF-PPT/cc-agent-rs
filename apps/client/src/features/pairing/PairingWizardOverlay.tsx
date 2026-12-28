@@ -49,10 +49,12 @@ function supportsLiveQrCameraScan(): boolean {
 
 function defaultAliasFor(mobile: boolean): string {
   if (mobile) return 'iPhone · 主屏幕 PWA';
-  if (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)) {
-    return 'Windows · 桌面原生端';
+  if (typeof navigator !== 'undefined') {
+    const ua = navigator.userAgent;
+    if (/Windows/i.test(ua)) return 'Windows · 桌面原生端';
+    if (/Linux/i.test(ua) && !/Android/i.test(ua)) return 'Linux · 桌面原生端';
   }
-  return 'Mac Studio · 桌面原生端';
+  return 'Mac · 桌面原生端';
 }
 
 function isStructuredAppError(err: unknown): err is AppError {

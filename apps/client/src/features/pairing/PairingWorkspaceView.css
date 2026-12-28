@@ -109,6 +109,10 @@
   min-width: 0;
   max-width: 168px;
   overflow: hidden;
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--fg-muted);
+  padding: 0 var(--space-1);
 }
 
 @media (max-width: 1220px) {
@@ -716,26 +720,35 @@
   .cc-pairing-topbar {
     height: auto;
     min-height: calc(48px + env(safe-area-inset-top, 0px));
-    padding: max(var(--space-2), env(safe-area-inset-top, 0px)) var(--space-1) var(--space-0-5);
-    gap: var(--space-1);
+    padding: max(var(--space-2), env(safe-area-inset-top, 0px)) var(--space-0-5) var(--space-0-5);
+    gap: 0;
     flex-wrap: nowrap;
   }
 
   .cc-pairing-topbar-left {
-    flex: 1 1 auto;
+    flex: 0 0 auto;
     min-width: 0;
-    padding: var(--space-0-5);
+    padding: 0;
     gap: var(--space-0-5);
+    overflow: hidden;
   }
 
   .cc-pairing-topbar-actions {
-    flex: 0 1 auto;
+    flex: 1 1 auto;
     min-width: 0;
     gap: 0;
-    padding: var(--space-0-5);
+    padding: 0;
     overflow-x: auto;
     scrollbar-width: none;
     justify-content: flex-start;
+  }
+
+  .cc-pairing-topbar-actions > :first-child {
+    margin-left: auto;
+  }
+
+  .cc-pairing-topbar-actions > * {
+    flex-shrink: 0;
   }
 
   .cc-pairing-topbar-actions::-webkit-scrollbar {

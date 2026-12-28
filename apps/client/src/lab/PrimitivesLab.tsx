@@ -116,7 +116,7 @@ export default function PrimitivesLab({ onBackHome }: PrimitivesLabProps) {
     fastTimerRef.current = window.setTimeout(() => {
       setFastLoading(false);
       fastTimerRef.current = null;
-    }, 80);
+    }, 120);
   };
 
   const runSlowAsync = () => {

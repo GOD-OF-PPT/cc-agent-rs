@@ -47,6 +47,17 @@ export function ReadOnlyToolGroupCapsule({ block, onToggle }: ReadOnlyToolGroupC
             className={`cc-tool-status-dot${block.streaming ? ' cc-tool-status-dot--running' : ' cc-tool-status-dot--muted'}`}
             aria-hidden="true"
           />
+          <svg
+            className="cc-tool-micro-icon"
+            width="12"
+            height="12"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle cx="7.25" cy="7.25" r="4.5" stroke="currentColor" strokeWidth="1.3" />
+            <path d="M10.75 10.75L13.75 13.75" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+          </svg>
           {block.streaming ? (
             <span className="cc-tool-ro-label">
               {`正在探索代码（已查 ${count} 处）：${latestSummary}…`}

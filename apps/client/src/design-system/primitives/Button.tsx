@@ -182,11 +182,13 @@ export function Button({
 
   const mergedDescribedBy =
     [disabledReason ? reasonId : null, ariaDescribedBy].filter(Boolean).join(' ') || undefined;
+  const effectiveTitle =
+    title ?? (isDisabled && disabledReason ? normalizeEllipsis(disabledReason) : undefined);
 
   const buttonNode = (
     <button
       type={type}
-      title={title}
+      title={effectiveTitle}
       className={classes}
       role={role}
       disabled={isDisabled}

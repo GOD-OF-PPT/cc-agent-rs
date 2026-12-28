@@ -44,7 +44,13 @@
   .cc-conn-pill-btn {
     min-height: var(--control-h-sm);
     height: var(--control-h-sm);
-    max-width: 120px;
+    min-width: 64px;
+    max-width: 82px;
+    flex-shrink: 0;
+  }
+
+  .cc-conn-pill-content > .cc-badge {
+    padding: var(--space-0-5) var(--space-1);
   }
 }
 

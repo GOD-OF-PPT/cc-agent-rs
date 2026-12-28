@@ -54,9 +54,10 @@ export function QuietContactFooter({
           <a
             className="cc-contact-link cc-contact-link--sidebar"
             href={`mailto:${CONTACT_EMAIL}`}
+            title={`发送邮件至 ${CONTACT_EMAIL}`}
             translate="no"
           >
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <rect
                 x="1.75"
                 y="3.25"
@@ -64,12 +65,12 @@ export function QuietContactFooter({
                 height="9.5"
                 rx="1.5"
                 stroke="currentColor"
-                strokeWidth="1.25"
+                strokeWidth="1.3"
               />
               <path
                 d="M2.25 4.25L8 8.5L13.75 4.25"
                 stroke="currentColor"
-                strokeWidth="1.25"
+                strokeWidth="1.3"
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -81,14 +82,43 @@ export function QuietContactFooter({
               variant="ghost"
               size="sm"
               className="cc-contact-copy-btn cc-contact-copy-btn--sidebar"
-              aria-label="复制联系邮箱"
+              aria-label={copied ? '已复制联系邮箱' : '复制联系邮箱'}
+              title={copied ? '已复制联系邮箱' : '复制联系邮箱'}
               onClick={handleCopyEmail}
               data-testid="contact-footer-copy-btn"
             >
-              {copied ? '已复制' : '复制'}
+              {copied ? (
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M3.5 8.5L6.5 11.5L12.5 4.75"
+                    stroke="currentColor"
+                    strokeWidth="1.5"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              ) : (
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect
+                    x="5.5"
+                    y="5.5"
+                    width="8"
+                    height="8"
+                    rx="1.25"
+                    stroke="currentColor"
+                    strokeWidth="1.3"
+                  />
+                  <path
+                    d="M3.5 10.5H3C2.45 10.5 2 10.05 2 9.5V3C2 2.45 2.45 2 3 2H9.5C10.05 2 10.5 2.45 10.5 3V3.5"
+                    stroke="currentColor"
+                    strokeWidth="1.3"
+                    strokeLinecap="round"
+                  />
+                </svg>
+              )}
             </Button>
-            <span className="cc-contact-version" translate="no">
-              v0.1.0
+            <span className="cc-contact-version" title="v0.1.0" translate="no">
+              v0.1
             </span>
           </span>
         </>

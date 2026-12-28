@@ -6,7 +6,8 @@ import { createFixtureBridge } from '../../../bridge/fixture-bridge';
 import type { EventEnvelope } from '../../../bridge/generated';
 import { OverlayStackProvider, ThemeProvider } from '../../../design-system';
 import { PairingWorkspaceView } from '../../pairing/PairingWorkspaceView';
-import { parseStreamMarkdown } from '../markdownParser';
+import { MarkdownMessage } from '../MarkdownMessage';
+import { parseInlineTokens, parseStreamMarkdown } from '../markdownParser';
 import {
   applyLiveEventBatch,
   createEmptyStreamState,
@@ -69,6 +70,108 @@ describe('S-06 Markdown Parser & Stream Reducer', () => {
     const openBlock = segments[4];
     expect(closedBlock && closedBlock.type === 'code_block' && closedBlock.closed).toBe(true);
     expect(openBlock && openBlock.type === 'code_block' && openBlock.closed).toBe(false);
+  });
+
+  it('v2.1: parses GFM tables, blockquotes, checklists, h4, hr, italic/strike, and safe vs neutralized links', () => {
+    const md = [
+      '#### 四级子标题 *斜体* ~~删除~~',
+      '> 重要提示：严禁绕过 `Layer-0` 护栏。',
+      '',
+      '---',
+      '',
+      '| 模块 | 状态 | 耗时 |',
+      '| :--- | :---: | ---: |',
+      '| `cc-db` | **通过** | 12ms |',
+      '| `cc-ui` | [文档](https://example.com/docs) | [恶意](javascript:alert(1)) |',
+      '',
+      '- [x] 完成侧边栏四级层次',
+      '- [ ] 补充视觉回归截图',
+    ].join('\n');
+
+    const segments = parseStreamMarkdown(md);
+    // Regression guard: spaced math/globs like `2 * 3 * 4` must not become italic `<em>`
+    const mathTokens = parseInlineTokens('表达式 2 * 3 * 4 与 *斜体* 以及 *x*');
+    expect(mathTokens.some((t) => t.type === 'em' && t.value.includes('3'))).toBe(false);
+    expect(mathTokens.filter((t) => t.type === 'em').map((t) => t.value)).toEqual(['斜体', 'x']);
+
+    // Multi-block turn follow-up answer (`showHeader={false}`) still provides 1-click copy,
+    // and turn header (`showHeader={true}`) copies full-turn `copyText` override (`MS-02`).
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+    render(
+      <MarkdownMessage
+        block={{
+          kind: 'assistant_message',
+          id: 'msg-preamble',
+          eventSeq: 1,
+          turnSeq: 1,
+          text: '先读取核心源码…',
+          streaming: false,
+          tps: null,
+          startedAtMs: 1_760_000_000_000,
+        }}
+        harness="claude"
+        modelId="claude-sonnet-4-6"
+        showHeader={true}
+        copyText={'先读取核心源码…\n\n最终收口结论与验证数据'}
+        copyStreaming={false}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('stream-assistant-copy-btn'));
+    expect(writeTextSpy).toHaveBeenCalledWith('先读取核心源码…\n\n最终收口结论与验证数据');
+    cleanup();
+
+    render(
+      <MarkdownMessage
+        block={{
+          kind: 'assistant_message',
+          id: 'msg-final',
+          eventSeq: 2,
+          turnSeq: 1,
+          text: '最终收口结论与验证数据',
+          streaming: false,
+          tps: 88.4,
+          startedAtMs: 1_760_000_000_000,
+        }}
+        harness="claude"
+        modelId="claude-sonnet-4-6"
+        showHeader={false}
+      />,
+    );
+    const followUpCopyBtn = screen.getByTestId('stream-assistant-copy-btn');
+    expect(followUpCopyBtn.textContent).toContain('复制');
+    fireEvent.click(followUpCopyBtn);
+    expect(writeTextSpy).toHaveBeenLastCalledWith('最终收口结论与验证数据');
+    cleanup();
+    expect(segments.map((s) => s.type)).toEqual([
+      'heading',
+      'blockquote',
+      'hr',
+      'table',
+      'list',
+    ]);
+
+    const h4 = segments[0];
+    expect(h4?.type === 'heading' && h4.level).toBe(4);
+    expect(h4?.type === 'heading' && h4.tokens.some((t) => t.type === 'em' && t.value === '斜体')).toBe(true);
+    expect(h4?.type === 'heading' && h4.tokens.some((t) => t.type === 'del' && t.value === '删除')).toBe(true);
+
+    const tbl = segments[3];
+    expect(tbl?.type).toBe('table');
+    if (tbl?.type === 'table') {
+      expect(tbl.alignments).toEqual(['left', 'center', 'right']);
+      expect(tbl.rows.length).toBe(2);
+      const safeLinkCell = tbl.rows[1]?.[1] ?? [];
+      expect(safeLinkCell.some((t) => t.type === 'link' && t.href === 'https://example.com/docs')).toBe(true);
+      const xssCell = tbl.rows[1]?.[2] ?? [];
+      expect(xssCell.some((t) => t.type === 'link')).toBe(false);
+    }
+
+    const list = segments[4];
+    expect(list?.type === 'list' && list.checks).toEqual([true, false]);
   });
 
   it('auto-collapses thinking block on completion UNLESS userToggled = true (Q3 permanent immunity)', () => {

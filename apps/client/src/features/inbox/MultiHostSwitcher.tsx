@@ -79,8 +79,8 @@ export function MultiHostSwitcher({
               aria-pressed={isActive}
               title={
                 isActive
-                  ? '当前宿主机 · 点击查看连接与路由诊断'
-                  : `点击切换至宿主机 ${host.alias}`
+                  ? `${formatHostOsBadge(host.osKind)} · 当前宿主机 · 点击查看连接与路由诊断`
+                  : `点击切换至 ${formatHostOsBadge(host.osKind)} 宿主机 ${host.alias}`
               }
               className={`cc-multi-host-pill${isActive ? ' cc-multi-host-pill--active' : ''}${!online ? ' cc-multi-host-pill--offline' : ''}`}
               onClick={() => {
@@ -107,9 +107,11 @@ export function MultiHostSwitcher({
                   }`}
                   aria-hidden="true"
                 />
-                <span className="cc-multi-host-os" translate="no">
-                  {formatHostOsBadge(host.osKind)}
-                </span>
+                {isMobile ? (
+                  <span className="cc-multi-host-os" translate="no">
+                    {formatHostOsBadge(host.osKind)}
+                  </span>
+                ) : null}
                 <span className="cc-multi-host-alias" translate="no">
                   <MiddleTruncate text={host.alias} />
                 </span>

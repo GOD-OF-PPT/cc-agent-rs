@@ -103,6 +103,8 @@ export function VirtualList<T>({
   const measureRafRef = useRef<number | null>(null);
   const isStickyRef = useRef<boolean>(followBottom && initialScrollTop === undefined);
   const prevLengthRef = useRef<number>(items.length);
+  const estimateItemHeightRef = useRef<number>(estimateItemHeight);
+  estimateItemHeightRef.current = estimateItemHeight;
   const prevActionSeqRef = useRef<number>(actionSeq ?? 0);
   const prevFirstKeyRef = useRef<string | number | undefined>(
     items.length > 0 ? (getItemKey ? getItemKey(items[0] as T, 0) : 0) : undefined,
@@ -208,8 +210,14 @@ export function VirtualList<T>({
         const nextH = Math.ceil(entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height);
         if (nextH <= 0) continue;
         const prevH = heightCacheRef.current.get(rowKey);
-        if (prevH === undefined || Math.abs(prevH - nextH) >= 1) {
-          heightCacheRef.current.set(rowKey, nextH);
+        const baseH = estimateItemHeightRef.current;
+        const effectivePrevH = prevH ?? baseH;
+        if (Math.abs(effectivePrevH - nextH) >= 1) {
+          if (Math.abs(nextH - baseH) < 1) {
+            heightCacheRef.current.delete(rowKey);
+          } else {
+            heightCacheRef.current.set(rowKey, nextH);
+          }
           changed = true;
         }
       }

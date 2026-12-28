@@ -78,18 +78,22 @@ export interface DiffInspectorPanelProps {
   /** Live comments updated externally via `DiffCommentsUpdated` event stream. */
   liveComments?: readonly DiffCommentItem[] | null;
   onOpenIdeSettings: () => void;
+  onOpenDisposeTask?: () => void;
+  disposeDisabledReason?: string;
   onReworkSubmitted?: () => void;
   onChangedFilesLoaded?: (files: ChangedFileSummary[]) => void;
   onCommentsCountChange?: (draftCount: number) => void;
   onEditorDirtyChange?: (dirty: boolean) => void;
 }
 
+const EMPTY_VIRTUAL_ROWS: DiffViewportRowModel[] = [];
+
 interface CachedFileLines {
   blake3Hex: string;
   totalLines: number;
   isBinary: boolean;
   collapsedByDefault: boolean;
-  rowsByIndex: Map<number, DiffViewportRowModel>;
+  rows: DiffViewportRowModel[];
   loadedRanges: Array<{ start: number; end: number }>;
 }
 
@@ -149,17 +153,24 @@ function mergeViewportIntoCache(
   vp: DiffViewport,
 ): CachedFileLines {
   const sameVersion = prev && prev.blake3Hex === blake3Hex && prev.totalLines === vp.totalLines;
-  const rowsByIndex = sameVersion
-    ? new Map(prev.rowsByIndex)
-    : new Map<number, DiffViewportRowModel>();
+  let rows: DiffViewportRowModel[];
+  if (sameVersion) {
+    rows = prev.rows.slice();
+  } else {
+    rows = new Array<DiffViewportRowModel>(vp.totalLines);
+    for (let j = 0; j < vp.totalLines; j += 1) {
+      rows[j] = getUnloadedDiffRow(j);
+    }
+  }
   const loadedRanges = sameVersion ? [...prev.loadedRanges] : [];
 
   const parsedSpans = parseViewportSyntaxSpans(vp);
   for (let i = 0; i < vp.lines.length; i += 1) {
     const absIndex = vp.startLine + i;
+    if (absIndex < 0 || absIndex >= vp.totalLines) continue;
     const rawLine = vp.lines[i] ?? '';
     const kind = classifyUnifiedLineKind(rawLine);
-    rowsByIndex.set(absIndex, {
+    rows[absIndex] = {
       index: absIndex,
       rawLine,
       kind,
@@ -167,7 +178,7 @@ function mergeViewportIntoCache(
       newLineNo: vp.newLineNumbers?.[i] ?? null,
       spans: parsedSpans[i] ?? [],
       loaded: true,
-    });
+    };
   }
   loadedRanges.push({ start: vp.startLine, end: vp.startLine + vp.lines.length });
 
@@ -176,7 +187,7 @@ function mergeViewportIntoCache(
     totalLines: vp.totalLines,
     isBinary: vp.isBinary,
     collapsedByDefault: vp.collapsedByDefault,
-    rowsByIndex,
+    rows,
     loadedRanges,
   };
 }
@@ -197,6 +208,8 @@ function DiffInspectorPanelInner({
   workspaceDiffRev = 0,
   liveComments = null,
   onOpenIdeSettings,
+  onOpenDisposeTask,
+  disposeDisabledReason,
   onReworkSubmitted,
   onChangedFilesLoaded,
   onCommentsCountChange,
@@ -543,10 +556,22 @@ function DiffInspectorPanelInner({
             performance.mark('cc-s14-diff-stage1-ready');
           }
         }
-        setFileCaches((prev) => ({
-          ...prev,
-          [file.relPath]: mergeViewportIntoCache(prev[file.relPath], file.blake3Hex, vp),
-        }));
+        if (isStage1) {
+          setFileCaches((prev) => ({
+            ...prev,
+            [file.relPath]: mergeViewportIntoCache(prev[file.relPath], file.blake3Hex, vp),
+          }));
+        } else {
+          window.requestAnimationFrame(() => {
+            if (scopeVersionRef.current !== reqScopeVer || viewportGenRef.current !== reqVpGen) {
+              return;
+            }
+            setFileCaches((prev) => ({
+              ...prev,
+              [file.relPath]: mergeViewportIntoCache(prev[file.relPath], file.blake3Hex, vp),
+            }));
+          });
+        }
 
         // File was reverted/deleted between list and viewport load -> auto-refresh file list & notify
         if (isStage1 && !vp.isBinary && vp.totalLines === 0) {
@@ -632,16 +657,9 @@ function DiffInspectorPanelInner({
     [activeCache, activeFile, fetchViewportRange, isFileCollapsed],
   );
 
-  // Build virtualized row models reusing pooled unloaded placeholders (zero per-scroll placeholder allocations)
-  const virtualRows = useMemo<DiffViewportRowModel[]>(() => {
-    if (!activeCache || activeCache.totalLines === 0) return [];
-    const total = activeCache.totalLines;
-    const arr = new Array<DiffViewportRowModel>(total);
-    for (let i = 0; i < total; i += 1) {
-      arr[i] = activeCache.rowsByIndex.get(i) ?? getUnloadedDiffRow(i);
-    }
-    return arr;
-  }, [activeCache]);
+  // Reuse pre-populated pooled row array directly from cache (zero per-scroll Map hash lookups)
+  const virtualRows =
+    activeCache && activeCache.totalLines > 0 ? activeCache.rows : EMPTY_VIRTUAL_ROWS;
 
   const getDiffRowKey = useCallback((row: DiffViewportRowModel) => row.index, []);
   const handleCancelComment = useCallback(() => {
@@ -1004,8 +1022,8 @@ function DiffInspectorPanelInner({
         const worktreePath = task.worktreePath ?? '.';
         const relPath = activeFile?.relPath;
         const firstNewLine =
-          activeCache?.rowsByIndex.get(1)?.newLineNo ??
-          activeCache?.rowsByIndex.get(0)?.newLineNo ??
+          activeCache?.rows[1]?.newLineNo ??
+          activeCache?.rows[0]?.newLineNo ??
           undefined;
         const lineNo = revealOnly ? undefined : (editingTarget?.lineNo ?? firstNewLine ?? 1);
         await bridge.openInExternalIde(
@@ -1064,6 +1082,64 @@ function DiffInspectorPanelInner({
     ? `该工作区位于远端宿主机 ${host.alias}，无法用本机 IDE 直接打开`
     : undefined;
 
+  const activeFileRelPath = activeFile?.relPath ?? '';
+  const hasAnyFileComments = commentsByLineKey.size > 0;
+  const renderDiffRow = useCallback(
+    (row: DiffViewportRowModel) => {
+      let rowComments: readonly DiffCommentItem[] = EMPTY_ROW_COMMENTS;
+      if (hasAnyFileComments) {
+        if (row.kind === 'del' && row.oldLineNo !== null) {
+          const list = commentsByLineKey.get(`old:${row.oldLineNo}`);
+          if (list && list.length > 0) rowComments = list;
+        } else if (row.newLineNo !== null) {
+          const list = commentsByLineKey.get(`new:${row.newLineNo}`);
+          if (list && list.length > 0) rowComments = list;
+        }
+      }
+      return (
+        <DiffCodeRow
+          row={row}
+          relPath={activeFileRelPath}
+          hostAlias={host.alias}
+          isMobile={isMobile}
+          comments={rowComments}
+          editingTarget={editingTarget}
+          editingCommentId={editingCommentId}
+          draftBody={draftBody}
+          savingComment={savingComment}
+          deletingCommentIds={deletingCommentIds}
+          commentError={commentError}
+          onStartComment={handleStartComment}
+          onEditComment={handleEditComment}
+          onDraftBodyChange={setDraftBody}
+          onSaveComment={handleSaveComment}
+          onCancelComment={handleCancelComment}
+          onClearCommentError={handleClearCommentError}
+          onDeleteComment={handleDeleteComment}
+        />
+      );
+    },
+    [
+      activeFileRelPath,
+      commentError,
+      commentsByLineKey,
+      deletingCommentIds,
+      draftBody,
+      editingCommentId,
+      editingTarget,
+      handleCancelComment,
+      handleClearCommentError,
+      handleDeleteComment,
+      handleEditComment,
+      handleSaveComment,
+      handleStartComment,
+      hasAnyFileComments,
+      host.alias,
+      isMobile,
+      savingComment,
+    ],
+  );
+
   return (
     <aside
       className="cc-diff-inspector"
@@ -1088,35 +1164,53 @@ function DiffInspectorPanelInner({
             <span className="cc-diff-header-subtle-status">工作区变更</span>
           ) : null}
 
-          {/* Desktop-only External IDE & Finder handoff (STRICTLY 0 DOM nodes on Mobile PWA per B-01) */}
-          {showDesktopIdeControls ? (
-            <div className="cc-diff-ide-actions" data-testid="diff-desktop-ide-actions">
-              <Button
-                variant="secondary"
-                size="sm"
-                className="cc-diff-ide-btn"
-                disabled={!localIdeAllowed || openingIde}
-                aria-describedby={remoteIdeDisabledReason ? remoteIdeHintId : undefined}
-                onClick={() => {
-                  void handleOpenExternalIde(false);
-                }}
-                data-testid="diff-open-external-ide-btn"
-              >
-                {formatExternalIdeButtonLabel(externalIde)}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="cc-diff-ide-btn"
-                disabled={!localIdeAllowed || openingIde}
-                aria-describedby={remoteIdeDisabledReason ? remoteIdeHintId : undefined}
-                onClick={() => {
-                  void handleOpenExternalIde(true);
-                }}
-                data-testid="diff-reveal-in-finder-btn"
-              >
-                {formatRevealButtonLabel(host.osKind)}
-              </Button>
+          {/* Desktop-only External IDE, Finder & Direct PR Delivery actions (0 IDE DOM nodes on Mobile PWA per B-01) */}
+          {showDesktopIdeControls ||
+          (!isMobile && onOpenDisposeTask && files.length > 0 && task.status !== 'cancelled') ? (
+            <div className="cc-diff-header-actions">
+              {showDesktopIdeControls ? (
+                <div className="cc-diff-ide-actions" data-testid="diff-desktop-ide-actions">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    className="cc-diff-ide-btn"
+                    disabled={!localIdeAllowed || openingIde}
+                    aria-describedby={remoteIdeDisabledReason ? remoteIdeHintId : undefined}
+                    onClick={() => {
+                      void handleOpenExternalIde(false);
+                    }}
+                    data-testid="diff-open-external-ide-btn"
+                  >
+                    {formatExternalIdeButtonLabel(externalIde)}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="cc-diff-ide-btn"
+                    disabled={!localIdeAllowed || openingIde}
+                    aria-describedby={remoteIdeDisabledReason ? remoteIdeHintId : undefined}
+                    onClick={() => {
+                      void handleOpenExternalIde(true);
+                    }}
+                    data-testid="diff-reveal-in-finder-btn"
+                  >
+                    {formatRevealButtonLabel(host.osKind)}
+                  </Button>
+                </div>
+              ) : null}
+              {!isMobile && onOpenDisposeTask && files.length > 0 && task.status !== 'cancelled' ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="cc-diff-ide-btn"
+                  disabled={Boolean(disposeDisabledReason)}
+                  disabledReason={disposeDisabledReason}
+                  onClick={onOpenDisposeTask}
+                  data-testid="diff-open-dispose-btn"
+                >
+                  交付 / 建 PR
+                </Button>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1360,38 +1454,7 @@ function DiffInspectorPanelInner({
                 getItemKey={getDiffRowKey}
                 className="cc-diff-vlist"
                 data-testid="diff-virtual-list"
-                renderItem={(row) => {
-                  let rowComments: readonly DiffCommentItem[] = EMPTY_ROW_COMMENTS;
-                  if (row.kind === 'del' && row.oldLineNo !== null) {
-                    const list = commentsByLineKey.get(`old:${row.oldLineNo}`);
-                    if (list && list.length > 0) rowComments = list;
-                  } else if (row.newLineNo !== null) {
-                    const list = commentsByLineKey.get(`new:${row.newLineNo}`);
-                    if (list && list.length > 0) rowComments = list;
-                  }
-                  return (
-                    <DiffCodeRow
-                      row={row}
-                      relPath={activeFile.relPath}
-                      hostAlias={host.alias}
-                      isMobile={isMobile}
-                      comments={rowComments}
-                      editingTarget={editingTarget}
-                      editingCommentId={editingCommentId}
-                      draftBody={draftBody}
-                      savingComment={savingComment}
-                      deletingCommentIds={deletingCommentIds}
-                      commentError={commentError}
-                      onStartComment={handleStartComment}
-                      onEditComment={handleEditComment}
-                      onDraftBodyChange={setDraftBody}
-                      onSaveComment={handleSaveComment}
-                      onCancelComment={handleCancelComment}
-                      onClearCommentError={handleClearCommentError}
-                      onDeleteComment={handleDeleteComment}
-                    />
-                  );
-                }}
+                renderItem={renderDiffRow}
               />
             ) : viewportFetching || !activeCache ? (
               /* 0–150 ms anti-flicker silent window (`CS-03` Q2 #1): zero text, spinner, or empty flash */
@@ -1487,85 +1550,110 @@ function DiffInspectorPanelInner({
         </div>
       ) : null}
 
-      {/* Mobile iOS PWA File Picker Bottom Sheet (`S-14` §4.1) */}
-      <ResponsiveOverlay
-        open={isMobile && mobileFilePickerOpen}
-        onClose={() => setMobileFilePickerOpen(false)}
-        title="选择变更文件"
-        altitude="overlay"
-        desktopVariant="modal"
-        data-testid="diff-mobile-file-sheet"
-      >
-        <div className="cc-diff-mobile-sheet-list" role="list">
-          {files.map((file) => {
-            const isSelected = activeFile?.relPath === file.relPath;
-            return (
-              <div key={file.relPath} role="listitem">
-                <Button
-                  variant={isSelected ? 'secondary' : 'ghost'}
-                  size="md"
-                  className="cc-diff-mobile-sheet-item"
-                  onClick={() => {
-                    setSelectedRelPath(file.relPath);
-                    setMobileFilePickerOpen(false);
-                  }}
-                  data-testid={`diff-mobile-file-option-${file.relPath}`}
-                >
-                  <span className="cc-diff-file-item-inner">
-                    <Badge tone={fileStatusTone(file.status)}>{file.status}</Badge>
-                    <span className="cc-diff-file-path" translate="no">
-                      <MiddleTruncate text={file.relPath} />
-                    </span>
-                    <span className="cc-diff-file-stats" translate="no">
-                      <span className="cc-diff-file-stat-add">{`+${file.additions}`}</span>
-                      <span className="cc-diff-file-stat-del">{`-${file.deletions}`}</span>
-                    </span>
-                  </span>
-                </Button>
-              </div>
-            );
-          })}
+      {/* Mobile iOS PWA Sticky Bottom PR Delivery Bar when no pending draft rework comments (`HF-06`, Board 6B) */}
+      {isMobile &&
+      onOpenDisposeTask &&
+      files.length > 0 &&
+      task.status !== 'cancelled' &&
+      draftComments.length === 0 ? (
+        <div className="cc-diff-mobile-deliver-bar" data-testid="diff-mobile-deliver-bar">
+          <Button
+            variant="primary"
+            size="md"
+            className="cc-diff-mobile-deliver-btn"
+            disabled={Boolean(disposeDisabledReason)}
+            disabledReason={disposeDisabledReason}
+            onClick={onOpenDisposeTask}
+            data-testid="diff-mobile-dispose-btn"
+          >
+            一键交付 / 创建 PR
+          </Button>
         </div>
-      </ResponsiveOverlay>
+      ) : null}
+
+      {/* Mobile iOS PWA File Picker Bottom Sheet (`S-14` §4.1) */}
+      {isMobile ? (
+        <ResponsiveOverlay
+          open={mobileFilePickerOpen}
+          onClose={() => setMobileFilePickerOpen(false)}
+          title="选择变更文件"
+          altitude="overlay"
+          desktopVariant="modal"
+          data-testid="diff-mobile-file-sheet"
+        >
+          <div className="cc-diff-mobile-sheet-list" role="list">
+            {files.map((file) => {
+              const isSelected = activeFile?.relPath === file.relPath;
+              return (
+                <div key={file.relPath} role="listitem">
+                  <Button
+                    variant={isSelected ? 'secondary' : 'ghost'}
+                    size="md"
+                    className="cc-diff-mobile-sheet-item"
+                    onClick={() => {
+                      setSelectedRelPath(file.relPath);
+                      setMobileFilePickerOpen(false);
+                    }}
+                    data-testid={`diff-mobile-file-option-${file.relPath}`}
+                  >
+                    <span className="cc-diff-file-item-inner">
+                      <Badge tone={fileStatusTone(file.status)}>{file.status}</Badge>
+                      <span className="cc-diff-file-path" translate="no">
+                        <MiddleTruncate text={file.relPath} />
+                      </span>
+                      <span className="cc-diff-file-stats" translate="no">
+                        <span className="cc-diff-file-stat-add">{`+${file.additions}`}</span>
+                        <span className="cc-diff-file-stat-del">{`-${file.deletions}`}</span>
+                      </span>
+                    </span>
+                  </Button>
+                </div>
+              );
+            })}
+          </div>
+        </ResponsiveOverlay>
+      ) : null}
 
       {/* Mobile iOS PWA Inline Comment Bottom Sheet (`>= 16px`, zero `autoFocus`, `isDirty` guard) */}
-      <ResponsiveOverlay
-        open={isMobile && editingTarget !== null}
-        onClose={() => {
-          setEditingTarget(null);
-          setEditingCommentId(null);
-          setDraftBody('');
-          setCommentError(null);
-        }}
-        title={editingCommentId ? '编辑行内审阅批注' : '添加行内审阅批注'}
-        altitude="overlay"
-        desktopVariant="modal"
-        isDirty={draftBody.trim().length > 0}
-        dirtyConfirm={{
-          message: '当前批注尚未保存，确认放弃？',
-          discardLabel: '放弃批注',
-          keepLabel: '继续编辑',
-        }}
-        data-testid="diff-mobile-comment-sheet"
-      >
-        {editingTarget ? (
-          <InlineCommentEditor
-            relPath={editingTarget.relPath}
-            lineNo={editingTarget.lineNo}
-            side={editingTarget.side}
-            hostAlias={host.alias}
-            isMobile
-            isEditingExisting={editingCommentId !== null}
-            saving={savingComment}
-            errorMessage={commentError}
-            value={draftBody}
-            onChange={setDraftBody}
-            onSave={handleSaveComment}
-            onCancel={handleCancelComment}
-            onRetryClearError={handleClearCommentError}
-          />
-        ) : null}
-      </ResponsiveOverlay>
+      {isMobile ? (
+        <ResponsiveOverlay
+          open={editingTarget !== null}
+          onClose={() => {
+            setEditingTarget(null);
+            setEditingCommentId(null);
+            setDraftBody('');
+            setCommentError(null);
+          }}
+          title={editingCommentId ? '编辑行内审阅批注' : '添加行内审阅批注'}
+          altitude="overlay"
+          desktopVariant="modal"
+          isDirty={draftBody.trim().length > 0}
+          dirtyConfirm={{
+            message: '当前批注尚未保存，确认放弃？',
+            discardLabel: '放弃批注',
+            keepLabel: '继续编辑',
+          }}
+          data-testid="diff-mobile-comment-sheet"
+        >
+          {editingTarget ? (
+            <InlineCommentEditor
+              relPath={editingTarget.relPath}
+              lineNo={editingTarget.lineNo}
+              side={editingTarget.side}
+              hostAlias={host.alias}
+              isMobile
+              isEditingExisting={editingCommentId !== null}
+              saving={savingComment}
+              errorMessage={commentError}
+              value={draftBody}
+              onChange={setDraftBody}
+              onSave={handleSaveComment}
+              onCancel={handleCancelComment}
+              onRetryClearError={handleClearCommentError}
+            />
+          ) : null}
+        </ResponsiveOverlay>
+      ) : null}
     </aside>
   );
 }
@@ -1584,6 +1672,7 @@ function areDiffInspectorPropsEqual(
     (prev.snapshot?.phase ?? null) === (next.snapshot?.phase ?? null) &&
     (prev.snapshot?.routeTier ?? null) === (next.snapshot?.routeTier ?? null) &&
     prev.task.taskId === next.task.taskId &&
+    (prev.task.status === 'cancelled') === (next.task.status === 'cancelled') &&
     prev.task.worktreePath === next.task.worktreePath &&
     prev.isMobile === next.isMobile &&
     prev.workspaceDiffRev === next.workspaceDiffRev &&
@@ -1591,6 +1680,8 @@ function areDiffInspectorPropsEqual(
     (prev.focusedTarget?.relPath ?? null) === (next.focusedTarget?.relPath ?? null) &&
     (prev.focusedTarget?.seq ?? null) === (next.focusedTarget?.seq ?? null) &&
     prev.onOpenIdeSettings === next.onOpenIdeSettings &&
+    prev.onOpenDisposeTask === next.onOpenDisposeTask &&
+    prev.disposeDisabledReason === next.disposeDisabledReason &&
     prev.onReworkSubmitted === next.onReworkSubmitted &&
     prev.onChangedFilesLoaded === next.onChangedFilesLoaded &&
     prev.onCommentsCountChange === next.onCommentsCountChange &&

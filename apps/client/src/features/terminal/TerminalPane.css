@@ -13,17 +13,43 @@
   overflow: hidden;
 }
 
-.cc-inspector-tablist {
+.cc-inspector-header-bar {
   display: flex;
-  align-items: stretch;
+  align-items: center;
   gap: var(--space-1);
   height: 38px;
   min-height: 38px;
-  padding: 0 var(--space-2);
+  padding-right: var(--space-2);
   border-bottom: 1px solid var(--border-hairline);
   background-color: var(--bg-app);
   flex-shrink: 0;
   min-width: 0;
+}
+
+.cc-inspector-tablist {
+  display: flex;
+  align-items: stretch;
+  gap: var(--space-1);
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 37px;
+  padding: 0 var(--space-2);
+  background-color: transparent;
+  min-width: 0;
+}
+
+.cc-inspector-split-btn {
+  flex-shrink: 0;
+  padding: 0 var(--space-2);
+  font-size: var(--text-caption);
+  white-space: nowrap;
+}
+
+@media (min-width: 768px) and (pointer: fine) {
+  .cc-inspector-split-btn {
+    min-height: 24px;
+    height: 24px;
+  }
 }
 
 .cc-inspector-tab {
@@ -78,6 +104,11 @@
   overflow: hidden;
 }
 
+.cc-inspector-body--split-pty {
+  display: flex;
+  flex-direction: column;
+}
+
 .cc-inspector-tabpanel {
   position: absolute;
   inset: 0;
@@ -86,6 +117,21 @@
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.cc-inspector-tabpanel--split-top {
+  position: relative;
+  inset: auto;
+  flex: 1 1 58%;
+  min-height: 0;
+}
+
+.cc-inspector-tabpanel--split-bottom {
+  position: relative;
+  inset: auto;
+  flex: 0 0 240px;
+  min-height: 180px;
+  border-top: 1px solid var(--border-hairline);
 }
 
 .cc-inspector-tabpanel--inactive {

@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentType,
+  type MemoExoticComponent,
+  type ReactNode,
+} from 'react';
 import type {
   AppError,
   ContextMention,
@@ -91,6 +101,58 @@ import {
   resolveQuotaRecoveryTarget,
   type QuotaRecoveryRecommendation,
 } from '../quota';
+
+function memoWhenClosed<P extends { open: boolean }>(
+  Component: ComponentType<P>,
+): MemoExoticComponent<ComponentType<P>> {
+  return memo(Component, (prev, next) => !prev.open && !next.open);
+}
+
+const ClosedMemoDesignPreviewOverlay = memoWhenClosed(DesignPreviewOverlay);
+const ClosedMemoQuotaDetailOverlay = memoWhenClosed(QuotaDetailOverlay);
+
+function areTaskPropsEqualForStream(
+  prev: TaskDetail | null | undefined,
+  next: TaskDetail | null | undefined,
+): boolean {
+  if (Object.is(prev, next)) return true;
+  if (!prev || !next) return false;
+  return (
+    prev.taskId === next.taskId &&
+    prev.projectId === next.projectId &&
+    prev.title === next.title &&
+    prev.branchName === next.branchName &&
+    prev.workMode === next.workMode &&
+    prev.permissionLevel === next.permissionLevel &&
+    prev.channelId === next.channelId &&
+    prev.defaultTriple.harness === next.defaultTriple.harness &&
+    prev.defaultTriple.modelId === next.defaultTriple.modelId &&
+    prev.defaultTriple.effort === next.defaultTriple.effort &&
+    prev.checkpoints === next.checkpoints &&
+    prev.activePlan === next.activePlan &&
+    prev.goalState === next.goalState &&
+    prev.teamTopology?.supervisor?.activeEscalation ===
+      next.teamTopology?.supervisor?.activeEscalation &&
+    prev.status === next.status
+  );
+}
+
+function areEngineeringStreamPropsEqual(
+  prev: EngineeringStreamViewProps,
+  next: EngineeringStreamViewProps,
+): boolean {
+  const prevKeys = Object.keys(prev) as Array<keyof EngineeringStreamViewProps>;
+  const nextKeys = Object.keys(next) as Array<keyof EngineeringStreamViewProps>;
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (const key of prevKeys) {
+    if (key === 'task') {
+      if (!areTaskPropsEqualForStream(prev.task, next.task)) return false;
+    } else if (!Object.is(prev[key], next[key])) {
+      return false;
+    }
+  }
+  return true;
+}
 import {
   LAB_MOCK_ENABLED,
   MOCK_DEV_MODEL_ID,
@@ -390,6 +452,10 @@ export interface EngineeringStreamViewProps {
   onConsumeFocusEventAnchor?: () => void;
   /** Non-intrusive slot rendered immediately above `ComposerInput` (e.g. `S-39` *MGM* routing pill). */
   composerHeaderSlot?: ReactNode;
+  /** Zero-project guided onboarding triggers (`HF-02`). */
+  onOpenAddProjectMode?: (mode: 'local' | 'clone') => void;
+  /** Enforces project registration before dispatching turns when no task/project is bound (defaults to `!LAB_MOCK_ENABLED`). */
+  requireProjectForSend?: boolean;
 }
 
 /**
@@ -428,6 +494,8 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   focusEventAnchor = null,
   onConsumeFocusEventAnchor,
   composerHeaderSlot = null,
+  onOpenAddProjectMode,
+  requireProjectForSend = !LAB_MOCK_ENABLED,
 }: EngineeringStreamViewProps) {
   const bridge = useClientBridge();
   const taskId = explicitTaskId ?? task?.taskId ?? DEFAULT_TASK_ID;
@@ -3797,20 +3865,72 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
     };
   }, [clearStickyPlanTimers, clearStickyAgentsMdTimers, clearStickyDesignTimers]);
 
+  const turnAssistantMeta = useMemo(() => {
+    const contextByTurn = new Map<
+      number,
+      { harness: HarnessKind; modelId: string; tsMs: number }
+    >();
+    const firstAssistantIdByTurn = new Map<string, string>();
+    const partsByTurn = new Map<string, string[]>();
+    const streamingByTurn = new Map<string, boolean>();
+    for (const blk of stream.blocks) {
+      if (blk.kind === 'user_prompt' && blk.turnSeq !== null) {
+        contextByTurn.set(blk.turnSeq, {
+          harness: blk.harness,
+          modelId: blk.modelId,
+          tsMs: blk.tsMs,
+        });
+      } else if (blk.kind === 'assistant_message') {
+        const key = blk.turnSeq !== null ? `t:${blk.turnSeq}` : `b:${blk.id}`;
+        if (!firstAssistantIdByTurn.has(key)) {
+          firstAssistantIdByTurn.set(key, blk.id);
+        }
+        const trimmed = blk.text.trim();
+        if (trimmed.length > 0) {
+          const list = partsByTurn.get(key);
+          if (list) {
+            list.push(trimmed);
+          } else {
+            partsByTurn.set(key, [trimmed]);
+          }
+        }
+        if (blk.streaming) {
+          streamingByTurn.set(key, true);
+        }
+      }
+    }
+    const fullTextByTurn = new Map<string, string>();
+    for (const [key, parts] of partsByTurn) {
+      fullTextByTurn.set(key, parts.join('\n\n'));
+    }
+    return { contextByTurn, firstAssistantIdByTurn, fullTextByTurn, streamingByTurn };
+  }, [stream.blocks]);
+
   const renderBlock = useCallback(
     (block: StreamBlock) => {
       if (block.kind === 'user_prompt') {
         return (
-          <div className="cc-stream-row-pad">
+          <div className="cc-stream-row-pad cc-stream-row-pad--turn">
             <article
               className={`cc-user-anchor${block.offlineQueued ? ' cc-user-anchor--offline' : ''}`}
               data-testid={block.offlineQueued ? 'stream-user-anchor-offline' : 'stream-user-anchor'}
               data-event-seq={block.eventSeq ?? undefined}
             >
               <div className="cc-user-anchor-head">
-                <span className="cc-user-anchor-role">用户指令</span>
+                <div className="cc-user-anchor-identity">
+                  <span className="cc-user-anchor-role">你</span>
+                  <span className="cc-user-anchor-target">
+                    <span>· 派发至 </span>
+                    <span translate="no">{block.hostAlias}</span>
+                    {task?.branchName ? (
+                      <>
+                        <span> · </span>
+                        <span translate="no">{task.branchName}</span>
+                      </>
+                    ) : null}
+                  </span>
+                </div>
                 <div className="cc-user-anchor-meta">
-                  <span translate="no">{block.hostAlias}</span>
                   <Badge tone={block.harness} dot>
                     <span translate="no">{`${HARNESS_LABEL[block.harness]} · ${block.modelId}`}</span>
                   </Badge>
@@ -3943,7 +4063,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
 
       if (block.kind === 'thinking') {
         return (
-          <div className="cc-stream-row-pad">
+          <div className="cc-stream-row-pad cc-stream-row-pad--tool">
             <ThinkingBlock block={block} onToggle={handleToggleThinking} />
           </div>
         );
@@ -3951,7 +4071,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
 
       if (block.kind === 'readonly_tool_group') {
         return (
-          <div className="cc-stream-row-pad">
+          <div className="cc-stream-row-pad cc-stream-row-pad--tool">
             <ReadOnlyToolGroupCapsule block={block} onToggle={handleToggleToolBlock} />
           </div>
         );
@@ -3959,7 +4079,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
 
       if (block.kind === 'file_edit_row') {
         return (
-          <div className="cc-stream-row-pad">
+          <div className="cc-stream-row-pad cc-stream-row-pad--tool">
             <FileEditRow
               block={block}
               onToggle={handleToggleToolBlock}
@@ -3971,7 +4091,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
 
       if (block.kind === 'shell_exec_row') {
         return (
-          <div className="cc-stream-row-pad">
+          <div className="cc-stream-row-pad cc-stream-row-pad--tool">
             <ShellExecRow block={block} onToggle={handleToggleToolBlock} />
           </div>
         );
@@ -4156,9 +4276,25 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       }
 
       if (block.kind === 'assistant_message') {
+        const turnKey = block.turnSeq !== null ? `t:${block.turnSeq}` : `b:${block.id}`;
+        const isFirstInTurn = turnAssistantMeta.firstAssistantIdByTurn.get(turnKey) === block.id;
+        const turnCtx =
+          block.turnSeq !== null ? turnAssistantMeta.contextByTurn.get(block.turnSeq) : undefined;
+        const resolvedHarness = turnCtx?.harness ?? task?.defaultTriple.harness;
+        const resolvedModelId = turnCtx?.modelId ?? task?.defaultTriple.modelId;
         return (
           <div className="cc-stream-row-pad">
-            <MarkdownMessage block={block} />
+            <MarkdownMessage
+              block={block}
+              harness={resolvedHarness}
+              modelId={resolvedModelId}
+              tsMs={block.startedAtMs}
+              showHeader={isFirstInTurn}
+              copyText={isFirstInTurn ? turnAssistantMeta.fullTextByTurn.get(turnKey) : undefined}
+              copyStreaming={
+                isFirstInTurn ? Boolean(turnAssistantMeta.streamingByTurn.get(turnKey)) : undefined
+              }
+            />
           </div>
         );
       }
@@ -5294,6 +5430,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       handleCancelStalledQuotaSwitch,
       onOpenQuotaSettings,
       resolvedThumbUrls,
+      turnAssistantMeta,
       handleRevokeInlineOffline,
       handleToggleThinking,
       handleToggleToolBlock,
@@ -5334,22 +5471,27 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
   const hasUploadingImages = attachments.some((a) => a.status === 'uploading');
   const hasFailedImages = attachments.some((a) => a.status === 'error');
   const readyImageCount = attachments.filter((a) => a.status === 'ready').length;
+  const requiresProjectBeforeSend = !task && !project && requireProjectForSend;
   const canSubmitEmptyText =
-    !stream.running && (mentions.length > 0 || readyImageCount > 0);
+    !stream.running && !requiresProjectBeforeSend && (mentions.length > 0 || readyImageCount > 0);
   const computedSubmitDisabledReason = isTaskCancelled
     ? '该任务已取消，请复制草稿新建任务'
-    : hasUploadingImages
-      ? '有图片正在上传，完成后即可发送'
-      : hasFailedImages
-        ? '存在上传失败的图片，请重试上传或移除后再发送'
-        : undefined;
+    : requiresProjectBeforeSend
+      ? '请先点击上方「+ 添加本地项目」接入代码仓库后再发送指令'
+      : hasUploadingImages
+        ? '有图片正在上传，完成后即可发送'
+        : hasFailedImages
+          ? '存在上传失败的图片，请重试上传或移除后再发送'
+          : undefined;
   const composerPlaceholder = isTaskCancelled
     ? '该任务已取消，草稿仍安全保留在此处，可点击上方按钮复制草稿新建任务…'
-    : stream.running
-      ? '运行中：输入补充引导并按 Enter 实时注入（Esc 不会中断任务）…'
-      : isOffline
-        ? `宿主机 ${host.alias} 离线：输入指令或 @ 引用将加密暂存至离线信箱…`
-        : `向 ${host.alias} 发送加密指令（输入 @ 引用文件，/ 唤起命令，Enter 发送）…`;
+    : requiresProjectBeforeSend
+      ? '请先添加本地项目仓库或克隆远程仓库，再在此输入需求指令…'
+      : stream.running
+        ? '运行中：输入补充引导并按 Enter 实时注入（Esc 不会中断任务）…'
+        : isOffline
+          ? `宿主机 ${host.alias} 离线：输入指令或 @ 引用将加密暂存至离线信箱…`
+          : `向 ${host.alias} 发送加密指令（输入 @ 引用文件，/ 唤起命令，Enter 发送）…`;
 
   const activeLineRangeLabel =
     activeTrigger?.kind === 'mention' && activeTrigger.startLine !== null
@@ -5670,11 +5812,66 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
                 </Button>
               </div>
             ) : null}
-            <EmptyState
-              title={task ? `任务「${task.title}」已就绪` : `已连接 ${host.alias}`}
-              description="在下方输入指令即可验证端到端加密流式对话。"
-              data-testid="stream-empty-state"
-            />
+            {!task && !project && onOpenAddProjectMode ? (
+              <section
+                className="cc-stream-onboarding-card"
+                aria-label="项目接入引导"
+                data-testid="stream-empty-state"
+              >
+                <h2 className="cc-stream-onboarding-title">{`已连接 ${host.alias}`}</h2>
+                <p className="cc-stream-onboarding-desc">
+                  {requiresProjectBeforeSend
+                    ? '完成以下 3 步即可在隔离 Worktree 中并发驱动 AI 编码：'
+                    : '接入代码仓库即可自动建立隔离 Worktree，或在下方输入指令即可验证端到端加密流式对话。'}
+                </p>
+                <ol className="cc-stream-onboarding-steps" aria-label="快速上手步骤">
+                  <li className="cc-stream-onboarding-step cc-stream-onboarding-step--done">
+                    <span className="cc-stream-onboarding-num" aria-hidden="true">
+                      ✓
+                    </span>
+                    <span className="cc-stream-onboarding-step-text">① 宿主机已就绪</span>
+                  </li>
+                  <li className="cc-stream-onboarding-step cc-stream-onboarding-step--current">
+                    <span className="cc-stream-onboarding-num" aria-hidden="true">
+                      2
+                    </span>
+                    <span className="cc-stream-onboarding-step-text">② 添加项目仓库</span>
+                  </li>
+                  <li className="cc-stream-onboarding-step">
+                    <span className="cc-stream-onboarding-num" aria-hidden="true">
+                      3
+                    </span>
+                    <span className="cc-stream-onboarding-step-text">
+                      ③ 输入需求自动建 Worktree
+                    </span>
+                  </li>
+                </ol>
+                <div className="cc-stream-onboarding-actions">
+                  <Button
+                    variant="primary"
+                    size="md"
+                    onClick={() => onOpenAddProjectMode('local')}
+                    data-testid="stream-empty-add-project-btn"
+                  >
+                    + 添加本地项目
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="md"
+                    onClick={() => onOpenAddProjectMode('clone')}
+                    data-testid="stream-empty-clone-project-btn"
+                  >
+                    克隆远程仓库
+                  </Button>
+                </div>
+              </section>
+            ) : (
+              <EmptyState
+                title={task ? `任务「${task.title}」已就绪` : `已连接 ${host.alias}`}
+                description="在下方输入指令即可验证端到端加密流式对话。"
+                data-testid="stream-empty-state"
+              />
+            )}
           </div>
         ) : (
           <VirtualList
@@ -6124,7 +6321,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           previewAssetDto !== null &&
           streamPreviewUrlState.blake3Hex === previewAssetDto.blake3Hex;
         return (
-          <DesignPreviewOverlay
+          <ClosedMemoDesignPreviewOverlay
             open={Boolean(previewAssetDto)}
             onClose={() => setStreamPreviewDesignHash(null)}
             hostAlias={host.alias}
@@ -6157,7 +6354,7 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
         );
       })()}
 
-      <QuotaDetailOverlay
+      <ClosedMemoQuotaDetailOverlay
         open={quotaDetailOpen}
         onClose={() => setQuotaDetailOpen(false)}
         quotas={quotas}
@@ -6167,4 +6364,4 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
       />
     </section>
   );
-});
+}, areEngineeringStreamPropsEqual);

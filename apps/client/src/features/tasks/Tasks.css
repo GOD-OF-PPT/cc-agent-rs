@@ -49,12 +49,21 @@
   margin: 0;
   font-size: var(--text-title-panel);
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--fg-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
   flex: 0 1 auto;
+}
+
+.cc-task-meta-divider {
+  width: 1px;
+  height: 12px;
+  background-color: var(--border-hairline);
+  margin: 0 var(--space-0-5);
+  flex-shrink: 0;
 }
 
 .cc-task-header-meta {
@@ -695,6 +704,122 @@
   min-width: 260px;
 }
 
+/* Project Quick-Start Overview when project already has >= 1 tasks (`HF-03`) */
+.cc-quickstart-overview {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  width: 100%;
+  padding: var(--space-4);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  min-width: 0;
+}
+
+.cc-quickstart-overview-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.cc-quickstart-overview-titles {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.cc-quickstart-overview-title {
+  margin: 0;
+  font-size: var(--text-title-lg);
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cc-quickstart-overview-desc {
+  margin: 0;
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+  line-height: 1.5;
+}
+
+.cc-quickstart-recent-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-quickstart-recent-label {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+
+.cc-quickstart-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cc-quickstart-recent-btn {
+  width: 100%;
+  height: auto;
+  justify-content: flex-start;
+  padding: var(--space-2) var(--space-3);
+  background-color: var(--bg-subtle);
+  text-align: left;
+  min-width: 0;
+}
+
+.cc-quickstart-recent-btn > span {
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-quickstart-recent-btn-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-quickstart-recent-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--text-body-sm);
+  font-weight: 500;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-quickstart-recent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.cc-quickstart-recent-branch {
+  display: inline-flex;
+  max-width: 140px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+}
+
 @media (max-width: 767px), (pointer: coarse) {
   .cc-task-header {
     padding: var(--space-1) var(--space-3) var(--space-2);
@@ -719,20 +844,39 @@
     gap: var(--space-1);
   }
 
+  .cc-task-header-meta > * {
+    flex-shrink: 0;
+  }
+
   .cc-task-header-meta::-webkit-scrollbar {
     display: none;
   }
 
   .cc-task-header-actions {
     width: 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: var(--space-1) var(--space-2);
     justify-content: flex-start;
   }
 
-  .cc-task-header-actions::-webkit-scrollbar {
-    display: none;
+  .cc-task-header-actions > * {
+    flex-shrink: 0;
+    max-width: 100%;
+  }
+
+  .cc-task-header-actions .cc-btn-reason {
+    max-width: 100%;
+    white-space: normal;
+  }
+
+  .cc-task-header .cc-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .cc-task-header-title {
+    flex: 1 1 auto;
   }
 
   .cc-task-mode-grid,

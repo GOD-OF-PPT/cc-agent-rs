@@ -12,7 +12,7 @@ import type {
 import type { ReactElement } from 'react';
 import { BridgeProvider } from '../../../bridge/BridgeContext';
 import { createFixtureBridge } from '../../../bridge/fixture-bridge';
-import { ComposerInput, OverlayStackProvider, ThemeProvider } from '../../../design-system';
+import { Button, ComposerInput, OverlayStackProvider, QuietContactFooter, ThemeProvider } from '../../../design-system';
 
 function renderWithProviders(ui: ReactElement) {
   const result = render(
@@ -31,9 +31,14 @@ function renderWithProviders(ui: ReactElement) {
   };
 }
 import { ApprovalCard } from '../../approvals/ApprovalCard';
+import { DiffInspectorPanel } from '../../diff/DiffInspectorPanel';
+import { MobileSessionsRootView } from '../../inbox/MobileSessionsRootView';
 import { MultiHostSwitcher } from '../../inbox/MultiHostSwitcher';
 import { AddProjectOverlay } from '../../projects/AddProjectOverlay';
+import { ProjectSidebar } from '../../projects/ProjectSidebar';
+import { SidebarQuotaHealthBar } from '../../quota/SidebarQuotaHealthBar';
 import { EngineeringStreamView } from '../../stream/EngineeringStreamView';
+import { MarkdownMessage } from '../../stream/MarkdownMessage';
 import type { ApprovalCardBlock } from '../../stream/streamReducer';
 import { CreateTaskOverlay } from '../CreateTaskOverlay';
 import { ProjectQuickStartComposer } from '../ProjectQuickStartComposer';
@@ -572,5 +577,245 @@ describe('HF-05 & HF-06: ApprovalCard reject-with-note and TaskWorkspaceHeader l
 
     fireEvent.click(switchBtn);
     expect(onOpenHandoffSwitcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('v2.0: Button auto-forwards disabledReason to native title and preserves explicit title', () => {
+    render(
+      <>
+        <Button
+          variant="primary"
+          disabled
+          disabledReason="宿主机离线，暂不可执行"
+          data-testid="btn-auto-title"
+        >
+          发送
+        </Button>
+        <Button
+          variant="secondary"
+          disabled
+          disabledReason="默认禁用提示"
+          title="自定义提示"
+          data-testid="btn-explicit-title"
+        >
+          自定义
+        </Button>
+      </>,
+    );
+    expect(screen.getByTestId('btn-auto-title').getAttribute('title')).toBe(
+      '宿主机离线，暂不可执行',
+    );
+    expect(screen.getByTestId('btn-explicit-title').getAttribute('title')).toBe('自定义提示');
+  });
+
+  it('v2.0: QuietContactFooter compact mode renders untruncated email and crisp icon copy trigger', () => {
+    render(<QuietContactFooter compact />);
+    expect(screen.getByText('gordonhu2025@gmail.com')).toBeTruthy();
+    const copyBtn = screen.getByTestId('contact-footer-copy-btn');
+    expect(copyBtn.getAttribute('aria-label')).toContain('复制');
+    expect(copyBtn.textContent?.trim()).toBe('');
+  });
+
+  it('v2.0: EngineeringStreamView zero-project 3-step onboarding and requireProjectForSend guard', () => {
+    const onOpenAddProjectMode = vi.fn();
+    const bridge = createFixtureBridge();
+    renderWithProviders(
+      <BridgeProvider bridge={bridge}>
+        <EngineeringStreamView
+          host={HOST}
+          snapshot={SNAPSHOT_LOCAL}
+          project={null}
+          task={null}
+          onOpenAddProjectMode={onOpenAddProjectMode}
+          requireProjectForSend
+        />
+      </BridgeProvider>,
+    );
+
+    expect(screen.getByTestId('stream-empty-state')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('stream-empty-add-project-btn'));
+    expect(onOpenAddProjectMode).toHaveBeenCalledWith('local');
+    fireEvent.click(screen.getByTestId('stream-empty-clone-project-btn'));
+    expect(onOpenAddProjectMode).toHaveBeenCalledWith('clone');
+
+    const textarea = screen.getByTestId('stream-composer-textarea');
+    fireEvent.change(textarea, { target: { value: '测试无项目拦截' } });
+    const submitBtn = screen.getByTestId('stream-composer-submit') as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(true);
+    expect(submitBtn.getAttribute('title')).toContain('添加本地项目');
+  });
+
+  it('v2.0: TaskWorkspaceHeader quickstart trigger and DiffInspectorPanel desktop/mobile PR delivery buttons', async () => {
+    const onOpenQuickStart = vi.fn();
+    const onOpenDisposeTask = vi.fn();
+    render(
+      <TaskWorkspaceHeader
+        task={makeTask({ lastTurnSeq: 1 })}
+        hostAlias={HOST.alias}
+        cancelling={false}
+        cancelError={null}
+        onCancelTask={vi.fn()}
+        onRetryCancelTask={vi.fn()}
+        onOpenQuickStart={onOpenQuickStart}
+        onOpenDisposeTask={onOpenDisposeTask}
+        diffChangedFileCount={2}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('task-header-quickstart-btn'));
+    expect(onOpenQuickStart).toHaveBeenCalledTimes(1);
+
+    const bridge = createFixtureBridge();
+    const origListChangedFiles = bridge.listChangedFiles.bind(bridge);
+    bridge.listChangedFiles = async () => [
+      {
+        relPath: 'src/main.rs',
+        status: 'M',
+        additions: 12,
+        deletions: 3,
+        isBinary: false,
+        collapsedByDefault: false,
+        blake3Hex: 'a'.repeat(64),
+      },
+    ];
+    const origGetDiffViewport = bridge.getDiffViewport.bind(bridge);
+    bridge.getDiffViewport = async () => ({
+      relPath: 'src/main.rs',
+      startLine: 0,
+      totalLines: 1,
+      lines: ['+fn main() {}'],
+      oldLineNumbers: [null],
+      newLineNumbers: [1],
+      isBinary: false,
+      collapsedByDefault: false,
+      highlightedTokensJson: null,
+    });
+
+    const { rerender } = renderWithProviders(
+      <BridgeProvider bridge={bridge}>
+        <DiffInspectorPanel
+          host={HOST}
+          snapshot={SNAPSHOT_LOCAL}
+          task={makeTask({ lastTurnSeq: 1 })}
+          isMobile={false}
+          embeddedInTabs
+          onOpenIdeSettings={vi.fn()}
+          onOpenDisposeTask={onOpenDisposeTask}
+        />
+      </BridgeProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('diff-open-dispose-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('diff-open-dispose-btn'));
+    expect(onOpenDisposeTask).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <BridgeProvider bridge={bridge}>
+        <DiffInspectorPanel
+          host={HOST}
+          snapshot={SNAPSHOT_LOCAL}
+          task={makeTask({ lastTurnSeq: 1 })}
+          isMobile
+          embeddedInTabs={false}
+          onOpenIdeSettings={vi.fn()}
+          onOpenDisposeTask={onOpenDisposeTask}
+        />
+      </BridgeProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('diff-mobile-dispose-btn')).toBeTruthy());
+    fireEvent.click(screen.getByTestId('diff-mobile-dispose-btn'));
+    expect(onOpenDisposeTask).toHaveBeenCalledTimes(2);
+
+    bridge.listChangedFiles = origListChangedFiles;
+    bridge.getDiffViewport = origGetDiffViewport;
+  });
+
+  it('v2.1: renders MarkdownMessage assistant header with copy feedback, GFM table, SidebarQuotaHealthBar meter, and MobileSessionsRootView hierarchy', () => {
+    const onOpenCreateTask = vi.fn();
+    renderWithProviders(
+      <>
+        <MarkdownMessage
+          harness="claude"
+          modelId="claude-sonnet-4-6"
+          tsMs={1_760_000_000_000}
+          showHeader
+          block={{
+            kind: 'assistant_message',
+            id: 'msg-v21',
+            eventSeq: 10,
+            turnSeq: 1,
+            text: '## 结果汇总\n\n| 项 | 状态 |\n| --- | --- |\n| 侧边栏 | 通过 |\n\n> 提示：已验证安全外链。',
+            streaming: false,
+            startedAtMs: 1_760_000_000_000,
+            tps: 62.4,
+          }}
+        />
+        <SidebarQuotaHealthBar
+          quotas={[
+            {
+              harness: 'claude',
+              channelId: 'default',
+              usagePct: 78,
+              health: 'warning',
+              resetsAtMs: null,
+              updatedAtMs: 1_760_000_000_000,
+            },
+          ]}
+          effectiveSettings={SETTINGS}
+        />
+        <ProjectSidebar
+          hostId={HOST.hostId}
+          hostAlias={HOST.alias}
+          projects={[PROJECT]}
+          projectsLoading={false}
+          projectsError={null}
+          activeProjectId={PROJECT.projectId}
+          tasks={[makeTask({ pendingApprovalCount: 2 })]}
+          activeTaskId="task-hf-01"
+          cloneJobs={[]}
+          onSelectProject={vi.fn()}
+          onSelectTask={vi.fn()}
+          onOpenCreateTask={onOpenCreateTask}
+          onOpenAddProject={vi.fn()}
+          onOpenProjectSettings={vi.fn()}
+          onCancelClone={vi.fn()}
+          onRetryClone={vi.fn()}
+          onDismissFailedClone={vi.fn()}
+          onOpenHostDoctor={vi.fn()}
+          onRetryLoadProjects={vi.fn()}
+        />
+        <MobileSessionsRootView
+          hosts={[HOST]}
+          activeHost={HOST}
+          snapshotsByHost={{ [HOST.hostId]: SNAPSHOT_LOCAL }}
+          unmutedCountByHost={{}}
+          projects={[PROJECT]}
+          tasks={[makeTask({ pendingApprovalCount: 1 })]}
+          activeProjectId={PROJECT.projectId}
+          activeTaskId="task-hf-01"
+          onSelectHost={vi.fn()}
+          onOpenDiagnostics={vi.fn()}
+          onPairNewHost={vi.fn()}
+          onSelectTask={vi.fn()}
+          onOpenProjectsDrawer={vi.fn()}
+          onOpenCreateTask={vi.fn()}
+        />
+      </>,
+    );
+
+    expect(screen.getByTestId('stream-assistant-head').textContent).toContain('Claude Code');
+    expect(screen.getByTestId('stream-tps-value').textContent).toBe('62.4 tok/s');
+    expect(screen.getByTestId('stream-markdown-table')).toBeTruthy();
+    const copyMsgBtn = screen.getByTestId('stream-assistant-copy-btn');
+    fireEvent.click(copyMsgBtn);
+    expect(copyMsgBtn.textContent).toContain('已复制');
+
+    const meter = screen.getByTestId('sidebar-quota-meter');
+    expect(meter.getAttribute('aria-valuenow')).toBe('78');
+
+    fireEvent.click(screen.getByTestId(`project-new-task-btn-${PROJECT.projectId}`));
+    expect(onOpenCreateTask).toHaveBeenCalledWith(PROJECT.projectId);
+
+    const mobileSession = screen.getByTestId('mobile-root-session-task-hf-01');
+    expect(mobileSession.textContent).toContain('待审批 1');
+    expect(mobileSession.textContent).toContain('Claude');
   });
 });

@@ -9,6 +9,8 @@ export interface IconButtonProps {
   shortcut?: string | readonly string[];
   active?: boolean;
   disabled?: boolean;
+  /** Zero-hook fast path for dense virtualized rows (e.g. 10k-line Diff rows) where custom hover tooltips are unneeded. */
+  disableTooltip?: boolean;
   onClick: () => void;
   children: ReactNode;
   'data-testid'?: string;
@@ -30,7 +32,7 @@ function normalizeShortcut(shortcut?: string | readonly string[]): readonly stri
   return shortcut;
 }
 
-export function IconButton({
+function TooltipIconButton({
   ariaLabel,
   shortcut,
   active = false,
@@ -117,4 +119,32 @@ export function IconButton({
       ) : null}
     </span>
   );
+}
+
+export function IconButton(props: IconButtonProps) {
+  if (props.disableTooltip) {
+    const {
+      ariaLabel,
+      active = false,
+      disabled = false,
+      onClick,
+      children,
+      'data-testid': testId,
+    } = props;
+    return (
+      <button
+        type="button"
+        className={`cc-icon-btn${active ? ' cc-icon-btn--active' : ''}`}
+        aria-label={ariaLabel}
+        title={ariaLabel}
+        aria-pressed={active || undefined}
+        disabled={disabled}
+        data-testid={testId}
+        onClick={onClick}
+      >
+        {children}
+      </button>
+    );
+  }
+  return <TooltipIconButton {...props} />;
 }

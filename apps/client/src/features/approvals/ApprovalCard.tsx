@@ -486,14 +486,6 @@ export function ApprovalCard({
     >
       <div className="cc-approval-head">
         <div className="cc-approval-title-group">
-          <span className="cc-approval-heading" data-testid={`approval-heading-${block.approvalId}`}>
-            {isResolved
-              ? formatResolvedSummary(block.decision, block.decidedBy)
-              : preview.heading}
-          </span>
-          <Badge tone="neutral" data-testid={`approval-tool-badge-${block.approvalId}`}>
-            <span translate="no">{block.toolName}</span>
-          </Badge>
           {!isResolved ? (
             <Badge
               tone={riskMeta.tone}
@@ -510,6 +502,11 @@ export function ApprovalCard({
               {block.status === 'rejected' ? '已拒绝' : '已批准'}
             </Badge>
           )}
+          <span className="cc-approval-heading" data-testid={`approval-heading-${block.approvalId}`}>
+            {isResolved
+              ? formatResolvedSummary(block.decision, block.decidedBy)
+              : preview.heading}
+          </span>
           {!isResolved && block.hibernated ? (
             <Badge tone="neutral" data-testid={`approval-hibernated-badge-${block.approvalId}`}>
               休眠待命
@@ -521,11 +518,21 @@ export function ApprovalCard({
             </Badge>
           ) : null}
         </div>
+        <div className="cc-approval-head-meta">
+          <span className="cc-approval-host-alias" translate="no">
+            {hostAlias}
+          </span>
+          <Badge tone="neutral" data-testid={`approval-tool-badge-${block.approvalId}`}>
+            <span translate="no">{block.toolName}</span>
+          </Badge>
+        </div>
       </div>
 
       {/* 3-second scannable parameter / command preview (never auto-collapses) */}
       <div className="cc-approval-preview" data-testid={`approval-preview-${block.approvalId}`}>
-        <div className="cc-approval-preview-label">{preview.primaryLabel}</div>
+        {preview.primaryLabel !== '命令' ? (
+          <div className="cc-approval-preview-label">{preview.primaryLabel}</div>
+        ) : null}
         <pre className="cc-approval-code" translate="no">
           <code>{preview.primaryValue}</code>
         </pre>

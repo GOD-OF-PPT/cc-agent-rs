@@ -43,6 +43,27 @@ export function FileEditRow({ block, onToggle, onOpenDiff }: FileEditRowProps) {
             className={`cc-tool-status-dot${block.completed ? ' cc-tool-status-dot--success' : ' cc-tool-status-dot--running'}`}
             aria-hidden="true"
           />
+          <svg
+            className="cc-tool-micro-icon"
+            width="12"
+            height="12"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M4 2.25H9.25L12.5 5.5V13.75H4V2.25Z"
+              stroke="currentColor"
+              strokeWidth="1.25"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M6.25 9.25H9.75M8 7.5V11"
+              stroke="currentColor"
+              strokeWidth="1.25"
+              strokeLinecap="round"
+            />
+          </svg>
           <span className="cc-file-edit-verb">{block.completed ? '已修改' : '正在修改'}</span>
           <span className="cc-file-edit-path">
             <MiddleTruncate text={block.relPath} />

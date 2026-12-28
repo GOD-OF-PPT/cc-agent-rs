@@ -6,7 +6,7 @@ import type {
   TaskDetail,
 } from '../../bridge/generated';
 import { Badge, Button, EmptyState, MiddleTruncate } from '../../design-system';
-import { getTaskStatusMeta } from '../tasks/taskValidation';
+import { getHarnessShortTag, getTaskStatusMeta } from '../tasks/taskValidation';
 import { MultiHostSwitcher } from './MultiHostSwitcher';
 import { formatWaitingDuration, isTaskMuteActive } from './inboxModel';
 import './Inbox.css';
@@ -157,6 +157,12 @@ export function MobileSessionsRootView({
               const projectName = projectNameById.get(task.projectId) ?? task.projectId;
               const isSelected = task.taskId === activeTaskId;
               const isMuted = isTaskMuteActive(task.mutedUntilMs, nowMs);
+              const hasPendingApproval = task.pendingApprovalCount > 0;
+              const dotTone = hasPendingApproval ? 'warning' : statusMeta.tone;
+              const dotPulse = hasPendingApproval || statusMeta.pulse;
+              const repoBranchLabel = task.branchName
+                ? `${projectName} · ${task.branchName}`
+                : projectName;
               return (
                 <div
                   key={task.taskId}
@@ -166,22 +172,44 @@ export function MobileSessionsRootView({
                   <Button
                     variant={isSelected ? 'secondary' : 'ghost'}
                     size="md"
-                    className="cc-mobile-session-card"
+                    className={`cc-mobile-session-card${
+                      isSelected ? ' cc-mobile-session-card--active' : ''
+                    }`}
                     onClick={() => onSelectTask(task.projectId, task.taskId)}
                     data-testid={`mobile-root-session-${task.taskId}`}
                   >
                     <span className="cc-mobile-session-card-inner">
                       <span className="cc-mobile-session-card-top">
-                        <span className="cc-mobile-session-title" translate="no">
-                          <MiddleTruncate text={task.title} />
+                        <span className="cc-mobile-session-title-wrap">
+                          <span
+                            className={`cc-mobile-session-dot cc-mobile-session-dot--${dotTone}${
+                              dotPulse ? ' cc-mobile-session-dot--pulse' : ''
+                            }`}
+                            aria-hidden="true"
+                          />
+                          <span className="cc-mobile-session-title">{task.title}</span>
                         </span>
-                        <Badge tone={statusMeta.tone} dot pulse={statusMeta.pulse}>
-                          {statusMeta.label}
+                        <Badge
+                          tone={hasPendingApproval ? 'warning' : statusMeta.tone}
+                          dot
+                          pulse={dotPulse}
+                          numeric={hasPendingApproval}
+                        >
+                          {hasPendingApproval
+                            ? `待审批 ${task.pendingApprovalCount}`
+                            : statusMeta.label}
                         </Badge>
                       </span>
                       <span className="cc-mobile-session-card-meta">
-                        <span className="cc-mobile-session-project" translate="no">
-                          <MiddleTruncate text={projectName} />
+                        <span className="cc-mobile-session-meta-left">
+                          <Badge tone={task.defaultTriple.harness}>
+                            <span translate="no">
+                              {getHarnessShortTag(task.defaultTriple.harness)}
+                            </span>
+                          </Badge>
+                          <span className="cc-mobile-session-project" translate="no">
+                            <MiddleTruncate text={repoBranchLabel} />
+                          </span>
                         </span>
                         <span className="cc-mobile-session-badges">
                           {isMuted ? <Badge tone="neutral">已静音</Badge> : null}

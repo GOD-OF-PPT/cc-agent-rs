@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, type ReactNode } from 'react';
 import type { DiffCommentItem, DiffSide } from '../../bridge/generated';
 import { Badge, Button, IconButton } from '../../design-system';
 import {
@@ -69,16 +69,39 @@ export const DiffCodeRow = memo(function DiffCodeRow({
     <span className="cc-diff-code-text" translate="no">
       {row.loaded ? (
         row.spans.length > 0 ? (
-          row.spans.map((span, idx) => {
-            const cls = syntaxTokenClassName(span.token);
-            return cls ? (
-              <span key={idx} className={cls}>
-                {span.text}
-              </span>
-            ) : (
-              <span key={idx}>{span.text}</span>
-            );
-          })
+          (() => {
+            const parts: ReactNode[] = [];
+            let curCls = '';
+            let curText = '';
+            let runIdx = 0;
+            const flush = () => {
+              if (!curText) return;
+              if (curCls) {
+                parts.push(
+                  <span key={runIdx} className={curCls}>
+                    {curText}
+                  </span>,
+                );
+              } else {
+                parts.push(curText);
+              }
+              runIdx += 1;
+              curText = '';
+            };
+            for (let i = 0; i < row.spans.length; i += 1) {
+              const span = row.spans[i]!;
+              const cls = syntaxTokenClassName(span.token) ?? '';
+              if (cls === curCls) {
+                curText += span.text;
+              } else {
+                flush();
+                curCls = cls;
+                curText = span.text;
+              }
+            }
+            flush();
+            return parts.length === 1 ? parts[0] : parts;
+          })()
         ) : (
           '\u00A0'
         )
@@ -127,6 +150,7 @@ export const DiffCodeRow = memo(function DiffCodeRow({
             {anchor !== null ? (
               <span className="cc-diff-add-comment-btn">
                 <IconButton
+                  disableTooltip
                   ariaLabel={`在第 ${anchor.lineNo} 行添加审阅批注`}
                   onClick={() => onStartComment(anchor.lineNo, anchor.side)}
                   data-testid={`diff-add-comment-btn-${anchor.lineNo}-${anchor.side}`}

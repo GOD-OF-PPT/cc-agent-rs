@@ -361,6 +361,22 @@ export const SidebarQuotaHealthBar = memo(function SidebarQuotaHealthBar({
                 </span>
                 <span className="cc-sidebar-quota-status">{healthLabel(summary.health)}</span>
               </span>
+              <span
+                className="cc-sidebar-quota-meter-track"
+                role="progressbar"
+                aria-label={`${summary.label} 订阅额度占用率`}
+                aria-valuenow={Math.round(summary.usagePct)}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                data-testid="sidebar-quota-meter"
+              >
+                <span
+                  className={`cc-sidebar-quota-meter-fill cc-sidebar-quota-meter-fill--${summary.health}`}
+                  style={{
+                    transform: `scaleX(${Math.max(0.03, Math.min(1, summary.usagePct / 100))})`,
+                  }}
+                />
+              </span>
               {summary.sharedGuardActive || countdownLabel ? (
                 <span className="cc-sidebar-quota-subrow">
                   {summary.sharedGuardActive ? (

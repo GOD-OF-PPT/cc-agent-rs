@@ -75,6 +75,9 @@ export function ShellExecRow({ block, onToggle }: ShellExecRowProps) {
             }`}
             aria-hidden="true"
           />
+          <span className="cc-shell-prompt-sigil" aria-hidden="true">
+            $
+          </span>
           <span className="cc-shell-row-command" translate="no" title={block.command}>
             {isRunning ? `正在执行 ${block.command}…` : block.command}
           </span>

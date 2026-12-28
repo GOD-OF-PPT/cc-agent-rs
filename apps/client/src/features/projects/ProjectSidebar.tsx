@@ -29,8 +29,55 @@ import {
 } from '../../design-system';
 import { ExternalSessionsRailSection } from '../external-sessions';
 import { SidebarQuotaHealthBar } from '../quota';
-import { getTaskStatusMeta } from '../tasks/taskValidation';
+import { getHarnessShortTag, getTaskStatusMeta } from '../tasks/taskValidation';
 import './Projects.css';
+
+const SIDEBAR_ICON_INBOX = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M2.25 9.25L3.75 3.75H12.25L13.75 9.25V12.25C13.75 12.8 13.3 13.25 12.75 13.25H3.25C2.7 13.25 2.25 12.8 2.25 12.25V9.25Z"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M2.25 9.25H5.5L6.5 10.75H9.5L10.5 9.25H13.75"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+const SIDEBAR_ICON_KANBAN = (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <rect x="2.25" y="2.75" width="3" height="10.5" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
+    <rect x="6.5" y="2.75" width="3" height="7.5" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
+    <rect x="10.75" y="2.75" width="3" height="9" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
+  </svg>
+);
+const SIDEBAR_ICON_PLUS = (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+  </svg>
+);
+const SIDEBAR_ICON_SLIDERS = (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path
+      d="M2.75 4.75H6.25M9.75 4.75H13.25M2.75 11.25H8.25M11.75 11.25H13.25"
+      stroke="currentColor"
+      strokeWidth="1.3"
+      strokeLinecap="round"
+    />
+    <circle cx="8" cy="4.75" r="1.5" stroke="currentColor" strokeWidth="1.3" />
+    <circle cx="10" cy="11.25" r="1.5" stroke="currentColor" strokeWidth="1.3" />
+  </svg>
+);
+const SIDEBAR_ICON_CLOCK = (
+  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+    <path d="M8 5V8L10 9.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+  </svg>
+);
 
 export interface ActiveCloneJobView {
   cloneJobId: string;
@@ -324,98 +371,9 @@ export const ProjectSidebar = memo(function ProjectSidebar({
     focusables[nextIdx]?.focus();
   }, []);
 
-  return (
-    <aside
-      className="cc-project-sidebar cc-native-vibrancy-sidebar"
-      aria-label="项目与任务列表"
-      data-vibrancy={desktopVibrancy ? 'active' : 'solid-fallback'}
-      data-testid="project-sidebar"
-    >
-      {onOpenUnifiedInbox || onSelectMainView ? (
-        <nav className="cc-sidebar-primary-nav" aria-label="工作区快捷导航">
-          {onOpenUnifiedInbox ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              className="cc-sidebar-nav-item"
-              onClick={onOpenUnifiedInbox}
-              data-testid="sidebar-nav-inbox-btn"
-            >
-              <span className="cc-sidebar-nav-item-inner">
-                <span className="cc-sidebar-nav-item-left">
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <path
-                      d="M2.25 9.25L3.75 3.75H12.25L13.75 9.25V12.25C13.75 12.8 13.3 13.25 12.75 13.25H3.25C2.7 13.25 2.25 12.8 2.25 12.25V9.25Z"
-                      stroke="currentColor"
-                      strokeWidth="1.3"
-                      strokeLinejoin="round"
-                    />
-                    <path
-                      d="M2.25 9.25H5.5L6.5 10.75H9.5L10.5 9.25H13.75"
-                      stroke="currentColor"
-                      strokeWidth="1.3"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                  <span>待办收件箱</span>
-                </span>
-                {unmutedInboxCount > 0 ? (
-                  <Badge tone="danger" numeric>
-                    {unmutedInboxCount}
-                  </Badge>
-                ) : null}
-              </span>
-            </Button>
-          ) : null}
-          {onSelectMainView ? (
-            <Button
-              variant="ghost"
-              size="sm"
-              className={`cc-sidebar-nav-item${desktopMainView === 'kanban' ? ' cc-sidebar-nav-item--active' : ''}`}
-              onClick={() => onSelectMainView(desktopMainView === 'kanban' ? 'stream' : 'kanban')}
-              data-testid="sidebar-nav-kanban-btn"
-            >
-              <span className="cc-sidebar-nav-item-inner">
-                <span className="cc-sidebar-nav-item-left">
-                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <rect x="2.25" y="2.75" width="3" height="10.5" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
-                    <rect x="6.5" y="2.75" width="3" height="7.5" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
-                    <rect x="10.75" y="2.75" width="3" height="9" rx="0.75" stroke="currentColor" strokeWidth="1.3" />
-                  </svg>
-                  <span>全局多机看板</span>
-                </span>
-                {totalKanbanTasksCount > 0 ? (
-                  <Badge tone="neutral" numeric>
-                    {totalKanbanTasksCount}
-                  </Badge>
-                ) : null}
-              </span>
-            </Button>
-          ) : null}
-        </nav>
-      ) : null}
-
-      <div className="cc-project-sidebar-head">
-        <div className="cc-project-sidebar-title-wrap">
-          <span className="cc-project-sidebar-title">项目</span>
-          {projects.length > 0 ? (
-            <Badge tone="neutral" numeric data-testid="project-count-badge">
-              {projects.length}
-            </Badge>
-          ) : null}
-        </div>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="cc-project-add-btn"
-          onClick={onOpenAddProject}
-          data-testid="sidebar-add-project-btn"
-        >
-          + 添加项目
-        </Button>
-      </div>
-
-      <div className="cc-project-sidebar-body">
+  const projectsTreeBodyNode = useMemo(
+    () => (
+      <>
         {projectsError ? (
           <ErrorBanner
             summary={projectsError.summary}
@@ -659,52 +617,64 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                       variant="ghost"
                       size="md"
                       className="cc-project-select-btn"
+                      title={`${project.name} · ${project.defaultBranch} (${project.repoPath})`}
                       aria-current={isSelected && !activeTaskId ? 'true' : undefined}
                       onClick={() => onSelectProject(project.projectId)}
                       data-testid={`project-item-${project.projectId}`}
                     >
                       <span className="cc-project-select-inner">
                         <span className="cc-project-name-line">
+                          <svg
+                            className={`cc-project-folder-icon${isSelected ? ' cc-project-folder-icon--active' : ''}`}
+                            width="13"
+                            height="13"
+                            viewBox="0 0 16 16"
+                            fill="none"
+                            aria-hidden="true"
+                          >
+                            <path
+                              d="M2.25 4.25C2.25 3.7 2.7 3.25 3.25 3.25H6.15L7.4 4.75H12.75C13.3 4.75 13.75 5.2 13.75 5.75V11.75C13.75 12.3 13.3 12.75 12.75 12.75H3.25C2.7 12.75 2.25 12.3 2.25 11.75V4.25Z"
+                              stroke="currentColor"
+                              strokeWidth="1.25"
+                              strokeLinejoin="round"
+                            />
+                          </svg>
                           <span className="cc-project-name">{project.name}</span>
-                          <Badge tone="neutral">
-                            <span className="cc-project-branch-badge">
-                              <span>默认分支：</span>
-                              <span className="cc-project-branch-text" translate="no">
-                                <MiddleTruncate text={project.defaultBranch} />
-                              </span>
-                            </span>
-                          </Badge>
+                          <span className="cc-project-branch-inline" translate="no">
+                            <MiddleTruncate text={project.defaultBranch} />
+                          </span>
                         </span>
-                        <span className="cc-project-path" translate="no">
-                          <MiddleTruncate text={project.repoPath} />
-                        </span>
+                        {isSelected ? (
+                          <span className="cc-project-path" translate="no">
+                            <MiddleTruncate text={project.repoPath} />
+                          </span>
+                        ) : null}
                       </span>
                     </Button>
-                    <IconButton
-                      ariaLabel={`项目设置 ${project.name}`}
-                      onClick={() => onOpenProjectSettings(project.projectId)}
-                      data-testid={`project-settings-btn-${project.projectId}`}
-                    >
-                      <span aria-hidden="true">⚙</span>
-                    </IconButton>
+                    <div className="cc-project-row-actions">
+                      {onOpenCreateTask ? (
+                        <IconButton
+                          ariaLabel={`在 ${project.name} 下新建任务`}
+                          onClick={() => onOpenCreateTask(project.projectId)}
+                          data-testid={`project-new-task-btn-${project.projectId}`}
+                        >
+                          {SIDEBAR_ICON_PLUS}
+                        </IconButton>
+                      ) : null}
+                      <IconButton
+                        ariaLabel={`项目设置 ${project.name}`}
+                        onClick={() => onOpenProjectSettings(project.projectId)}
+                        data-testid={`project-settings-btn-${project.projectId}`}
+                      >
+                        {SIDEBAR_ICON_SLIDERS}
+                      </IconButton>
+                    </div>
                   </div>
 
                   <div
                     className="cc-project-task-tree"
                     data-testid={`project-task-tree-${project.projectId}`}
                   >
-                    {onOpenCreateTask ? (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="cc-tree-new-task-btn"
-                        onClick={() => onOpenCreateTask(project.projectId)}
-                        data-testid={`project-new-task-btn-${project.projectId}`}
-                      >
-                        + 新建任务
-                      </Button>
-                    ) : null}
-
                     {projectPendingTasks.map((pending) => {
                       const revoking = revokingOfflineIds?.has(pending.clientCmdId) ?? false;
                       return (
@@ -786,7 +756,7 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                                   <span className="cc-task-tree-top">
                                     <span
                                       className={`cc-task-status-dot cc-task-status-dot--${dotTone}${
-                                        dotPulse ? ' cc-task-status-dot--pulse' : ''
+                                        dotPulse ? ' cc-task-status-dot--pulse cc-task-status-dot--halo' : ''
                                       }`}
                                       data-testid={
                                         activeEscalation
@@ -798,7 +768,13 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                                       }
                                       aria-hidden="true"
                                     />
-                                    <span className="cc-task-tree-title">{task.title}</span>
+                                    <span
+                                      className={`cc-task-tree-title${
+                                        isTaskSelected ? ' cc-task-tree-title--active' : ''
+                                      }`}
+                                    >
+                                      {task.title}
+                                    </span>
                                     {activeEscalation ? (
                                       <Badge
                                         tone="danger"
@@ -806,29 +782,45 @@ export const ProjectSidebar = memo(function ProjectSidebar({
                                       >
                                         升级告警
                                       </Badge>
-                                    ) : (
-                                      <Badge
-                                        tone={
-                                          task.pendingApprovalCount > 0 ? 'warning' : statusMeta.tone
-                                        }
-                                        numeric={task.pendingApprovalCount > 0}
-                                      >
-                                        {task.pendingApprovalCount > 0
-                                          ? `待审批 ${task.pendingApprovalCount}`
-                                          : statusMeta.label}
+                                    ) : task.pendingApprovalCount > 0 ? (
+                                      <Badge tone="warning" numeric>
+                                        {`待审批 ${task.pendingApprovalCount}`}
                                       </Badge>
-                                    )}
+                                    ) : null}
                                   </span>
                                   <span className="cc-task-tree-bottom">
-                                    <span className="cc-task-tree-branch" translate="no">
-                                      <MiddleTruncate text={branchText} />
+                                    <span className="cc-task-tree-meta-left">
+                                      <span
+                                        className={`cc-task-harness-tag cc-task-harness-tag--${task.defaultTriple.harness}`}
+                                        translate="no"
+                                      >
+                                        {getHarnessShortTag(task.defaultTriple.harness)}
+                                      </span>
+                                      <span className="cc-task-meta-dot" aria-hidden="true">
+                                        ·
+                                      </span>
+                                      <span className="cc-task-tree-branch" translate="no">
+                                        <MiddleTruncate text={branchText} />
+                                      </span>
                                     </span>
-                                    <span className="cc-task-tree-mode-tag">
+                                    <span
+                                      className={`cc-task-tree-status-caption cc-task-tree-status-caption--${
+                                        isArchived
+                                          ? 'muted'
+                                          : task.status === 'completed'
+                                            ? 'success'
+                                            : task.status === 'failed'
+                                              ? 'danger'
+                                              : task.status === 'running' || task.status === 'planning'
+                                                ? 'accent'
+                                                : 'muted'
+                                      }`}
+                                    >
                                       {isArchived
                                         ? '已归档'
-                                        : task.workMode === 'worktree'
-                                          ? 'Worktree'
-                                          : '主目录'}
+                                        : task.status === 'completed'
+                                          ? '✓ 已完成'
+                                          : statusMeta.label}
                                     </span>
                                   </span>
                                 </span>
@@ -880,51 +872,108 @@ export const ProjectSidebar = memo(function ProjectSidebar({
             </Button>
           </div>
         ) : null}
+      </>
+    ),
+    [
+      projectsError,
+      hostAlias,
+      onRetryLoadProjects,
+      pendingArchive,
+      executeSidebarArchive,
+      handleCancelStalledSidebarArchive,
+      offlineArchiveNotice,
+      onRevokeOfflineArchive,
+      revokingArchiveCmdId,
+      handleRevokeSidebarArchive,
+      archiveError,
+      onOpenOfflineQueue,
+      cloneJobs,
+      onOpenHostDoctor,
+      onDismissFailedClone,
+      onRetryClone,
+      onCancelClone,
+      projectsLoading,
+      projects,
+      onOpenAddProject,
+      handleTreeKeyDown,
+      activeProjectId,
+      tasks,
+      showArchived,
+      pendingOfflineTasks,
+      activeTaskId,
+      onSelectProject,
+      onOpenCreateTask,
+      onOpenProjectSettings,
+      revokingOfflineIds,
+      onRevokeOfflineTask,
+      onSelectTask,
+      onArchiveTask,
+      archivedTasksCount,
+    ],
+  );
 
-        {onOpenCronAutomation ? (
-          <div className="cc-project-cron-entry" data-testid="sidebar-cron-entry">
-            <Button
-              variant="ghost"
-              size="sm"
-              className="cc-project-cron-btn"
-              onClick={onOpenCronAutomation}
-              data-testid="sidebar-cron-automation-btn"
-            >
-              <span className="cc-project-cron-btn-inner">
-                <span className="cc-sidebar-nav-item-left">
-                  <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                    <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
-                    <path d="M8 5V8L10 9.5" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
-                  </svg>
-                  <span>定时自动化</span>
-                </span>
-                {cronJobs.filter((j) => j.enabled).length > 0 ? (
-                  <Badge tone="accent" numeric data-testid="sidebar-cron-enabled-count">
-                    {cronJobs.filter((j) => j.enabled).length}
-                  </Badge>
-                ) : null}
+  const cronSectionNode = useMemo(
+    () =>
+      onOpenCronAutomation ? (
+        <div className="cc-project-cron-entry" data-testid="sidebar-cron-entry">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="cc-project-cron-btn"
+            onClick={onOpenCronAutomation}
+            data-testid="sidebar-cron-automation-btn"
+          >
+            <span className="cc-project-cron-btn-inner">
+              <span className="cc-sidebar-nav-item-left">
+                {SIDEBAR_ICON_CLOCK}
+                <span>定时自动化</span>
               </span>
-            </Button>
-          </div>
-        ) : null}
+              {cronJobs.filter((j) => j.enabled).length > 0 ? (
+                <Badge tone="accent" numeric data-testid="sidebar-cron-enabled-count">
+                  {cronJobs.filter((j) => j.enabled).length}
+                </Badge>
+              ) : null}
+            </span>
+          </Button>
+        </div>
+      ) : null,
+    [onOpenCronAutomation, cronJobs],
+  );
 
-        {onRefreshExternalSessions && onCancelExternalScan && onSelectExternalSession ? (
-          <ExternalSessionsRailSection
-            hostId={hostId}
-            hostAlias={hostAlias}
-            sessions={externalSessions}
-            scanPhase={externalScanPhase}
-            scanError={externalScanError}
-            isOffline={isOffline}
-            selectedExternalId={selectedExternalId}
-            onRefreshScan={onRefreshExternalSessions}
-            onCancelScan={onCancelExternalScan}
-            onSelectSession={onSelectExternalSession}
-            onReconnectHost={onReconnectHost}
-          />
-        ) : null}
-      </div>
+  const externalSessionsSectionNode = useMemo(
+    () =>
+      onRefreshExternalSessions && onCancelExternalScan && onSelectExternalSession ? (
+        <ExternalSessionsRailSection
+          hostId={hostId}
+          hostAlias={hostAlias}
+          sessions={externalSessions}
+          scanPhase={externalScanPhase}
+          scanError={externalScanError}
+          isOffline={isOffline}
+          selectedExternalId={selectedExternalId}
+          onRefreshScan={onRefreshExternalSessions}
+          onCancelScan={onCancelExternalScan}
+          onSelectSession={onSelectExternalSession}
+          onReconnectHost={onReconnectHost}
+        />
+      ) : null,
+    [
+      onRefreshExternalSessions,
+      onCancelExternalScan,
+      onSelectExternalSession,
+      hostId,
+      hostAlias,
+      externalSessions,
+      externalScanPhase,
+      externalScanError,
+      isOffline,
+      selectedExternalId,
+      onReconnectHost,
+    ],
+  );
 
+  const quotaHealthBarNode = useMemo(
+    () => (
       <SidebarQuotaHealthBar
         quotas={quotas}
         effectiveSettings={effectiveSettings}
@@ -932,12 +981,102 @@ export const ProjectSidebar = memo(function ProjectSidebar({
         onOpenQuotaSettings={onOpenQuotaSettings}
         onOpenGlobalQuotaDashboard={onOpenGlobalQuotaDashboard}
       />
+    ),
+    [quotas, effectiveSettings, isOffline, onOpenQuotaSettings, onOpenGlobalQuotaDashboard],
+  );
 
-      {showContactFooter ? (
+  const contactFooterNode = useMemo(
+    () =>
+      showContactFooter ? (
         <div className="cc-project-sidebar-footer">
           <QuietContactFooter compact />
         </div>
+      ) : null,
+    [showContactFooter],
+  );
+
+  return (
+    <aside
+      className="cc-project-sidebar cc-native-vibrancy-sidebar"
+      aria-label="项目与任务列表"
+      data-vibrancy={desktopVibrancy ? 'active' : 'solid-fallback'}
+      data-testid="project-sidebar"
+    >
+      {onOpenUnifiedInbox || onSelectMainView ? (
+        <nav className="cc-sidebar-primary-nav" aria-label="工作区快捷导航">
+          {onOpenUnifiedInbox ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="cc-sidebar-nav-item"
+              onClick={onOpenUnifiedInbox}
+              data-testid="sidebar-nav-inbox-btn"
+            >
+              <span className="cc-sidebar-nav-item-inner">
+                <span className="cc-sidebar-nav-item-left">
+                  {SIDEBAR_ICON_INBOX}
+                  <span>待办收件箱</span>
+                </span>
+                {unmutedInboxCount > 0 ? (
+                  <Badge tone="danger" numeric>
+                    {unmutedInboxCount}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
+          ) : null}
+          {onSelectMainView ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className={`cc-sidebar-nav-item${desktopMainView === 'kanban' ? ' cc-sidebar-nav-item--active' : ''}`}
+              onClick={() => onSelectMainView(desktopMainView === 'kanban' ? 'stream' : 'kanban')}
+              data-testid="sidebar-nav-kanban-btn"
+            >
+              <span className="cc-sidebar-nav-item-inner">
+                <span className="cc-sidebar-nav-item-left">
+                  {SIDEBAR_ICON_KANBAN}
+                  <span>全局多机看板</span>
+                </span>
+                {totalKanbanTasksCount > 0 ? (
+                  <Badge tone="neutral" numeric>
+                    {totalKanbanTasksCount}
+                  </Badge>
+                ) : null}
+              </span>
+            </Button>
+          ) : null}
+        </nav>
       ) : null}
+
+      <div className="cc-project-sidebar-head">
+        <div className="cc-project-sidebar-title-wrap">
+          <span className="cc-project-sidebar-title">项目</span>
+          {projects.length > 0 ? (
+            <Badge tone="neutral" numeric data-testid="project-count-badge">
+              {projects.length}
+            </Badge>
+          ) : null}
+        </div>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="cc-project-add-btn"
+          onClick={onOpenAddProject}
+          data-testid="sidebar-add-project-btn"
+        >
+          + 添加项目
+        </Button>
+      </div>
+
+      <div className="cc-project-sidebar-body">
+        {projectsTreeBodyNode}
+        {cronSectionNode}
+        {externalSessionsSectionNode}
+      </div>
+
+      {quotaHealthBarNode}
+      {contactFooterNode}
     </aside>
   );
 });
