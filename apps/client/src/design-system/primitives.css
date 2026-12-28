@@ -864,7 +864,8 @@
   width: 100%;
   min-height: 52px;
   max-height: 220px;
-  resize: vertical;
+  resize: none;
+  overflow-y: auto;
   border: none;
   border-radius: var(--radius-xs);
   background-color: transparent;

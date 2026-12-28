@@ -570,6 +570,37 @@ pub fn extract_cc_asset_digest(raw_uri: &str) -> &str {
         .trim_matches('/')
 }
 
+/// Reads the active branch name from `.git/HEAD` (supporting both standard `.git/` directories
+/// and worktree/submodule `.git` gitfiles) without spawning a subprocess (`HF-02`).
+pub fn detect_git_head_branch(repo_root: &Path) -> Option<String> {
+    let dot_git = repo_root.join(".git");
+    let head_path = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else if dot_git.is_file() {
+        let raw_gitfile = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir_raw = raw_gitfile
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        let gitdir = PathBuf::from(gitdir_raw);
+        if gitdir.is_absolute() {
+            gitdir.join("HEAD")
+        } else {
+            repo_root.join(gitdir).join("HEAD")
+        }
+    } else {
+        return None;
+    };
+    let head_text = std::fs::read_to_string(head_path).ok()?;
+    let trimmed = head_text.trim();
+    let branch = trimmed.strip_prefix("ref: refs/heads/")?.trim();
+    if branch.is_empty() {
+        None
+    } else {
+        Some(branch.to_owned())
+    }
+}
+
 /// Resolves a relative child path strictly inside `worktree_path`, rejecting absolute paths,
 /// Windows root/prefix components, `..` traversal, NUL bytes, and symlinks escaping `worktree_path`.
 pub fn resolve_safe_worktree_child(
@@ -1693,6 +1724,31 @@ impl DesktopAppState {
     }
 
     pub async fn get_host_doctor(&self, host_id: &str) -> Result<HostDoctorReport, AppError> {
+        if let Some(cached) = self.projections.read().await.doctor.get(host_id).cloned()
+            && cached.tools_json.trim() != "[]"
+        {
+            return Ok(cached);
+        }
+        if self.local_daemon_host_db_path(host_id).await.is_some() {
+            let args = vec![
+                "local-query".to_owned(),
+                "doctor".to_owned(),
+                "--data-dir".to_owned(),
+                self.daemon_data_dir.to_string_lossy().into_owned(),
+                "--host-id".to_owned(),
+                host_id.to_owned(),
+            ];
+            if let Ok(bytes) = self.run_local_daemon_query(host_id, args).await
+                && let Ok(report) = serde_json::from_slice::<HostDoctorReport>(&bytes)
+            {
+                self.projections
+                    .write()
+                    .await
+                    .doctor
+                    .insert(host_id.to_owned(), report.clone());
+                return Ok(report);
+            }
+        }
         if let Some(cached) = self.projections.read().await.doctor.get(host_id).cloned() {
             return Ok(cached);
         }
@@ -2334,12 +2390,63 @@ impl DesktopAppState {
         Ok(())
     }
 
+    async fn resolve_local_task_worktree_path(
+        &self,
+        host_id: &str,
+        task_id: &str,
+    ) -> Option<PathBuf> {
+        let is_local = self
+            .paired_hosts
+            .read()
+            .await
+            .get(host_id)
+            .and_then(|h| h.ipc_socket_path.as_ref())
+            .is_some();
+        if !is_local {
+            return None;
+        }
+        let task = self.get_task_detail(host_id, task_id).await.ok()?;
+        if let Some(wt) = task.worktree_path {
+            let p = PathBuf::from(&wt);
+            if p.is_dir() {
+                return Some(p);
+            }
+            // Isolated worktree missing/deleted: never fall back to main_dir or unrelated projects (`HF-04`)
+            if task.work_mode == cc_protocol::WorkMode::Worktree {
+                return None;
+            }
+        }
+        if task.work_mode == cc_protocol::WorkMode::MainDir
+            && let Ok(projects) = self.list_projects(host_id).await
+            && let Some(proj) = projects.into_iter().find(|p| p.project_id == task.project_id)
+        {
+            let p = PathBuf::from(&proj.repo_path);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
     pub async fn list_changed_files(
         &self,
         host_id: &str,
         task_id: &str,
     ) -> Result<Vec<ChangedFileSummary>, AppError> {
         let key = format!("{host_id}:{task_id}");
+        if let Some(wt) = self.resolve_local_task_worktree_path(host_id, task_id).await {
+            let args = vec![
+                "local-query".to_owned(),
+                "changed-files".to_owned(),
+                "--worktree".to_owned(),
+                wt.to_string_lossy().into_owned(),
+            ];
+            if let Ok(bytes) = self.run_local_daemon_query(host_id, args).await
+                && let Ok(files) = serde_json::from_slice::<Vec<ChangedFileSummary>>(&bytes)
+            {
+                return Ok(files);
+            }
+        }
         Ok(self
             .projections
             .read()
@@ -2370,6 +2477,60 @@ impl DesktopAppState {
         start_line: u32,
         count: u32,
     ) -> Result<DiffViewport, AppError> {
+        let trimmed_rel = rel_path.trim();
+        let normalized_rel = trimmed_rel.replace('\\', "/");
+        let rel_p = Path::new(&normalized_rel);
+        let syntax_safe_rel = !trimmed_rel.is_empty()
+            && !trimmed_rel.contains('\0')
+            && !rel_p.is_absolute()
+            && rel_p
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)));
+
+        if syntax_safe_rel
+            && let Some(wt) = self.resolve_local_task_worktree_path(host_id, task_id).await
+        {
+            let args = vec![
+                "local-query".to_owned(),
+                "diff-viewport".to_owned(),
+                "--worktree".to_owned(),
+                wt.to_string_lossy().into_owned(),
+                "--rel-path".to_owned(),
+                normalized_rel.clone(),
+                "--start-line".to_owned(),
+                start_line.to_string(),
+                "--count".to_owned(),
+                count.clamp(1, 400).to_string(),
+            ];
+            if let Ok(bytes) = self.run_local_daemon_query(host_id, args).await
+                && let Ok(mut vp) = serde_json::from_slice::<DiffViewport>(&bytes)
+            {
+                if vp.highlighted_tokens_json.is_none() && !vp.lines.is_empty() {
+                    let highlighter = self.highlighter;
+                    if let Ok(enriched) = tokio::task::spawn_blocking(move || {
+                        highlighter.enrich_viewport(&mut vp);
+                        vp
+                    })
+                    .await
+                    {
+                        return Ok(enriched);
+                    }
+                    return Ok(DiffViewport {
+                        rel_path: rel_path.to_owned(),
+                        start_line,
+                        total_lines: 0,
+                        lines: Vec::new(),
+                        old_line_numbers: Vec::new(),
+                        new_line_numbers: Vec::new(),
+                        is_binary: false,
+                        collapsed_by_default: false,
+                        highlighted_tokens_json: None,
+                    });
+                }
+                return Ok(vp);
+            }
+        }
+
         let viewport = DiffViewport {
             rel_path: rel_path.to_owned(),
             start_line,
@@ -2506,7 +2667,7 @@ impl DesktopAppState {
             exists,
             is_git_repo,
             detected_branch: if is_git_repo {
-                Some("main".to_owned())
+                detect_git_head_branch(&path).or_else(|| Some("main".to_owned()))
             } else {
                 None
             },
@@ -3107,7 +3268,40 @@ impl DesktopAppState {
             Ok(selected)
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        {
+            if std::env::var_os("CC_DISABLE_NATIVE_DIALOG").is_some() {
+                return Ok(None);
+            }
+            let selected = tokio::task::spawn_blocking(|| {
+                let out = std::process::Command::new("/usr/bin/osascript")
+                    .args([
+                        "-e",
+                        r#"POSIX path of (choose folder with prompt "选择本地 Git 项目目录")"#,
+                    ])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()?;
+                if !out.status.success() {
+                    return None;
+                }
+                let raw = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_owned();
+                if raw.is_empty() || !Path::new(&raw).is_dir() {
+                    return None;
+                }
+                Some(raw)
+            })
+            .await
+            .ok()
+            .flatten();
+            Ok(selected)
+        }
+
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
         {
             Ok(None)
         }
@@ -3166,22 +3360,40 @@ impl DesktopAppState {
         items
     }
 
-    pub fn search_workspace_files(
-        &self,
-        _host_id: &str,
-        _task_id: &str,
-        _query: &str,
-        _limit: usize,
-    ) -> Vec<WorkspaceFileMatch> {
-        Vec::new()
-    }
-
-    pub fn read_task_artifact(
+    pub async fn search_workspace_files(
         &self,
         host_id: &str,
-        _task_id: &str,
+        task_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Vec<WorkspaceFileMatch> {
+        let Some(wt) = self.resolve_local_task_worktree_path(host_id, task_id).await else {
+            return Vec::new();
+        };
+        let clamped_limit = limit.clamp(1, 100);
+        let args = vec![
+            "local-query".to_owned(),
+            "workspace-files".to_owned(),
+            "--worktree".to_owned(),
+            wt.to_string_lossy().into_owned(),
+            "--query".to_owned(),
+            query.to_owned(),
+            "--limit".to_owned(),
+            clamped_limit.to_string(),
+        ];
+        match self.run_local_daemon_query(host_id, args).await {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub async fn read_task_artifact(
+        &self,
+        host_id: &str,
+        task_id: &str,
         rel_path: &str,
     ) -> Result<String, AppError> {
+        const MAX_ARTIFACT_BYTES: usize = 512 * 1024;
         let norm = rel_path.trim().replace('\\', "/");
         if norm.is_empty()
             || rel_path.contains('\0')
@@ -3195,6 +3407,37 @@ impl DesktopAppState {
                 None,
             )
             .with_summary("越权路径已被拦截：仅允许读取 .agents/task/ 下的任务交接产物"));
+        }
+        if let Some(wt) = self.resolve_local_task_worktree_path(host_id, task_id).await {
+            let wt_str = wt.to_string_lossy().into_owned();
+            let host_owned = host_id.to_owned();
+            let norm_owned = norm.clone();
+            let read_res = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
+                let target = resolve_safe_worktree_child(&wt_str, &norm_owned, Some(&host_owned))?;
+                let bytes = std::fs::read(&target).map_err(|_| {
+                    AppError::from_code(
+                        ErrorCode::HandoffArtifactFailed,
+                        Some(host_owned.clone()),
+                        None,
+                    )
+                })?;
+                let slice = if bytes.len() > MAX_ARTIFACT_BYTES {
+                    &bytes[..MAX_ARTIFACT_BYTES]
+                } else {
+                    &bytes[..]
+                };
+                let text = String::from_utf8_lossy(slice);
+                Ok(SecretRedactor::new().redact_cow(&text).into_owned())
+            })
+            .await
+            .map_err(|_| {
+                AppError::from_code(
+                    ErrorCode::HandoffArtifactFailed,
+                    Some(host_id.to_owned()),
+                    None,
+                )
+            })?;
+            return read_res;
         }
         Err(AppError::from_code(
             ErrorCode::HandoffArtifactFailed,
@@ -5490,6 +5733,36 @@ mod tests {
         assert!(!diff.unified_diff.contains(&secret_token));
         assert!(!diff.unified_diff.contains("/undo"));
         assert!(diff.unified_diff.contains("+++ b/src/lib.rs"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detect_git_head_branch_reads_standard_and_worktree_gitfile_heads() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cc-desktop-git-head-{}",
+            Uuid::now_v7().simple()
+        ));
+        let repo_std = tmp.join("repo-master");
+        std::fs::create_dir_all(repo_std.join(".git")).expect("mkdir .git");
+        std::fs::write(repo_std.join(".git/HEAD"), "ref: refs/heads/master\n").expect("write HEAD");
+        assert_eq!(detect_git_head_branch(&repo_std).as_deref(), Some("master"));
+
+        let gitdir = tmp.join("real-gitdir");
+        std::fs::create_dir_all(&gitdir).expect("mkdir real-gitdir");
+        std::fs::write(gitdir.join("HEAD"), "ref: refs/heads/feature/win-ux\n")
+            .expect("write wt HEAD");
+        let repo_wt = tmp.join("repo-worktree");
+        std::fs::create_dir_all(&repo_wt).expect("mkdir wt");
+        std::fs::write(
+            repo_wt.join(".git"),
+            format!("gitdir: {}\n", gitdir.display()),
+        )
+        .expect("write gitfile");
+        assert_eq!(
+            detect_git_head_branch(&repo_wt).as_deref(),
+            Some("feature/win-ux")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

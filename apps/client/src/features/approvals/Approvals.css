@@ -121,6 +121,30 @@
   min-width: 0;
 }
 
+.cc-approval-reject-note-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--status-danger-border);
+  background-color: var(--status-danger-tint);
+  min-width: 0;
+}
+
+.cc-approval-reject-note-settled {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-surface);
+  font-size: var(--text-body-sm);
+  color: var(--fg-secondary);
+}
+
 .cc-approval-editor-tools {
   display: flex;
   flex-wrap: wrap;
@@ -378,7 +402,9 @@
   }
 
   .cc-approval-btn-rewrite,
-  .cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-rewrite) {
+  .cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-rewrite),
+  .cc-approval-btn-reject-note,
+  .cc-approval-actions .cc-btn-wrap:has(.cc-approval-btn-reject-note) {
     order: unset;
     grid-column: 1 / -1;
     width: 100%;

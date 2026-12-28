@@ -259,6 +259,30 @@ export function validateTaskTitle(raw: string): string | null {
   return null;
 }
 
+/**
+ * Derives a clean single-line task title (`<= 48` Unicode codepoints) from a user's first prompt (`HF-03`).
+ */
+export function deriveTaskTitleFromPrompt(rawPrompt: string): string {
+  const firstNonEmptyLine =
+    rawPrompt
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0) ?? '';
+  const stripped = firstNonEmptyLine
+    .replace(/^(?:[#>*+-]+|\d+[.)、])\s*/, '')
+    .replace(/`+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) {
+    return '新编码任务';
+  }
+  const chars = Array.from(stripped);
+  if (chars.length <= 48) {
+    return stripped;
+  }
+  return `${chars.slice(0, 47).join('').trimEnd()}…`;
+}
+
 export function validateTaskBaseBranch(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {

@@ -266,7 +266,11 @@ test.describe('S-08 Project Registry, Streaming Remote Clone & Project Settings 
         await expect(page.getByTestId('project-already-exists-banner')).toBeVisible();
         await page.getByRole('button', { name: '跳转至已有项目' }).click();
         await expect(page.getByTestId('add-project-overlay')).toBeHidden();
-        await expect(page.getByTestId('topbar-active-project-badge')).toContainText('cc-agent-rs');
+        if (q.isMobile) {
+          await expect(page.getByTestId('project-tasks-empty-state')).toContainText('cc-agent-rs');
+        } else {
+          await expect(page.getByTestId('topbar-active-project-badge')).toContainText('cc-agent-rs');
+        }
 
         // --- Scenario 2: scenario-08-remote-clone-stream-and-cancel ---
         await page.evaluate(() => {

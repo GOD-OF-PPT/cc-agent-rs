@@ -18,6 +18,7 @@ export interface ButtonProps {
   disabledReason?: string;
   armToConfirm?: ArmToConfirmConfig;
   onClick?: () => void;
+  title?: string;
   className?: string;
   role?: 'tab' | 'radio' | 'option' | 'menuitem' | 'switch' | 'checkbox';
   'aria-label'?: string;
@@ -29,6 +30,7 @@ export interface ButtonProps {
   'aria-describedby'?: string;
   'aria-current'?: 'page' | 'step' | 'location' | 'date' | 'time' | 'true' | 'false' | boolean;
   'data-selected'?: 'true' | 'false';
+  'data-delivery-ready'?: 'true' | 'false';
   'data-resolution-tier'?: string;
   children: ReactNode;
   'data-testid'?: string;
@@ -49,6 +51,7 @@ export function Button({
   disabledReason,
   armToConfirm,
   onClick,
+  title,
   className,
   role,
   'aria-label': ariaLabel,
@@ -60,6 +63,7 @@ export function Button({
   'aria-describedby': ariaDescribedBy,
   'aria-current': ariaCurrent,
   'data-selected': dataSelected,
+  'data-delivery-ready': dataDeliveryReady,
   'data-resolution-tier': dataResolutionTier,
   children,
   'data-testid': testId,
@@ -182,6 +186,7 @@ export function Button({
   const buttonNode = (
     <button
       type={type}
+      title={title}
       className={classes}
       role={role}
       disabled={isDisabled}
@@ -198,6 +203,7 @@ export function Button({
       data-armed={armed ? 'true' : undefined}
       data-loading-phase={loading ? (showSpinner ? 'visible' : 'silent') : undefined}
       data-selected={dataSelected}
+      data-delivery-ready={dataDeliveryReady}
       data-resolution-tier={dataResolutionTier}
       data-testid={testId}
       onClick={handleClick}

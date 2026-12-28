@@ -238,6 +238,14 @@
   border-radius: var(--radius-xs);
 }
 
+.cc-topbar-divider {
+  width: 1px;
+  height: 14px;
+  background-color: var(--border-hairline);
+  margin: 0 var(--space-0-5);
+  flex-shrink: 0;
+}
+
 .cc-mobile-full-tab-col {
   flex: 1 1 0%;
   min-height: 0;

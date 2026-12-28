@@ -81,6 +81,7 @@ import {
 } from '../projects';
 import {
   CreateTaskOverlay,
+  ProjectQuickStartComposer,
   TaskWorkspaceHeader,
   type CreateTaskSubmitPayload,
 } from '../tasks';
@@ -465,6 +466,11 @@ export function PairingWorkspaceView() {
   tasksByHostRef.current = tasksByHost;
   const activeProjectIdRef = useRef<string | null>(null);
   const pendingCopiedDraftRef = useRef<{ projectId: string; text: string } | null>(null);
+  const pendingInitialPromptRef = useRef<{
+    hostId: string;
+    projectId: string;
+    prompt: string;
+  } | null>(null);
   const pendingCloneDirByUrlRef = useRef<Record<string, string | null>>({});
   const streamCachesByHostRef = useRef<Map<string, StreamHostCache>>(new Map());
   const globalComposingRef = useRef(false);
@@ -1882,6 +1888,21 @@ export function PairingWorkspaceView() {
             [env.hostId]: created.taskId,
           }));
           setCancelTaskError(null);
+          const pendingInitial = pendingInitialPromptRef.current;
+          if (
+            pendingInitial &&
+            pendingInitial.hostId === env.hostId &&
+            pendingInitial.projectId === created.projectId
+          ) {
+            pendingInitialPromptRef.current = null;
+            setDesktopMainView('stream');
+            autoSubmitSeqRef.current += 1;
+            setAutoSubmitTurnInjection({
+              token: autoSubmitSeqRef.current,
+              prompt: pendingInitial.prompt,
+              targetTaskId: created.taskId,
+            });
+          }
           const pendingDraft = pendingCopiedDraftRef.current;
           if (pendingDraft && pendingDraft.projectId === created.projectId) {
             pendingCopiedDraftRef.current = null;
@@ -3073,6 +3094,7 @@ export function PairingWorkspaceView() {
     streamCachesByHostRef.current.clear();
     queuedGoalDraftByCmdIdRef.current.clear();
     pendingCopiedDraftRef.current = null;
+    pendingInitialPromptRef.current = null;
     pendingCloneDirByUrlRef.current = {};
     cancelPendingLanProbe();
     resetLocalDaemonUiState();
@@ -4023,6 +4045,16 @@ export function PairingWorkspaceView() {
       } else {
         pendingCopiedDraftRef.current = null;
       }
+      const trimmedInitialPrompt = payload.initialPrompt?.trim() ?? '';
+      if (trimmedInitialPrompt.length > 0) {
+        pendingInitialPromptRef.current = {
+          hostId,
+          projectId: payload.projectId,
+          prompt: trimmedInitialPrompt,
+        };
+      } else {
+        pendingInitialPromptRef.current = null;
+      }
       try {
         const res = await bridge.sendCommand(
           hostId,
@@ -4041,10 +4073,12 @@ export function PairingWorkspaceView() {
         );
         if (workspaceResetEpochRef.current !== resetEpochAtStart) {
           pendingCopiedDraftRef.current = null;
+          pendingInitialPromptRef.current = null;
           return { queuedOffline: false };
         }
         if (res.queuedOffline) {
           pendingCopiedDraftRef.current = null;
+          pendingInitialPromptRef.current = null;
           setCarriedDraftText(null);
           updatePendingOfflineTasks((prev) => ({
             ...prev,
@@ -4060,12 +4094,52 @@ export function PairingWorkspaceView() {
             ],
           }));
         } else {
+          setDesktopMainView('stream');
           setMobileRootTab('sessions');
           setMobileTaskDetailOpen(true);
+          // Fallback convergence when a bridge acks `create_task` without pushing a live `TaskCreated` event first
+          if (trimmedInitialPrompt.length > 0 && pendingInitialPromptRef.current) {
+            const knownTaskIds = new Set((tasksByHostRef.current[hostId] ?? []).map((t) => t.taskId));
+            void bridge
+              .listTasks(hostId)
+              .then((latestTasks) => {
+                if (
+                  workspaceResetEpochRef.current !== resetEpochAtStart ||
+                  !pendingInitialPromptRef.current
+                ) {
+                  return;
+                }
+                const newlyCreated = latestTasks.find(
+                  (t) =>
+                    t.projectId === payload.projectId &&
+                    !knownTaskIds.has(t.taskId) &&
+                    t.title === payload.title,
+                );
+                if (!newlyCreated) return;
+                const pending = pendingInitialPromptRef.current;
+                if (pending.hostId !== hostId || pending.projectId !== newlyCreated.projectId) {
+                  return;
+                }
+                pendingInitialPromptRef.current = null;
+                setTasksByHost((prev) => ({ ...prev, [hostId]: latestTasks }));
+                setActiveProjectIdByHost((prev) => ({ ...prev, [hostId]: newlyCreated.projectId }));
+                setActiveTaskIdByHost((prev) => ({ ...prev, [hostId]: newlyCreated.taskId }));
+                autoSubmitSeqRef.current += 1;
+                setAutoSubmitTurnInjection({
+                  token: autoSubmitSeqRef.current,
+                  prompt: pending.prompt,
+                  targetTaskId: newlyCreated.taskId,
+                });
+              })
+              .catch(() => {
+                // Live `TaskCreated` event path handles convergence cleanly
+              });
+          }
         }
         return { queuedOffline: res.queuedOffline };
       } catch (err) {
         pendingCopiedDraftRef.current = null;
+        pendingInitialPromptRef.current = null;
         throw err;
       }
     },
@@ -6276,39 +6350,54 @@ export function PairingWorkspaceView() {
         </>
       ) : activeProject ? (
         <div className="cc-project-tasks-empty-wrap">
-          {activeProjectPendingOfflineTasks.length > 0 ? (
-            <div
-              className="cc-project-banner"
-              role="status"
-              data-testid="project-offline-create-task-banner"
-            >
-              <span>
-                <Badge tone="warning" dot>
-                  待同步任务
-                </Badge>{' '}
-                宿主机离线 · 新建任务指令已加密入队（上线后自动建 Worktree）
-              </span>
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={revokingOfflineIds.has(activeProjectPendingOfflineTasks[0]!.clientCmdId)}
-                loadingDelayMs={150}
-                loadingLabel="正在撤回…"
-                onClick={() => {
-                  void handleRevokeOfflineItem(activeProjectPendingOfflineTasks[0]!.clientCmdId);
-                }}
-                data-testid="project-offline-create-task-revoke"
+          <div className="cc-project-tasks-empty-hero">
+            {activeProjectPendingOfflineTasks.length > 0 ? (
+              <div
+                className="cc-project-banner"
+                role="status"
+                data-testid="project-offline-create-task-banner"
               >
-                撤回
-              </Button>
-            </div>
-          ) : null}
-          <EmptyState
-            title={`${activeProject.name} 暂无任务`}
-            description="每个任务默认在独立 Git Worktree 中运行，互不踩踏改动。"
-            actionLabel="在此项目新建任务"
-            onAction={() => handleOpenCreateTask(activeProject.projectId)}
-            data-testid="project-tasks-empty-state"
+                <span>
+                  <Badge tone="warning" dot>
+                    待同步任务
+                  </Badge>{' '}
+                  宿主机离线 · 新建任务指令已加密入队（上线后自动建 Worktree）
+                </span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={revokingOfflineIds.has(activeProjectPendingOfflineTasks[0]!.clientCmdId)}
+                  loadingDelayMs={150}
+                  loadingLabel="正在撤回…"
+                  onClick={() => {
+                    void handleRevokeOfflineItem(activeProjectPendingOfflineTasks[0]!.clientCmdId);
+                  }}
+                  data-testid="project-offline-create-task-revoke"
+                >
+                  撤回
+                </Button>
+              </div>
+            ) : null}
+            <EmptyState
+              title={`${activeProject.name} 暂无任务`}
+              description="在下方直接输入指令按 Enter 即可自动新建隔离 Worktree 任务并立即开始，或点下方按钮配置自定义分支与团队模板。"
+              actionLabel="高级新建任务…"
+              onAction={() => handleOpenCreateTask(activeProject.projectId)}
+              data-testid="project-tasks-empty-state"
+            />
+          </div>
+          <ProjectQuickStartComposer
+            host={activeHost}
+            snapshot={activeSnapshot}
+            project={activeProject}
+            effectiveSettings={activeSettings}
+            doctorReport={activeDoctor}
+            existingTasks={activeTasks}
+            isMobile={isMobile}
+            onQuickCreateTask={handleCreateTask}
+            onOpenAdvancedCreate={() => handleOpenCreateTask(activeProject.projectId)}
+            onOpenHostDoctor={() => handleOpenDoctorSettings('doctor')}
+            onOpenOfflineQueue={() => setMailboxOpen(true)}
           />
         </div>
       ) : null}
@@ -6672,10 +6761,33 @@ export function PairingWorkspaceView() {
                     看板
                   </Button>
                 </div>
+                <span className="cc-topbar-divider" aria-hidden="true" />
+                <Button
+                  variant={inboxOverlayOpen ? 'primary' : 'secondary'}
+                  size="sm"
+                  className="cc-topbar-ctrl cc-topbar-inbox-pill"
+                  title="跨宿主机待办收件箱 · 集中处理审批、计划、升级告警与优化提案"
+                  onClick={handleOpenUnifiedInbox}
+                  data-testid="topbar-unified-inbox-btn"
+                >
+                  <span className="cc-topbar-inbox-btn-inner">
+                    <span>收件箱</span>
+                    {totalUnmutedInboxCount > 0 ? (
+                      <Badge
+                        tone="danger"
+                        numeric
+                        data-testid="topbar-unified-inbox-badge"
+                      >
+                        {totalUnmutedInboxCount}
+                      </Badge>
+                    ) : null}
+                  </span>
+                </Button>
                 <Button
                   variant={quickApprovalOpen ? 'primary' : 'ghost'}
                   size="sm"
                   className="cc-topbar-ctrl"
+                  title={`快捷审批浮窗（${typeof navigator !== 'undefined' && /Mac|iPhone|iPad/i.test(navigator.platform) ? '⌘⇧A' : 'Ctrl+Shift+A'}）· 不离开当前会话流一键裁决${trayBadgeState.pendingCount > 0 ? ` · ${trayBadgeState.tooltip}` : ''}`}
                   aria-label={
                     trayBadgeState.pendingCount > 0
                       ? `快捷审批（${trayBadgeState.pendingCount}）`
@@ -6690,7 +6802,6 @@ export function PairingWorkspaceView() {
                 >
                   <span
                     className="cc-topbar-tray-inner"
-                    title={trayBadgeState.tooltip}
                     data-tray-pending={trayBadgeState.pendingCount}
                     data-tray-tooltip={trayBadgeState.tooltip}
                   >
@@ -6706,10 +6817,12 @@ export function PairingWorkspaceView() {
                     ) : null}
                   </span>
                 </Button>
+                <span className="cc-topbar-divider" aria-hidden="true" />
                 <Button
                   variant={memoryOverlayOpen ? 'primary' : 'ghost'}
                   size="sm"
                   className="cc-topbar-ctrl"
+                  title="自进化记忆控制台 · 管理跨会话技能与规范记忆"
                   aria-label="自进化记忆"
                   onClick={() => setMemoryOverlayOpen(true)}
                   data-testid="topbar-self-evolution-memory-btn"
@@ -6720,6 +6833,7 @@ export function PairingWorkspaceView() {
                   variant={optimizerOverlayOpen ? 'primary' : 'ghost'}
                   size="sm"
                   className="cc-topbar-ctrl"
+                  title="项目自优化控制台 · 查看自动巡检与补丁提案"
                   aria-label={
                     activeHostOptimizerAlertCount > 0
                       ? `项目自优化（${activeHostOptimizerAlertCount}）`
@@ -6747,26 +6861,7 @@ export function PairingWorkspaceView() {
                     ) : null}
                   </span>
                 </Button>
-                <Button
-                  variant={inboxOverlayOpen ? 'primary' : 'secondary'}
-                  size="sm"
-                  className="cc-topbar-ctrl cc-topbar-inbox-pill"
-                  onClick={handleOpenUnifiedInbox}
-                  data-testid="topbar-unified-inbox-btn"
-                >
-                  <span className="cc-topbar-inbox-btn-inner">
-                    <span>收件箱</span>
-                    {totalUnmutedInboxCount > 0 ? (
-                      <Badge
-                        tone="danger"
-                        numeric
-                        data-testid="topbar-unified-inbox-badge"
-                      >
-                        {totalUnmutedInboxCount}
-                      </Badge>
-                    ) : null}
-                  </span>
-                </Button>
+                <span className="cc-topbar-divider" aria-hidden="true" />
                 {biometricConfig.enabled && biometricConfig.credentialId ? (
                   <IconButton
                     ariaLabel="锁定"

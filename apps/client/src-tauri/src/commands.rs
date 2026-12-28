@@ -307,7 +307,9 @@ pub async fn cc_search_workspace_files(
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<WorkspaceFileMatch>, AppError> {
-    Ok(state.search_workspace_files(&host_id, &task_id, &query, limit.unwrap_or(30)))
+    Ok(state
+        .search_workspace_files(&host_id, &task_id, &query, limit.unwrap_or(30))
+        .await)
 }
 
 #[tauri::command]
@@ -473,7 +475,7 @@ pub async fn cc_read_task_artifact(
     task_id: String,
     rel_path: String,
 ) -> Result<String, AppError> {
-    state.read_task_artifact(&host_id, &task_id, &rel_path)
+    state.read_task_artifact(&host_id, &task_id, &rel_path).await
 }
 
 #[tauri::command]

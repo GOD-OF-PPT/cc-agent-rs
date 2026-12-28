@@ -282,6 +282,7 @@
 
 .cc-pty-xterm-host .xterm-viewport {
   background-color: var(--bg-code);
+  overflow-y: auto;
 }
 
 .cc-pty-center-state {

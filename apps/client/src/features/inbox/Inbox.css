@@ -116,6 +116,13 @@
   flex-shrink: 0;
 }
 
+.cc-multi-host-diag-chevron {
+  font-size: var(--text-caption);
+  color: var(--fg-muted);
+  line-height: 1;
+  flex-shrink: 0;
+}
+
 .cc-multi-host-pair-btn {
   flex-shrink: 0;
   min-height: 24px;

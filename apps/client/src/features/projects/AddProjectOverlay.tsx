@@ -227,8 +227,9 @@ export function AddProjectOverlay({
 
   const isOffline = snapshot?.routeTier === 'offline' || snapshot?.phase === 'offline';
   const supportsRemoteClone = snapshot?.capabilities.supportsRemoteClone ?? true;
-  const canPickLocalDirectory =
-    !isMobile && snapshot?.routeTier === 'tier0_ipc' && Boolean(onPickLocalDirectory);
+  const isLocalTier0 =
+    snapshot?.routeTier === 'tier0_ipc' || (!snapshot && host?.routeTier === 'tier0_ipc');
+  const canPickLocalDirectory = !isMobile && isLocalTier0 && Boolean(onPickLocalDirectory);
 
   // Remote `preflightProjectPath` when `localPath` settles (`200 ms` debounced)
   useEffect(() => {

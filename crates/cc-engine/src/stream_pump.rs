@@ -6,7 +6,7 @@
 //! and broadcasting monotonic `EventEnvelope` batches to every connected client.
 
 use crate::approval_manager::{
-    ApprovalManager, ApprovalResolveOutcome, build_hibernated_wakeup_prompt,
+    ApprovalManager, ApprovalResolveOutcome, build_hibernated_wakeup_prompt_with_note,
 };
 use crate::asset_store::{MAX_ASSETS_PER_TURN, TaskAssetStore};
 use crate::burnin_telemetry::{
@@ -1688,7 +1688,11 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 trust_prefix: _,
             } => {
                 let deny_note = if matches!(decision, ApprovalResolution::Reject) {
-                    updated_input_json.clone()
+                    updated_input_json
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
                 } else {
                     None
                 };
@@ -4241,6 +4245,7 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                 woke_hibernated,
                 tool_name,
                 effective_input_json,
+                reject_note,
             } => {
                 if woke_hibernated {
                     // Wait briefly if the hibernated turn task is finishing releasing `entry.active`
@@ -4250,8 +4255,12 @@ impl<S: HostStore, A: HarnessAdapter> MinimalTaskStreamPump<S, A> {
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }
-                    let wakeup_prompt =
-                        build_hibernated_wakeup_prompt(decision, &tool_name, &effective_input_json);
+                    let wakeup_prompt = build_hibernated_wakeup_prompt_with_note(
+                        decision,
+                        &tool_name,
+                        &effective_input_json,
+                        reject_note.as_deref(),
+                    );
                     let wakeup_cmd_id = Uuid::now_v7();
                     if let Err(wakeup_err) = self
                         .handle_send_turn(

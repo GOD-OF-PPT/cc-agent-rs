@@ -77,6 +77,11 @@ export function MultiHostSwitcher({
               variant={isActive ? 'secondary' : 'ghost'}
               size={isMobile ? 'md' : 'sm'}
               aria-pressed={isActive}
+              title={
+                isActive
+                  ? '当前宿主机 · 点击查看连接与路由诊断'
+                  : `点击切换至宿主机 ${host.alias}`
+              }
               className={`cc-multi-host-pill${isActive ? ' cc-multi-host-pill--active' : ''}${!online ? ' cc-multi-host-pill--offline' : ''}`}
               onClick={() => {
                 if (isActive) {
@@ -119,6 +124,11 @@ export function MultiHostSwitcher({
                   >
                     {unmutedCount}
                   </Badge>
+                ) : null}
+                {isActive ? (
+                  <span className="cc-multi-host-diag-chevron" aria-hidden="true">
+                    ▾
+                  </span>
                 ) : null}
               </span>
             </Button>

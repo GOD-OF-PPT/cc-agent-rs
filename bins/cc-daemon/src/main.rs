@@ -6,9 +6,10 @@ mod service;
 
 use cc_engine::{
     HostDoctorProber, HostRuntimeConfig, default_daemon_pids_dir, default_host_data_dir,
-    engine_descriptor, generate_cli_pairing_offer, local_query_external_preview,
-    local_query_external_sessions, local_query_v1_preview, parse_role_slot_str,
-    run_mcp_stdio_bridge,
+    engine_descriptor, generate_cli_pairing_offer, local_query_changed_files,
+    local_query_diff_viewport, local_query_external_preview, local_query_external_sessions,
+    local_query_host_doctor, local_query_v1_preview, local_query_workspace_files,
+    parse_role_slot_str, run_mcp_stdio_bridge,
 };
 use cc_protocol::{HarnessKind, HostToolAuthState, HostToolProbeItem, RoleSlot, WIRE_PROTOCOL_MAJOR};
 use cc_transport::transport_signature;
@@ -48,6 +49,21 @@ enum LocalQueryKind {
     },
     V1Preview {
         manifest_path: String,
+    },
+    Doctor,
+    ChangedFiles {
+        worktree_path: PathBuf,
+    },
+    DiffViewport {
+        worktree_path: PathBuf,
+        rel_path: String,
+        start_line: u32,
+        count: u32,
+    },
+    WorkspaceFiles {
+        worktree_path: PathBuf,
+        query: String,
+        limit: usize,
     },
 }
 
@@ -327,7 +343,7 @@ where
         "local-query" => {
             let Some(sub) = args.get(2).map(String::as_str) else {
                 return Err(
-                    "missing action for `cc-daemon local-query` (expected `external-sessions`, `external-preview`, or `v1-preview`)"
+                    "missing action for `cc-daemon local-query` (expected `external-sessions`, `external-preview`, `v1-preview`, `doctor`, `changed-files`, `diff-viewport`, or `workspace-files`)"
                         .to_owned(),
                 );
             };
@@ -336,6 +352,12 @@ where
             let mut harness_raw: Option<String> = None;
             let mut external_id: Option<String> = None;
             let mut manifest_path: Option<String> = None;
+            let mut worktree_path: Option<PathBuf> = None;
+            let mut rel_path: Option<String> = None;
+            let mut start_line: u32 = 0;
+            let mut count: u32 = 80;
+            let mut query_text = String::new();
+            let mut limit: usize = 30;
 
             let mut i = 3usize;
             while i < args.len() {
@@ -360,6 +382,43 @@ where
                     "--manifest" => {
                         i += 1;
                         manifest_path = Some(require_non_empty_flag("--manifest", args.get(i))?);
+                    }
+                    "--worktree" => {
+                        i += 1;
+                        worktree_path =
+                            Some(PathBuf::from(require_non_empty_flag("--worktree", args.get(i))?));
+                    }
+                    "--rel-path" => {
+                        i += 1;
+                        rel_path = Some(require_non_empty_flag("--rel-path", args.get(i))?);
+                    }
+                    "--start-line" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--start-line", args.get(i))?;
+                        start_line = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --start-line `{val}`"))?;
+                    }
+                    "--count" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--count", args.get(i))?;
+                        count = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --count `{val}`"))?;
+                    }
+                    "--query" => {
+                        i += 1;
+                        query_text = args
+                            .get(i)
+                            .cloned()
+                            .ok_or_else(|| "--query requires a value".to_owned())?;
+                    }
+                    "--limit" => {
+                        i += 1;
+                        let val = require_non_empty_flag("--limit", args.get(i))?;
+                        limit = val
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --limit `{val}`"))?;
                     }
                     "-h" | "--help" => return Ok(DaemonCommand::Help),
                     unknown => {
@@ -401,6 +460,41 @@ where
                     })?;
                     LocalQueryKind::V1Preview {
                         manifest_path: manifest,
+                    }
+                }
+                "doctor" => LocalQueryKind::Doctor,
+                "changed-files" => {
+                    let wt = worktree_path.ok_or_else(|| {
+                        "missing `--worktree` for `cc-daemon local-query changed-files`"
+                            .to_owned()
+                    })?;
+                    LocalQueryKind::ChangedFiles { worktree_path: wt }
+                }
+                "diff-viewport" => {
+                    let wt = worktree_path.ok_or_else(|| {
+                        "missing `--worktree` for `cc-daemon local-query diff-viewport`"
+                            .to_owned()
+                    })?;
+                    let rel = rel_path.ok_or_else(|| {
+                        "missing `--rel-path` for `cc-daemon local-query diff-viewport`"
+                            .to_owned()
+                    })?;
+                    LocalQueryKind::DiffViewport {
+                        worktree_path: wt,
+                        rel_path: rel,
+                        start_line,
+                        count,
+                    }
+                }
+                "workspace-files" => {
+                    let wt = worktree_path.ok_or_else(|| {
+                        "missing `--worktree` for `cc-daemon local-query workspace-files`"
+                            .to_owned()
+                    })?;
+                    LocalQueryKind::WorkspaceFiles {
+                        worktree_path: wt,
+                        query: query_text,
+                        limit,
                     }
                 }
                 other => {
@@ -621,6 +715,43 @@ fn execute_command(cmd: DaemonCommand, now_ms: i64) -> Result<String, String> {
                         .map_err(serialize_err)?;
                     let json = serde_json::to_string(&preview)
                         .map_err(|e| format!("serialize v1 preview: {e}"))?;
+                    Ok(format!("{json}\n"))
+                }
+                LocalQueryKind::Doctor => {
+                    let report = rt
+                        .block_on(local_query_host_doctor(&data_dir, &args.host_id, now_ms))
+                        .map_err(serialize_err)?;
+                    let json = serde_json::to_string(&report)
+                        .map_err(|e| format!("serialize host doctor report: {e}"))?;
+                    Ok(format!("{json}\n"))
+                }
+                LocalQueryKind::ChangedFiles { worktree_path } => {
+                    let files = local_query_changed_files(&worktree_path).map_err(serialize_err)?;
+                    let json = serde_json::to_string(&files)
+                        .map_err(|e| format!("serialize changed files: {e}"))?;
+                    Ok(format!("{json}\n"))
+                }
+                LocalQueryKind::DiffViewport {
+                    worktree_path,
+                    rel_path,
+                    start_line,
+                    count,
+                } => {
+                    let vp = local_query_diff_viewport(&worktree_path, &rel_path, start_line, count)
+                        .map_err(serialize_err)?;
+                    let json = serde_json::to_string(&vp)
+                        .map_err(|e| format!("serialize diff viewport: {e}"))?;
+                    Ok(format!("{json}\n"))
+                }
+                LocalQueryKind::WorkspaceFiles {
+                    worktree_path,
+                    query,
+                    limit,
+                } => {
+                    let matches = local_query_workspace_files(&worktree_path, &query, limit)
+                        .map_err(serialize_err)?;
+                    let json = serde_json::to_string(&matches)
+                        .map_err(|e| format!("serialize workspace files: {e}"))?;
                     Ok(format!("{json}\n"))
                 }
             }
@@ -986,5 +1117,81 @@ mod tests {
         );
         assert!(parse_args(["cc-daemon", "mcp-stdio"]).is_err());
         assert!(parse_args(["cc-daemon", "mcp-stdio", "--task", "t1", "--role", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn local_query_desktop_subcommands_parse_and_search_workspace_files() {
+        assert!(matches!(
+            parse_args(["cc-daemon", "local-query", "doctor", "--host-id", "host-win"])
+                .expect("parse local-query doctor"),
+            DaemonCommand::LocalQuery(LocalQueryCliArgs {
+                kind: LocalQueryKind::Doctor,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args([
+                "cc-daemon",
+                "local-query",
+                "changed-files",
+                "--worktree",
+                "/tmp/wt-1"
+            ])
+            .expect("parse local-query changed-files"),
+            DaemonCommand::LocalQuery(LocalQueryCliArgs {
+                kind: LocalQueryKind::ChangedFiles { .. },
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args([
+                "cc-daemon",
+                "local-query",
+                "diff-viewport",
+                "--worktree",
+                "/tmp/wt-1",
+                "--rel-path",
+                "src/lib.rs",
+                "--start-line",
+                "0",
+                "--count",
+                "80"
+            ])
+            .expect("parse local-query diff-viewport"),
+            DaemonCommand::LocalQuery(LocalQueryCliArgs {
+                kind: LocalQueryKind::DiffViewport {
+                    start_line: 0,
+                    count: 80,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cc-daemon-local-query-ws-{}",
+            uuid::Uuid::now_v7().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("src")).expect("mkdir src");
+        std::fs::write(tmp.join("src/app.tsx"), "export const App = () => null;\n")
+            .expect("write app.tsx");
+
+        let cmd = parse_args([
+            "cc-daemon",
+            "local-query",
+            "workspace-files",
+            "--worktree",
+            tmp.to_str().expect("utf8 path"),
+            "--query",
+            "app",
+            "--limit",
+            "10",
+        ])
+        .expect("parse workspace-files");
+        let out = execute_command(cmd, 1_760_000_000_000).expect("exec workspace-files");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let parsed: Vec<cc_protocol::WorkspaceFileMatch> =
+            serde_json::from_str(&out).expect("parse workspace matches json");
+        assert!(parsed.iter().any(|m| m.rel_path == "src/app.tsx"));
     }
 }

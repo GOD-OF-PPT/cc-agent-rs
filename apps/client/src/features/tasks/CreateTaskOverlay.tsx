@@ -35,6 +35,7 @@ import {
   PERMISSION_LEVEL_OPTIONS,
   clampEffortToSupported,
   deriveBranchPreview,
+  deriveTaskTitleFromPrompt,
   findActiveMainDirWriteTask,
   getHarnessBadgeTone,
   getHarnessDisplayName,
@@ -63,6 +64,8 @@ export interface CreateTaskSubmitPayload {
   channelId?: string | null;
   permissionLevel: PermissionLevel | null;
   teamTemplateId?: string | null;
+  /** Optional first coding instruction auto-dispatched immediately after task creation (`HF-03`). */
+  initialPrompt?: string | null;
 }
 
 export interface CreateTaskOverlayProps {
@@ -88,6 +91,7 @@ export interface CreateTaskOverlayProps {
 
 interface CreateTaskFormDraft {
   title: string;
+  initialPrompt: string;
   workMode: WorkMode;
   baseBranch: string;
   executorMode: SupportedTaskHarness | 'mock';
@@ -145,6 +149,7 @@ function makeDefaultDraft(
   const defaultChannelId = channels.find((c) => c.isDefault)?.channelId ?? channels[0]?.channelId ?? 'default';
   return {
     title: '',
+    initialPrompt: '',
     workMode: 'worktree',
     baseBranch: project?.defaultBranch || 'main',
     executorMode: defaultHarness,
@@ -242,6 +247,7 @@ export function CreateTaskOverlay({
   const isDraftModified = useCallback(
     (candidate: CreateTaskFormDraft): boolean =>
       candidate.title.trim().length > 0 ||
+      candidate.initialPrompt.trim().length > 0 ||
       candidate.workMode !== defaultDraft.workMode ||
       candidate.baseBranch.trim() !== defaultDraft.baseBranch.trim() ||
       candidate.executorMode !== defaultDraft.executorMode ||
@@ -459,10 +465,23 @@ export function CreateTaskOverlay({
     draft.workMode === 'main_dir' && effectivePerm !== 'read_only' && activeMainDirTask,
   );
 
-  const liveTitleError = useMemo(() => validateTaskTitle(draft.title), [draft.title]);
+  const derivedTitleFromPrompt = useMemo(
+    () =>
+      draft.title.trim().length === 0 && draft.initialPrompt.trim().length > 0
+        ? deriveTaskTitleFromPrompt(draft.initialPrompt)
+        : null,
+    [draft.title, draft.initialPrompt],
+  );
+  const effectiveTitle = draft.title.trim() || derivedTitleFromPrompt || '';
+  const liveTitleError = useMemo(() => validateTaskTitle(effectiveTitle), [effectiveTitle]);
+  const debouncedEffectiveTitle =
+    debouncedDraft.title.trim() ||
+    (debouncedDraft.initialPrompt.trim().length > 0
+      ? deriveTaskTitleFromPrompt(debouncedDraft.initialPrompt)
+      : '');
   const debouncedTitleError = useMemo(
-    () => (debouncedDraft.title.length > 0 ? validateTaskTitle(debouncedDraft.title) : null),
-    [debouncedDraft.title],
+    () => (debouncedDraft.title.length > 0 ? validateTaskTitle(debouncedEffectiveTitle) : null),
+    [debouncedDraft.title, debouncedEffectiveTitle],
   );
   const liveBranchError = useMemo(
     () => validateTaskBaseBranch(draft.baseBranch),
@@ -474,8 +493,8 @@ export function CreateTaskOverlay({
   );
 
   const branchPreview = useMemo(
-    () => deriveBranchPreview(draft.title || 'new-task'),
-    [draft.title],
+    () => deriveBranchPreview(effectiveTitle || 'new-task'),
+    [effectiveTitle],
   );
 
   const isDirty = useMemo(() => isDraftModified(draft), [draft, isDraftModified]);
@@ -484,7 +503,12 @@ export function CreateTaskOverlay({
     async (modeOverride?: WorkMode, preferOfflineMailbox = false) => {
       if (!host || !project) return;
       const targetMode = modeOverride ?? draft.workMode;
-      const titleErr = validateTaskTitle(draft.title);
+      const resolvedTitle =
+        draft.title.trim() ||
+        (draft.initialPrompt.trim().length > 0
+          ? deriveTaskTitleFromPrompt(draft.initialPrompt)
+          : '');
+      const titleErr = validateTaskTitle(resolvedTitle);
       if (titleErr) {
         setDebouncedDraft(draft);
         titleInputRef.current?.focus();
@@ -536,10 +560,11 @@ export function CreateTaskOverlay({
             : activeChannels[0]?.channelId ?? 'default';
 
       try {
+        const trimmedInitialPrompt = draft.initialPrompt.trim();
         await onCreateTask(
           {
             projectId: project.projectId,
-            title: draft.title.trim(),
+            title: resolvedTitle,
             workMode: targetMode,
             baseBranch: draft.baseBranch.trim(),
             triple: {
@@ -550,6 +575,7 @@ export function CreateTaskOverlay({
             channelId: resolvedChannelId,
             permissionLevel: draft.permissionOverride,
             teamTemplateId: draft.teamTemplateId,
+            initialPrompt: trimmedInitialPrompt.length > 0 ? trimmedInitialPrompt : null,
           },
           { preferOfflineMailbox },
         );
@@ -691,11 +717,27 @@ export function CreateTaskOverlay({
           label="任务标题"
           value={draft.title}
           onChange={(v) => updateDraft({ title: v })}
-          placeholder="例如：修复构建流水线竞态或补齐单测"
+          placeholder="例如：修复构建流水线竞态或补齐单测（填写下方首条指令时可留空自动生成）"
+          helperText={
+            derivedTitleFromPrompt
+              ? `未填标题，将自动使用首条指令生成标题：「${derivedTitleFromPrompt}」`
+              : undefined
+          }
           error={debouncedTitleError ?? undefined}
           autoFocusDesktop={!isMobile}
           inputRef={titleInputRef}
           data-testid="create-task-title-input"
+        />
+
+        <TextField
+          label="首条指令（选填，创建后立即发送执行）"
+          value={draft.initialPrompt}
+          onChange={(v) => updateDraft({ initialPrompt: v })}
+          placeholder="例如：请排查构建脚本在 Windows 下的路径拼接问题并补齐回归测试"
+          multiline
+          rows={3}
+          helperText="选填：输入后创建完成会自动切入该任务并立即发起首轮对话。"
+          data-testid="create-task-initial-prompt-input"
         />
 
         <div className="cc-task-section">
@@ -1195,7 +1237,11 @@ export function CreateTaskOverlay({
               }}
               data-testid="create-task-submit-btn"
             >
-              {isOffline ? '离线排队创建任务' : '创建并开始'}
+              {isOffline
+                ? '离线排队创建任务'
+                : draft.initialPrompt.trim().length > 0
+                  ? '创建并立即发送'
+                  : '创建并开始'}
             </Button>
           </div>
         </div>

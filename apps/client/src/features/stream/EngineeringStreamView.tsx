@@ -97,6 +97,8 @@ import {
   getHarnessAuthNotReadyVerifyCopy,
   getHarnessLoginCommand,
   getHarnessShortTag,
+  getPermissionLevelLabel,
+  getWorkModeLabel,
   parseHarnessDoctorReadiness,
 } from '../tasks/taskValidation';
 import {
@@ -6023,13 +6025,49 @@ export const EngineeringStreamView = memo(function EngineeringStreamView({
           metaSlot={
             task ? (
               <span className="cc-stream-composer-ctx">
-                <Badge tone={task.defaultTriple.harness} dot>
-                  <span translate="no">
-                    {`${HARNESS_LABEL[task.defaultTriple.harness]} · ${task.defaultTriple.modelId}`}
-                  </span>
+                {onOpenHandoffSwitcher &&
+                !isTaskTerminal &&
+                !(LAB_MOCK_ENABLED && task.defaultTriple.modelId === MOCK_DEV_MODEL_ID) ? (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="cc-stream-composer-switch-btn"
+                    title="点击无损切换当前任务执行器、模型或思考深度（/handoff）"
+                    aria-label="切换当前任务执行器与模型"
+                    onClick={onOpenHandoffSwitcher}
+                    data-testid="composer-executor-switch-btn"
+                  >
+                    <Badge tone={task.defaultTriple.harness} dot>
+                      <span translate="no">
+                        {`${HARNESS_LABEL[task.defaultTriple.harness]} · ${task.defaultTriple.modelId} · ${task.defaultTriple.effort}`}
+                      </span>
+                    </Badge>
+                    <span className="cc-stream-composer-switch-chevron" aria-hidden="true">
+                      ▾
+                    </span>
+                  </Button>
+                ) : (
+                  <Badge tone={task.defaultTriple.harness} dot>
+                    <span translate="no">
+                      {`${HARNESS_LABEL[task.defaultTriple.harness]} · ${task.defaultTriple.modelId}`}
+                    </span>
+                  </Badge>
+                )}
+                <Badge
+                  tone={task.workMode === 'worktree' ? 'success' : 'neutral'}
+                  data-testid="composer-workmode-badge"
+                >
+                  {getWorkModeLabel(task.workMode)}
+                </Badge>
+                <Badge tone="neutral" data-testid="composer-permission-badge">
+                  {getPermissionLevelLabel(task.permissionLevel)}
                 </Badge>
                 {!isMobileViewport ? (
-                  <span className="cc-stream-composer-ime-hint">IME 组字保护就绪</span>
+                  <span className="cc-stream-composer-ime-hint">
+                    {stream.running
+                      ? '运行中 · Enter 插入引导'
+                      : 'Enter 发送 · Shift+Enter 换行 · @ 文件 · / 命令'}
+                  </span>
                 ) : null}
               </span>
             ) : null

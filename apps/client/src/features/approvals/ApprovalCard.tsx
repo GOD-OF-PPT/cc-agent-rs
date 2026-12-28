@@ -95,6 +95,12 @@ export function ApprovalCard({
 
   const [editOpen, setEditOpen] = useState(false);
   const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const rejectNoteDraftKey = `reject-note:${draftKey}`;
+  const [rejectNoteOpen, setRejectNoteOpen] = useState(false);
+  const [rejectNoteText, setRejectNoteText] = useState<string>(
+    () => readSavedApprovalDraft(rejectNoteDraftKey) ?? '',
+  );
+  const [submittedRejectNote, setSubmittedRejectNote] = useState<string | null>(null);
   const [draftText, setDraftText] = useState<string>(
     () => readSavedApprovalDraft(draftKey) ?? formattedOriginal,
   );
@@ -122,6 +128,7 @@ export function ApprovalCard({
   const draftTextRef = useRef(draftText);
   draftTextRef.current = draftText;
   const submitGenRef = useRef(0);
+  const pendingRejectNoteRef = useRef<string | null>(null);
   const phaseTimerRef = useRef<number | null>(null);
   const slowTimerRef = useRef<number | null>(null);
   const raceTimerRef = useRef<number | null>(null);
@@ -156,6 +163,16 @@ export function ApprovalCard({
     }
   }, [block.status, draftKey, draftText, isDirty]);
 
+  // Persist pending rejection guidance note per `(hostId, taskId, approvalId)` (`HF-05`)
+  useEffect(() => {
+    if (block.status !== 'pending') return;
+    if (rejectNoteText.trim().length > 0) {
+      writeSavedApprovalDraft(rejectNoteDraftKey, rejectNoteText);
+    } else {
+      writeSavedApprovalDraft(rejectNoteDraftKey, null);
+    }
+  }, [block.status, rejectNoteDraftKey, rejectNoteText]);
+
   const isEditorOpen = editOpen || mobileSheetOpen;
   const shouldValidateDraft = isEditorOpen || isDirty;
 
@@ -183,7 +200,9 @@ export function ApprovalCard({
       setSubmitError(null);
       setEditOpen(false);
       setMobileSheetOpen(false);
+      setRejectNoteOpen(false);
       writeSavedApprovalDraft(draftKey, null);
+      writeSavedApprovalDraft(rejectNoteDraftKey, null);
 
       // If user had unsaved local modifications that differ from the winning payload (covers BOTH
       // idle-editing remote races AND simultaneous-click loser races), preserve the draft calmly (`CS-07`).
@@ -201,7 +220,7 @@ export function ApprovalCard({
         }, RACE_DRAFT_HIGHLIGHT_MS);
       }
     }
-  }, [block.status, block.updatedInputJson, clearSubmitTimers, draftKey]);
+  }, [block.status, block.updatedInputJson, clearSubmitTimers, draftKey, rejectNoteDraftKey]);
 
   const syncValidation = useMemo(
     () =>
@@ -237,7 +256,11 @@ export function ApprovalCard({
   }, []);
 
   const executeDecision = useCallback(
-    async (decision: ApprovalResolution, forceOfflineMailbox = false) => {
+    async (
+      decision: ApprovalResolution,
+      forceOfflineMailbox = false,
+      rejectNoteOverride?: string | null,
+    ) => {
       if (block.status !== 'pending') return;
       if (decision !== 'reject' && shouldValidateDraft) {
         const immediateCheck = validateApprovalInputJson(block.toolName, draftText);
@@ -245,12 +268,22 @@ export function ApprovalCard({
         if (!immediateCheck.valid) return;
       }
 
+      const trimmedRejectNote =
+        decision === 'reject' ? (rejectNoteOverride ?? '').trim() : '';
       const effectiveUpdatedJson =
-        decision !== 'reject' && isDirty ? draftText.trim() : null;
+        decision === 'reject'
+          ? trimmedRejectNote.length > 0
+            ? trimmedRejectNote
+            : null
+          : isDirty
+            ? draftText.trim()
+            : null;
       const effectiveTrustPrefix =
         decision === 'allow_session' ? block.sessionTrustPrefix : null;
 
       const gen = ++submitGenRef.current;
+      pendingRejectNoteRef.current =
+        decision === 'reject' && trimmedRejectNote.length > 0 ? trimmedRejectNote : null;
       clearSubmitTimers();
       setSubmitError(null);
       setPendingDecision(decision);
@@ -280,12 +313,26 @@ export function ApprovalCard({
         clearSubmitTimers();
         setSubmitPhase('idle');
         setPendingDecision(null);
+        pendingRejectNoteRef.current = null;
         setMobileSheetOpen(false);
+        if (decision === 'reject') {
+          if (trimmedRejectNote.length > 0) {
+            setSubmittedRejectNote(trimmedRejectNote);
+            setRejectNoteOpen(false);
+            if (!isOffline && !forceOfflineMailbox) {
+              setRejectNoteText('');
+              writeSavedApprovalDraft(rejectNoteDraftKey, null);
+            }
+          } else {
+            setSubmittedRejectNote(null);
+          }
+        }
       } catch (err) {
         if (submitGenRef.current !== gen) return;
         clearSubmitTimers();
         setSubmitPhase('idle');
         setPendingDecision(null);
+        pendingRejectNoteRef.current = null;
         const appErr: AppError =
           typeof err === 'object' && err !== null && 'code' in err && 'summary' in err
             ? (err as AppError)
@@ -314,6 +361,8 @@ export function ApprovalCard({
       draftText,
       hostAlias,
       isDirty,
+      isOffline,
+      rejectNoteDraftKey,
       shouldValidateDraft,
       onSubmitDecision,
       onSyncLatestState,
@@ -322,10 +371,38 @@ export function ApprovalCard({
 
   const handleCancelSlowSubmit = useCallback(() => {
     submitGenRef.current += 1;
+    pendingRejectNoteRef.current = null;
     clearSubmitTimers();
     setSubmitPhase('idle');
     setPendingDecision(null);
   }, [clearSubmitTimers]);
+
+  const handleRejectNoteKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      const native = event.nativeEvent as globalThis.KeyboardEvent & { keyCode?: number };
+      if (isComposingRef.current || native.isComposing || native.keyCode === 229) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setRejectNoteOpen(false);
+        return;
+      }
+      if (event.key === 'Enter' && event.altKey) {
+        // Strictly block Alt+Enter from bubbling to card-level `allow_session` shortcut while editing rejection note (`HF-05`)
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (submitPhase === 'idle' && rejectNoteText.trim().length > 0) {
+          void executeDecision('reject', false, rejectNoteText);
+        }
+      }
+    },
+    [executeDecision, rejectNoteText, submitPhase],
+  );
 
   const handleCardKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLElement>) => {
@@ -365,6 +442,7 @@ export function ApprovalCard({
     setRevokingOffline(true);
     try {
       await onRevokeOfflineDecision(block.offlineQueuedCmdId);
+      setSubmittedRejectNote(null);
     } finally {
       setRevokingOffline(false);
     }
@@ -517,6 +595,52 @@ export function ApprovalCard({
         </div>
       ) : null}
 
+      {/* Inline rejection-with-guidance panel (`HF-05`: tells Agent why & how to adjust) */}
+      {!isResolved && rejectNoteOpen ? (
+        <div
+          className="cc-approval-reject-note-panel"
+          onKeyDown={handleRejectNoteKeyDown}
+          data-testid={`approval-reject-note-panel-${block.approvalId}`}
+        >
+          <TextField
+            label="拒绝并附言指导 Agent 调整方案"
+            value={rejectNoteText}
+            onChange={setRejectNoteText}
+            multiline
+            rows={2}
+            autoFocusDesktop
+            placeholder="例如：请不要删除 dist 目录，改用 cargo check 验证即可"
+            helperText="附言将经脱敏后直接传给当前执行器，帮助 Agent 按你的意图修正下一步；按 Esc 收起，⌘/Ctrl+Enter 提交。"
+            data-testid={`approval-reject-note-input-${block.approvalId}`}
+          />
+          <div className="cc-approval-editor-tools">
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={submitPhase !== 'idle'}
+              onClick={() => setRejectNoteOpen(false)}
+              data-testid={`approval-reject-note-cancel-${block.approvalId}`}
+            >
+              取消
+            </Button>
+            <Button
+              variant="danger"
+              size="sm"
+              disabled={submitPhase !== 'idle' || rejectNoteText.trim().length === 0}
+              disabledReason={
+                rejectNoteText.trim().length === 0 ? '请输入拒绝原因或替代指导方案' : undefined
+              }
+              onClick={() => {
+                void executeDecision('reject', false, rejectNoteText);
+              }}
+              data-testid={`approval-reject-with-note-submit-${block.approvalId}`}
+            >
+              确认拒绝并附言
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
       {/* Recoverable inline error banner preserving 100% of edited draft (`S-13` §二 State 6) */}
       {!isResolved && !mobileSheetOpen && submitError ? (
         <ErrorBanner
@@ -557,7 +681,11 @@ export function ApprovalCard({
                 size="sm"
                 onClick={() => {
                   if (pendingDecision) {
-                    void executeDecision(pendingDecision, true);
+                    void executeDecision(
+                      pendingDecision,
+                      true,
+                      pendingDecision === 'reject' ? pendingRejectNoteRef.current : null,
+                    );
                   }
                 }}
                 data-testid={`approval-slow-offline-${block.approvalId}`}
@@ -592,6 +720,21 @@ export function ApprovalCard({
               {isEditorOpen ? '收起参数' : '修改参数'}
             </Button>
           ) : null}
+
+          <Button
+            variant="ghost"
+            size="md"
+            className="cc-approval-btn-reject-note"
+            disabled={submitPhase !== 'idle'}
+            aria-expanded={rejectNoteOpen}
+            onClick={() => {
+              setSubmitError(null);
+              setRejectNoteOpen((prev) => !prev);
+            }}
+            data-testid={`approval-reject-note-toggle-${block.approvalId}`}
+          >
+            {rejectNoteOpen ? '收起附言' : '附言拒绝'}
+          </Button>
 
           <Button
             variant="danger"
@@ -646,6 +789,18 @@ export function ApprovalCard({
               </span>
             </span>
           </Button>
+        </div>
+      ) : null}
+
+      {/* Calm summary of user's submitted rejection note on resolved rejected card (`HF-05`) */}
+      {isResolved && block.status === 'rejected' && submittedRejectNote ? (
+        <div
+          className="cc-approval-reject-note-settled"
+          role="status"
+          data-testid={`approval-reject-note-settled-${block.approvalId}`}
+        >
+          <Badge tone="neutral">已附言指导</Badge>
+          <span>{submittedRejectNote}</span>
         </div>
       ) : null}
 

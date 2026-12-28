@@ -1240,3 +1240,69 @@ pub async fn local_query_v1_preview(
     let cfg = V1MigrationConfig::default();
     preview_v1_project_import(host_id, &store, &cfg, manifest_path).await
 }
+
+/// Read-only local desktop query: probes local CLI tools, login readiness, discovered models & channels (`HF-06`).
+pub async fn local_query_host_doctor(
+    data_dir: &Path,
+    host_id: &str,
+    now_ms: i64,
+) -> Result<cc_protocol::HostDoctorReport, AppError> {
+    validate_path_not_legacy_v1(data_dir, "data_dir", Some(host_id))?;
+    let mut report = HostDoctorProber::system_default()
+        .probe_report(host_id, now_ms)
+        .await
+        .map_err(|e| {
+            AppError::from_code(ErrorCode::HostDoctorTimeout, Some(host_id.to_owned()), None)
+                .with_summary(e.to_string())
+        })?;
+    if !report.service_active && read_local_host_descriptor(data_dir).is_some() {
+        report.service_active = true;
+    }
+    Ok(report)
+}
+
+/// Read-only local desktop query: inspects real Git working-tree changed files in `worktree_root` (`HF-06`).
+pub fn local_query_changed_files(
+    worktree_root: &Path,
+) -> Result<Vec<cc_protocol::ChangedFileSummary>, AppError> {
+    if !worktree_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    crate::workspace_inspector::WorkspaceInspector::new().list_changed_files(worktree_root)
+}
+
+/// Read-only local desktop query: computes unified Histogram Git diff & warmed syntax spans (`HF-06`).
+pub fn local_query_diff_viewport(
+    worktree_root: &Path,
+    rel_path: &str,
+    start_line: u32,
+    count: u32,
+) -> Result<cc_protocol::DiffViewport, AppError> {
+    if !worktree_root.is_dir() {
+        return Ok(cc_protocol::DiffViewport {
+            rel_path: rel_path.to_owned(),
+            start_line,
+            total_lines: 0,
+            lines: Vec::new(),
+            old_line_numbers: Vec::new(),
+            new_line_numbers: Vec::new(),
+            is_binary: false,
+            collapsed_by_default: false,
+            highlighted_tokens_json: None,
+        });
+    }
+    crate::workspace_inspector::WorkspaceInspector::new()
+        .get_diff_viewport(worktree_root, rel_path, start_line, count)
+}
+
+/// Read-only local desktop query: `.gitignore`-aware fuzzy `@file`/`@dir` search (`HF-04`).
+pub fn local_query_workspace_files(
+    worktree_root: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<cc_protocol::WorkspaceFileMatch>, AppError> {
+    if !worktree_root.is_dir() {
+        return Ok(Vec::new());
+    }
+    Ok(crate::file_index::WorkspaceFileIndex::new().search(worktree_root, query, limit))
+}

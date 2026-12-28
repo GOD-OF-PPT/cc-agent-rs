@@ -89,6 +89,7 @@ pub enum ApprovalResolveOutcome {
         woke_hibernated: bool,
         tool_name: String,
         effective_input_json: String,
+        reject_note: Option<String>,
     },
     DuplicateIgnored {
         result_seq: u64,
@@ -169,9 +170,27 @@ impl<S: HostStore> ApprovalManager<S> {
             ));
         };
 
-        // Validate rewritten JSON syntax, required keys, and Layer-0 CommandSafetyGuard BEFORE
-        // attempting to transition `approvals.status` so errors preserve `pending` state (`S-13` §二 State 6).
-        let normalized_updated = if let Some(raw_updated) = updated_input_json {
+        // Split handling by decision:
+        // - AllowOnce / AllowSession: `updated_input_json` is rewritten tool arguments and MUST pass
+        //   JSON syntax, required keys, and Layer-0 CommandSafetyGuard BEFORE mutating status (`S-13`).
+        // - Reject (`HF-05`): `updated_input_json` carries optional plain-text rejection guidance
+        //   (`reject_note`), redacted & capped to 1000 chars, NEVER written over `approvals.updated_input_json`.
+        let (normalized_updated, reject_note) = if decision == ApprovalResolution::Reject {
+            let note = updated_input_json.and_then(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let capped: String = trimmed.chars().take(1000).collect();
+                let redacted = self.redactor.redact_cow(&capped).into_owned();
+                if redacted.trim().is_empty() {
+                    None
+                } else {
+                    Some(redacted)
+                }
+            });
+            (None, note)
+        } else if let Some(raw_updated) = updated_input_json {
             let trimmed = raw_updated.trim();
             validate_updated_approval_input(
                 &existing.tool_name,
@@ -180,9 +199,9 @@ impl<S: HostStore> ApprovalManager<S> {
                 &self.redactor,
                 Some(&self.host_id),
             )?;
-            Some(self.redactor.redact_cow(trimmed).into_owned())
+            (Some(self.redactor.redact_cow(trimmed).into_owned()), None)
         } else {
-            None
+            (None, None)
         };
 
         let effective_input_json = normalized_updated
@@ -272,7 +291,10 @@ impl<S: HostStore> ApprovalManager<S> {
                     }
                 }
                 ApprovalResolution::Reject => ApprovalWaitOutcome::Rejected {
-                    reason: "用户已拒绝执行该操作".to_owned(),
+                    reason: match reject_note.as_deref() {
+                        Some(note) => format!("用户已拒绝执行该操作，附言指导：{note}"),
+                        None => "用户已拒绝执行该操作".to_owned(),
+                    },
                 },
             };
             if tx.send(wait_outcome).is_ok() {
@@ -304,6 +326,7 @@ impl<S: HostStore> ApprovalManager<S> {
             woke_hibernated,
             tool_name: existing.tool_name,
             effective_input_json,
+            reject_note,
         })
     }
 
@@ -684,17 +707,220 @@ pub fn build_hibernated_wakeup_prompt(
     tool_name: &str,
     effective_input_json: &str,
 ) -> String {
+    build_hibernated_wakeup_prompt_with_note(decision, tool_name, effective_input_json, None)
+}
+
+pub fn build_hibernated_wakeup_prompt_with_note(
+    decision: ApprovalResolution,
+    tool_name: &str,
+    effective_input_json: &str,
+    reject_note: Option<&str>,
+) -> String {
     match decision {
         ApprovalResolution::AllowOnce | ApprovalResolution::AllowSession => format!(
             "先前休眠待命的工具调用（{tool_name}）已获用户批准。请使用以下确认后的参数继续执行并完成本轮任务：\n```json\n{effective_input_json}\n```"
         ),
-        ApprovalResolution::Reject => format!(
-            "先前休眠待命的工具调用（{tool_name}）已被用户拒绝。请勿执行该操作，并在当前上下文中安全收敛或给出替代方案。"
-        ),
+        ApprovalResolution::Reject => match reject_note.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(note) => format!(
+                "先前休眠待命的工具调用（{tool_name}）已被用户拒绝。用户附言指导：{note}\n请勿执行原操作，严格按照用户附言在当前上下文中调整方案或安全收敛。"
+            ),
+            None => format!(
+                "先前休眠待命的工具调用（{tool_name}）已被用户拒绝。请勿执行该操作，并在当前上下文中安全收敛或给出替代方案。"
+            ),
+        },
     }
 }
 
 /// Checks whether a task permission level enforces Layer-1 AST approval gating.
 pub fn requires_supervised_approval(level: PermissionLevel) -> bool {
     level == PermissionLevel::Supervised
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_adapters::{PendingToolApprovalRequest, TurnApprovalHandler};
+    use cc_db::SqliteHostStore;
+    use cc_protocol::{
+        DisposalPolicy, DomainEvent, EffortLevel, ExecutorTriple, HarnessKind, ProjectSummary,
+        RiskLevel, TaskDetail, TaskStatus, WorkMode,
+    };
+
+    #[tokio::test]
+    async fn reject_with_plain_text_note_propagates_reason_without_json_error_or_corrupting_input() {
+        let store = Arc::new(SqliteHostStore::open_in_memory("host-test").expect("mem store"));
+        let now_ms = 1_000i64;
+        store
+            .commit_idempotent(
+                Uuid::now_v7(),
+                "client-1",
+                HostMutation::RegisterProject {
+                    project_id: "proj-1".to_owned(),
+                    name: "demo".to_owned(),
+                    repo_path: "/tmp/demo".to_owned(),
+                    github_repo: None,
+                    default_branch: "main".to_owned(),
+                    fallback_chain: Vec::new(),
+                    created_at_ms: now_ms,
+                    event: DomainEvent::ProjectRegistered {
+                        project: ProjectSummary {
+                            project_id: "proj-1".to_owned(),
+                            name: "demo".to_owned(),
+                            repo_path: "/tmp/demo".to_owned(),
+                            github_repo: None,
+                            default_branch: "main".to_owned(),
+                            safe_commands: Vec::new(),
+                            deploy_command: None,
+                            max_concurrent: 4,
+                            fallback_chain: Vec::new(),
+                            created_at_ms: now_ms,
+                        },
+                    },
+                },
+            )
+            .await
+            .expect("register proj");
+        let triple = ExecutorTriple {
+            harness: HarnessKind::Claude,
+            model_id: "claude-sonnet-4-6".to_owned(),
+            effort: EffortLevel::High,
+        };
+        let task = TaskDetail {
+            host_id: "host-test".to_owned(),
+            task_id: "task-1".to_owned(),
+            project_id: "proj-1".to_owned(),
+            title: "test".to_owned(),
+            work_mode: WorkMode::Worktree,
+            status: TaskStatus::Queued,
+            last_turn_seq: 0,
+            permission_level: PermissionLevel::Supervised,
+            default_triple: triple.clone(),
+            channel_id: Some("default".to_owned()),
+            disposal_policy: DisposalPolicy::CreatePr,
+            branch_name: Some("cc/test".to_owned()),
+            base_branch: Some("main".to_owned()),
+            worktree_path: Some("/tmp/demo".to_owned()),
+            pending_approval_count: 0,
+            session_trust_rules: Vec::new(),
+            checkpoints: None,
+            safe_switchback: None,
+            external_takeover: None,
+            goal_state: None,
+            active_plan: None,
+            team_topology: None,
+            muted_until_ms: None,
+            archived_at_ms: None,
+            created_at_ms: now_ms + 1,
+            updated_at_ms: now_ms + 1,
+        };
+        store
+            .commit_idempotent(
+                Uuid::now_v7(),
+                "client-1",
+                HostMutation::CreateTask {
+                    task_id: "task-1".to_owned(),
+                    project_id: "proj-1".to_owned(),
+                    title: "test".to_owned(),
+                    work_mode: WorkMode::Worktree,
+                    worktree_path: Some("/tmp/demo".to_owned()),
+                    branch_name: Some("cc/test".to_owned()),
+                    base_branch: Some("main".to_owned()),
+                    status: TaskStatus::Queued,
+                    default_triple: triple,
+                    channel_id: Some("default".to_owned()),
+                    permission_level: PermissionLevel::Supervised,
+                    team_template_json: None,
+                    created_at_ms: now_ms + 1,
+                    event: DomainEvent::TaskCreated { task },
+                },
+            )
+            .await
+            .expect("create task");
+
+        let (tx, mut rx) = broadcast::channel(32);
+        let mgr = Arc::new(ApprovalManager::new("host-test", Arc::clone(&store), tx));
+        let mgr_for_wait = Arc::clone(&mgr);
+        let wait_handle = tokio::spawn(async move {
+            mgr_for_wait
+                .request_approval(PendingToolApprovalRequest {
+                    task_id: "task-1".to_owned(),
+                    session_id: "sess-1".to_owned(),
+                    tool_name: "Bash".to_owned(),
+                    input_json: r#"{"command":"rm -rf dist"}"#.to_owned(),
+                    risk: RiskLevel::High,
+                    supports_updated_input: true,
+                    session_trust_prefix: None,
+                    external_thread_id: None,
+                })
+                .await
+        });
+
+        let approval_id = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let env = rx.recv().await.expect("env");
+                if let DomainEvent::ApprovalRequested { approval_id, .. } = env.event {
+                    break approval_id;
+                }
+            }
+        })
+        .await
+        .expect("approval requested");
+        assert_eq!(mgr.pending_waiter_count(), 1);
+
+        let outcome = mgr
+            .resolve_approval(
+                Uuid::now_v7(),
+                "client-1",
+                approval_id.clone(),
+                ApprovalResolution::Reject,
+                Some("请不要删除 dist，改用 cargo check".to_owned()),
+                Some("Desktop".to_owned()),
+                2_000,
+            )
+            .await
+            .expect("plain-text rejection note must not fail JSON validation");
+
+        match outcome {
+            ApprovalResolveOutcome::Resolved {
+                decision,
+                reject_note,
+                effective_input_json,
+                ..
+            } => {
+                assert_eq!(decision, ApprovalResolution::Reject);
+                assert_eq!(
+                    reject_note.as_deref(),
+                    Some("请不要删除 dist，改用 cargo check")
+                );
+                assert_eq!(effective_input_json, r#"{"command":"rm -rf dist"}"#);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        let waited = wait_handle.await.expect("join waiter");
+        match waited {
+            ApprovalWaitOutcome::Rejected { reason } => {
+                assert!(reason.contains("请不要删除 dist，改用 cargo check"));
+            }
+            other => panic!("expected Rejected wait outcome, got {other:?}"),
+        }
+
+        let stored = store
+            .get_approval(&approval_id)
+            .await
+            .expect("get approval")
+            .expect("exists");
+        assert!(
+            stored.updated_input_json.is_none(),
+            "reject note must not overwrite stored tool input JSON"
+        );
+
+        let wakeup = build_hibernated_wakeup_prompt_with_note(
+            ApprovalResolution::Reject,
+            "Bash",
+            r#"{"command":"rm -rf dist"}"#,
+            Some("改用 cargo check"),
+        );
+        assert!(wakeup.contains("用户附言指导：改用 cargo check"));
+    }
 }

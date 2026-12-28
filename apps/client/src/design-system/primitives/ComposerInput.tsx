@@ -19,6 +19,8 @@ export interface ComposerInputProps {
   onChange: (next: string) => void;
   onSubmit: (text: string) => void;
   mode: 'idle' | 'running';
+  /** Optional override for the idle primary submit button label (defaults to `'发送'`). */
+  idleSubmitLabel?: string;
   submissionPhase?: ComposerSubmissionPhase;
   phaseText?: string;
   onQueueOffline?: () => void;
@@ -65,6 +67,7 @@ export function ComposerInput({
   onChange,
   onSubmit,
   mode,
+  idleSubmitLabel = '发送',
   submissionPhase = 'idle',
   phaseText,
   onQueueOffline,
@@ -117,6 +120,23 @@ export function ComposerInput({
     if (!autoFocusDesktop || isCoarseOrMobile()) return;
     textareaRef.current?.focus();
   }, [autoFocusDesktop]);
+
+  // Smooth content-driven auto-grow (`52px`..`220px`) eliminating clunky Win32 textarea resize corners
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    if (!value) {
+      el.style.height = '';
+      return;
+    }
+    el.style.height = 'auto';
+    const measured = el.scrollHeight;
+    if (measured > 0) {
+      el.style.height = `${Math.min(Math.max(measured, 52), 220)}px`;
+    } else {
+      el.style.height = '';
+    }
+  }, [value]);
 
   // iOS virtual keyboard visualViewport tracking (CS-06 / ui-design-spec §6.2)
   useEffect(() => {
@@ -219,7 +239,7 @@ export function ComposerInput({
     }
   };
 
-  const primaryLabel = mode === 'running' ? '插入引导' : '发送';
+  const primaryLabel = mode === 'running' ? '插入引导' : idleSubmitLabel;
 
   return (
     <div

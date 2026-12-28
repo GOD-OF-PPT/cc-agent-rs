@@ -322,6 +322,8 @@ export function TaskWorkspaceHeader({
   const showChannelSwitcher = !isMockTask && Boolean(onSwitchChannel) && channelsForHarness.length >= 2;
   const showHandoffSwitcher = !isMockTask && Boolean(onSwitchExecutor);
   const isTerminalTask = task.status === 'completed' || task.status === 'cancelled';
+  const isReadyForDelivery =
+    !isTerminalTask && !isTurnRunning && (diffChangedFileCount > 0 || task.lastTurnSeq > 0);
   const safeSwitchback = task.safeSwitchback ?? null;
   const externalTakeover = task.externalTakeover ?? null;
   const releaseExternalDisabledReason = isTerminalTask
@@ -789,20 +791,29 @@ export function TaskWorkspaceHeader({
           ) : null}
           {task.status !== 'cancelled' && onOpenDisposeTask ? (
             <Button
-              variant="primary"
+              variant={isReadyForDelivery ? 'primary' : 'secondary'}
               size="sm"
               disabled={Boolean(disposeDisabledReason)}
               disabledReason={disposeDisabledReason}
               onClick={onOpenDisposeTask}
+              data-delivery-ready={isReadyForDelivery ? 'true' : 'false'}
               data-testid="task-header-dispose-btn"
             >
-              交付收尾
+              <span className="cc-task-diff-toggle-inner">
+                <span>交付收尾</span>
+                {diffChangedFileCount > 0 ? (
+                  <Badge tone="neutral" numeric>
+                    {diffChangedFileCount}
+                  </Badge>
+                ) : null}
+              </span>
             </Button>
           ) : null}
           {canCancel ? (
             <Button
-              variant="danger"
+              variant="ghost"
               size="sm"
+              className="cc-task-cancel-quiet-btn"
               armToConfirm={{
                 armedLabel: '再次点击确认取消任务',
                 timeoutMs: 3000,
